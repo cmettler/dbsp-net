@@ -1,0 +1,223 @@
+# Nested circuits: DBSP's incremental recursion
+
+Status: **Core shipped** (`DbspNet.Core.Operators.Nested`: `NestedOperators.Nested`, `NestedScope`). The SQL
+compiler does not use it yet: `WITH RECURSIVE` still compiles onto `SemiNaiveFixpointOperator`. Snapshots of a
+nested scope are not supported yet (a checkpoint of a circuit that holds one fails). Both are the next step.
+
+The reference is Feldera's `dbsp` crate at `44cbd0dd6` (2026-12-11); citations are `path:line` in
+`crates/dbsp/src/` there.
+
+## Why
+
+`SemiNaiveFixpointOperator` maintains one positive, set-semantic recursive relation: the body is stateless and
+recomputed from integrals every iteration, it holds no aggregate, no negation, no `DISTINCT` of its own and one
+recursive relation only, and a step costs O(iterations × (|R| + |inputs|)) (docs/skipped.md, recursion). DBSP's
+answer to all of that is one construction, the nested circuit with incremental operators inside (the DBSP paper,
+§6; Feldera's `recursive()`): any Z-set operator may sit in the loop, several variables may read each other, and
+the loop's state carries over from step to step so that a step costs what it changes.
+
+## The API
+
+```csharp
+var closure = builder.Nested(scope =>
+{
+    var edges = scope.Import(edgesStream);                  // an outer stream into the loop (δ₀)
+    var r = scope.Variable<(int Src, int Dst)>();           // a recursive variable (z⁻¹)
+    var step = scope.Join(r.Stream, edges, p => p.Dst, e => e.Item1, (p, e) => (p.Src, e.Item2));
+    r.Define(scope.Distinct(scope.Plus(edges, step)));     // close the loop
+    return scope.Export(r.Stream);                          // out of the loop: an outer stream of changes
+}, new NestedLoopOptions { Rounds = null, MaxIterations = 10_000 });
+```
+
+- `Import` brings an outer `Stream<ZSet<T, Z64>>` in; `Export` takes a `NestedStream<T>` out as a new outer
+  stream. Inner streams are a type of their own, `NestedStream<T>`, so an inner stream cannot reach an outer
+  operator or the reverse; a stream of another scope, or a closed one, is refused.
+- `Variable<T>()` gives a `NestedVariable<T>`: `Stream` is what the body reads, `Define` closes the loop. Any
+  number of variables share the scope (mutual recursion).
+- Operators: `Filter`, `Map`, `FlatMap`, `Negate`, `Plus`, `Minus` (linear); `Join` (inner equi-join);
+  `Distinct`; `Aggregate` (any `IAggregator`, one row per non-empty group); `SemiJoin` and `AntiJoin`, composed
+  of the others.
+- Each stream has its own row type.
+
+## Meaning
+
+Run from scratch over the inputs as they stand after an outer step `t`, the loop gives every stream a value per
+iteration `v(t, i)`:
+
+- an import holds its relation at every iteration;
+- a variable holds `x(0) = ∅` and then `x(i + 1) = d(i)`, its definition's value one iteration earlier;
+- an operator holds itself applied to its inputs' values.
+
+An export leaves with its stream's value at the end of the loop: at the fixpoint, where no variable changes any
+more, or at iteration `Rounds − 1`. With a variable's definition exported and `Rounds = N`, that is N applications
+of the body to the empty set. Each step the export carries the change of that value against the previous step's.
+
+That is the naive, non-inflationary iteration `x ← f(x)` from the empty set, the same as Feldera's
+(`nonlinear_recursion_tests/state_machine.rs:17-19`, `harness.rs:264-285`); for a monotone body it is the least
+fixpoint. No `DISTINCT` is implied: a body that wants set semantics applies `Distinct` itself, unlike Feldera's
+`recursive()`, which applies it to every variable (`operator/dynamic/recursive.rs:220-258`). A body over multisets
+converges only where its derivations are finite (an acyclic graph); a body with negation or aggregation may never
+converge. Nothing checks monotonicity or stratification, as in Feldera (`recursion.mdx:11`).
+
+`NestedLoopOptions`:
+
+- `Rounds` (null: until a fixpoint) bounds the loop by meaning: the result is the bounded iteration's, and it is
+  maintained incrementally like any other (§ "Rounds are consistent"). Feldera has no such option; one of its
+  benchmarks builds the same bound by hand (`benches/transitive_closure_cyclic.rs:331-349`).
+- `MaxIterations` (default 10,000; `int.MaxValue` lifts it) fails the step when a loop goes past it, a guard
+  against divergence. Feldera has none. A loop bounded by `Rounds` at or below it never fails.
+
+## How: changes in two dimensions
+
+Every inner stream carries, at iteration `i` of step `t`, the change of its value in both dimensions:
+
+```
+δ(t, i) = v(t, i) − v(t, i − 1) − v(t − 1, i) + v(t − 1, i − 1)
+```
+
+Summed over every `(t', i') ≤ (t, i)` it gives back `v(t, i)`. An import's change enters at iteration 0 and is
+empty after (`δ₀`); a variable's change at `i` is its definition's at `i − 1`; an export sums its stream's changes
+over the iterations of the step, which is `v(t, end) − v(t − 1, end)`.
+
+**Time.** A time is (step, iteration), ordered component by component; the least upper bound takes the larger of
+each. Feldera stamps every trace update with it and, at the end of each step, moves its traces' compaction
+frontier to `(t, 0)`, so updates of all earlier steps fold onto one outer coordinate and keep their iteration
+(`trace.rs:291-299`, `operator/dynamic/trace.rs:1070-1077`). Here the fold is done eagerly: an update is
+`(value, iteration, current step or earlier, weight)` (`TimedEntry`), and `TimedTrace.Fold` consolidates the
+step's updates into the earlier ones by value and iteration at the end of the step. At iteration `i` an update is
+at or before the current time when its iteration is at most `i`, whatever its step; an update of an earlier step
+at a later iteration `j` lies ahead, at `(t, j)`.
+
+**Linear operators** (filter, map, flat map, negate, plus, minus) commute with differentiation: they apply to the
+changes and keep nothing.
+
+**Join** (`NestedJoinOp`; Feldera `operator/dynamic/join.rs:651-750`, `:1710-1811`). The join is bilinear, so its
+change at time `s` is the sum over every pair of a left update at `s₁` and a right update at `s₂` with
+`s₁ ⊔ s₂ = s`. Each pair is formed once, when the later of its updates arrives: at iteration `i` the left change
+meets the right's whole trace (the right change included), and the right change meets the left's trace before the
+left change. A pair with a trace update at iteration `j` belongs to `(t, max(i, j))`: when `j > i` its row waits
+in a map of rows computed ahead until the loop gets there. Rows computed ahead for one iteration add up (Feldera's
+commit 7c164303d fixed them replacing each other). State: both timed traces.
+
+**Distinct** (`NestedDistinctOp`; Feldera `operator/dynamic/distinct.rs:787-939`). With `f(s) = [W(s) > 0]` and
+`W(s)` the row's weight summed over its updates at or before `s`, the change at `(t, i)` is the four-corner
+difference `f(t, i) − f(t, i − 1) − f(t − 1, i) + f(t − 1, i − 1)`, computed in one pass over the row's history.
+A row can also change at `(t, j)` without an input change there: when an update of this step at an earlier
+iteration meets one of an earlier step at `j`. So every evaluated row is scheduled again at the first later
+iteration its history holds (Feldera's keys of interest), and the chain follows the row through its history.
+State: the input's timed trace.
+
+**Aggregate** (`NestedAggregateOp`; Feldera `operator/dynamic/aggregate.rs:898-969` with
+`operator/dynamic/upsert.rs:286-304`). A group's output at `(t, i)` is the aggregate of its values at or before
+that time, computed from scratch (`IAggregator.Compute`). The operator keeps a timed trace of what it emitted;
+the emitted changes at or before `(t, i)` sum to what the output holds there, so it emits the new row and retracts
+that sum. Times are processed in order, so the retraction is exactly the three earlier corners. Groups are
+scheduled as distinct schedules rows. State: the input's and the output's timed traces.
+
+**Antijoin** is `left − left ⋉ distinct(keys(right))` (Feldera `join.rs:753-858`); semijoin the join with the
+distinct keys. Read from a variable, that is negation inside the recursion.
+
+**The driver** (`NestedCircuitOperator`), once per outer step:
+
+1. If no import changed and no operator has work scheduled, the step changes nothing at any iteration: it
+   computes none. (Feldera runs at least two iterations per step, `delta0.rs:110-118`.)
+2. Iteration `i`: imports carry the step's changes at 0 and nothing after; variables carry their definitions'
+   changes of the iteration before; the operators run in wiring order; the exports add up their streams'
+   changes.
+3. The next iteration is `i + 1` while a definition changed; otherwise the earliest iteration at which an operator
+   has work scheduled (rows computed ahead, keys to re-evaluate), since every iteration in between changes
+   nothing; with nothing scheduled the loop is at its fixpoint. This is Feldera's fixpoint rule (every operator
+   with empty input and output and nothing scheduled, `circuit_builder.rs:2984-2995`), with the empty iterations
+   skipped.
+4. `Rounds` ends the loop at iteration `Rounds − 1`; going past `MaxIterations` fails the step.
+5. End of the step: every operator folds its traces; nothing may be left scheduled (it would lie beyond the
+   loop); the variables start the next step from the empty set; the exports publish.
+
+### Rounds are consistent; a stop that depends on the data is not
+
+Bounded by `Rounds = N`, every step computes iterations `0 … N − 1` (or reaches the fixpoint earlier, after which
+every change is zero). Every trace update then lies at an iteration below N, so does every time an operator
+schedules (an upper bound of two such times), and all scheduled work is done by iteration `N − 1`. Each export
+gives `v(t, N − 1) − v(t − 1, N − 1)`, so the outer side holds `v(t, N − 1)` at every step.
+
+A loop that stopped where the data says (a stop relation becoming non-empty) would stop at different iterations in
+different steps. A step that stops at 5 after one that ran to 10 leaves the traces holding iterations 6 … 10 of
+an earlier step that this step never recomputed, and its export, `v(t, 5) − v(t − 1, 5)`, does not take the
+outer side from `v(t − 1, 10)` to `v(t, 5)`. A caller that needs such a stop expresses it in the data: a gate
+that freezes the variables once the stop holds (they no longer change), and the loop runs to its fixpoint.
+
+## Cost
+
+- Iterations per step: about the deepest derivation, old or new, among the rows the step touches; none for a step
+  without change.
+- Work per iteration: the changes, plus the rows and groups scheduled at it, each paying a pass over its history
+  (every iteration at which it changed). A join pays, per change, every update of the matching key on the other
+  side.
+- Memory: each join keeps both sides, distinct its input, aggregate its input and output, each update with its
+  iteration: the inner changes of the latest run, consolidated across steps. An import read by a join is held
+  again in the join's trace (as in Feldera: the parent's trace is not shared).
+- The traces are dictionaries of lists in memory: no spine, no spill, single worker (a recursive CTE is not
+  compiled in parallel today either).
+
+Transitive closure of a path `1 → … → n` through the Core API, `(int, int)` rows, Release, one machine: the whole
+path loaded in one step; one edge appended (median of 20 steps); a middle edge deleted and restored (median of 5
+pairs). `SemiNaiveFixpointOperator` for comparison, on the same body.
+
+| closure | n | rows | operator | load | extend | delete + restore | state entries | load iterations |
+|---|---|---|---|---|---|---|---|---|
+| linear | 200 | 19,900 | semi-naive | 265 ms | 4.3 ms | 165 ms | | |
+| | | | nested | 51 ms | 0.66 ms | 24 ms | 50,624 | 200 |
+| linear | 500 | 124,750 | semi-naive | 2,664 ms | 19.2 ms | 2,220 ms | | |
+| | | | nested | 188 ms | 2.2 ms | 75 ms | 275,624 | 500 |
+| linear | 1,000 | 499,500 | semi-naive | 30,050 ms | 86 ms | 21,845 ms | | |
+| | | | nested | 637 ms | 2.4 ms | 376 ms | 1,050,624 | 1,000 |
+| non-linear | 200 | 19,900 | semi-naive | 59 ms | 4.7 ms | 102 ms | | |
+| | | | nested | 68 ms | 1.4 ms | 96 ms | 99,039 | 10 |
+| non-linear | 500 | 124,750 | semi-naive | 742 ms | 38.6 ms | 1,362 ms | | |
+| | | | nested | 874 ms | 9.3 ms | 1,414 ms | 545,459 | 11 |
+| non-linear | 1,000 | 499,500 | semi-naive | 6,576 ms | 185 ms | 11,854 ms | | |
+| | | | nested | 6,323 ms | 27.7 ms | 11,088 ms | 2,088,959 | 12 |
+
+The semi-naive operator rebuilds the relation every iteration, so its linear closure pays O(n) iterations of
+O(n²); the nested circuit's iteration pays its changes only, and the linear closure's load and delete fall from
+quadratic in the iterations to about the size of the change. The non-linear closure needs few iterations either
+way, and deleting the middle edge of the path changes a quarter of all paths, so both pay for the change. The
+state is about two entries per row of the result for the linear closure (the join's trace of the variable and
+distinct's trace, plus the edges) and four for the non-linear one.
+
+## Against Feldera
+
+| | Feldera | here |
+|---|---|---|
+| changes in two dimensions, `δ₀`, exports summed per step | yes | yes |
+| join: pairs at their upper bound, rows computed ahead added up | `JoinTrace` | `NestedJoinOp` |
+| distinct: four corners, keys of interest | `DistinctIncremental` | `NestedDistinctOp` |
+| aggregate: recompute, retract via an output trace | `AggregateIncremental` + `upsert` | `NestedAggregateOp` |
+| antijoin, semijoin | composed | composed |
+| time | `Product<u32,u32>`, frontier `(t, 0)` applied lazily at merges | `(iteration, earlier/current)`, folded at the end of each step |
+| `DISTINCT` on variables | always (`recursive()`) | the body's choice |
+| bounded rounds | by hand in a benchmark | `Rounds` |
+| divergence | iterates forever | `MaxIterations` fails the step |
+| empty iterations, empty steps | run (≥ 2 iterations per step) | skipped |
+| traces | spines, spill, sharded across workers | in memory, one worker |
+| checkpoint | yes (traces and the child's clock) | not yet |
+
+## Tests
+
+- `NestedOperatorDefinitionTests`: join, distinct, MIN, SUM and antijoin against their definitions on random
+  values over 5 steps × 6 iterations, fed as their changes in both dimensions (Feldera's method,
+  `distinct.rs:1790-1940`), and a scripted case of two rows computed ahead for one iteration.
+- `NestedCircuitTests`: programs against their meaning computed from scratch after every step of random inserts and
+  deletes: linear and non-linear closure, mutual recursion, shortest paths with MIN on cycles, totals read back by
+  the recursion (SUM), reachability that avoids blocked nodes (antijoin of an input), win-move for four rounds
+  (antijoin of the recursion), walk counts over a DAG (multisets), five rounds of sums on cycles, a counter for six
+  rounds; the limit, rounds up to the limit, a step without change, a refused snapshot, and building errors.
+- Mutants `nested-*` in `tests/mutants/core.toml`: each undoes one rule above.
+
+## Next
+
+- The SQL compiler onto it: `WITH RECURSIVE` (with `DISTINCT` on the variables, as SQL's `UNION`), several
+  recursive relations, aggregates and negation in the body, `DECLARE RECURSIVE VIEW`; the end of
+  `SemiNaiveFixpointOperator` once the nested circuit is at least as fast.
+- Snapshots: the timed traces through the trace codecs.
+- Cost: sorted per-key histories, spine-backed traces, sharing an import's trace with the outer circuit.
