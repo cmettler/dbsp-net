@@ -11,7 +11,7 @@ namespace DbspNet.Tests.Sql;
 
 public class RecursiveCteTests
 {
-    private static CompiledQuery Compile(string[] ddl, string query)
+    private static CompiledQuery Compile(string[] ddl, string query, CompileOptions? options = null)
     {
         var catalog = new Catalog();
         var resolver = new Resolver(catalog);
@@ -21,7 +21,7 @@ public class RecursiveCteTests
         }
 
         var plan = ((SelectPlan)resolver.Resolve(Parser.ParseStatement(query))).Query;
-        return PlanToCircuit.Compile(plan);
+        return PlanToCircuit.Compile(plan, options: options);
     }
 
     private static long WeightOf(ZSet<StructuralRow, Z64> z, params object?[] row) =>
@@ -234,19 +234,63 @@ public class RecursiveCteTests
         Assert.Equal(3, q.Current.Count);
     }
 
-    // ---- Termination guard ----
+    // ---- Iteration limit ----
     //
-    // Under set semantics, transitive closure over a finite edge set always
-    // terminates. The termination guard would kick in only under pathological
-    // queries that produce fresh rows forever — those require types like
-    // unbounded integers and a query that e.g. always increments, which v1
-    // doesn't easily let us construct. So we just verify the guard is wired
-    // up (reaching the iterations cap throws).
-    //
-    // The guard lives in the nested fixpoint driver (FixpointOperator's
-    // maxIterations). Since all practical SQL recursive CTEs over finite inputs
-    // DO terminate under set semantics, a natural trigger is hard to construct;
-    // we skip a dedicated trigger test.
+    // CompileOptions.RecursionLimit (DBSPNET_RECURSION_LIMIT, default 10,000)
+    // bounds the iterations of one step's loop. A recursion that produces fresh
+    // rows forever reaches it, and so does a finite one whose derivations are
+    // longer than the limit; NoRecursionLimit lifts it.
+
+    private const string Counter =
+        "WITH RECURSIVE r AS (SELECT x FROM t UNION ALL SELECT x + 1 AS x FROM r) SELECT x FROM r";
+
+    private const string Reach =
+        "WITH RECURSIVE reach AS ( " +
+        "    SELECT src, dst FROM edges " +
+        "    UNION ALL " +
+        "    SELECT r.src, e.dst FROM reach r JOIN edges e ON r.dst = e.src) " +
+        "SELECT src, dst FROM reach";
+
+    // Both compile paths build the loop: the typed one, which a query takes when it
+    // can, and the structural one (ShareArrangements is structural-only, so it forces
+    // that path).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RecursionLimit_ADivergentRecursion_FailsTheStepAtTheLimit(bool structural)
+    {
+        var q = Compile(
+            ["CREATE TABLE t (x INT NOT NULL)"], Counter, new CompileOptions { RecursionLimit = 50, ShareArrangements = structural });
+        q.Table("t").Insert(0);
+        var e = Assert.Throws<InvalidOperationException>(() => q.Step());
+        Assert.Contains("did not converge after 50 iterations", e.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RecursionLimit_BoundsALongDerivation_AndNoRecursionLimitLiftsIt(bool structural)
+    {
+        // A chain of 30 edges in one step: its closure takes about 30 iterations.
+        CompiledQuery Chain(int? limit)
+        {
+            var q = Compile(
+                ["CREATE TABLE edges (src INT NOT NULL, dst INT NOT NULL)"],
+                Reach,
+                new CompileOptions { RecursionLimit = limit, ShareArrangements = structural });
+            for (var i = 0; i < 30; i++)
+            {
+                q.Table("edges").Insert(i, i + 1);
+            }
+
+            q.Step();
+            return q;
+        }
+
+        Assert.Throws<InvalidOperationException>(() => Chain(10));
+        Assert.Equal(30 * 31 / 2, Chain(CompileOptions.NoRecursionLimit).Current.Count);
+        Assert.Equal(30 * 31 / 2, Chain(null).Current.Count); // DBSPNET_RECURSION_LIMIT's default, 10,000
+    }
 
     // ---- Non-recursive CTE still works ----
 

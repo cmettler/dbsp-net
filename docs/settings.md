@@ -49,6 +49,7 @@ change behaviour through per-thread or per-async-context hooks, never through th
 | `DBSPNET_INGEST_ERRORS` | quarantine | What an ingest row error does: quarantine pushes the batch's good rows and logs each bad row in `error_view`; reject fails the whole batch. A batch error (a column's Arrow type) always fails the batch. A checkpoint records it, and a restore under the other is refused. |
 | `DBSPNET_SIGNED_INPUTS` | off | on compiles operators that stay exact when a delete removes a row never inserted (slower); off assumes it never happens, as Feldera does. |
 | `DBSPNET_STALL_TIMEOUT_SECS` | unset | Fail a parallel step (W>1) when a worker makes no progress (stays in one operator) for this many seconds (at most 31536000, a year), and abandon its thread; unset never does, as Feldera. A deadlock between workers fails at once either way. |
+| `DBSPNET_RECURSION_LIMIT` | 10000 | Iterations a recursive query's loop may take in one step before the step fails (a divergent recursion, or a derivation longer than this); off is unbounded, as Feldera and DuckDB. A compile's `CompileOptions.RecursionLimit` wins. |
 
 `INGEST_VALIDATE`, `INGEST_ERRORS` and `SIGNED_INPUTS` are the settings of the input contract
 ([input-contract.md](input-contract.md)); its other checks cost nothing measurable and are always
