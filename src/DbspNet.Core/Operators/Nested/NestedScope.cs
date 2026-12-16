@@ -29,6 +29,10 @@ namespace DbspNet.Core.Operators.Nested;
 /// multisets converges only where its derivations are finite (an acyclic graph), and a body with
 /// negation or aggregation may never reach a fixpoint. <see cref="NestedLoopOptions.Rounds"/>
 /// bounds the loop by meaning; <see cref="NestedLoopOptions.MaxIterations"/> fails the step.</para>
+/// <para><b>Snapshots.</b> A circuit holding the scope can be saved when every join, distinct and
+/// aggregate of the body has its codecs (<see cref="INestedRowCodec{T}"/>,
+/// <see cref="INestedKeyedCodec{TKey,TValue}"/>, built with <see cref="NestedCodecs"/>): the snapshot
+/// holds their traces, each entry with its iteration. Without them a snapshot fails.</para>
 /// </remarks>
 public sealed class NestedScope
 {
@@ -136,12 +140,21 @@ public sealed class NestedScope
     /// Inner equi-join: for every left row and right row with equal keys,
     /// <paramref name="combine"/> of the two, with the product of their weights.
     /// </summary>
+    /// <param name="left">The left input.</param>
+    /// <param name="right">The right input.</param>
+    /// <param name="leftKey">The join key of a left row.</param>
+    /// <param name="rightKey">The join key of a right row.</param>
+    /// <param name="combine">The output row of a matching pair.</param>
+    /// <param name="leftCodec">Saves the left rows the join keeps; needed for a snapshot.</param>
+    /// <param name="rightCodec">Saves the right rows the join keeps; needed for a snapshot.</param>
     public NestedStream<TOut> Join<TKey, TLeft, TRight, TOut>(
         NestedStream<TLeft> left,
         NestedStream<TRight> right,
         Func<TLeft, TKey> leftKey,
         Func<TRight, TKey> rightKey,
-        Func<TLeft, TRight, TOut> combine)
+        Func<TLeft, TRight, TOut> combine,
+        INestedRowCodec<TLeft>? leftCodec = null,
+        INestedRowCodec<TRight>? rightCodec = null)
         where TKey : notnull
         where TLeft : notnull
         where TRight : notnull
@@ -153,23 +166,32 @@ public sealed class NestedScope
         ArgumentNullException.ThrowIfNull(rightKey);
         ArgumentNullException.ThrowIfNull(combine);
         var output = new NestedStream<TOut>(this);
-        _operators.Add(new NestedJoinOp<TKey, TLeft, TRight, TOut>(left, right, output, leftKey, rightKey, combine));
+        _operators.Add(new NestedJoinOp<TKey, TLeft, TRight, TOut>(
+            left, right, output, leftKey, rightKey, combine, leftCodec, rightCodec));
         return output;
     }
 
     /// <summary>The left rows whose key some right row has (each with its own weight).</summary>
+    /// <param name="left">The left input.</param>
+    /// <param name="right">The right input.</param>
+    /// <param name="leftKey">The key of a left row.</param>
+    /// <param name="rightKey">The key of a right row.</param>
+    /// <param name="leftCodec">Saves the left rows kept; needed for a snapshot.</param>
+    /// <param name="keyCodec">Saves the right keys kept; needed for a snapshot.</param>
     public NestedStream<TLeft> SemiJoin<TKey, TLeft, TRight>(
         NestedStream<TLeft> left,
         NestedStream<TRight> right,
         Func<TLeft, TKey> leftKey,
-        Func<TRight, TKey> rightKey)
+        Func<TRight, TKey> rightKey,
+        INestedRowCodec<TLeft>? leftCodec = null,
+        INestedRowCodec<TKey>? keyCodec = null)
         where TKey : notnull
         where TLeft : notnull
         where TRight : notnull
     {
         ArgumentNullException.ThrowIfNull(rightKey);
-        var keys = Distinct(Map(right, rightKey));
-        return Join(left, keys, leftKey, static k => k, static (l, _) => l);
+        var keys = Distinct(Map(right, rightKey), keyCodec);
+        return Join(left, keys, leftKey, static k => k, static (l, _) => l, leftCodec, keyCodec);
     }
 
     /// <summary>
@@ -177,23 +199,33 @@ public sealed class NestedScope
     /// (Feldera's antijoin, <c>operator/dynamic/join.rs:753-858</c>). Read from a variable, this is
     /// negation inside the recursion; nothing checks that it is stratified.
     /// </summary>
+    /// <param name="left">The left input.</param>
+    /// <param name="right">The right input.</param>
+    /// <param name="leftKey">The key of a left row.</param>
+    /// <param name="rightKey">The key of a right row.</param>
+    /// <param name="leftCodec">Saves the left rows kept; needed for a snapshot.</param>
+    /// <param name="keyCodec">Saves the right keys kept; needed for a snapshot.</param>
     public NestedStream<TLeft> AntiJoin<TKey, TLeft, TRight>(
         NestedStream<TLeft> left,
         NestedStream<TRight> right,
         Func<TLeft, TKey> leftKey,
-        Func<TRight, TKey> rightKey)
+        Func<TRight, TKey> rightKey,
+        INestedRowCodec<TLeft>? leftCodec = null,
+        INestedRowCodec<TKey>? keyCodec = null)
         where TKey : notnull
         where TLeft : notnull
         where TRight : notnull =>
-        Minus(left, SemiJoin(left, right, leftKey, rightKey));
+        Minus(left, SemiJoin(left, right, leftKey, rightKey, leftCodec, keyCodec));
 
     /// <summary>Weight 1 for every row of positive weight; the rest dropped.</summary>
-    public NestedStream<T> Distinct<T>(NestedStream<T> input)
+    /// <param name="input">The input.</param>
+    /// <param name="codec">Saves the input rows the operator keeps; needed for a snapshot.</param>
+    public NestedStream<T> Distinct<T>(NestedStream<T> input, INestedRowCodec<T>? codec = null)
         where T : notnull
     {
         Own(input);
         var output = new NestedStream<T>(this);
-        _operators.Add(new NestedDistinctOp<T>(input, output));
+        _operators.Add(new NestedDistinctOp<T>(input, output, codec));
         return output;
     }
 
@@ -201,12 +233,21 @@ public sealed class NestedScope
     /// Group the rows by <paramref name="key"/> and give, for every group that is not empty, one
     /// row <paramref name="result"/>(key, aggregate of the group's <paramref name="value"/>s).
     /// </summary>
+    /// <param name="input">The input.</param>
+    /// <param name="key">The group of an input row.</param>
+    /// <param name="value">The value an input row contributes to its group.</param>
+    /// <param name="aggregator">The aggregate of a group's values.</param>
+    /// <param name="result">The output row of a group.</param>
+    /// <param name="inputCodec">Saves the groups' values the operator keeps; needed for a snapshot.</param>
+    /// <param name="outputCodec">Saves the output rows the operator keeps; needed for a snapshot.</param>
     public NestedStream<TOut> Aggregate<TIn, TKey, TValue, TAgg, TOut>(
         NestedStream<TIn> input,
         Func<TIn, TKey> key,
         Func<TIn, TValue> value,
         IAggregator<TValue, TAgg> aggregator,
-        Func<TKey, TAgg, TOut> result)
+        Func<TKey, TAgg, TOut> result,
+        INestedKeyedCodec<TKey, TValue>? inputCodec = null,
+        INestedKeyedCodec<TKey, TOut>? outputCodec = null)
         where TIn : notnull
         where TKey : notnull
         where TValue : notnull
@@ -219,7 +260,8 @@ public sealed class NestedScope
         ArgumentNullException.ThrowIfNull(aggregator);
         ArgumentNullException.ThrowIfNull(result);
         var output = new NestedStream<TOut>(this);
-        _operators.Add(new NestedAggregateOp<TIn, TKey, TValue, TAgg, TOut>(input, output, key, value, aggregator, result));
+        _operators.Add(new NestedAggregateOp<TIn, TKey, TValue, TAgg, TOut>(
+            input, output, key, value, aggregator, result, inputCodec, outputCodec));
         return output;
     }
 

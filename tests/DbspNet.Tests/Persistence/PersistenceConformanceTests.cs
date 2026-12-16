@@ -271,8 +271,8 @@ public class PersistenceConformanceTests : IDisposable
                                    "restore-then-step in both trace families",
             ["SemiNaiveFixpointOperator"] = "recursive-CTE machinery; RecursiveCteSnapshotTests " +
                                             "asserts restore-then-step in both trace families",
-            ["NestedCircuitOperator"] = "not snapshottable yet: save and load throw rather than drop the loop's state " +
-                                        "(NestedCircuitTests.ASnapshot_FailsRatherThanDropTheLoopsState); no SQL plan builds it",
+            ["NestedCircuitOperator"] = "no SQL plan builds it yet; NestedCircuitSnapshotTests asserts restore-then-step " +
+                                        "equals an uninterrupted run for every inner operator, over tuples and over SQL rows through Arrow",
             ["PartitionedTopKNarrowOp"] = "a narrowed variant the planner picks by shape; not selectable from SQL directly",
             ["LinearAggregateOp"] = "typed single-query path only (the program path compiles structurally); " +
                                     "LinearAggregateTests restores it mid-stream and from a legacy-operator snapshot",

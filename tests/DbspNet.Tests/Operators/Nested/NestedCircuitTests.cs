@@ -314,14 +314,6 @@ public class NestedCircuitTests
         Assert.True(output.Current.IsEmpty);
     }
 
-    [Fact]
-    public async Task ASnapshot_FailsRatherThanDropTheLoopsState()
-    {
-        var (_, _, _, loop) = Counter(NestedLoopOptions.Default);
-        await Assert.ThrowsAsync<NotSupportedException>(() => loop.SaveAsync(null!).AsTask());
-        await Assert.ThrowsAsync<NotSupportedException>(() => loop.LoadAsync(null!).AsTask());
-    }
-
     // ---- building ----
 
     [Fact]

@@ -1,6 +1,7 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using DbspNet.Core.Algebra;
+using DbspNet.Core.Circuit;
 using DbspNet.Core.Collections;
 
 namespace DbspNet.Core.Operators.Nested;
@@ -20,7 +21,8 @@ namespace DbspNet.Core.Operators.Nested;
 /// (their upper bound is <c>(t, j)</c>). So each evaluated row is scheduled again at the first later
 /// iteration its history holds, and the chain follows the row through its history.</para>
 /// </remarks>
-internal sealed class NestedDistinctOp<T>(NestedStream<T> input, NestedStream<T> output) : INestedOperator
+internal sealed class NestedDistinctOp<T>(NestedStream<T> input, NestedStream<T> output, INestedRowCodec<T>? codec)
+    : INestedOperator
     where T : notnull
 {
     private readonly TimedTrace<T, NoValue> _trace = new();
@@ -103,5 +105,19 @@ internal sealed class NestedDistinctOp<T>(NestedStream<T> input, NestedStream<T>
     {
         _scheduled.EnsureEmpty("nested distinct");
         _trace.Fold();
+    }
+
+    public string? MissingCodec => codec is null ? "a nested distinct's trace" : null;
+
+    public string CodecFingerprint => codec?.SchemaFingerprint ?? string.Empty;
+
+    public ValueTask SaveAsync(ISnapshotWriter writer, string prefix, CancellationToken cancellationToken) =>
+        codec!.SaveAsync(writer, prefix + "trace.arrows", NestedSnapshots.Keys(_trace), cancellationToken);
+
+    public async ValueTask LoadAsync(ISnapshotReader reader, string prefix, CancellationToken cancellationToken)
+    {
+        var rows = await codec!.LoadAsync(reader, prefix + "trace.arrows", cancellationToken).ConfigureAwait(false);
+        _scheduled.Clear();
+        _trace.Restore(rows.Select(r => (r.Row, default(NoValue), r.Iteration, r.Weight)));
     }
 }
