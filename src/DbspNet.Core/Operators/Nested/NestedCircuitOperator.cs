@@ -54,9 +54,13 @@ public sealed record NestedLoopOptions
 /// <para><b>End of the step.</b> Every operator folds the step's changes into the past (Feldera's
 /// compaction to <c>(t, 0)</c>, <c>operator/dynamic/trace.rs:1070-1077</c>), and the variables
 /// start the next step from the empty set again.</para>
-/// <para><b>Snapshots</b> are not supported yet: <see cref="SaveAsync"/> and
-/// <see cref="LoadAsync"/> throw, so a checkpoint of a circuit holding a nested scope fails rather
-/// than drop the scope's state.</para>
+/// <para><b>Snapshots.</b> Between outer steps the loop's state is its operators' timed traces,
+/// all of earlier steps: nothing is computed ahead, nothing scheduled, and the variables are empty.
+/// A snapshot saves each trace through its codec, the iteration of every entry with it; an
+/// operator without the codecs for what it keeps makes <see cref="SaveAsync"/> and
+/// <see cref="LoadAsync"/> throw rather than drop the state. The schema fingerprint names every
+/// inner operator, import, variable and export by type, with the codecs' schemas and the rounds,
+/// so a snapshot does not load into a different body.</para>
 /// </remarks>
 internal sealed class NestedCircuitOperator : IOperator, ISnapshotable, IIntrospectable
 {
@@ -66,6 +70,8 @@ internal sealed class NestedCircuitOperator : IOperator, ISnapshotable, IIntrosp
     private readonly INestedExport[] _exports;
     private readonly int _rounds;
     private readonly int _maxIterations;
+    private readonly int? _roundsOption;
+    private string? _fingerprint;
 
     public NestedCircuitOperator(
         IReadOnlyList<INestedOperator> operators,
@@ -79,6 +85,7 @@ internal sealed class NestedCircuitOperator : IOperator, ISnapshotable, IIntrosp
         _variables = [.. variables];
         _exports = [.. exports];
         _rounds = options.Rounds ?? int.MaxValue;
+        _roundsOption = options.Rounds;
         _maxIterations = options.MaxIterations;
     }
 
@@ -162,13 +169,79 @@ internal sealed class NestedCircuitOperator : IOperator, ISnapshotable, IIntrosp
         return next;
     }
 
-    public ValueTask SaveAsync(ISnapshotWriter writer, CancellationToken cancellationToken = default) =>
-        throw new NotSupportedException("a nested circuit is not snapshottable yet");
+    public async ValueTask SaveAsync(ISnapshotWriter writer, CancellationToken cancellationToken = default)
+    {
+        ThrowIfNotSnapshottable();
+        for (var i = 0; i < _operators.Length; i++)
+        {
+            await _operators[i].SaveAsync(writer, Prefix(i), cancellationToken).ConfigureAwait(false);
+        }
+    }
 
-    public ValueTask LoadAsync(ISnapshotReader reader, CancellationToken cancellationToken = default) =>
-        throw new NotSupportedException("a nested circuit is not snapshottable yet");
+    public async ValueTask LoadAsync(ISnapshotReader reader, CancellationToken cancellationToken = default)
+    {
+        ThrowIfNotSnapshottable();
+        for (var i = 0; i < _operators.Length; i++)
+        {
+            await _operators[i].LoadAsync(reader, Prefix(i), cancellationToken).ConfigureAwait(false);
+        }
 
-    public string SchemaFingerprint => string.Empty;
+        foreach (var variable in _variables)
+        {
+            variable.Reset();
+        }
+    }
+
+    private static string Prefix(int index) => $"nested{index}.";
+
+    private void ThrowIfNotSnapshottable()
+    {
+        for (var i = 0; i < _operators.Length; i++)
+        {
+            if (_operators[i].MissingCodec is { } missing)
+            {
+                throw new NotSupportedException(
+                    $"the nested circuit cannot be saved: {missing} (inner operator {i}) has no snapshot codec");
+            }
+        }
+    }
+
+    /// <summary>
+    /// The body's structure and schemas: every inner operator, import, variable and export by type,
+    /// the codecs' fingerprints and the rounds. Empty when an operator lacks a codec (then
+    /// <see cref="SaveAsync"/> throws).
+    /// </summary>
+    public string SchemaFingerprint => _fingerprint ??= ComputeFingerprint();
+
+    private string ComputeFingerprint()
+    {
+        if (_operators.Any(op => op.MissingCodec is not null))
+        {
+            return string.Empty;
+        }
+
+        var sb = new System.Text.StringBuilder("nested(");
+        sb.Append(_roundsOption?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "fixpoint").Append(')');
+        Append(sb, 'i', _imports);
+        Append(sb, 'v', _variables);
+        Append(sb, 'e', _exports);
+        for (var i = 0; i < _operators.Length; i++)
+        {
+            sb.Append(";o").Append(i).Append(':').Append(_operators[i].GetType().FullName)
+                .Append('{').Append(_operators[i].CodecFingerprint).Append('}');
+        }
+
+        return sb.ToString();
+    }
+
+    private static void Append<T>(System.Text.StringBuilder sb, char kind, T[] items)
+        where T : class
+    {
+        for (var i = 0; i < items.Length; i++)
+        {
+            sb.Append(';').Append(kind).Append(i).Append(':').Append(items[i].GetType().FullName);
+        }
+    }
 
     public string MetricName => "nested";
 

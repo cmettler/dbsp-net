@@ -1,8 +1,8 @@
 # Nested circuits: DBSP's incremental recursion
 
 Status: **Core shipped** (`DbspNet.Core.Operators.Nested`: `NestedOperators.Nested`, `NestedScope`). The SQL
-compiler does not use it yet: `WITH RECURSIVE` still compiles onto `SemiNaiveFixpointOperator`. Snapshots of a
-nested scope are not supported yet (a checkpoint of a circuit that holds one fails). Both are the next step.
+compiler does not use it yet: `WITH RECURSIVE` still compiles onto `SemiNaiveFixpointOperator`; that is the next
+step. Snapshots save the loop's traces through the outer operators' codecs (§ Snapshots).
 
 The reference is Feldera's `dbsp` crate at `44cbd0dd6` (2026-12-11); citations are `path:line` in
 `crates/dbsp/src/` there.
@@ -185,6 +185,30 @@ way, and deleting the middle edge of the path changes a quarter of all paths, so
 state is about two entries per row of the result for the linear closure (the join's trace of the variable and
 distinct's trace, plus the edges) and four for the non-linear one.
 
+## Snapshots
+
+Between outer steps the loop's state is its operators' timed traces, every entry an update of an earlier step:
+nothing is computed ahead, nothing scheduled, and the variables are empty. A snapshot saves each trace through a
+codec, every entry with its iteration; a restore puts the entries back as updates of earlier steps. The inner clock
+needs no saving, since every step starts at iteration 0.
+
+- **Codecs.** `INestedRowCodec<T>` saves the rows a join keeps of each side (the key is computed again on load) and
+  the rows a distinct keeps of its input; `INestedKeyedCodec<TKey, TValue>` saves an aggregate's input and output.
+  `NestedCodecs.Rows` and `NestedCodecs.Keyed` build them on the outer operators' trace codecs, the iteration inside
+  the stored row. Over SQL rows (`NestedSqlCodecs`) that is one more column, `$iteration INTEGER NOT NULL`, after the
+  row's own, so the files, their checks and the codec's schema fingerprint are the outer operators' own.
+- **Nothing left out.** A body whose join, distinct or aggregate has no codec cannot be saved: `SaveAsync` throws and
+  names the operator, and the schema fingerprint is empty, as for an outer operator without a codec.
+- **Fingerprint.** The outer circuit's fingerprint sees one operator, the loop. The loop's schema fingerprint names
+  every inner operator, import, variable and export by type, with the codecs' fingerprints and the rounds, so a
+  snapshot does not load into another body. Like the outer fingerprint, it does not see a changed predicate or
+  projection.
+- **Aggregates.** The nested aggregate needs nothing beyond its traces: it computes a group from its values
+  (`IAggregator.Compute`) and retracts what its output trace holds, so a restored group retracts exactly what was
+  emitted. The failure of `docs/design-incremental-persistence.md` §7.2, a retraction recomputed differently after a
+  restore, cannot arise.
+- **Cost.** A snapshot writes every entry once, one file per trace; a restore reads them back whole, as they are held.
+
 ## Against Feldera
 
 | | Feldera | here |
@@ -200,7 +224,7 @@ distinct's trace, plus the edges) and four for the non-linear one.
 | divergence | iterates forever | `MaxIterations` fails the step |
 | empty iterations, empty steps | run (≥ 2 iterations per step) | skipped |
 | traces | spines, spill, sharded across workers | in memory, one worker |
-| checkpoint | yes (traces and the child's clock) | not yet |
+| checkpoint | yes (traces and the child's clock) | the traces, through the outer codecs, the iteration as a column; the clock needs none |
 
 ## Tests
 
@@ -211,13 +235,17 @@ distinct's trace, plus the edges) and four for the non-linear one.
   deletes: linear and non-linear closure, mutual recursion, shortest paths with MIN on cycles, totals read back by
   the recursion (SUM), reachability that avoids blocked nodes (antijoin of an input), win-move for four rounds
   (antijoin of the recursion), walk counts over a DAG (multisets), five rounds of sums on cycles, a counter for six
-  rounds; the limit, rounds up to the limit, a step without change, a refused snapshot, and building errors.
-- Mutants `nested-*` in `tests/mutants/core.toml`: each undoes one rule above.
+  rounds; the limit, rounds up to the limit, a step without change, and building errors.
+- `NestedCircuitSnapshotTests`: save, restore into a fresh circuit and step on, twice in a row at random steps, against
+  the same steps uninterrupted, by value: closure, mutual recursion, MIN, antijoin of an input and of the recursion,
+  bounded SUM, a body that keeps nothing; closure and MIN over SQL rows through the Arrow codecs. A snapshot does not
+  load into a body with other rounds, one operator more, or another kind of operator in the same place; a body
+  without a codec fails the snapshot.
+- Mutants `nested-*` in `tests/mutants/core.toml`: each undoes one rule above (`nested-snapshot-*` for snapshots).
 
 ## Next
 
 - The SQL compiler onto it: `WITH RECURSIVE` (with `DISTINCT` on the variables, as SQL's `UNION`), several
   recursive relations, aggregates and negation in the body, `DECLARE RECURSIVE VIEW`; the end of
   `SemiNaiveFixpointOperator` once the nested circuit is at least as fast.
-- Snapshots: the timed traces through the trace codecs.
 - Cost: sorted per-key histories, spine-backed traces, sharing an import's trace with the outer circuit.
