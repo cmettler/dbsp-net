@@ -20,10 +20,10 @@ namespace DbspNet.Core.Operators.Nested;
 /// <para>
 /// Every operator wired here is <b>stateless</b> (a pure function of its inputs
 /// this iteration), so firing the body repeatedly within one outer tick is a
-/// from-scratch recomputation — the parity-with-batch baseline. Persisting
-/// per-operator traces across outer ticks for true cross-tick incrementality
-/// (the DRED retraction story) is the next stage and would swap these for the
-/// incremental Core operators; the loop driver and brackets stay the same.
+/// from-scratch recomputation — the parity-with-batch baseline. The nested
+/// circuit with operators that keep their state across outer ticks, DBSP's
+/// incremental recursion, is <see cref="NestedScope"/>
+/// (<see cref="NestedOperators.Nested{TResult}"/>, docs/design-nested-circuit.md).
 /// </para>
 /// <para>
 /// <b>Occurrences.</b> <see cref="Import"/> and the self-reference handed to the

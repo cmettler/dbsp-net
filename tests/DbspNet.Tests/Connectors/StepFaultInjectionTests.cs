@@ -622,6 +622,8 @@ public sealed class StepFaultInjectionTests : IDisposable
             ["FixpointOperator"] = "the naive fixpoint; the SQL compiler builds the semi-naive one (covered here), and the " +
                                    "naive one is built only by Core's own tests",
             ["DelayOp"] = "the z^-1 primitive; no SQL plan builds it (integration and differentiation are their own operators)",
+            ["NestedCircuitOperator"] = "the nested circuit (NestedOperators.Nested); no SQL plan builds it yet: WITH " +
+                                        "RECURSIVE compiles onto the semi-naive operator, covered here",
         };
 
         var kinds = typeof(RootCircuit).Assembly.GetTypes()

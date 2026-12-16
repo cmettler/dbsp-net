@@ -675,3 +675,127 @@ find    = "_r = await _resultCodec!.LoadAsync(reader, ResultFileName, cancellati
 replace = "_ = await _resultCodec!.LoadAsync(reader, ResultFileName, cancellationToken).ConfigureAwait(false);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.RecursiveCteSnapshotTests"
 expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# The nested circuit (Operators/Nested/Nested*.cs, docs/design-nested-circuit.md): every stream
+# carries the change in both dimensions, outer step and iteration. Each mutant undoes one rule of
+# the two-dimensional calculus or of the loop driver.
+
+# A pair of a left change and an earlier step's right update at a later iteration belongs to that
+# iteration (the upper bound of their times), not to the current one.
+[[mutant]]
+id      = "nested-join-pair-at-current-iteration"
+file    = "src/DbspNet.Core/Operators/Nested/NestedJoinOp.cs"
+find    = "Emit(combine(l, e.Value), wl * e.Weight, Math.Max(iteration, e.Iteration), iteration, ref now);"
+replace = "Emit(combine(l, e.Value), wl * e.Weight, iteration, iteration, ref now);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedOperatorDefinitionTests|FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
+expect  = "killed"
+
+# Rows computed ahead for one iteration by several changes add up; replacing them loses all but the
+# last (Feldera's commit 7c164303d).
+[[mutant]]
+id      = "nested-join-ahead-replaced"
+file    = "src/DbspNet.Core/Operators/Nested/NestedJoinOp.cs"
+find    = "if (!_future.TryGetValue(at, out var later))"
+replace = "if (!_future.TryGetValue(at, out var later) || at > 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedOperatorDefinitionTests|FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
+expect  = "killed"
+
+# The right change meets the left trace before the left change: integrated first, the pair of the
+# two current changes is counted twice.
+[[mutant]]
+id      = "nested-join-current-pair-twice"
+file    = "src/DbspNet.Core/Operators/Nested/NestedJoinOp.cs"
+find    = "Emit(combine(e.Value, r), e.Weight * wr, Math.Max(iteration, e.Iteration), iteration, ref now);"
+replace = "Emit(combine(e.Value, r), e.Weight * wr, Math.Max(iteration, e.Iteration), iteration, ref now); if (a.Contains(e.Value)) Emit(combine(e.Value, r), a.WeightOf(e.Value) * wr, iteration, iteration, ref now);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedOperatorDefinitionTests|FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
+expect  = "killed"
+
+# Without the corners of earlier steps, DISTINCT is differentiated along the iterations only.
+[[mutant]]
+id      = "nested-distinct-past-corners-ignored"
+file    = "src/DbspNet.Core/Operators/Nested/NestedDistinctOp.cs"
+find    = "var change = Set(now) - Set(nowBefore) - Set(past) + Set(pastBefore);"
+replace = "var change = Set(now) - Set(nowBefore);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedOperatorDefinitionTests|FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
+expect  = "killed"
+
+# A row touched in this step must be re-evaluated where its history from earlier steps changes.
+[[mutant]]
+id      = "nested-distinct-no-keys-of-interest"
+file    = "src/DbspNet.Core/Operators/Nested/NestedDistinctOp.cs"
+find    = "_scheduled.Schedule(TimedTrace<T, NoValue>.NextAfter(entries, iteration), row);"
+replace = "_ = entries;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedOperatorDefinitionTests|FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "nested-aggregate-no-keys-of-interest"
+file    = "src/DbspNet.Core/Operators/Nested/NestedAggregateOp.cs"
+find    = "_scheduled.Schedule(TimedTrace<TKey, TValue>.NextAfter(entries, iteration), k);"
+replace = "_ = entries;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedOperatorDefinitionTests|FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
+expect  = "killed"
+
+# The aggregate retracts what the output holds at the current time, earlier steps' rows included.
+[[mutant]]
+id      = "nested-aggregate-retracts-only-this-step"
+file    = "src/DbspNet.Core/Operators/Nested/NestedAggregateOp.cs"
+find    = "change.Add(e.Value, -e.Weight);"
+replace = "if (e.Current) change.Add(e.Value, -e.Weight);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedOperatorDefinitionTests|FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
+expect  = "killed"
+
+# Folding a step into the past keeps each update's iteration (only the outer coordinate folds)...
+[[mutant]]
+id      = "nested-fold-forgets-iteration"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = "list.Add(new TimedEntry<TValue>(value, iteration, Current: false, w));"
+replace = "list.Add(new TimedEntry<TValue>(value, 0, Current: false, w));"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedOperatorDefinitionTests|FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
+expect  = "killed"
+
+# ...and marks the updates as of an earlier step.
+[[mutant]]
+id      = "nested-fold-keeps-them-current"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = "list.Add(new TimedEntry<TValue>(value, iteration, Current: false, w));"
+replace = "list.Add(new TimedEntry<TValue>(value, iteration, Current: true, w));"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedOperatorDefinitionTests|FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
+expect  = "killed"
+
+# The loop ends only when no definition changed and no operator has work scheduled.
+[[mutant]]
+id      = "nested-loop-ignores-scheduled-work"
+file    = "src/DbspNet.Core/Operators/Nested/NestedCircuitOperator.cs"
+find    = "next = changed ? iteration + 1 : NextScheduled();"
+replace = "next = changed ? iteration + 1 : int.MaxValue;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedOperatorDefinitionTests|FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "nested-loop-ignores-rounds"
+file    = "src/DbspNet.Core/Operators/Nested/NestedCircuitOperator.cs"
+find    = "while (next < _rounds && next != int.MaxValue)"
+replace = "while (next != int.MaxValue)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
+expect  = "killed"
+
+# Each outer step starts the variables from the empty set (matters when rounds end a loop whose
+# definitions still change).
+[[mutant]]
+id      = "nested-variable-not-reset"
+file    = "src/DbspNet.Core/Operators/Nested/NestedStream.cs"
+find    = "void INestedFeedback.Reset() => _captured = ZSet<T, Z64>.Empty;"
+replace = "void INestedFeedback.Reset() { }"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
+expect  = "killed"
+
+# An import's change enters at iteration 0 only (δ₀).
+[[mutant]]
+id      = "nested-import-every-iteration"
+file    = "src/DbspNet.Core/Operators/Nested/NestedStream.cs"
+find    = "inner.Current = iteration == 0 ? outer.Current : ZSet<T, Z64>.Empty;"
+replace = "inner.Current = outer.Current;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
+expect  = "killed"

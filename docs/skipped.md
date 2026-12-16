@@ -152,6 +152,12 @@ reflect that shape, not a backlog.
   inserts and for DRED's over-deletion alike. The PBT covers these shapes too,
   against a naive fixpoint in `BatchPlanEvaluator`.
   <br/>
+  The general construction that lifts most of what follows, DBSP's nested
+  circuit with incremental joins, `DISTINCT`, aggregates and differences inside
+  the loop and several recursive variables, is in Core
+  (`NestedOperators.Nested`, `docs/design-nested-circuit.md`); `WITH
+  RECURSIVE` does not compile onto it yet.
+  <br/>
   Remaining v1 restrictions on the recursive body:
   - body must be a `UNION ALL` with at least one base case and one recursive branch
   - body may reference only tables, views and the self-reference (not other
@@ -980,8 +986,13 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
 
 ## Runtime
 
-- **[P1]** Nested / child circuits. Needed for recursive CTEs and some
-  aggregate implementations. Explicit `TODO` in `Circuit/RootCircuit.cs`.
+- ~~**[P1]** Nested / child circuits.~~ **Done in Core**:
+  `NestedOperators.Nested` (`NestedScope`), DBSP's incremental recursion after
+  Feldera's `recursive()`, with joins, `DISTINCT`, aggregates and differences in
+  the loop, several variables, bounded rounds (`docs/design-nested-circuit.md`).
+  Open: the SQL compiler onto it (`WITH RECURSIVE` still uses
+  `SemiNaiveFixpointOperator`), snapshots of a nested scope (a checkpoint of a
+  circuit holding one fails), spine-backed and parallel nested traces.
 - Spine-backed Trace (layered LSM-style). Implemented in
   `DbspNet.Core.Operators.Stateful.Spine` —
   `SpineZSetTrace<TKey,TWeight>` and
