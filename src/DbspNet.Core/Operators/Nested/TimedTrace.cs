@@ -98,6 +98,54 @@ internal sealed class TimedTrace<TKey, TValue>
     }
 
     /// <summary>
+    /// Every entry, for a snapshot. Between outer steps all of them are of earlier steps and
+    /// consolidated by value and iteration, so the list is the trace.
+    /// </summary>
+    public List<(TKey Key, TValue Value, int Iteration, Z64 Weight)> Entries()
+    {
+        if (_touched.Count != 0)
+        {
+            throw new InvalidOperationException("a nested trace is saved between outer steps only");
+        }
+
+        var entries = new List<(TKey, TValue, int, Z64)>(checked((int)_count));
+        foreach (var (key, list) in _byKey)
+        {
+            foreach (var e in list)
+            {
+                entries.Add((key, e.Value, e.Iteration, e.Weight));
+            }
+        }
+
+        return entries;
+    }
+
+    /// <summary>Replace the trace by <paramref name="entries"/>, all of earlier steps (a restore).</summary>
+    public void Restore(IEnumerable<(TKey Key, TValue Value, int Iteration, Z64 Weight)> entries)
+    {
+        _byKey.Clear();
+        _touched.Clear();
+        _count = 0;
+        foreach (var (key, value, iteration, weight) in entries)
+        {
+            if (iteration < 0)
+            {
+                throw new InvalidDataException($"a nested trace entry at iteration {iteration}");
+            }
+
+            if (Z64.IsZero(weight))
+            {
+                continue;
+            }
+
+            ref var list = ref CollectionsMarshal.GetValueRefOrAddDefault(_byKey, key, out _);
+            list ??= [];
+            list.Add(new TimedEntry<TValue>(value, iteration, Current: false, weight));
+            _count++;
+        }
+    }
+
+    /// <summary>
     /// The earliest iteration after <paramref name="iteration"/> at which <paramref name="entries"/>
     /// hold an update, or <see cref="int.MaxValue"/>. Only updates of earlier steps can lie there.
     /// </summary>
@@ -142,6 +190,8 @@ internal sealed class KeysOfInterest<TKey>
     /// <summary>The keys scheduled at <paramref name="iteration"/>, removed from the schedule.</summary>
     public HashSet<TKey>? Take(int iteration) => _byIteration.Take(iteration, out var keys) ? keys : null;
 
+    public void Clear() => _byIteration.Clear();
+
     public void EnsureEmpty(string op)
     {
         if (_byIteration.Count != 0)
@@ -168,4 +218,25 @@ internal static class SortedDictionaryExtensions
 
         return false;
     }
+}
+
+/// <summary>A nested operator's traces in the shape its codecs save them.</summary>
+internal static class NestedSnapshots
+{
+    /// <summary>The values of <paramref name="trace"/>: a join's side, whose key is computed from the row.</summary>
+    public static IReadOnlyList<NestedTimedRow<TValue>> Rows<TKey, TValue>(TimedTrace<TKey, TValue> trace)
+        where TKey : notnull
+        where TValue : notnull =>
+        trace.Entries().ConvertAll(e => new NestedTimedRow<TValue>(e.Value, e.Iteration, e.Weight));
+
+    /// <summary>The keys of a trace without values: a distinct's input.</summary>
+    public static IReadOnlyList<NestedTimedRow<T>> Keys<T>(TimedTrace<T, NoValue> trace)
+        where T : notnull =>
+        trace.Entries().ConvertAll(e => new NestedTimedRow<T>(e.Key, e.Iteration, e.Weight));
+
+    /// <summary>The entries of <paramref name="trace"/>: an aggregate's input or output.</summary>
+    public static IReadOnlyList<NestedTimedEntry<TKey, TValue>> Entries<TKey, TValue>(TimedTrace<TKey, TValue> trace)
+        where TKey : notnull
+        where TValue : notnull =>
+        trace.Entries().ConvertAll(e => new NestedTimedEntry<TKey, TValue>(e.Key, e.Value, e.Iteration, e.Weight));
 }

@@ -115,6 +115,23 @@ internal interface INestedOperator
 
     /// <summary>Timed entries the operator retains across outer steps.</summary>
     long RetainedEntries { get; }
+
+    /// <summary>
+    /// What the operator lacks to be saved (a trace without a codec), or null. An operator that
+    /// keeps nothing across outer steps lacks nothing.
+    /// </summary>
+    string? MissingCodec => null;
+
+    /// <summary>The fingerprints of the operator's codecs, for the loop's schema fingerprint.</summary>
+    string CodecFingerprint => string.Empty;
+
+    /// <summary>Save what the operator keeps across outer steps, in files named from <paramref name="prefix"/>.</summary>
+    ValueTask SaveAsync(ISnapshotWriter writer, string prefix, CancellationToken cancellationToken) =>
+        ValueTask.CompletedTask;
+
+    /// <summary>Replace what the operator keeps across outer steps by what <see cref="SaveAsync"/> wrote.</summary>
+    ValueTask LoadAsync(ISnapshotReader reader, string prefix, CancellationToken cancellationToken) =>
+        ValueTask.CompletedTask;
 }
 
 /// <summary>An outer stream brought into the loop with <c>δ₀</c>: its change enters at iteration 0.</summary>

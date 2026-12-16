@@ -799,3 +799,71 @@ find    = "inner.Current = iteration == 0 ? outer.Current : ZSet<T, Z64>.Empty;"
 replace = "inner.Current = outer.Current;"
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
 expect  = "killed"
+
+# Snapshots of the nested circuit (NestedCircuitSnapshotTests): the traces are saved with their
+# iterations and restored as updates of earlier steps, and the fingerprint names the body.
+
+# A restored entry is an update of an earlier step: read as one of the current step, the four
+# corners of distinct and the pairs of join count it in the wrong dimension.
+[[mutant]]
+id      = "nested-snapshot-restores-as-current"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = "list.Add(new TimedEntry<TValue>(value, iteration, Current: false, weight));"
+replace = "list.Add(new TimedEntry<TValue>(value, iteration, Current: true, weight));"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitSnapshotTests"
+expect  = "killed"
+
+# Every saved entry keeps the iteration of its update.
+[[mutant]]
+id      = "nested-snapshot-drops-iteration"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = "entries.Add((key, e.Value, e.Iteration, e.Weight));"
+replace = "entries.Add((key, e.Value, 0, e.Weight));"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitSnapshotTests"
+expect  = "killed"
+
+# The aggregate retracts what it emitted: without its output trace a restored aggregate retracts
+# nothing and its old rows stay.
+[[mutant]]
+id      = "nested-snapshot-aggregate-output-lost"
+file    = "src/DbspNet.Core/Operators/Nested/NestedAggregateOp.cs"
+find    = "_outputTrace.Restore(outputs.Select(e => (e.Key, e.Value, e.Iteration, e.Weight)));"
+replace = "_outputTrace.Restore([]);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitSnapshotTests"
+expect  = "killed"
+
+# Over SQL rows the iteration is a column of its own, read back on load.
+[[mutant]]
+id      = "nested-snapshot-sql-iteration-lost"
+file    = "src/DbspNet.Sql/Compiler/NestedSqlCodecs.cs"
+find    = "return (new StructuralRow(values), Convert.ToInt32(stored[count], System.Globalization.CultureInfo.InvariantCulture));"
+replace = "return (new StructuralRow(values), 0);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitSnapshotTests"
+expect  = "killed"
+
+# The traces of a bounded loop hold the iterations of its rounds: other rounds are another body.
+[[mutant]]
+id      = "nested-snapshot-fingerprint-without-rounds"
+file    = "src/DbspNet.Core/Operators/Nested/NestedCircuitOperator.cs"
+find    = "sb.Append(_roundsOption?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? \"fixpoint\").Append(')');"
+replace = "sb.Append(')');"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitSnapshotTests"
+expect  = "killed"
+
+# The fingerprint names each inner operator's kind, not only how many there are.
+[[mutant]]
+id      = "nested-snapshot-fingerprint-without-kinds"
+file    = "src/DbspNet.Core/Operators/Nested/NestedCircuitOperator.cs"
+find    = "sb.Append(\";o\").Append(i).Append(':').Append(_operators[i].GetType().FullName)"
+replace = "sb.Append(\";o\").Append(i).Append(':')"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitSnapshotTests"
+expect  = "killed"
+
+# A trace without a codec fails the snapshot rather than leave the state out.
+[[mutant]]
+id      = "nested-snapshot-missing-codec-unchecked"
+file    = "src/DbspNet.Core/Operators/Nested/NestedCircuitOperator.cs"
+find    = "if (_operators[i].MissingCodec is { } missing)"
+replace = "if (_operators[i].MissingCodec is { } missing && i < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitSnapshotTests"
+expect  = "killed"

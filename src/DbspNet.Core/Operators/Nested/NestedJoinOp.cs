@@ -1,6 +1,7 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using DbspNet.Core.Algebra;
+using DbspNet.Core.Circuit;
 using DbspNet.Core.Collections;
 
 namespace DbspNet.Core.Operators.Nested;
@@ -19,7 +20,8 @@ namespace DbspNet.Core.Operators.Nested;
 /// later iteration puts the pair ahead, and its rows wait in <see cref="_future"/> until the loop
 /// reaches that iteration. Several pairs may land on one future iteration; their rows add up.</para>
 /// <para>State: the two timed traces (kept across outer steps, folded at the end of each) and the
-/// rows computed ahead (empty between steps: every pair lies within the step's iterations).</para>
+/// rows computed ahead (empty between steps: every pair lies within the step's iterations). A
+/// snapshot saves the traces' rows; their keys are computed again on load.</para>
 /// </remarks>
 internal sealed class NestedJoinOp<TKey, TLeft, TRight, TOut>(
     NestedStream<TLeft> left,
@@ -27,7 +29,9 @@ internal sealed class NestedJoinOp<TKey, TLeft, TRight, TOut>(
     NestedStream<TOut> output,
     Func<TLeft, TKey> leftKey,
     Func<TRight, TKey> rightKey,
-    Func<TLeft, TRight, TOut> combine) : INestedOperator
+    Func<TLeft, TRight, TOut> combine,
+    INestedRowCodec<TLeft>? leftCodec,
+    INestedRowCodec<TRight>? rightCodec) : INestedOperator
     where TKey : notnull
     where TLeft : notnull
     where TRight : notnull
@@ -110,5 +114,27 @@ internal sealed class NestedJoinOp<TKey, TLeft, TRight, TOut>(
 
         _leftTrace.Fold();
         _rightTrace.Fold();
+    }
+
+    public string? MissingCodec =>
+        leftCodec is null ? "a nested join's left trace" : rightCodec is null ? "a nested join's right trace" : null;
+
+    public string CodecFingerprint => $"{leftCodec?.SchemaFingerprint},{rightCodec?.SchemaFingerprint}";
+
+    public async ValueTask SaveAsync(ISnapshotWriter writer, string prefix, CancellationToken cancellationToken)
+    {
+        await leftCodec!.SaveAsync(writer, prefix + "left.arrows", NestedSnapshots.Rows(_leftTrace), cancellationToken)
+            .ConfigureAwait(false);
+        await rightCodec!.SaveAsync(writer, prefix + "right.arrows", NestedSnapshots.Rows(_rightTrace), cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    public async ValueTask LoadAsync(ISnapshotReader reader, string prefix, CancellationToken cancellationToken)
+    {
+        var lefts = await leftCodec!.LoadAsync(reader, prefix + "left.arrows", cancellationToken).ConfigureAwait(false);
+        var rights = await rightCodec!.LoadAsync(reader, prefix + "right.arrows", cancellationToken).ConfigureAwait(false);
+        _future.Clear();
+        _leftTrace.Restore(lefts.Select(r => (leftKey(r.Row), r.Row, r.Iteration, r.Weight)));
+        _rightTrace.Restore(rights.Select(r => (rightKey(r.Row), r.Row, r.Iteration, r.Weight)));
     }
 }

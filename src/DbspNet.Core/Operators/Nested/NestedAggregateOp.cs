@@ -1,6 +1,7 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using DbspNet.Core.Algebra;
+using DbspNet.Core.Circuit;
 using DbspNet.Core.Collections;
 using DbspNet.Core.Operators.Stateful.Aggregators;
 
@@ -28,7 +29,9 @@ internal sealed class NestedAggregateOp<TIn, TKey, TValue, TAgg, TOut>(
     Func<TIn, TKey> key,
     Func<TIn, TValue> value,
     IAggregator<TValue, TAgg> aggregator,
-    Func<TKey, TAgg, TOut> result) : INestedOperator
+    Func<TKey, TAgg, TOut> result,
+    INestedKeyedCodec<TKey, TValue>? inputCodec,
+    INestedKeyedCodec<TKey, TOut>? outputCodec) : INestedOperator
     where TIn : notnull
     where TKey : notnull
     where TValue : notnull
@@ -129,5 +132,29 @@ internal sealed class NestedAggregateOp<TIn, TKey, TValue, TAgg, TOut>(
         _scheduled.EnsureEmpty("nested aggregate");
         _inputTrace.Fold();
         _outputTrace.Fold();
+    }
+
+    public string? MissingCodec =>
+        inputCodec is null ? "a nested aggregate's input trace"
+        : outputCodec is null ? "a nested aggregate's output trace"
+        : null;
+
+    public string CodecFingerprint => $"{inputCodec?.SchemaFingerprint},{outputCodec?.SchemaFingerprint}";
+
+    public async ValueTask SaveAsync(ISnapshotWriter writer, string prefix, CancellationToken cancellationToken)
+    {
+        await inputCodec!.SaveAsync(writer, prefix + "input.arrows", NestedSnapshots.Entries(_inputTrace), cancellationToken)
+            .ConfigureAwait(false);
+        await outputCodec!.SaveAsync(writer, prefix + "output.arrows", NestedSnapshots.Entries(_outputTrace), cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    public async ValueTask LoadAsync(ISnapshotReader reader, string prefix, CancellationToken cancellationToken)
+    {
+        var inputs = await inputCodec!.LoadAsync(reader, prefix + "input.arrows", cancellationToken).ConfigureAwait(false);
+        var outputs = await outputCodec!.LoadAsync(reader, prefix + "output.arrows", cancellationToken).ConfigureAwait(false);
+        _scheduled.Clear();
+        _inputTrace.Restore(inputs.Select(e => (e.Key, e.Value, e.Iteration, e.Weight)));
+        _outputTrace.Restore(outputs.Select(e => (e.Key, e.Value, e.Iteration, e.Weight)));
     }
 }
