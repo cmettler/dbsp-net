@@ -1,0 +1,171 @@
+// Copyright (c) clast-project. All rights reserved.
+// Licensed under the MIT License. See LICENSE in the project root for license information.
+using System.Diagnostics.CodeAnalysis;
+using System.Runtime.InteropServices;
+using DbspNet.Core.Algebra;
+
+namespace DbspNet.Core.Operators.Nested;
+
+/// <summary>
+/// One update of a <see cref="TimedTrace{TKey,TValue}"/>: a value, the inner iteration at which it
+/// happened, whether it happened in the current outer step or an earlier one, and its weight.
+/// </summary>
+/// <remarks>
+/// The time of an update is the pair (outer step, iteration). Updates of earlier steps are kept
+/// folded together (<see cref="Current"/> false): every operator reads the trace at the current
+/// step only, where all earlier steps are below it in the outer dimension, so only their iteration
+/// still tells them apart — Feldera's compaction to the frontier <c>(t, 0)</c> at the end of each
+/// step, which keeps the inner coordinate and folds the outer one.
+/// </remarks>
+internal readonly record struct TimedEntry<TValue>(TValue Value, int Iteration, bool Current, Z64 Weight);
+
+/// <summary>A value-less trace entry's value, for traces keyed by the whole row.</summary>
+internal readonly record struct NoValue;
+
+/// <summary>
+/// The timed history of a nested operator's input or output: per key, every update of the current
+/// outer step and the consolidated updates of earlier steps, each with its inner iteration.
+/// </summary>
+/// <remarks>
+/// At iteration <c>i</c> of the current step, an update is at or before the current time when its
+/// iteration is at most <c>i</c>, whatever its step; an update of an earlier step at a later
+/// iteration <c>j</c> lies ahead, and joins the current time at <c>(t, j)</c>. Updates of the current
+/// step never lie ahead: they were made at iterations up to <c>i</c>.
+/// </remarks>
+internal sealed class TimedTrace<TKey, TValue>
+    where TKey : notnull
+    where TValue : notnull
+{
+    private readonly Dictionary<TKey, List<TimedEntry<TValue>>> _byKey = [];
+    private readonly HashSet<TKey> _touched = [];
+    private long _count;
+
+    /// <summary>Entries held, current and earlier steps.</summary>
+    public long Count => _count;
+
+    /// <summary>Record an update of the current step at <paramref name="iteration"/>.</summary>
+    public void Add(TKey key, TValue value, int iteration, Z64 weight)
+    {
+        if (Z64.IsZero(weight))
+        {
+            return;
+        }
+
+        ref var list = ref CollectionsMarshal.GetValueRefOrAddDefault(_byKey, key, out _);
+        list ??= [];
+        list.Add(new TimedEntry<TValue>(value, iteration, Current: true, weight));
+        _touched.Add(key);
+        _count++;
+    }
+
+    /// <summary>The updates of <paramref name="key"/>, or null when it has none.</summary>
+    public List<TimedEntry<TValue>>? Get(TKey key) => _byKey.GetValueOrDefault(key);
+
+    /// <summary>
+    /// End of the outer step: every key updated in it gets its updates consolidated by value and
+    /// iteration, all marked as of an earlier step; weights that cancel are dropped.
+    /// </summary>
+    public void Fold()
+    {
+        foreach (var key in _touched)
+        {
+            var list = _byKey[key];
+            var sums = new Dictionary<(TValue, int), Z64>(list.Count);
+            foreach (var e in list)
+            {
+                ref var w = ref CollectionsMarshal.GetValueRefOrAddDefault(sums, (e.Value, e.Iteration), out _);
+                w += e.Weight;
+            }
+
+            _count -= list.Count;
+            list.Clear();
+            foreach (var ((value, iteration), w) in sums)
+            {
+                if (!Z64.IsZero(w))
+                {
+                    list.Add(new TimedEntry<TValue>(value, iteration, Current: false, w));
+                }
+            }
+
+            _count += list.Count;
+            if (list.Count == 0)
+            {
+                _byKey.Remove(key);
+            }
+        }
+
+        _touched.Clear();
+    }
+
+    /// <summary>
+    /// The earliest iteration after <paramref name="iteration"/> at which <paramref name="entries"/>
+    /// hold an update, or <see cref="int.MaxValue"/>. Only updates of earlier steps can lie there.
+    /// </summary>
+    public static int NextAfter(List<TimedEntry<TValue>> entries, int iteration)
+    {
+        var next = int.MaxValue;
+        foreach (var e in entries)
+        {
+            if (e.Iteration > iteration && e.Iteration < next)
+            {
+                next = e.Iteration;
+            }
+        }
+
+        return next;
+    }
+}
+
+/// <summary>Per future iteration, a set of keys to re-evaluate then (Feldera's keys of interest).</summary>
+internal sealed class KeysOfInterest<TKey>
+    where TKey : notnull
+{
+    private readonly SortedDictionary<int, HashSet<TKey>> _byIteration = [];
+
+    public int Next => _byIteration.Count == 0 ? int.MaxValue : _byIteration.Keys.First();
+
+    public void Schedule(int iteration, TKey key)
+    {
+        if (iteration == int.MaxValue)
+        {
+            return;
+        }
+
+        if (!_byIteration.TryGetValue(iteration, out var keys))
+        {
+            _byIteration[iteration] = keys = [];
+        }
+
+        keys.Add(key);
+    }
+
+    /// <summary>The keys scheduled at <paramref name="iteration"/>, removed from the schedule.</summary>
+    public HashSet<TKey>? Take(int iteration) => _byIteration.Take(iteration, out var keys) ? keys : null;
+
+    public void EnsureEmpty(string op)
+    {
+        if (_byIteration.Count != 0)
+        {
+            throw new InvalidOperationException($"{op}: keys scheduled past the end of the outer step");
+        }
+    }
+}
+
+internal static class SortedDictionaryExtensions
+{
+    /// <summary>Remove <paramref name="key"/>, returning its value when it was present.</summary>
+    public static bool Take<TKey, TValue>(
+        this SortedDictionary<TKey, TValue> dictionary,
+        TKey key,
+        [MaybeNullWhen(false)] out TValue value)
+        where TKey : notnull
+    {
+        if (dictionary.TryGetValue(key, out value))
+        {
+            dictionary.Remove(key);
+            return true;
+        }
+
+        return false;
+    }
+}

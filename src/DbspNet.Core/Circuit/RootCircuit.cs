@@ -12,9 +12,9 @@ namespace DbspNet.Core.Circuit;
 /// <see cref="Step"/>, read results via <see cref="OutputHandle{T}"/>s.
 /// </summary>
 /// <remarks>
-/// v1 supports only the <em>root</em> (non-nested, non-feedback) circuit.
-/// Nested/child circuits for recursive queries are deferred — see
-/// <c>docs/skipped.md</c>.
+/// The circuit is the <em>root</em> (non-nested, non-feedback) circuit. A nested
+/// circuit for recursion runs as one operator of it, its loop on an inner clock
+/// within each step (<c>Operators/Nested</c>, docs/design-nested-circuit.md).
 ///
 /// A circuit is single-threaded per <see cref="Step"/>. External threads may
 /// <see cref="InputHandle{T}.Push"/> at any time; pushes are serialized with
