@@ -121,6 +121,10 @@ public sealed record DbspNetSettings
     /// this long (docs/design-robustness.md, Phase 3, "Hang detection"); null (the default) never does.</summary>
     public long? StallTimeoutSecs { get; init; }
 
+    /// <summary><c>DBSPNET_RECURSION_LIMIT</c>: iterations a recursive query's loop may take in one step
+    /// before the step fails; null is unbounded (default 10,000).</summary>
+    public int? RecursionLimit { get; init; } = 10_000;
+
     /// <summary>The largest <see cref="StallTimeoutSecs"/>: a year, well inside a <see cref="TimeSpan"/>
     /// and a stopwatch-tick count.</summary>
     internal const long MaxStallTimeoutSecs = 365L * 24 * 60 * 60;
@@ -462,6 +466,7 @@ public sealed record DbspNetSettings
         AtLeast("RUN_SPAN_BLOCK_BYTES", RunSpanBlockBytes, 1);
         AtLeast("RUN_SPAN_BLOCK_ENTRIES", RunSpanBlockEntries, 1);
         InRange("STALL_TIMEOUT_SECS", StallTimeoutSecs, 1, MaxStallTimeoutSecs);
+        AtLeast("RECURSION_LIMIT", RecursionLimit, 1);
         AtLeast("PROFILE_TOP", ProfileTop, 1);
         AtLeast("BLOCK_ACCESS_STACKS", BlockAccessStacks, -1);
         NotEmpty("SNAPSHOT_DIR", SnapshotDir);
@@ -562,6 +567,8 @@ public sealed record DbspNetSettings
             (s, v) => s with { SignedInputs = Bool(v) }),
         S("STALL_TIMEOUT_SECS", "unset", "Fail a parallel step (W>1) when a worker makes no progress (stays in one operator) for this many seconds (at most 31536000, a year), and abandon its thread; unset never does, as Feldera. A deadlock between workers fails at once either way.",
             (s, v) => s with { StallTimeoutSecs = Long(v, min: 1, max: MaxStallTimeoutSecs) }),
+        S("RECURSION_LIMIT", "10000", "Iterations a recursive query's loop may take in one step before the step fails (a divergent recursion, or a derivation longer than this); off is unbounded, as Feldera and DuckDB. A compile's CompileOptions.RecursionLimit wins.",
+            (s, v) => s with { RecursionLimit = IsWord(v, "off") ? null : Int(v, min: 1) }),
 
         // Memory, spilling and residency.
         S("MEMORY_LIMIT_MIB", "unset", "The limit memory-pressure levels are measured against; unset is the GC's available memory.",
