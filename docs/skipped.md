@@ -161,7 +161,11 @@ reflect that shape, not a backlog.
     it may not converge, and the limit fails the step. What a body reads beside
     the recursion is unrestricted.
   - no nested recursion that reads the outer recursion; mutual recursion is
-    next (`WITH MUTUALLY RECURSIVE`)
+    `WITH MUTUALLY RECURSIVE`, Materialize's syntax and meaning (bindings with
+    declared column types, multisets unless a body says otherwise,
+    `RETURN AT` / `ERROR AT RECURSION LIMIT n`;
+    `docs/design-nested-circuit.md` § SQL); Feldera's `DECLARE RECURSIVE VIEW`
+    is not supported
   - set semantics (a `DISTINCT` over the union, `UNION ALL` too) — deliberate
     deviation from strict `UNION ALL` bag semantics to guarantee termination
     on finite inputs. A limit of 10,000 iterations per step fails the step if

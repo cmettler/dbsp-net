@@ -1399,7 +1399,8 @@ internal static class BatchPlanEvaluator
             if (iteration >= limit)
             {
                 throw new InvalidOperationException(
-                    $"recursive query '{relations[0].Ref.Name}' did not converge after {limit} iterations");
+                    $"recursive query '{string.Join(", ", relations.Select(r => r.Ref.Name))}' did not converge " +
+                    $"after {limit} iterations");
             }
 
             var changed = false;

@@ -233,24 +233,8 @@ public sealed class Resolver
         IReadOnlyDictionary<string, CteRef> outerCteScope,
         Schema? outerSchema = null)
     {
-        // Build the local CTE scope — inherits from the outer scope and adds
-        // any WITH-defined CTEs on this SELECT. CTEs are non-recursive in v1
-        // (a definition may reference previously-defined CTEs but not itself
-        // or later ones), so we resolve them one at a time in declaration
-        // order. Shadowing an outer CTE name is an error.
-        Dictionary<string, CteRef>? cteScope = null;
-        foreach (var cte in stmt.Ctes)
-        {
-            cteScope ??= new Dictionary<string, CteRef>(outerCteScope, StringComparer.Ordinal);
-            if (cteScope.ContainsKey(cte.Name))
-            {
-                throw new ResolveException($"duplicate CTE name '{cte.Name}'");
-            }
-
-            cteScope[cte.Name] = ResolveCte(cte, cteScope);
-        }
-
-        IReadOnlyDictionary<string, CteRef> scope = cteScope ?? outerCteScope;
+        // The local CTE scope: the outer scope and the WITH clause's CTEs (DeclareCtes).
+        var scope = DeclareCtes(stmt.Ctes, outerCteScope);
 
         // Partitioned TOP-K (ROW_NUMBER/RANK/DENSE_RANK in the `… OVER (…) <= k`
         // filter pattern) is recognised structurally before normal resolution,
@@ -588,6 +572,162 @@ public sealed class Resolver
     // ---------- Recursive CTE ----------
 
     /// <summary>
+    /// The scope of a <c>WITH</c> clause: <paramref name="outerScope"/> and the clause's CTEs, each
+    /// resolved in the scope of those before it, or, in a <c>WITH MUTUALLY RECURSIVE</c> clause, all
+    /// bindings at once (<see cref="DeclareMutuallyRecursive"/>). A name the scope already holds,
+    /// an enclosing CTE's included, is an error.
+    /// </summary>
+    private IReadOnlyDictionary<string, CteRef> DeclareCtes(
+        IReadOnlyList<CteDefinition> ctes,
+        IReadOnlyDictionary<string, CteRef> outerScope)
+    {
+        if (ctes.Count == 0)
+        {
+            return outerScope;
+        }
+
+        var scope = new Dictionary<string, CteRef>(outerScope, StringComparer.Ordinal);
+        if (ctes[0].Mutual is not null)
+        {
+            DeclareMutuallyRecursive(ctes, scope);
+            return scope;
+        }
+
+        foreach (var cte in ctes)
+        {
+            if (scope.ContainsKey(cte.Name))
+            {
+                throw new ResolveException($"duplicate CTE name '{cte.Name}'");
+            }
+
+            scope[cte.Name] = ResolveCte(cte, scope);
+        }
+
+        return scope;
+    }
+
+    /// <summary>
+    /// Declare the bindings of a <c>WITH MUTUALLY RECURSIVE</c> clause (Materialize's) in
+    /// <paramref name="scope"/>: one <see cref="RecursiveLoop"/> whose relations are the bindings
+    /// in their order, each with its declared columns (nullable) and its body as written, a
+    /// multiset unless the body says otherwise. Every body is resolved in a scope that holds all the
+    /// bindings, so a binding reads those before it, those after it and itself. A body's columns
+    /// must have the declared types or types that widen to them implicitly (the rule of a
+    /// <c>UNION</c>'s branches). The clause's option gives the loop's rounds
+    /// (<c>RETURN AT RECURSION LIMIT n</c>: the values after n iterations) or its limit
+    /// (<c>ERROR AT RECURSION LIMIT n</c>: the step fails when the n-th iteration still changes a
+    /// binding).
+    /// </summary>
+    private void DeclareMutuallyRecursive(IReadOnlyList<CteDefinition> bindings, Dictionary<string, CteRef> scope)
+    {
+        var schemas = new List<Schema>(bindings.Count);
+        var relations = new List<RecursiveRelation>(bindings.Count);
+        foreach (var binding in bindings)
+        {
+            if (scope.ContainsKey(binding.Name))
+            {
+                throw new ResolveException($"duplicate CTE name '{binding.Name}'");
+            }
+
+            var schema = DeclaredSchema(binding);
+
+            // Until the bodies are resolved, the reference and the body are an empty relation of the
+            // declared columns.
+            var reference = new CteRef(binding.Name, new UnionAllPlan([], schema));
+            relations.Add(new RecursiveRelation(reference, reference.Plan));
+            schemas.Add(schema);
+            scope[binding.Name] = reference;
+        }
+
+        var limit = bindings[0].Mutual!.Limit;
+        var loop = new RecursiveLoop(
+            relations,
+            rounds: limit is { Action: RecursionLimitAction.Return } ? limit.Limit : null,
+            errorLimit: limit is { Action: RecursionLimitAction.Error } ? limit.Limit : null);
+        for (var i = 0; i < relations.Count; i++)
+        {
+            relations[i].Ref.Plan = new RecursivePlan(loop, i, schemas[i]);
+        }
+
+        for (var i = 0; i < relations.Count; i++)
+        {
+            var body = ResolveQuery(bindings[i].Query, scope);
+            relations[i].Body = AlignToDeclared(body, schemas[i], bindings[i].Name);
+        }
+    }
+
+    /// <summary>The declared columns of a <c>WITH MUTUALLY RECURSIVE</c> binding, every one nullable.</summary>
+    private static Schema DeclaredSchema(CteDefinition binding)
+    {
+        var columns = new List<SchemaColumn>(binding.Columns!.Count);
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var column in binding.Columns)
+        {
+            if (!names.Add(column.Name))
+            {
+                throw new ResolveException(
+                    $"WITH MUTUALLY RECURSIVE binding '{binding.Name}' declares column '{column.Name}' twice");
+            }
+
+            if (column.Type.Fields is not null)
+            {
+                throw new ResolveException(
+                    $"column '{column.Name}' of WITH MUTUALLY RECURSIVE binding '{binding.Name}': ROW columns are " +
+                    "not supported");
+            }
+
+            columns.Add(new SchemaColumn(column.Name, TypeInference.FromSpec(column.Type, nullable: true), Qualifier: null));
+        }
+
+        return new Schema(columns);
+    }
+
+    /// <summary>
+    /// A binding's body in its declared columns: as many columns as declared, each of the declared
+    /// type or one that widens to it implicitly, cast where it differs.
+    /// </summary>
+    private static LogicalPlan AlignToDeclared(LogicalPlan body, Schema declared, string binding)
+    {
+        if (body.Schema.Count != declared.Count)
+        {
+            throw new ResolveException(
+                $"WITH MUTUALLY RECURSIVE binding '{binding}' declares {declared.Count} column(s), its body gives " +
+                $"{body.Schema.Count}");
+        }
+
+        for (var i = 0; i < declared.Count; i++)
+        {
+            var given = body.Schema[i].Type;
+            if (!WidensTo(given, declared[i].Type))
+            {
+                throw new ResolveException(
+                    $"WITH MUTUALLY RECURSIVE binding '{binding}': column '{declared[i].Name}' is declared " +
+                    $"{declared[i].Type.Display}, its body gives {given.Display}; a CAST in the body converts it");
+            }
+        }
+
+        return AlignBranchToUnion(body, declared);
+    }
+
+    /// <summary>Whether <paramref name="given"/> is <paramref name="declared"/> or widens to it implicitly.</summary>
+    private static bool WidensTo(SqlType given, SqlType declared)
+    {
+        if (given is SqlNullType || SameTypeIgnoringNullable(given, declared))
+        {
+            return true;
+        }
+
+        try
+        {
+            return SameTypeIgnoringNullable(TypeInference.CommonComparableType(given, declared), declared);
+        }
+        catch (ResolveException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
     /// Resolve one CTE of a <c>WITH</c> clause. Under <c>WITH RECURSIVE</c> a CTE that reads itself
     /// is recursive; one that does not is an ordinary CTE (the keyword marks the clause, not each
     /// CTE, as in standard SQL).
@@ -636,22 +776,7 @@ public sealed class Resolver
         }
 
         // CTEs declared on the union itself are visible to every branch.
-        var unionScope = outerScope;
-        if (unionBody.Ctes.Count > 0)
-        {
-            var scope = new Dictionary<string, CteRef>(outerScope, StringComparer.Ordinal);
-            foreach (var inner in unionBody.Ctes)
-            {
-                if (scope.ContainsKey(inner.Name))
-                {
-                    throw new ResolveException($"duplicate CTE name '{inner.Name}'");
-                }
-
-                scope[inner.Name] = ResolveCte(inner, scope);
-            }
-
-            unionScope = scope;
-        }
+        var unionScope = DeclareCtes(unionBody.Ctes, outerScope);
 
         // Resolve base branches without the CTE in scope and unify their schemas to derive the
         // CTE's shape.
@@ -810,19 +935,7 @@ public sealed class Resolver
         }
 
         // Query-level CTEs visible to every branch.
-        Dictionary<string, CteRef>? cteScope = null;
-        foreach (var cte in query.Ctes)
-        {
-            cteScope ??= new Dictionary<string, CteRef>(outerCteScope, StringComparer.Ordinal);
-            if (cteScope.ContainsKey(cte.Name))
-            {
-                throw new ResolveException($"duplicate CTE name '{cte.Name}'");
-            }
-
-            cteScope[cte.Name] = ResolveCte(cte, cteScope);
-        }
-
-        IReadOnlyDictionary<string, CteRef> scope = cteScope ?? outerCteScope;
+        var scope = DeclareCtes(query.Ctes, outerCteScope);
 
         // Resolve each branch and compute a shared unified schema (same rules
         // as UNION ALL — common comparable type per column, nullable if any
@@ -898,19 +1011,7 @@ public sealed class Resolver
         Schema? outerSchema)
     {
         // Query-level CTEs declared on this wrapper are visible to the inner query.
-        Dictionary<string, CteRef>? cteScope = null;
-        foreach (var cte in query.Ctes)
-        {
-            cteScope ??= new Dictionary<string, CteRef>(outerCteScope, StringComparer.Ordinal);
-            if (cteScope.ContainsKey(cte.Name))
-            {
-                throw new ResolveException($"duplicate CTE name '{cte.Name}'");
-            }
-
-            cteScope[cte.Name] = ResolveCte(cte, cteScope);
-        }
-
-        IReadOnlyDictionary<string, CteRef> scope = cteScope ?? outerCteScope;
+        var scope = DeclareCtes(query.Ctes, outerCteScope);
         var inner = ResolveQuery(query.Input, scope, outerSchema);
         var outputSchema = inner.Schema;
 

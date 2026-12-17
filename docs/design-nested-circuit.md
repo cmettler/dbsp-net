@@ -1,8 +1,8 @@
 # Nested circuits: DBSP's incremental recursion
 
 Status: **shipped** (`DbspNet.Core.Operators.Nested`: `NestedOperators.Nested`, `NestedScope`). `WITH RECURSIVE`
-compiles onto it (§ SQL), with joins of every kind, aggregates, subqueries and negation where a body reads the
-recursion. Snapshots save the loop's traces through the outer operators' codecs (§ Snapshots).
+and `WITH MUTUALLY RECURSIVE` compile onto it (§ SQL), with joins of every kind, aggregates, subqueries and negation
+where a body reads the recursion. Snapshots save the loop's traces through the outer operators' codecs (§ Snapshots).
 
 The reference is Feldera's `dbsp` crate at `44cbd0dd6` (2026-12-11); citations are `path:line` in
 `crates/dbsp/src/` there.
@@ -246,6 +246,29 @@ query. `WITH RECURSIVE r AS (base UNION [ALL] step)` is a loop of one relation w
 whether they read `r` anywhere (derived tables and subqueries included); a CTE of a `WITH RECURSIVE` clause that
 never reads itself is an ordinary CTE.
 
+`WITH MUTUALLY RECURSIVE [(option)] name (column type, …) AS (query), … query` is Materialize's syntax and meaning:
+a loop whose relations are the bindings in their order, each body as written (a multiset unless it says `UNION` or
+`DISTINCT`) and each binding's columns as declared, every one nullable (`NOT NULL` and keys are an error, as in
+Materialize).
+
+- **Scope.** Every body sees all the bindings (before it, after it and itself), the enclosing CTEs and the tables;
+  it needs no base case and need not read a binding. A name an enclosing CTE has is an error, as for `WITH`. The
+  clause stands wherever `WITH` does: a query, a view, a derived table, a subquery.
+- **Types.** A body's columns must have the declared types or types that widen to them implicitly (the rule of a
+  `UNION`'s branches); otherwise the resolver names the binding, the column and both types, and a `CAST` in the
+  body converts. Stricter than Materialize, which also narrows by an assignment cast that may fail at run time.
+- **The option**, at most one, n ≥ 1. `RETURN AT RECURSION LIMIT n` is the loop's `Rounds`: the values after n
+  iterations, as Materialize's documentation says (its code appears to give those after n − 1) and as Logica's depth
+  n means. `ERROR AT RECURSION LIMIT n`, and a bare `RECURSION LIMIT n`, is its `ErrorLimit`: the step fails when
+  the n-th iteration still changes a binding, as Materialize's code and the global limit count, so a recursion that
+  settles after k iterations, the (k + 1)-th changing nothing, needs a limit above k. Without an option the global
+  limit applies, as for `WITH RECURSIVE`.
+
+DuckDB has no `WITH MUTUALLY RECURSIVE`, and its recursion reads only the last iteration's new rows at every
+reference, so a non-linear one misses pairs (the closure of `1 → 2 → 3 → 4` has 5 pairs there, not 6). The tests
+compare it on linear, monotone queries only, a mutual one written as one recursive CTE whose rows carry their
+relation.
+
 `PlanToCircuit.CompileLoop` compiles a loop once, however many `RecursivePlan`s read it:
 
 - **Hoisting.** Every largest subplan of the bodies that reads no relation of the loop (`LoopReads`, through CTE
@@ -272,16 +295,17 @@ never reads itself is an ordinary CTE.
   `NOW()`, and a recursive query nested in the body that reads the outer recursion (as Feldera). Iterated from
   the empty relation, a body that negates or aggregates its own recursion need not reach a fixpoint: no
   stratification is checked, and the limit fails such a step.
-- **Options.** `Rounds` and `ErrorLimit` become the loop's `NestedLoopOptions`; without `ErrorLimit` the compile
-  options' limit (`DBSPNET_RECURSION_LIMIT`) applies, raised to the rounds when they exceed it.
+- **Options.** `Rounds` and `ErrorLimit` become the loop's `NestedLoopOptions`, with the relations' names for the
+  limit's message; without `ErrorLimit` the compile options' limit (`DBSPNET_RECURSION_LIMIT`) applies, raised to
+  the rounds when they exceed it.
 - **Snapshots.** With snapshot codecs, every join and distinct of the recursive path gets `NestedSqlCodecs`.
 - **Typed path.** The typed compiler compiles a loop and what it reads structurally over the boundary's scans
   (`PlanToCircuit.BoundaryLoops`) and lifts its exports, so a query around a recursion stays typed.
 - **Oracle.** `BatchPlanEvaluator` iterates the bodies from the empty relations in the same order, each iteration in
   a context of its own (an ordinary CTE that reads the loop is evaluated again); nothing is shared with the circuit.
 
-`Rounds` and `ErrorLimit` are reachable from plans today (Logicanet's lowering); `WITH MUTUALLY RECURSIVE` brings
-them to SQL (`RETURN AT` / `ERROR AT RECURSION LIMIT`).
+Logicanet's lowering can set `Rounds` and `ErrorLimit` in a plan or write them in SQL (`RETURN AT` / `ERROR AT
+RECURSION LIMIT`).
 
 ## Against Feldera
 
@@ -322,14 +346,21 @@ them to SQL (`RETURN AT` / `ERROR AT RECURSION LIMIT`).
   `RecursiveCtePbtTests` (random inserts and deletes against `BatchPlanEvaluator`, flat and spine: among them a
   hoisted aggregate, an ordinary CTE beside, a derived-table step, negation of an input, `IN` on the recursion,
   `MIN` distances, `LEFT` and `FULL` joins, uncorrelated and correlated scalar subqueries),
-  `RecursiveCteDuckDbTests` (six monotone `UNION` queries against DuckDB 2 over the final tables),
-  `RecursiveCteSnapshotTests`, and the `recursive`, `recursive_min` and `recursive_left` shapes of
-  `PersistenceConformanceTests`.
-- Mutants `nested-*` in `tests/mutants/core.toml` (`nested-snapshot-*` for snapshots) and `recursive-*` in
-  `tests/mutants/sql.toml` (the resolver's rules and the loop's compile): each undoes one rule above.
+  `RecursiveCteDuckDbTests` (six monotone `UNION` queries against DuckDB 2 over the final tables, and three
+  `WITH MUTUALLY RECURSIVE` ones against DuckDB's recursion over tagged rows), `RecursiveCteSnapshotTests`, and the
+  `recursive`, `recursive_min`, `recursive_left` and `recursive_mutual` shapes of `PersistenceConformanceTests`.
+- `WITH MUTUALLY RECURSIVE`: `MutuallyRecursiveTests` (the parser, its options and refusals; the resolver's
+  refusals, widening, the option as the loop's rounds or limit; worked-out results on both compile paths and in the
+  oracle: even and odd paths read by each other, incrementally; the order of the updates after one iteration; a
+  multiset, a set and a divergent multiset; the limits counted on a chain; the global limit and what replaces it; a
+  derived table, a plain `WITH` inside a binding, an enclosing CTE), and in `RecursiveCtePbtTests` against the oracle:
+  even and odd paths, negation of an earlier binding, an aggregate read by another binding, a multiset for three
+  rounds, two rounds where the order shows, a forward reference to a binding that reads none, and a view.
+- Mutants `nested-*` in `tests/mutants/core.toml` (`nested-snapshot-*` for snapshots), and `recursive-*` and
+  `mutual-*` in `tests/mutants/sql.toml` (the parser's and resolver's rules and the loop's compile): each undoes one
+  rule above.
 
 ## Next
 
-- `WITH MUTUALLY RECURSIVE` (Materialize's syntax and meaning).
 - Cost: the non-linear closure through SQL, seventeen times its cost in Core (§ Cost); sorted per-key histories,
   spine-backed traces, sharing an import's trace with the outer circuit.
