@@ -1093,6 +1093,7 @@ internal static class BatchPlanEvaluator
         AggregateKind.VarPop => new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: false, sqrt: false, exactDouble),
         AggregateKind.StddevSamp => new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: true, sqrt: true, exactDouble),
         AggregateKind.StddevPop => new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: false, sqrt: true, exactDouble),
+        AggregateKind.ArgMin or AggregateKind.ArgMax or AggregateKind.StringAgg => PlanToCircuit.BuildOrderedAggregator(call),
         _ => throw new InvalidOperationException($"unknown aggregate kind {call.Kind}"),
     };
 

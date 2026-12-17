@@ -547,6 +547,26 @@ public enum AggregateKind
 
     /// <summary>Population standard deviation, <c>STDDEV_POP</c> — sqrt of <see cref="VarPop"/>.</summary>
     StddevPop,
+
+    /// <summary>
+    /// <c>ARG_MIN(a, v)</c> (also <c>ARGMIN</c>, <c>MIN_BY</c>): the <c>a</c> of the row with the least
+    /// <c>v</c>, rows whose <c>a</c> or <c>v</c> is NULL left out, as in DuckDB. Of tied rows the least
+    /// <c>a</c>, where DuckDB takes the first it reads. <see cref="AggregateCall.Argument2"/> is <c>v</c>.
+    /// </summary>
+    ArgMin,
+
+    /// <summary><c>ARG_MAX(a, v)</c> (also <c>ARGMAX</c>, <c>MAX_BY</c>): as <see cref="ArgMin"/> for the
+    /// greatest <c>v</c>; of tied rows also the least <c>a</c>.</summary>
+    ArgMax,
+
+    /// <summary>
+    /// <c>STRING_AGG(x [, sep] [ORDER BY …])</c> (also <c>GROUP_CONCAT</c>, <c>LISTAGG</c>): the non-NULL
+    /// values as text joined by <see cref="AggregateCall.Separator"/> (<c>,</c> by default), each as often
+    /// as it occurs, in <see cref="AggregateCall.OrderBy"/>'s order, ties and an unordered call by the
+    /// value (DuckDB takes the order it reads); NULL when there is none. With
+    /// <see cref="AggregateCall.Distinct"/> each value once.
+    /// </summary>
+    StringAgg,
 }
 
 /// <summary>
@@ -557,11 +577,50 @@ public enum AggregateKind
 /// <see cref="Discrete"/> distinguishes <c>PERCENTILE_DISC</c> (true) from
 /// <c>PERCENTILE_CONT</c>/MEDIAN/APPROX_PERCENTILE (false); it is honoured only by
 /// the exact DATE/TIMESTAMP path (the DDSketch numeric/INTERVAL path is
-/// approximate either way).
+/// approximate either way). <see cref="Argument2"/> is a second argument (the ordering value of
+/// <see cref="AggregateKind.ArgMin"/> and <see cref="AggregateKind.ArgMax"/>); <see cref="OrderBy"/> an
+/// ordered aggregate's order (<see cref="AggregateKind.StringAgg"/>); <see cref="Distinct"/> its
+/// <c>DISTINCT</c>; <see cref="Separator"/> <see cref="AggregateKind.StringAgg"/>'s constant separator. A
+/// rewrite of the input's columns goes through <see cref="MapExpressions"/>, which reaches them all.
 /// </summary>
 public sealed record AggregateCall(
     AggregateKind Kind, ResolvedExpression? Argument, SqlType ResultType,
-    double? Fraction = null, bool Discrete = false);
+    double? Fraction = null, bool Discrete = false,
+    ResolvedExpression? Argument2 = null,
+    IReadOnlyList<SortKey>? OrderBy = null,
+    bool Distinct = false,
+    string? Separator = null)
+{
+    /// <summary>Every expression the call evaluates over its input row.</summary>
+    public IEnumerable<ResolvedExpression> Expressions()
+    {
+        if (Argument is not null)
+        {
+            yield return Argument;
+        }
+
+        if (Argument2 is not null)
+        {
+            yield return Argument2;
+        }
+
+        if (OrderBy is not null)
+        {
+            foreach (var key in OrderBy)
+            {
+                yield return key.Expression;
+            }
+        }
+    }
+
+    /// <summary>The call with each of its expressions replaced by <paramref name="map"/>'s result.</summary>
+    public AggregateCall MapExpressions(Func<ResolvedExpression, ResolvedExpression> map) => this with
+    {
+        Argument = Argument is null ? null : map(Argument),
+        Argument2 = Argument2 is null ? null : map(Argument2),
+        OrderBy = OrderBy?.Select(k => k with { Expression = map(k.Expression) }).ToList(),
+    };
+}
 
 /// <summary>
 /// Group-by + aggregation. Output schema is

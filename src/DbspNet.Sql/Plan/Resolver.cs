@@ -1877,7 +1877,7 @@ public sealed class Resolver
                 var w = (WindowFunctionExpression)wi.Expression;
                 var asCall = new FunctionCallExpression(w.FunctionName, w.Arguments, w.IsStar);
                 var kind = ToAggregateKind(asCall);
-                if (kind == AggregateKind.ApproxPercentile)
+                if (kind is AggregateKind.ApproxPercentile or AggregateKind.ArgMin or AggregateKind.ArgMax or AggregateKind.StringAgg)
                 {
                     throw new ResolveException(
                         $"{w.FunctionName.ToUpperInvariant()} is not supported as a window function");
@@ -4236,7 +4236,7 @@ public sealed class Resolver
         var inGroupKeys = aggregate.GroupKeys.Any(k =>
             ExpressionRewriter.CollectCorrelationIndices(k).Count > 0);
         var inAggregates = aggregate.Aggregates.Any(a =>
-            a.Argument is { } arg && ExpressionRewriter.CollectCorrelationIndices(arg).Count > 0);
+            a.Expressions().Any(arg => ExpressionRewriter.CollectCorrelationIndices(arg).Count > 0));
         if (inGroupKeys || inAggregates)
         {
             throw new ResolveException(
@@ -4446,7 +4446,7 @@ public sealed class Resolver
                 foreach (var k in a.GroupKeys) action(k);
                 foreach (var c in a.Aggregates)
                 {
-                    if (c.Argument is { } arg) action(arg);
+                    foreach (var arg in c.Expressions()) action(arg);
                 }
 
                 WalkResolvedExpressions(a.Input, action);
@@ -5047,14 +5047,12 @@ public sealed class Resolver
         {
             case FunctionCallExpression call when IsAggregateName(call.FunctionName, call.IsStar):
                 {
-                    var kind = ToAggregateKind(call);
-                    var (arg, fraction, discrete) = ResolveAggregateArgs(call, kind, preSchema);
-                    var resultType = ComputeAggregateResultType(kind, arg?.Type);
-                    var key = new AggregateKey(kind, arg, fraction, discrete);
+                    var resolved = ResolveAggregateCall(call, preSchema);
+                    var key = new AggregateKey(resolved);
                     if (!aggIndex.ContainsKey(key))
                     {
                         aggIndex[key] = aggregates.Count;
-                        aggregates.Add(new AggregateCall(kind, arg, resultType, fraction, discrete));
+                        aggregates.Add(resolved);
                     }
                 }
 
@@ -5730,6 +5728,12 @@ public sealed class Resolver
     /// keys and aggregates).</summary>
     private static ResolvedExpression ResolveScalarCall(FunctionCallExpression fn, List<ResolvedExpression> args)
     {
+        if (fn.OrderBy is not null)
+        {
+            throw new ResolveException(
+                $"ORDER BY inside the arguments is for an ordered aggregate, not {fn.FunctionName.ToUpperInvariant()}");
+        }
+
         if (fn.All)
         {
             throw new ResolveException($"ALL applies only to an aggregate, not {fn.FunctionName.ToUpperInvariant()}");
@@ -5796,7 +5800,9 @@ public sealed class Resolver
             "count" or "sum" or "min" or "max" or "avg" or "approx_count_distinct"
                 or "approx_percentile" or "median" or "percentile_cont" or "percentile_disc"
                 or "stddev" or "stddev_samp" or "stddev_pop"
-                or "variance" or "var_samp" or "var_pop" => true,
+                or "variance" or "var_samp" or "var_pop"
+                or "arg_min" or "argmin" or "min_by" or "arg_max" or "argmax" or "max_by"
+                or "string_agg" or "group_concat" or "listagg" => true,
             _ => false,
         };
     }
@@ -5856,34 +5862,134 @@ public sealed class Resolver
     /// discrete) so structurally-equal args share a bucket; <see cref="Equals"/>
     /// settles collisions.
     /// </summary>
-    private readonly struct AggregateKey : IEquatable<AggregateKey>
+    private readonly struct AggregateKey(AggregateCall call) : IEquatable<AggregateKey>
     {
-        public AggregateKey(
-            AggregateKind kind, ResolvedExpression? argument, double? fraction = null, bool discrete = false)
+        public AggregateCall Call { get; } = call;
+
+        public bool Equals(AggregateKey other)
         {
-            Kind = kind;
-            Argument = argument;
-            Fraction = fraction;
-            Discrete = discrete;
+            var a = Call;
+            var b = other.Call;
+            if (a.Kind != b.Kind
+                || !Nullable.Equals(a.Fraction, b.Fraction)
+                || a.Discrete != b.Discrete
+                || a.Distinct != b.Distinct
+                || !string.Equals(a.Separator, b.Separator, StringComparison.Ordinal)
+                || !ResolvedExprEqual(a.Argument, b.Argument)
+                || !ResolvedExprEqual(a.Argument2, b.Argument2)
+                || (a.OrderBy?.Count ?? 0) != (b.OrderBy?.Count ?? 0))
+            {
+                return false;
+            }
+
+            for (var i = 0; i < (a.OrderBy?.Count ?? 0); i++)
+            {
+                var x = a.OrderBy![i];
+                var y = b.OrderBy![i];
+                if (x.Descending != y.Descending || x.NullsFirst != y.NullsFirst || !ResolvedExprEqual(x.Expression, y.Expression))
+                {
+                    return false;
+                }
+            }
+
+            return true;
         }
-
-        public AggregateKind Kind { get; }
-
-        public ResolvedExpression? Argument { get; }
-
-        public double? Fraction { get; }
-
-        public bool Discrete { get; }
-
-        public bool Equals(AggregateKey other) =>
-            Kind == other.Kind
-            && Nullable.Equals(Fraction, other.Fraction)
-            && Discrete == other.Discrete
-            && ResolvedExprEqual(Argument, other.Argument);
 
         public override bool Equals(object? obj) => obj is AggregateKey k && Equals(k);
 
-        public override int GetHashCode() => HashCode.Combine(Kind, Argument?.Type, Fraction, Discrete);
+        public override int GetHashCode() => HashCode.Combine(Call.Kind, Call.Argument?.Type, Call.Fraction, Call.Discrete);
+    }
+
+    /// <summary>
+    /// Resolve an aggregate call over the pre-aggregate <paramref name="schema"/>: its kind, its
+    /// arguments and result type, and for the ordered and two-argument aggregates their order,
+    /// <c>DISTINCT</c>, second argument and separator.
+    /// </summary>
+    private static AggregateCall ResolveAggregateCall(FunctionCallExpression call, Schema schema)
+    {
+        var kind = ToAggregateKind(call);
+        var name = call.FunctionName.ToUpperInvariant();
+        if (call.OrderBy is not null && kind != AggregateKind.StringAgg)
+        {
+            throw new ResolveException($"ORDER BY inside the arguments is not supported for {name}");
+        }
+
+        switch (kind)
+        {
+            case AggregateKind.ArgMin:
+            case AggregateKind.ArgMax:
+                {
+                    if (call.Arguments.Count == 3)
+                    {
+                        throw new ResolveException($"{name} with a count returns a list, which is not supported yet");
+                    }
+
+                    if (call.Arguments.Count != 2)
+                    {
+                        throw new ResolveException($"{name} takes a value and the argument it is chosen by");
+                    }
+
+                    var arg = ResolveScalarExpression(call.Arguments[0], schema);
+                    var by = ResolveScalarExpression(call.Arguments[1], schema);
+                    return new AggregateCall(kind, arg, ComputeAggregateResultType(kind, arg.Type), Argument2: by);
+                }
+
+            case AggregateKind.StringAgg:
+                {
+                    if (call.Arguments.Count is not (1 or 2))
+                    {
+                        throw new ResolveException($"{name} takes a value and an optional separator");
+                    }
+
+                    // The value as text, as DuckDB casts it.
+                    var arg = ResolveScalarExpression(call.Arguments[0], schema);
+                    if (arg.Type is not SqlVarcharType)
+                    {
+                        arg = new ResolvedCast(arg, new SqlVarcharType(null, arg.Type.Nullable));
+                    }
+
+                    var separator = ",";
+                    if (call.Arguments.Count == 2)
+                    {
+                        separator = call.Arguments[1] is LiteralExpression { Kind: LiteralKind.String, Value: string s }
+                            ? s
+                            : throw new ResolveException($"{name}'s separator must be a constant string");
+                    }
+
+                    List<SortKey>? orderBy = null;
+                    if (call.OrderBy is not null)
+                    {
+                        orderBy = new List<SortKey>(call.OrderBy.Count);
+                        foreach (var item in call.OrderBy)
+                        {
+                            if (call.Distinct && !AstEqual(item.Expression, call.Arguments[0]))
+                            {
+                                throw new ResolveException(
+                                    $"in {name}(DISTINCT …) the ORDER BY may only name the aggregated value");
+                            }
+
+                            var descending = item.Direction == SortDirection.Descending;
+                            var nullsFirst = item.Nulls switch
+                            {
+                                NullOrdering.NullsFirst => true,
+                                NullOrdering.NullsLast => false,
+                                _ => NullCollationMode.DefaultNullsFirst(descending),
+                            };
+                            orderBy.Add(new SortKey(ResolveScalarExpression(item.Expression, schema), descending, nullsFirst));
+                        }
+                    }
+
+                    return new AggregateCall(
+                        kind, arg, ComputeAggregateResultType(kind, arg.Type),
+                        OrderBy: orderBy, Distinct: call.Distinct, Separator: separator);
+                }
+
+            default:
+                {
+                    var (arg, fraction, discrete) = ResolveAggregateArgs(call, kind, schema);
+                    return new AggregateCall(kind, arg, ComputeAggregateResultType(kind, arg?.Type), fraction, discrete);
+                }
+        }
     }
 
     /// <summary>
@@ -6045,18 +6151,16 @@ public sealed class Resolver
         // Aggregate call?
         if (expr is FunctionCallExpression call && IsAggregateName(call.FunctionName, call.IsStar))
         {
-            var kind = ToAggregateKind(call);
-            var (arg, fraction, discrete) = ResolveAggregateArgs(call, kind, preSchema);
-            var resultType = ComputeAggregateResultType(kind, arg?.Type);
-            var key = new AggregateKey(kind, arg, fraction, discrete);
+            var resolved = ResolveAggregateCall(call, preSchema);
+            var key = new AggregateKey(resolved);
             if (!aggIndex.TryGetValue(key, out var idx))
             {
                 idx = aggregates.Count;
-                aggregates.Add(new AggregateCall(kind, arg, resultType, fraction, discrete));
+                aggregates.Add(resolved);
                 aggIndex[key] = idx;
             }
 
-            return new ResolvedColumn(aggStartColumn + idx, resultType);
+            return new ResolvedColumn(aggStartColumn + idx, resolved.ResultType);
         }
 
         return expr switch
@@ -6212,6 +6316,7 @@ public sealed class Resolver
                 "count" => AggregateKind.CountDistinct,
                 "min" => AggregateKind.Min,
                 "max" => AggregateKind.Max,
+                "string_agg" or "group_concat" or "listagg" => AggregateKind.StringAgg,
                 _ => throw new ResolveException(
                     $"DISTINCT is not supported for {call.FunctionName.ToUpperInvariant()}"),
             };
@@ -6233,6 +6338,9 @@ public sealed class Resolver
             "stddev_pop" => AggregateKind.StddevPop,
             "variance" or "var_samp" => AggregateKind.VarSamp,
             "var_pop" => AggregateKind.VarPop,
+            "arg_min" or "argmin" or "min_by" => AggregateKind.ArgMin,
+            "arg_max" or "argmax" or "max_by" => AggregateKind.ArgMax,
+            "string_agg" or "group_concat" or "listagg" => AggregateKind.StringAgg,
             _ => throw new ResolveException($"unknown aggregate '{call.FunctionName}'"),
         };
     }
@@ -6241,6 +6349,12 @@ public sealed class Resolver
     {
         switch (kind)
         {
+            case AggregateKind.ArgMin:
+            case AggregateKind.ArgMax:
+                // The chosen row's first argument; NULL for a group with no row to choose.
+                return argType!.WithNullable(true);
+            case AggregateKind.StringAgg:
+                return new SqlVarcharType(null, true);
             case AggregateKind.CountStar:
                 return new SqlBigintType(false);
             case AggregateKind.Count:
