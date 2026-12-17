@@ -220,8 +220,7 @@ public sealed record TableReference(string TableName, string? Alias) : FromClaus
 /// </summary>
 public sealed record UnnestTableReference(Expression List, string? Alias, string? Column) : FromClause;
 
-/// <summary>A SELECT without FROM. Only DuckDB's lateral unnest, <c>(SELECT unnest(x) AS c) AS t</c>, is
-/// resolved from it; anything else is refused.</summary>
+/// <summary>A SELECT without FROM: it reads one row of no column.</summary>
 public sealed record NoFromClause : FromClause
 {
     public static readonly NoFromClause Instance = new();
@@ -234,6 +233,15 @@ public sealed record NoFromClause : FromClause
 /// subquery is exposed qualified by <see cref="Alias"/>.
 /// </summary>
 public sealed record DerivedTableReference(SqlQuery Query, string Alias) : FromClause;
+
+/// <summary>
+/// Constant rows: <c>(VALUES (…), …) [AS] alias [(column, …)]</c> in FROM, and the FROM of a <c>VALUES</c>
+/// query. A column the alias does not name is DuckDB's <c>col0</c>, <c>col1</c>, ….
+/// </summary>
+public sealed record ValuesTableReference(
+    IReadOnlyList<IReadOnlyList<Expression>> Rows,
+    string? Alias,
+    IReadOnlyList<string>? Columns) : FromClause;
 
 /// <summary>
 /// A windowing table-valued function in <c>FROM</c> position —

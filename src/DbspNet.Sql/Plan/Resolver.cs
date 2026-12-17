@@ -930,6 +930,7 @@ public sealed class Resolver
         TableReference tr => string.Equals(tr.TableName, name, StringComparison.Ordinal),
         DerivedTableReference d => QueryReferencesName(d.Query, name),
         UnnestTableReference u => ExpressionReferencesName(u.List, name),
+        ValuesTableReference v => v.Rows.Any(r => r.Any(e => ExpressionReferencesName(e, name))),
         NoFromClause => false,
         WindowTableFunction w =>
             FromReferencesName(w.Source, name) || w.SizeArgs.Any(a => ExpressionReferencesName(a, name)),
@@ -2381,16 +2382,70 @@ public sealed class Resolver
         IReadOnlyDictionary<string, CteRef> cteScope,
         Schema? outerSchema = null) => from switch
     {
-        _ when LateralUnnest(from) is not null => throw new ResolveException(
-            "UNNEST needs a relation before it in FROM (a FROM of UNNEST alone, or a SELECT without FROM, is not supported yet)"),
+        // UNNEST alone: over one row of no column.
+        _ when LateralUnnest(from) is { } alone => Unnest(ValuesPlan.OneRow(), alone.List, alone.Alias, alone.Column),
         TableReference tr => ResolveTableReference(tr, cteScope),
         JoinClause jc => ResolveJoin(jc, cteScope),
         DerivedTableReference dt => ResolveDerivedTable(dt, cteScope, outerSchema),
         WindowTableFunction wtf => ResolveWindowTableFunction(wtf, cteScope, outerSchema),
         PreResolvedRelation pr => pr.Plan,
-        NoFromClause => throw new ResolveException("SELECT without FROM is not supported"),
+        ValuesTableReference v => ResolveValues(v),
+        NoFromClause => ValuesPlan.OneRow(),
         _ => throw new ResolveException($"unsupported FROM clause: {from.GetType().Name}"),
     };
+
+    /// <summary>
+    /// <c>VALUES</c>: its rows, each column of the rows' common type (as the branches of a UNION), named
+    /// <c>col0</c>, <c>col1</c>, … as DuckDB names them where the alias names no column. A row reads no column.
+    /// </summary>
+    private static ValuesPlan ResolveValues(ValuesTableReference values)
+    {
+        var width = values.Rows[0].Count;
+        if (values.Columns is { } named && named.Count > width)
+        {
+            throw new ResolveException($"VALUES has {width} column(s), but its alias names {named.Count}");
+        }
+
+        var rows = new List<ResolvedExpression[]>(values.Rows.Count);
+        foreach (var row in values.Rows)
+        {
+            if (row.Count != width)
+            {
+                throw new ResolveException($"VALUES lists must all be the same length ({width} and {row.Count})");
+            }
+
+            var resolved = new ResolvedExpression[width];
+            for (var c = 0; c < width; c++)
+            {
+                resolved[c] = ResolveScalarExpression(row[c], Schema.Empty);
+            }
+
+            rows.Add(resolved);
+        }
+
+        var columns = new List<SchemaColumn>(width);
+        for (var c = 0; c < width; c++)
+        {
+            var type = rows[0][c].Type;
+            for (var r = 1; r < rows.Count; r++)
+            {
+                type = TypeInference.CommonComparableType(type, rows[r][c].Type);
+            }
+
+            foreach (var row in rows)
+            {
+                if (!SameTypeIgnoringNullable(row[c].Type, type))
+                {
+                    row[c] = new ResolvedCast(row[c], type);
+                }
+            }
+
+            var name = values.Columns is { } names && c < names.Count ? names[c] : $"col{c}";
+            columns.Add(new SchemaColumn(name, type, values.Alias));
+        }
+
+        return new ValuesPlan(rows, new Schema(columns));
+    }
 
     /// <summary>
     /// A FROM item that unnests a list over the items before it: <c>UNNEST(x) [AS] t[(c)]</c>, and DuckDB's
@@ -2664,7 +2719,10 @@ public sealed class Resolver
 
     private LogicalPlan ResolveJoin(JoinClause join, IReadOnlyDictionary<string, CteRef> cteScope)
     {
-        if (LateralUnnest(join.Left) is not null || LateralUnnest(join.Right) is not null)
+        // An UNNEST on the left reads nothing before it: an inner join unnests it over the right (a flat-map,
+        // no join state); any other join reads it as a constant relation.
+        if (LateralUnnest(join.Right) is not null
+            || (LateralUnnest(join.Left) is not null && join.Type == JoinType.Inner && join.UsingColumns is null))
         {
             return ResolveUnnestJoin(join, cteScope);
         }
@@ -4566,6 +4624,16 @@ public sealed class Resolver
             case UnnestPlan u:
                 action(u.List);
                 WalkResolvedExpressions(u.Input, action);
+                break;
+            case ValuesPlan v:
+                foreach (var row in v.Rows)
+                {
+                    foreach (var e in row)
+                    {
+                        action(e);
+                    }
+                }
+
                 break;
             // Scan / CteScan / RecursiveCte: no resolved expressions to walk
             // (they're handled by their own machinery).

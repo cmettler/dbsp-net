@@ -1631,3 +1631,48 @@ find    = "if (lists.IsNull(from + i))"
 replace = "if (lists.IsNull(from + i) && i < 0)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ListSnapshotTests"
 expect  = "killed"
+
+# Constant relations (step 5a): their rows enter on the first step only...
+[[mutant]]
+id      = "constant-every-step"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "first => first == 0 ? ZSet<StructuralRow, Z64>.Empty : rows());"
+replace = "first => rows());"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ConstantRelationTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ConstantRelationsDuckDbTests"
+expect  = "killed"
+
+# ...a SELECT without FROM reads one row...
+[[mutant]]
+id      = "constant-one-row-is-none"
+file    = "src/DbspNet.Sql/Plan/LogicalPlan.cs"
+find    = "public static ValuesPlan OneRow() => new([Array.Empty<ResolvedExpression>()], Schema.Empty);"
+replace = "public static ValuesPlan OneRow() => new([], Schema.Empty);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ConstantRelationTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ConstantRelationsDuckDbTests"
+expect  = "killed"
+
+# ...VALUES casts its rows to their common type...
+[[mutant]]
+id      = "values-rows-not-unified"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "row[c] = new ResolvedCast(row[c], type);"
+replace = "row[c] = row[c];"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ConstantRelationTests"
+expect  = "killed"
+
+# ...and names its columns as DuckDB does...
+[[mutant]]
+id      = "values-columns-named-as-postgres"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "names[c] : $\"col{c}\";"
+replace = "names[c] : $\"column{c + 1}\";"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ConstantRelationTests"
+expect  = "killed"
+
+# ...and an UNNEST alone on the left of an outer join is a constant relation.
+[[mutant]]
+id      = "unnest-alone-outer-join-refused"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "|| (LateralUnnest(join.Left) is not null && join.Type == JoinType.Inner && join.UsingColumns is null))"
+replace = "|| LateralUnnest(join.Left) is not null)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ConstantRelationTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ConstantRelationsDuckDbTests"
+expect  = "killed"

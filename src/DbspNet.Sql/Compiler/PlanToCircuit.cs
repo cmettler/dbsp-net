@@ -1311,6 +1311,10 @@ public static partial class PlanToCircuit
             case ScanPlan:
                 return true;
 
+            // Its rows enter on one replica, the first tick's emitter; nothing routes them yet.
+            case ValuesPlan:
+                return Block("a constant relation (VALUES, or a SELECT without FROM)");
+
             // A per-row filter over a clock every replica shares; its state sits where its input's
             // partition puts each row (docs/design-program-temporal.md §2 Q3).
             case TemporalFilterPlan tf:
@@ -2449,7 +2453,7 @@ public static partial class PlanToCircuit
     {
         switch (p)
         {
-            case ScanPlan or CteScanPlan:
+            case ScanPlan or CteScanPlan or ValuesPlan:
                 break;
             case FilterPlan f:
                 visit(f.Input);
@@ -2579,6 +2583,8 @@ public static partial class PlanToCircuit
                     break;
                 case UnnestPlan u:
                     Walk(u.Input);
+                    break;
+                case ValuesPlan:
                     break;
                 case TemporalFilterPlan tf:
                     // A disappear-bounded temporal filter whose time key reduces to an
@@ -2741,7 +2747,7 @@ public static partial class PlanToCircuit
         {
             switch (p)
             {
-                case ScanPlan:
+                case ScanPlan or ValuesPlan:
                     break;
                 case CteScanPlan c:
                     if (visitedCtes.Add(c.Cte))
@@ -2978,6 +2984,15 @@ public static partial class PlanToCircuit
                 {
                     var input = CompilePlan(builder, u.Input, ctx);
                     return builder.FlatMapRows<StructuralRow, StructuralRow, Z64>(input, UnnestRows(u, ctx.Codec));
+                }
+
+            case ValuesPlan v:
+                {
+                    // On the first tick, never again: a restore restores the tick count.
+                    var rows = ValuesRows(v, ctx.Codec);
+                    return builder.Apply(
+                        builder.FirstTick(1L, 0L),
+                        first => first == 0 ? ZSet<StructuralRow, Z64>.Empty : rows());
                 }
 
             case JoinPlan j:
@@ -6299,6 +6314,32 @@ public static partial class PlanToCircuit
 
         var scalar = ExpressionCompiler.CompileScalar(plan.EmptyValue);
         return () => scalar([]);
+    }
+
+    /// <summary>A <see cref="ValuesPlan"/>'s rows, each of weight one (a row written twice is there twice), its
+    /// expressions evaluated each time the rows are asked for.</summary>
+    internal static Func<ZSet<StructuralRow, Z64>> ValuesRows(ValuesPlan plan, IRowCodec<StructuralRow> codec)
+    {
+        var rows = plan.Rows
+            .Select(row => row.Select(ExpressionCompiler.CompileScalar).ToArray())
+            .ToArray();
+        var schema = plan.Schema;
+        return () =>
+        {
+            var built = new ZSetBuilder<StructuralRow, Z64>(rows.Length);
+            foreach (var row in rows)
+            {
+                var values = new object?[row.Length];
+                for (var i = 0; i < row.Length; i++)
+                {
+                    values[i] = row[i]([]);
+                }
+
+                built.Add(codec.AdoptRow(schema, values), Z64.One);
+            }
+
+            return built.Build();
+        };
     }
 
     /// <summary>An <see cref="UnnestPlan"/>'s rows for one input row: the row once per element of its list,

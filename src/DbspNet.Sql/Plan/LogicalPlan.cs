@@ -524,6 +524,20 @@ public sealed record CorrelatedScalarSubqueryJoinPlan(
 /// </summary>
 public sealed record UnnestPlan(LogicalPlan Input, ResolvedExpression List, Schema Schema) : LogicalPlan(Schema);
 
+/// <summary>
+/// A constant relation: each of <see cref="Rows"/> a row of constant expressions (they read no column), in the
+/// circuit once, on its first step; a restored circuit does not emit it again (a restore restores the tick count).
+/// The resolver builds it for <c>VALUES</c> and, as one row of no column (<see cref="OneRow"/>), for a SELECT
+/// without FROM and for an UNNEST alone in FROM, which then read it like any other input. A loop reads it as an
+/// import, like everything else that reads no relation of the loop.
+/// </summary>
+public sealed record ValuesPlan(IReadOnlyList<IReadOnlyList<ResolvedExpression>> Rows, Schema Schema) : LogicalPlan(Schema)
+{
+    /// <summary>One row of no column: the input of a SELECT without FROM. A new node each time, as plans are
+    /// told apart by reference.</summary>
+    public static ValuesPlan OneRow() => new([Array.Empty<ResolvedExpression>()], Schema.Empty);
+}
+
 /// <summary>One equi-join conjunct: <c>left[LeftIndex] = right[RightIndex]</c>.</summary>
 public sealed record JoinEquality(int LeftIndex, int RightIndex, SqlType KeyType);
 
