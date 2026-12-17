@@ -5775,8 +5775,8 @@ public static partial class PlanToCircuit
 
         /// <summary>
         /// A correlated scalar subquery as <see cref="CompileCorrelatedScalarSubqueryJoin"/> builds it:
-        /// a left join on the correlation key appending the scalar (NULL on no match); outer rows with
-        /// a NULL in their key are padded directly.
+        /// a left join on the correlation key appending the scalar (the subquery's value over no rows on
+        /// no match, <see cref="EmptyScalar"/>); outer rows with a NULL in their key are padded directly.
         /// </summary>
         private NestedStream<StructuralRow> CorrelatedScalarSubquery(CorrelatedScalarSubqueryJoinPlan plan)
         {
@@ -5802,6 +5802,7 @@ public static partial class PlanToCircuit
 
             var keySchema = new Schema(keyCols);
             var scalarColumnIndex = plan.ScalarColumnIndex;
+            var empty = EmptyScalar(plan);
             var validInner = scope.Filter(subquery, row =>
             {
                 for (var i = 0; i < innerIndices.Length; i++)
@@ -5839,14 +5840,14 @@ public static partial class PlanToCircuit
                     return codec.AdoptRow(keySchema, vs);
                 },
                 (outerRow, innerRow) => AppendColumn(codec, joinedSchema, outerRow, innerRow[scalarColumnIndex]),
-                outerRow => AppendColumn(codec, joinedSchema, outerRow, null),
+                outerRow => AppendColumn(codec, joinedSchema, outerRow, empty()),
                 plan.Input.Schema,
                 plan.Subquery.Schema,
                 keySchema);
 
             var nullKeyOuter = scope.Map(
                 scope.Filter(outer, row => !HasNoNullProbe(probeFns, row)),
-                row => AppendColumn(codec, joinedSchema, row, null));
+                row => AppendColumn(codec, joinedSchema, row, empty()));
             return scope.Plus(matched, nullKeyOuter);
         }
 
@@ -6114,7 +6115,7 @@ public static partial class PlanToCircuit
     /// Compile a correlated scalar subquery LEFT JOIN: the inner subquery
     /// schema is <c>[__corr_0, ..., __corr_N, scalar]</c>; we equi-join
     /// outer with it on the composite correlation key, append the scalar
-    /// (or NULL on no match) to the outer row.
+    /// (or the subquery's value over no rows, <see cref="EmptyScalar"/>, on no match) to the outer row.
     /// </summary>
     private static Stream<ZSet<StructuralRow, Z64>> CompileCorrelatedScalarSubqueryJoin(
         CircuitBuilder builder,
@@ -6150,10 +6151,11 @@ public static partial class PlanToCircuit
 
         var keySchema = new Schema(keyCols);
         var scalarColumnIndex = plan.ScalarColumnIndex;
+        var empty = EmptyScalar(plan);
 
         // Outer rows with a NULL component in the correlation key tuple
         // can never match (NULL = anything is NULL); route them to the
-        // NULL-padded branch directly rather than through the join.
+        // padded branch directly rather than through the join.
         var validKeyOuter = builder.Filter(outer, row => HasNoNullProbe(probeFns, row));
         var nullKeyOuter = builder.Filter(outer, row => !HasNoNullProbe(probeFns, row));
 
@@ -6210,16 +6212,33 @@ public static partial class PlanToCircuit
             joinCombine: (_, outerRow, innerRow) =>
                 AppendColumn(codec, joinedSchema, outerRow, innerRow[scalarColumnIndex]),
             nullPadCombine: (_, outerRow) =>
-                AppendColumn(codec, joinedSchema, outerRow, null),
+                AppendColumn(codec, joinedSchema, outerRow, empty()),
             leftCodec, rightCodec,
             leftShape: (keySchema, outerSchema), rightShape: (keySchema, plan.Subquery.Schema));
 
-        // NULL-key outer rows bypass the join — append NULL directly.
+        // NULL-key outer rows bypass the join: no inner row matches them, so they are padded too.
         var nullPadded = builder.MapRows<StructuralRow, StructuralRow, Z64>(
             nullKeyOuter,
-            row => AppendColumn(codec, joinedSchema, row, null));
+            row => AppendColumn(codec, joinedSchema, row, empty()));
 
         return builder.Union(matched, nullPadded);
+    }
+
+    /// <summary>
+    /// The scalar a correlated subquery appends to an outer row no inner row matches:
+    /// <see cref="CorrelatedScalarSubqueryJoinPlan.EmptyValue"/>, the subquery's value over no rows
+    /// (0 for <c>COUNT(*)</c>), evaluated for each padded row like the subquery's projection over a
+    /// group; NULL without one. Shared by both compile paths and the batch oracle.
+    /// </summary>
+    internal static Func<object?> EmptyScalar(CorrelatedScalarSubqueryJoinPlan plan)
+    {
+        if (plan.EmptyValue is null)
+        {
+            return static () => null;
+        }
+
+        var scalar = ExpressionCompiler.CompileScalar(plan.EmptyValue);
+        return () => scalar([]);
     }
 
     private static StructuralRow AppendColumn(IRowCodec<StructuralRow> codec, Schema? schema, StructuralRow row, object? value)
