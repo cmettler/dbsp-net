@@ -404,14 +404,182 @@ public class RecursiveCteTests
     }
 
     [Fact]
-    public void ASelfReferenceInAnInSubquery_IsRecursive()
+    public void InOnTheRecursion()
     {
-        // Recognised as a recursive branch; IN on the recursion does not compile yet, and says so.
-        var e = Assert.Throws<InvalidOperationException>(() => Compile(
+        var q = Compile(
             ["CREATE TABLE edges (src INT NOT NULL, dst INT NOT NULL)"],
             "WITH RECURSIVE r AS (SELECT src AS n FROM edges UNION ALL " +
-            "SELECT dst AS n FROM edges WHERE src IN (SELECT n FROM r)) SELECT n FROM r"));
-        Assert.Contains("IN / EXISTS is not supported where it reads the recursion", e.Message, StringComparison.Ordinal);
+            "SELECT dst AS n FROM edges WHERE src IN (SELECT n FROM r)) SELECT n FROM r");
+        q.Table("edges").Insert(1, 2);
+        q.Table("edges").Insert(2, 3);
+        q.Table("edges").Insert(5, 6);
+        q.Step();
+        Assert.Equal(5, q.Current.Count); // 1, 2, 5 and 2, 3, 6
+
+        q.Table("edges").Delete(5, 6);
+        q.Step();
+        Assert.Equal(-1, WeightOf(q.Current, 5));
+        Assert.Equal(-1, WeightOf(q.Current, 6));
+        Assert.Equal(2, q.Current.Count);
+    }
+
+    // ---- What a body may do where it reads the recursion ----
+
+    private static readonly string[] Graph =
+    [
+        "CREATE TABLE edges (src INT NOT NULL, dst INT NOT NULL)",
+        "CREATE TABLE starts (n INT NOT NULL)",
+        "CREATE TABLE blocked (n INT NOT NULL)",
+        "CREATE TABLE links (src INT NOT NULL, dst INT NOT NULL)",
+    ];
+
+    [Fact]
+    public void NotExistsOnAnInput_InTheStep()
+    {
+        var q = Compile(
+            Graph,
+            "WITH RECURSIVE r AS (SELECT n FROM starts UNION " +
+            "SELECT e.dst AS n FROM r JOIN edges e ON r.n = e.src " +
+            "WHERE NOT EXISTS (SELECT 1 FROM blocked b WHERE b.n = e.dst)) SELECT n FROM r");
+        q.Table("starts").Insert(1);
+        q.Table("edges").Insert(1, 2);
+        q.Table("edges").Insert(2, 3);
+        q.Table("edges").Insert(1, 4);
+        q.Table("edges").Insert(4, 5);
+        q.Table("blocked").Insert(4);
+        q.Step();
+        Assert.Equal(3, q.Current.Count); // 1, 2, 3: 4 is blocked, so 5 is out of reach
+
+        q.Table("blocked").Delete(4);
+        q.Step();
+        Assert.Equal(1, WeightOf(q.Current, 4));
+        Assert.Equal(1, WeightOf(q.Current, 5));
+        Assert.Equal(2, q.Current.Count);
+    }
+
+    [Fact]
+    public void ExceptInTheStep()
+    {
+        var q = Compile(
+            Graph,
+            "WITH RECURSIVE r AS (SELECT n FROM starts UNION " +
+            "SELECT n FROM (SELECT e.dst AS n FROM r JOIN edges e ON r.n = e.src EXCEPT SELECT n FROM blocked) AS x) " +
+            "SELECT n FROM r");
+        q.Table("starts").Insert(1);
+        q.Table("edges").Insert(1, 2);
+        q.Table("edges").Insert(1, 4);
+        q.Table("edges").Insert(4, 5);
+        q.Table("blocked").Insert(4);
+        q.Step();
+        Assert.Equal(2, q.Current.Count); // 1, 2
+
+        q.Table("blocked").Delete(4);
+        q.Step();
+        Assert.Equal(2, q.Current.Count); // 4, 5
+    }
+
+    [Fact]
+    public void LeftJoinOnTheRecursion()
+    {
+        // Follow links from 0; a row with no further link is padded, and -1 marks the end.
+        var q = Compile(
+            Graph,
+            "WITH RECURSIVE r AS (SELECT n, 0 AS d FROM starts UNION " +
+            "SELECT r.n, COALESCE(l.dst, -1) AS d FROM r LEFT JOIN links l ON r.d = l.src WHERE r.d >= 0) " +
+            "SELECT n, d FROM r");
+        q.Table("starts").Insert(1);
+        q.Table("links").Insert(0, 1);
+        q.Table("links").Insert(1, 2);
+        q.Step();
+        Assert.Equal(4, q.Current.Count); // (1,0) (1,1) (1,2) (1,-1)
+        Assert.Equal(1, WeightOf(q.Current, 1, -1));
+
+        // 2 now links on: (1,3) is new, and the end (1,-1) is derived from it instead.
+        q.Table("links").Insert(2, 3);
+        q.Step();
+        Assert.Equal(1, WeightOf(q.Current, 1, 3));
+        Assert.Equal(1, q.Current.Count);
+    }
+
+    [Fact]
+    public void MinOnTheRecursion_ShortestDistances()
+    {
+        var q = Compile(
+            Graph,
+            "WITH RECURSIVE d AS (SELECT n, 0 AS dist FROM starts UNION " +
+            "SELECT e.dst AS n, MIN(d.dist + 1) AS dist FROM d JOIN edges e ON d.n = e.src GROUP BY e.dst) " +
+            "SELECT n, MIN(dist) AS dist FROM d GROUP BY n");
+        q.Table("starts").Insert(1);
+        q.Table("edges").Insert(1, 2);
+        q.Table("edges").Insert(2, 3);
+        q.Table("edges").Insert(1, 3);
+        q.Table("edges").Insert(3, 1);
+        q.Step();
+        Assert.Equal(1, WeightOf(q.Current, 1, 0));
+        Assert.Equal(1, WeightOf(q.Current, 2, 1));
+        Assert.Equal(1, WeightOf(q.Current, 3, 1));
+        Assert.Equal(3, q.Current.Count);
+
+        q.Table("edges").Delete(1, 3);
+        q.Step();
+        Assert.Equal(-1, WeightOf(q.Current, 3, 1));
+        Assert.Equal(1, WeightOf(q.Current, 3, 2));
+        Assert.Equal(2, q.Current.Count);
+    }
+
+    [Fact]
+    public void AGlobalAggregateOfTheRecursion_InAScalarSubquery()
+    {
+        // The step keeps the successors above the smallest node reached; MIN over the empty
+        // relation is NULL, which keeps nothing.
+        var q = Compile(
+            Graph,
+            "WITH RECURSIVE r AS (SELECT n FROM starts UNION " +
+            "SELECT e.dst AS n FROM r JOIN edges e ON r.n = e.src WHERE e.dst > (SELECT MIN(n) FROM r)) " +
+            "SELECT n FROM r");
+        q.Table("starts").Insert(2);
+        q.Table("edges").Insert(2, 3);
+        q.Table("edges").Insert(3, 1);
+        q.Table("edges").Insert(1, 4);
+        q.Step();
+        Assert.Equal(2, q.Current.Count); // 2, 3; 1 is not above 2
+
+        q.Table("starts").Insert(0);
+        q.Step();
+        Assert.Equal(3, q.Current.Count); // 0, then 1 (above 0) and 4
+        Assert.Equal(1, WeightOf(q.Current, 4));
+    }
+
+    [Fact]
+    public void AGlobalCountOfTheEmptyRecursion_IsZero()
+    {
+        // COUNT(*) over no rows is one row, 0: at iteration 0 the step follows the edge from 0, and
+        // r settles on {8} (the edge from |r| = 1). Without the empty-set row it would stay empty.
+        var q = Compile(
+            Graph,
+            "WITH RECURSIVE r AS (SELECT n FROM starts UNION " +
+            "SELECT e.dst AS n FROM edges e WHERE e.src = (SELECT COUNT(*) FROM r)) SELECT n FROM r");
+        q.Table("edges").Insert(0, 7);
+        q.Table("edges").Insert(1, 8);
+        q.Step();
+        Assert.Equal(1, WeightOf(q.Current, 8));
+        Assert.Equal(1, q.Current.Count);
+    }
+
+    [Theory]
+    [InlineData("SELECT SUM(n) OVER (PARTITION BY n ORDER BY n) AS n FROM r WHERE n < 3", "a window function")]
+    [InlineData(
+        "SELECT n FROM (SELECT n + 1 AS n FROM r WHERE n < 3 ORDER BY n LIMIT 1) AS x",
+        "ORDER BY … LIMIT or a ranking (ROW_NUMBER, RANK, DENSE_RANK)")]
+    [InlineData(
+        "SELECT n + 1 AS n FROM (SELECT n, ROW_NUMBER() OVER (PARTITION BY n ORDER BY n) AS k FROM r) AS w " +
+        "WHERE k <= 1 AND n < 3",
+        "ORDER BY … LIMIT or a ranking (ROW_NUMBER, RANK, DENSE_RANK)")]
+    public void WhatTheRecursivePathCannotHold_IsNamed(string step, string what)
+    {
+        var e = Assert.Throws<InvalidOperationException>(() => Compile(
+            Graph, "WITH RECURSIVE r AS (SELECT n FROM starts UNION " + step + ") SELECT n FROM r"));
+        Assert.Contains(what + " is not supported where it reads the recursion", e.Message, StringComparison.Ordinal);
     }
 
     [Fact]

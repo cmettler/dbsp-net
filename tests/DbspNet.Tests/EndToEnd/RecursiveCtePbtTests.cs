@@ -186,6 +186,78 @@ public class RecursiveCtePbtTests
             "    WHERE r.src <> e.dst) AS d) " +
             "SELECT src, dst FROM r"
         },
+        // Where the step reads the recursion: negation of an input (a correlated NOT EXISTS).
+        {
+            "not-exists-on-an-input",
+            ["starts", "edges", "blocked"],
+            "WITH RECURSIVE r AS ( " +
+            "    SELECT src AS n FROM starts " +
+            "    UNION " +
+            "    SELECT e.dst AS n FROM r JOIN edges e ON r.n = e.src " +
+            "    WHERE NOT EXISTS (SELECT 1 FROM blocked b WHERE b.src = e.dst)) " +
+            "SELECT n FROM r"
+        },
+        // IN with the recursion in the subquery.
+        {
+            "in-the-recursion",
+            ["edges"],
+            "WITH RECURSIVE r AS ( " +
+            "    SELECT src AS n FROM edges WHERE src = 0 " +
+            "    UNION " +
+            "    SELECT dst AS n FROM edges WHERE src IN (SELECT n FROM r)) " +
+            "SELECT n FROM r"
+        },
+        // MIN over the recursion: shortest distances, read back by the next iteration.
+        {
+            "min-distance",
+            ["starts", "edges"],
+            "WITH RECURSIVE d AS ( " +
+            "    SELECT src AS n, 0 AS dist FROM starts " +
+            "    UNION " +
+            "    SELECT e.dst AS n, MIN(d.dist + 1) AS dist FROM d JOIN edges e ON d.n = e.src GROUP BY e.dst) " +
+            "SELECT n, MIN(dist) AS dist FROM d GROUP BY n"
+        },
+        // A LEFT JOIN of the recursion: a row with no link is padded.
+        {
+            "left-join",
+            ["starts", "links"],
+            "WITH RECURSIVE r AS ( " +
+            "    SELECT src AS n, 0 AS d FROM starts " +
+            "    UNION " +
+            "    SELECT r.n, COALESCE(l.dst, -1) AS d FROM r LEFT JOIN links l ON r.d = l.src WHERE r.d >= 0) " +
+            "SELECT n, d FROM r"
+        },
+        // A FULL JOIN of the recursion and an input: both sides padded.
+        {
+            "full-join",
+            ["starts", "links"],
+            "WITH RECURSIVE r AS ( " +
+            "    SELECT src AS n FROM starts " +
+            "    UNION " +
+            "    SELECT COALESCE(l.dst, r.n) AS n FROM r FULL JOIN links l ON r.n = l.src) " +
+            "SELECT n FROM r"
+        },
+        // A global aggregate of the recursion in a scalar subquery (its empty-set row is NULL).
+        {
+            "scalar-subquery",
+            ["starts", "edges"],
+            "WITH RECURSIVE r AS ( " +
+            "    SELECT src AS n FROM starts " +
+            "    UNION " +
+            "    SELECT e.dst AS n FROM r JOIN edges e ON r.n = e.src WHERE e.dst > (SELECT MIN(n) FROM r)) " +
+            "SELECT n FROM r"
+        },
+        // A correlated scalar subquery over the recursion.
+        {
+            "correlated-scalar-subquery",
+            ["starts", "edges"],
+            "WITH RECURSIVE r AS ( " +
+            "    SELECT src AS n FROM starts " +
+            "    UNION " +
+            "    SELECT e.dst AS n FROM edges e " +
+            "    WHERE e.dst > (SELECT MIN(r2.n) FROM r r2 WHERE r2.n = e.src)) " +
+            "SELECT n FROM r"
+        },
     };
 
     [Theory]
