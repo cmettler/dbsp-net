@@ -5384,6 +5384,12 @@ public static partial class PlanToCircuit
         // Ordinary CTEs that read the loop, compiled once per body (what they read depends on it).
         private readonly Dictionary<CteRef, NestedStream<StructuralRow>> _ctes = new(ReferenceEqualityComparer.Instance);
 
+        // Every subplan compiled once per body, by reference: the resolver shares nodes (EXCEPT reads
+        // its left side twice, the single-row guard and NOT IN their subquery), and compiling each
+        // occurrence doubled the operators and their state per sharing. Per body, as a subplan that
+        // reads a relation reads it at another value in the next body.
+        private readonly Dictionary<LogicalPlan, NestedStream<StructuralRow>> _plans = new(ReferenceEqualityComparer.Instance);
+
         private IRowCodec<StructuralRow> Codec => ctx.Codec;
 
         public IReadOnlyList<Stream<ZSet<StructuralRow, Z64>>> Build()
@@ -5400,6 +5406,7 @@ public static partial class PlanToCircuit
             for (var k = 0; k < relations.Count; k++)
             {
                 _ctes.Clear();
+                _plans.Clear();
                 bodies[k] = Compile(relations[k].Body);
                 variables[k].Define(bodies[k]);
 
@@ -5423,6 +5430,17 @@ public static partial class PlanToCircuit
                 return imported;
             }
 
+            if (!_plans.TryGetValue(plan, out var compiled))
+            {
+                compiled = CompileNode(plan);
+                _plans[plan] = compiled;
+            }
+
+            return compiled;
+        }
+
+        private NestedStream<StructuralRow> CompileNode(LogicalPlan plan)
+        {
             switch (plan)
             {
                 case CteScanPlan c when _relations.TryGetValue(c.Cte, out var relation):

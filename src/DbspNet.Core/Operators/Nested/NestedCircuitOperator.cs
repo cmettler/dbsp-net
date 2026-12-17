@@ -255,6 +255,9 @@ internal sealed class NestedCircuitOperator : IOperator, ISnapshotable, IIntrosp
 
     public string MetricName => "nested";
 
+    /// <summary>The operators inside the loop (what the loop's body compiled to).</summary>
+    internal int OperatorCount => _operators.Length;
+
     public long RetainedRows => _operators.Sum(op => op.RetainedEntries);
 
     public long LastOutputRows => _exports.Sum(e => e.LastCount);

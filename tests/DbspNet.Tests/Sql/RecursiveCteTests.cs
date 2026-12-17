@@ -597,6 +597,29 @@ public class RecursiveCteTests
         Assert.Single(program.Circuit.Operators.OfType<NestedCircuitOperator>());
     }
 
+    /// <summary>
+    /// A subplan the resolver shares compiles once in the loop: <c>EXCEPT</c> reads its left side
+    /// twice (the distinct rows and the intersection taken from them), so a chain of them doubled
+    /// the loop's operators, and their state, with each <c>EXCEPT</c> (18 for one, 2304 for eight).
+    /// </summary>
+    [Fact]
+    public void ASharedSubplan_CompilesOnceInTheLoop()
+    {
+        int OperatorsInTheLoop(int excepts)
+        {
+            var chain = string.Join(" ", Enumerable.Range(0, excepts).Select(i => $"EXCEPT SELECT n + {i} FROM blocked"));
+            var q = Compile(
+                Graph,
+                "WITH RECURSIVE r AS (SELECT n FROM starts UNION " +
+                $"SELECT x.n FROM (SELECT e.dst AS n FROM r JOIN edges e ON r.n = e.src {chain}) AS x) SELECT n FROM r");
+            return q.Circuit.Operators.OfType<NestedCircuitOperator>().Single().OperatorCount;
+        }
+
+        var one = OperatorsInTheLoop(1);
+        var each = OperatorsInTheLoop(2) - one;
+        Assert.Equal(one + (7 * each), OperatorsInTheLoop(8));
+    }
+
     [Fact]
     public void MinOnTheRecursion_ShortestDistances()
     {

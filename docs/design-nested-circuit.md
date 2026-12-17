@@ -279,7 +279,9 @@ relation.
   stream. So whatever a body reads beside the recursion is any query: aggregates, outer joins, subqueries, window
   functions, other CTEs.
 - **The recursive path.** What reads a relation is built of the scope's operators (`LoopBodyCompiler`), each as
-  the outer compiler builds it from operators:
+  the outer compiler builds it from operators, and each subplan once per body even where the resolver shares it
+  (`EXCEPT` reads its left side twice, the single-row guard and `NOT IN` their subquery): compiled per occurrence, a
+  chain of eight `EXCEPT` had 2304 operators in the loop, now 41:
   - the relation's variable (or, for a relation before the body's own, its body's stream of the same iteration),
     and an ordinary CTE that reads the loop, compiled in place;
   - filters, projections, `UNION ALL`, `DISTINCT`, `EXCEPT` (a difference), `INTERSECT` (the resolver's distinct
