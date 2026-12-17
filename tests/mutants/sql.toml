@@ -1239,8 +1239,8 @@ expect  = "killed"
 [[mutant]]
 id      = "recursive-limit-ignored-typed"
 file    = "src/DbspNet.Sql/Compiler/TypedPlanCompiler.cs"
-find    = "ctx.Loops ??= new PlanToCircuit.BoundaryLoops(ctx.Builder, ctx.Root, ctx.StructuralScans, ctx.SnapshotCodecs, ctx.Options);"
-replace = "ctx.Loops ??= new PlanToCircuit.BoundaryLoops(ctx.Builder, ctx.Root, ctx.StructuralScans, ctx.SnapshotCodecs, ctx.Options with { RecursionLimit = 10_000 });"
+find    = "ctx.Builder, ctx.Root, ctx.StructuralScans, ctx.SnapshotCodecs, ctx.Options, ctx.LoopCache ?? PlanToCircuit.NewLoopCache());"
+replace = "ctx.Builder, ctx.Root, ctx.StructuralScans, ctx.SnapshotCodecs, ctx.Options with { RecursionLimit = 10_000 }, ctx.LoopCache ?? PlanToCircuit.NewLoopCache());"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests.RecursionLimit"
 expect  = "killed"
 
@@ -1341,5 +1341,14 @@ id      = "recursive-step-nullability-ignored"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
 find    = "var widened = WithNullableFrom(unifiedSchema, recResolved);"
 replace = "var widened = unifiedSchema;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests"
+expect  = "killed"
+
+# The typed attempt keeps its loops where the structural compile after a failed attempt finds them: a loop is built once.
+[[mutant]]
+id      = "recursive-typed-attempt-own-loops"
+file    = "src/DbspNet.Sql/Compiler/TypedPlanCompiler.cs"
+find    = "ctx.Builder, ctx.Root, ctx.StructuralScans, ctx.SnapshotCodecs, ctx.Options, ctx.LoopCache ?? PlanToCircuit.NewLoopCache());"
+replace = "ctx.Builder, ctx.Root, ctx.StructuralScans, ctx.SnapshotCodecs, ctx.Options, PlanToCircuit.NewLoopCache());"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests"
 expect  = "killed"

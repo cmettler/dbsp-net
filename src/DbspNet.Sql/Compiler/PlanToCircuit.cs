@@ -422,6 +422,9 @@ public static partial class PlanToCircuit
             // Arrangement CSE (options.ShareArrangements) is implemented only on
             // the structural path below, so the flag also forces it: skip the
             // typed fast path when sharing is requested.
+            // The loops the typed attempt compiles, kept for the structural compile when the
+            // attempt fails after them: a loop is built once either way.
+            var loopCache = NewLoopCache();
             Stream<ZSet<StructuralRow, Z64>>? queryStream = null;
             if (ReferenceEquals(codec, StructuralRowCodec.Instance)
                 && !hasLateness
@@ -429,7 +432,7 @@ public static partial class PlanToCircuit
                 && !options.ShareArrangements)
             {
                 queryStream = TypedPlanCompiler.TryCompileWithStructuralBoundary(
-                    builder, plan, streams, codec, snapshotCodecs, options);
+                    builder, plan, streams, codec, snapshotCodecs, options, loopCache);
             }
 
             if (queryStream is null)
@@ -443,6 +446,7 @@ public static partial class PlanToCircuit
                 {
                     SingleUseCtes = SingleUseCtes(plan),
                     SharedPlans = SharedPlanNodes(plan),
+                    LoopCache = loopCache,
                 };
                 queryStream = CompilePlan(builder, plan, ctx);
             }
@@ -735,7 +739,7 @@ public static partial class PlanToCircuit
                         && ReferenceEquals(codec, StructuralRowCodec.Instance))
                     {
                         stream = TypedPlanCompiler.TryCompileWithStructuralBoundary(
-                            builder, optimizedQuery, streams, codec, snapshotCodecs, options);
+                            builder, optimizedQuery, streams, codec, snapshotCodecs, options, ctx.LoopCache);
                     }
 
                     if (options.TypeEligibleProgramViews)
@@ -1662,9 +1666,13 @@ public static partial class PlanToCircuit
         /// </summary>
         public Dictionary<CteRef, Stream<ZSet<StructuralRow, Z64>>> CteCache { get; } = new();
 
-        /// <summary>The exports of every recursive loop compiled so far, by loop: a loop compiles once.</summary>
-        public Dictionary<RecursiveLoop, IReadOnlyList<Stream<ZSet<StructuralRow, Z64>>>> LoopCache { get; } =
-            new(ReferenceEqualityComparer.Instance);
+        /// <summary>
+        /// The exports of every recursive loop compiled so far, by loop: a loop compiles once. Shared
+        /// with the typed attempt that runs first (<see cref="BoundaryLoops"/>), so a loop it compiled
+        /// before failing is the one the structural compile reads.
+        /// </summary>
+        public Dictionary<RecursiveLoop, IReadOnlyList<Stream<ZSet<StructuralRow, Z64>>>> LoopCache { get; init; } =
+            NewLoopCache();
 
         /// <summary>
         /// Program views compiled inline at their single reference instead of as their own
@@ -5281,9 +5289,15 @@ public static partial class PlanToCircuit
         }
     }
 
+    /// <summary>A cache of compiled loops, by loop (<see cref="CompileContext.LoopCache"/>).</summary>
+    internal static Dictionary<RecursiveLoop, IReadOnlyList<Stream<ZSet<StructuralRow, Z64>>>> NewLoopCache() =>
+        new(ReferenceEqualityComparer.Instance);
+
     /// <summary>
     /// The typed fast path's way into recursion: a loop, and whatever it reads, compile structurally
-    /// over the boundary's structural scans (the typed compiler lifts the exports), each loop once.
+    /// over the boundary's structural scans (the typed compiler lifts the exports), each loop once,
+    /// into <c>loopCache</c>: when the typed attempt fails afterwards, the structural compile that
+    /// replaces it finds the loop there instead of building a second one beside it.
     /// </summary>
     internal sealed class BoundaryLoops
     {
@@ -5295,7 +5309,8 @@ public static partial class PlanToCircuit
             LogicalPlan root,
             IReadOnlyDictionary<string, Stream<ZSet<StructuralRow, Z64>>> scans,
             ISqlSnapshotCodecs? snapshotCodecs,
-            CompileOptions options)
+            CompileOptions options,
+            Dictionary<RecursiveLoop, IReadOnlyList<Stream<ZSet<StructuralRow, Z64>>>> loopCache)
         {
             _builder = builder;
             var tableSchemas = CollectScans(root).Scans.ToDictionary(kv => kv.Key, kv => kv.Value.Schema, StringComparer.Ordinal);
@@ -5307,7 +5322,10 @@ public static partial class PlanToCircuit
                 options,
                 MonotonicityAnalyzer.Analyze(root),
                 new Dictionary<LatenessSource, IFrontier>(),
-                System.Collections.Immutable.ImmutableHashSet<ArrangementKey>.Empty);
+                System.Collections.Immutable.ImmutableHashSet<ArrangementKey>.Empty)
+            {
+                LoopCache = loopCache,
+            };
         }
 
         public Stream<ZSet<StructuralRow, Z64>> Compile(RecursivePlan plan) => CompileRecursive(_builder, plan, _ctx);

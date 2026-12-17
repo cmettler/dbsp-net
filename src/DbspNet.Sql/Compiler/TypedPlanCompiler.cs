@@ -311,7 +311,8 @@ public static partial class TypedPlanCompiler
         IReadOnlyDictionary<string, Stream<ZSet<StructuralRow, Z64>>> structuralScans,
         IRowCodec<StructuralRow> outputCodec,
         ISqlSnapshotCodecs? snapshotCodecs = null,
-        CompileOptions? options = null)
+        CompileOptions? options = null,
+        Dictionary<RecursiveLoop, IReadOnlyList<Stream<ZSet<StructuralRow, Z64>>>>? loopCache = null)
     {
         ArgumentNullException.ThrowIfNull(builder);
         ArgumentNullException.ThrowIfNull(plan);
@@ -324,6 +325,7 @@ public static partial class TypedPlanCompiler
             {
                 ScanRefCounts = PlanToCircuit.CountReferences(plan).Scans,
                 Root = plan,
+                LoopCache = loopCache,
             };
             var topNode = TryCompileNode(plan, ctx)
                 ?? throw new UnsupportedPlanException();
@@ -416,6 +418,12 @@ public static partial class TypedPlanCompiler
 
         /// <summary>The recursive loops compiled structurally so far (boundary-adapter mode).</summary>
         public PlanToCircuit.BoundaryLoops? Loops { get; set; }
+
+        /// <summary>
+        /// Where <see cref="Loops"/> keeps the loops it compiles: the caller's, so a structural
+        /// compile after a failed attempt reuses them (null: a cache of this attempt's own).
+        /// </summary>
+        public Dictionary<RecursiveLoop, IReadOnlyList<Stream<ZSet<StructuralRow, Z64>>>>? LoopCache { get; init; }
 
         /// <summary>
         /// Cache of structural-row scans already lifted to their typed
@@ -1274,7 +1282,8 @@ public static partial class TypedPlanCompiler
             return null;
         }
 
-        ctx.Loops ??= new PlanToCircuit.BoundaryLoops(ctx.Builder, ctx.Root, ctx.StructuralScans, ctx.SnapshotCodecs, ctx.Options);
+        ctx.Loops ??= new PlanToCircuit.BoundaryLoops(
+            ctx.Builder, ctx.Root, ctx.StructuralScans, ctx.SnapshotCodecs, ctx.Options, ctx.LoopCache ?? PlanToCircuit.NewLoopCache());
         var structuralOutput = ctx.Loops.Compile(plan);
         var lifter = BuildStructuralToTypedDelegate(plan.Schema, outputRowType);
         var typedOutput = InvokeMapRows(ctx.Builder, typeof(StructuralRow), outputRowType, structuralOutput, lifter);
