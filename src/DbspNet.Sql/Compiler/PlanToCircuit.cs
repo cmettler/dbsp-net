@@ -5242,6 +5242,7 @@ public static partial class PlanToCircuit
         {
             Rounds = loop.Rounds,
             MaxIterations = loop.ErrorLimit ?? (loop.Rounds is { } rounds ? Math.Max(rounds, global) : global),
+            Name = string.Join(", ", loop.Relations.Select(r => r.Ref.Name)),
         };
 
         return builder.Nested(scope => new LoopBodyCompiler(builder, scope, loop, hoisted, ctx).Build(), options);

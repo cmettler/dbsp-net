@@ -1243,3 +1243,75 @@ find    = "ctx.Loops ??= new PlanToCircuit.BoundaryLoops(ctx.Builder, ctx.Root, 
 replace = "ctx.Loops ??= new PlanToCircuit.BoundaryLoops(ctx.Builder, ctx.Root, ctx.StructuralScans, ctx.SnapshotCodecs, ctx.Options with { RecursionLimit = 10_000 });"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests.RecursionLimit"
 expect  = "killed"
+
+# WITH MUTUALLY RECURSIVE (Materialize's syntax and meaning).
+
+# Only MUTUALLY followed by RECURSIVE opens the clause: a CTE may be named mutually.
+[[mutant]]
+id      = "mutual-keyword-takes-a-cte-named-mutually"
+file    = "src/DbspNet.Sql/Parser/Parser.cs"
+find    = "if (IsContextualKeyword(\"mutually\") && PeekAt(1).Kind == TokenKind.Recursive)"
+replace = "if (IsContextualKeyword(\"mutually\"))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.MutuallyRecursiveTests"
+expect  = "killed"
+
+# A bare RECURSION LIMIT is ERROR AT, as in Materialize.
+[[mutant]]
+id      = "mutual-bare-recursion-limit-returns"
+file    = "src/DbspNet.Sql/Parser/Parser.cs"
+find    = "var action = RecursionLimitAction.Error;"
+replace = "var action = RecursionLimitAction.Return;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.MutuallyRecursiveTests"
+expect  = "killed"
+
+# RETURN AT n gives the rounds, n of them; ERROR AT n the limit.
+[[mutant]]
+id      = "mutual-return-at-taken-as-error-at"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "rounds: limit is { Action: RecursionLimitAction.Return } ? limit.Limit : null,"
+replace = "rounds: limit is { Action: RecursionLimitAction.Error } ? limit.Limit : null,"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.MutuallyRecursiveTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "mutual-return-at-one-round-more"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "rounds: limit is { Action: RecursionLimitAction.Return } ? limit.Limit : null,"
+replace = "rounds: limit is { Action: RecursionLimitAction.Return } ? limit.Limit + 1 : null,"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.MutuallyRecursiveTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "mutual-error-at-ignored"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "errorLimit: limit is { Action: RecursionLimitAction.Error } ? limit.Limit : null);"
+replace = "errorLimit: null);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.MutuallyRecursiveTests"
+expect  = "killed"
+
+# A binding is its body as written: a multiset unless the body says otherwise.
+[[mutant]]
+id      = "mutual-binding-made-a-set"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "relations[i].Body = AlignToDeclared(body, schemas[i], bindings[i].Name);"
+replace = "relations[i].Body = new DistinctPlan(AlignToDeclared(body, schemas[i], bindings[i].Name));"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.MutuallyRecursiveTests"
+expect  = "killed"
+
+# A body's column widens to the declared type; one that would have to narrow is an error.
+[[mutant]]
+id      = "mutual-narrowing-accepted"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "return SameTypeIgnoringNullable(TypeInference.CommonComparableType(given, declared), declared);"
+replace = "return TypeInference.CommonComparableType(given, declared) is not null;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.MutuallyRecursiveTests"
+expect  = "killed"
+
+# Each iteration updates the relations in order: a body reads the new values of those before it.
+[[mutant]]
+id      = "recursive-loop-reads-the-old-values"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "_relations[relations[k].Ref] = bodies[k];"
+replace = "_ = bodies[k];"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.MutuallyRecursiveTests"
+expect  = "killed"

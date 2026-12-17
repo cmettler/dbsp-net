@@ -258,6 +258,82 @@ public class RecursiveCtePbtTests
             "    WHERE e.dst > (SELECT MIN(r2.n) FROM r r2 WHERE r2.n = e.src)) " +
             "SELECT n FROM r"
         },
+
+        // WITH MUTUALLY RECURSIVE (Materialize's): bindings updated in order, each a multiset unless its
+        // body says otherwise.
+
+        // Paths of odd and of even length, each read by the other: odd a set, even the multiset of
+        // its derivations.
+        {
+            "mutual-even-odd",
+            ["edges"],
+            "WITH MUTUALLY RECURSIVE " +
+            "    odd (src INT, dst INT) AS ( " +
+            "        SELECT src, dst FROM edges " +
+            "        UNION " +
+            "        SELECT e.src, v.dst FROM edges e JOIN even v ON e.dst = v.src), " +
+            "    even (src INT, dst INT) AS (SELECT e.src, o.dst FROM edges e JOIN odd o ON e.dst = o.src) " +
+            "SELECT src, dst, 1 AS parity FROM odd UNION ALL SELECT src, dst, 0 AS parity FROM even"
+        },
+        // A later binding negates an earlier one, which never reads it back.
+        {
+            "mutual-negation-of-an-earlier-binding",
+            ["starts", "edges"],
+            "WITH MUTUALLY RECURSIVE " +
+            "    reach (src INT, dst INT) AS ( " +
+            "        SELECT src, dst FROM edges " +
+            "        UNION " +
+            "        SELECT r.src, e.dst FROM reach r JOIN edges e ON r.dst = e.src), " +
+            "    unreached (src INT, dst INT) AS ( " +
+            "        SELECT s.src, s.dst FROM starts s " +
+            "        WHERE NOT EXISTS (SELECT 1 FROM reach r WHERE r.src = s.src AND r.dst = s.dst)) " +
+            "SELECT src, dst FROM unreached"
+        },
+        // An aggregate of one binding read by another.
+        {
+            "mutual-aggregate",
+            ["edges"],
+            "WITH MUTUALLY RECURSIVE " +
+            "    reach (src INT, dst INT) AS ( " +
+            "        SELECT src, dst FROM edges " +
+            "        UNION " +
+            "        SELECT r.src, e.dst FROM reach r JOIN edges e ON r.dst = e.src), " +
+            "    fan (src INT, n BIGINT) AS (SELECT src, COUNT(*) FROM reach GROUP BY src), " +
+            "    hubs (src INT) AS (SELECT src FROM fan WHERE n >= 3) " +
+            "SELECT src, n FROM fan WHERE src IN (SELECT src FROM hubs)"
+        },
+        // The multiset of walks of up to three edges: without the rounds it would never converge on a cycle.
+        {
+            "mutual-bag-rounds",
+            ["edges"],
+            "WITH MUTUALLY RECURSIVE (RETURN AT RECURSION LIMIT 3) " +
+            "    walk (src INT, dst INT) AS ( " +
+            "        SELECT src, dst FROM edges " +
+            "        UNION ALL " +
+            "        SELECT w.src, e.dst FROM walk w JOIN edges e ON w.dst = e.src) " +
+            "SELECT src, dst FROM walk"
+        },
+        // Two rounds, where the order of the updates shows: q reads p's value of the same iteration.
+        {
+            "mutual-rounds-order",
+            ["edges", "links"],
+            "WITH MUTUALLY RECURSIVE (RETURN AT RECURSION LIMIT 2) " +
+            "    p (src INT, dst INT) AS ( " +
+            "        SELECT src, dst FROM edges " +
+            "        UNION " +
+            "        SELECT q.src, e.dst FROM q JOIN edges e ON q.dst = e.src), " +
+            "    q (src INT, dst INT) AS (SELECT p.src, l.dst FROM p JOIN links l ON p.dst = l.src) " +
+            "SELECT src, dst FROM q"
+        },
+        // A binding that reads a later one, which reads no binding.
+        {
+            "mutual-forward-non-recursive",
+            ["edges", "links"],
+            "WITH MUTUALLY RECURSIVE " +
+            "    b (src INT, dst INT) AS (SELECT a.src, l.dst FROM a JOIN links l ON a.dst = l.src), " +
+            "    a (src INT, dst INT) AS (SELECT src, dst FROM edges) " +
+            "SELECT src, dst FROM b"
+        },
     };
 
     [Theory]
@@ -346,6 +422,21 @@ public class RecursiveCtePbtTests
     // failed with a KeyNotFoundException.
     public static TheoryData<string, string[], string[]> ProgramShapes => new()
     {
+        // A WITH MUTUALLY RECURSIVE view, read by another.
+        {
+            "mutual-in-a-view",
+            ["edges", "links"],
+            [
+                "CREATE VIEW parity AS WITH MUTUALLY RECURSIVE " +
+                "    odd (src INT, dst INT) AS ( " +
+                "        SELECT src, dst FROM edges " +
+                "        UNION " +
+                "        SELECT e.src, v.dst FROM edges e JOIN even v ON e.dst = v.src), " +
+                "    even (src INT, dst INT) AS (SELECT DISTINCT e.src, o.dst FROM edges e JOIN odd o ON e.dst = o.src) " +
+                "SELECT src, dst FROM even",
+                "CREATE VIEW hopped AS SELECT p.src, l.dst FROM parity p JOIN links l ON p.dst = l.src",
+            ]
+        },
         // The step reads a join of two tables through a view.
         {
             "view-read-once-in-the-step",
