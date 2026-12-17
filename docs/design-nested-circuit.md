@@ -303,7 +303,11 @@ relation.
   the rounds when they exceed it.
 - **Snapshots.** With snapshot codecs, every join and distinct of the recursive path gets `NestedSqlCodecs`.
 - **Typed path.** The typed compiler compiles a loop and what it reads structurally over the boundary's scans
-  (`PlanToCircuit.BoundaryLoops`) and lifts its exports, so a query around a recursion stays typed.
+  (`PlanToCircuit.BoundaryLoops`) and lifts its exports, so a query around a recursion stays typed. It compiles into
+  the circuit being built, so when the attempt fails after a loop (a `ROW_NUMBER` beside the recursion), the
+  structural compile that replaces it reads the same loop from a cache both share, for a query and for each view of a
+  program; it used to build a second loop beside the orphaned one, which ran every step, held the same state and went
+  into every snapshot. What else the failed attempt built stays in the circuit, as before.
 - **Oracle.** `BatchPlanEvaluator` iterates the bodies from the empty relations in the same order, each iteration in
   a context of its own (an ordinary CTE that reads the loop is evaluated again); nothing is shared with the circuit.
 

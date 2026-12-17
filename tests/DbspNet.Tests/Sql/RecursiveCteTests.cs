@@ -2,6 +2,7 @@
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Collections;
+using DbspNet.Core.Operators.Nested;
 using DbspNet.Sql.Compiler;
 using DbspNet.Sql.Parser;
 using DbspNet.Sql.Parser.Ast;
@@ -559,6 +560,41 @@ public class RecursiveCteTests
         Assert.Equal(-1, WeightOf(q.Current, 1, null, 4));
         Assert.Equal(1, WeightOf(q.Current, 1, null, 2));
         Assert.Equal(4, q.Current.Count);
+    }
+
+    /// <summary>
+    /// The typed path compiles the loop, then cannot type the <c>ROW_NUMBER</c> beside it and falls
+    /// back to the structural path, which reuses that loop instead of compiling a second one (an
+    /// orphaned copy that ran every step, held the same state and went into every snapshot).
+    /// </summary>
+    private const string ReachBesideARanking =
+        "WITH RECURSIVE reach AS (SELECT src, dst FROM edges UNION SELECT r.src, e.dst FROM reach r JOIN edges e ON r.dst = e.src) " +
+        "SELECT a.src, b.rn FROM reach a JOIN (SELECT src, ROW_NUMBER() OVER (PARTITION BY src ORDER BY dst) AS rn FROM edges) b " +
+        "ON a.dst = b.src";
+
+    [Fact]
+    public void ATypedCompileThatFallsBack_KeepsOneLoop()
+    {
+        var q = Compile(Graph, ReachBesideARanking);
+        Assert.Single(q.Circuit.Operators.OfType<NestedCircuitOperator>());
+
+        q.Table("edges").Insert(1, 2);
+        q.Table("edges").Insert(2, 3);
+        q.Table("edges").Insert(2, 4);
+        q.Step();
+        Assert.Equal(1, WeightOf(q.Current, 1, 1L)); // (1,2) meets 2's first edge (ROW_NUMBER is a BIGINT)
+        Assert.Equal(1, WeightOf(q.Current, 1, 2L)); // and its second
+        Assert.Equal(2, q.Current.Count);
+    }
+
+    [Fact]
+    public void ATypedViewThatFallsBack_KeepsOneLoop()
+    {
+        var program = SqlProgram.Compile(
+            [.. Graph, "CREATE VIEW v AS " + ReachBesideARanking],
+            new HashSet<string>(["v"], StringComparer.Ordinal),
+            options: new CompileOptions { TypeEligibleProgramViews = true });
+        Assert.Single(program.Circuit.Operators.OfType<NestedCircuitOperator>());
     }
 
     [Fact]
