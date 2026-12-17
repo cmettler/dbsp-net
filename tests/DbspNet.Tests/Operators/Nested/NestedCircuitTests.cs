@@ -15,9 +15,9 @@ namespace DbspNet.Tests.Operators.Nested;
 /// every outer step of a random sequence of inserts and deletes into two relations, the outputs
 /// accumulated so far must equal the naive iteration of the program over the relations as they
 /// stand, written in plain C# (<c>x ← f(x)</c> from the empty set, until it repeats or for the
-/// program's rounds). The programs cover what the circuit promises beyond the semi-naive operator:
-/// non-linear and mutual recursion, MIN and SUM inside the loop, an aggregate read back by the
-/// recursion, negation of an input and of the recursion itself, multisets, and bounded rounds.
+/// program's rounds). The programs cover non-linear and mutual recursion, MIN and SUM inside the
+/// loop, an aggregate read back by the recursion, negation of an input and of the recursion itself,
+/// multisets, and bounded rounds.
 /// </summary>
 public class NestedCircuitTests
 {

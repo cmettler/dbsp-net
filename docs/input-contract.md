@@ -226,7 +226,7 @@ structural path cancels it. Feldera's `F64` treats NaN as equal to itself.
   not a fast path.
 - The structural MIN/MAX hybrid's "remove missed → rebuild" is defensive and handles malformed input.
 - TOP-K variants skip `weight ≤ 0` consistently.
-- Recursive CTEs (DRED) under a negative edge integral: not verified.
+- Recursive CTEs under a negative edge integral: not verified.
 
 ## Removed settings that encoded an assumption
 

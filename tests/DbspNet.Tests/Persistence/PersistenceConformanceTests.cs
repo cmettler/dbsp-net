@@ -279,10 +279,6 @@ public class PersistenceConformanceTests : IDisposable
         {
             ["LatenessOperator"] = "needs a LATENESS declaration; covered by LatenessSnapshotTests",
             ["TemporalFilterOp"] = "needs NOW()-relative predicates; covered by LogicalClockSnapshotTests",
-            ["FixpointOperator"] = "built only by Core's own tests (FixpointOperatorTests): WITH RECURSIVE compiles " +
-                                   "onto the nested circuit, the `recursive` shape",
-            ["SemiNaiveFixpointOperator"] = "built only by Core's own tests (SemiNaiveFixpointOperatorTests): WITH " +
-                                            "RECURSIVE compiles onto the nested circuit, the `recursive` shape",
             ["PartitionedTopKNarrowOp"] = "a narrowed variant the planner picks by shape; not selectable from SQL directly",
             ["LinearAggregateOp"] = "typed single-query path only (the program path compiles structurally); " +
                                     "LinearAggregateTests restores it mid-stream and from a legacy-operator snapshot",

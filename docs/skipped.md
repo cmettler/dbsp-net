@@ -137,9 +137,10 @@ reflect that shape, not a backlog.
   `RecursivePlan`: the relation starts empty and its body is applied until it no
   longer changes. Whatever the body reads beside the recursion compiles in front
   of the loop with the whole compiler and enters it as an import. Before, it
-  compiled onto `SemiNaiveFixpointOperator` (semi-naive inserts,
-  delete-and-re-derive deletes, inputs read as sets), which stays in Core until
-  a SQL benchmark has compared the two. Correctness is held by a random
+  compiled onto a semi-naive operator (semi-naive inserts,
+  delete-and-re-derive deletes, inputs read as sets), removed once a SQL
+  benchmark showed the nested circuit ahead on every measure
+  (`docs/design-nested-circuit.md` § Cost). Correctness is held by a random
   insert/delete incremental≡batch PBT (`RecursiveCtePbtTests`, flat and spine)
   against `BatchPlanEvaluator`, which iterates the body from scratch.
   <br/>
@@ -1024,7 +1025,7 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
     - **[P1]** The nested circuit has no spine sibling: under
       `TraceFamily.Spine` a recursive CTE's loop keeps its timed traces in
       memory (what it reads beside the recursion compiles in the spine family).
-      Before, `SemiNaiveFixpointOperator`'s import integrals were spine traces.
+      Before, the semi-naive operator's import integrals were spine traces.
     - **[P2]** Trace-size-driven automatic flat/spine decision — today
       it's an explicit caller toggle.
 - Trace compaction / waterline — **implemented** for the spine traces.

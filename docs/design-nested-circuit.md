@@ -9,12 +9,13 @@ The reference is Feldera's `dbsp` crate at `44cbd0dd6` (2026-12-11); citations a
 
 ## Why
 
-`SemiNaiveFixpointOperator` maintains one positive, set-semantic recursive relation: the body is stateless and
-recomputed from integrals every iteration, it holds no aggregate, no negation, no `DISTINCT` of its own and one
-recursive relation only, and a step costs O(iterations × (|R| + |inputs|)) (docs/skipped.md, recursion). DBSP's
-answer to all of that is one construction, the nested circuit with incremental operators inside (the DBSP paper,
-§6; Feldera's `recursive()`): any Z-set operator may sit in the loop, several variables may read each other, and
-the loop's state carries over from step to step so that a step costs what it changes.
+The operator `WITH RECURSIVE` compiled onto before, `SemiNaiveFixpointOperator` (removed since, § Cost), maintained
+one positive, set-semantic recursive relation: the body was stateless and recomputed from integrals every iteration,
+it held no aggregate, no negation, no `DISTINCT` of its own and one recursive relation only, and a step cost
+O(iterations × (|R| + |inputs|)) (docs/skipped.md, recursion). DBSP's answer to all of that is one construction, the
+nested circuit with incremental operators inside (the DBSP paper, §6; Feldera's `recursive()`): any Z-set operator
+may sit in the loop, several variables may read each other, and the loop's state carries over from step to step so
+that a step costs what it changes.
 
 ## The API
 
@@ -161,7 +162,7 @@ that freezes the variables once the stop holds (they no longer change), and the 
 
 Transitive closure of a path `1 → … → n` through the Core API, `(int, int)` rows, Release, one machine: the whole
 path loaded in one step; one edge appended (median of 20 steps); a middle edge deleted and restored (median of 5
-pairs). `SemiNaiveFixpointOperator` for comparison, on the same body.
+pairs). `SemiNaiveFixpointOperator` for comparison, on the same body (it is removed since, see below).
 
 | closure | n | rows | operator | load | extend | delete + restore | state entries | load iterations |
 |---|---|---|---|---|---|---|---|---|
@@ -178,12 +179,36 @@ pairs). `SemiNaiveFixpointOperator` for comparison, on the same body.
 | non-linear | 1,000 | 499,500 | semi-naive | 6,576 ms | 185 ms | 11,854 ms | | |
 | | | | nested | 6,323 ms | 27.7 ms | 11,088 ms | 2,088,959 | 12 |
 
-The semi-naive operator rebuilds the relation every iteration, so its linear closure pays O(n) iterations of
+The semi-naive operator rebuilt the relation every iteration, so its linear closure paid O(n) iterations of
 O(n²); the nested circuit's iteration pays its changes only, and the linear closure's load and delete fall from
 quadratic in the iterations to about the size of the change. The non-linear closure needs few iterations either
 way, and deleting the middle edge of the path changes a quarter of all paths, so both pay for the change. The
 state is about two entries per row of the result for the linear closure (the join's trace of the variable and
 distinct's trace, plus the edges) and four for the non-linear one.
+
+Through SQL, the same closures as `WITH RECURSIVE … UNION ALL` queries over `edges (src INT NOT NULL, dst INT NOT
+NULL)`, compiled by `PlanToCircuit` without a recursion limit, the same measures: the build before `WITH RECURSIVE`
+moved to the nested circuit (`f837c0b`, the semi-naive operator) against the build after it.
+
+| closure | n | rows | build | load | extend | delete + restore |
+|---|---|---|---|---|---|---|
+| linear | 200 | 19,900 | semi-naive | 329 ms | 5.1 ms | 230 ms |
+| | | | nested | 143 ms | 1.3 ms | 58 ms |
+| linear | 500 | 124,750 | semi-naive | 4,396 ms | 42 ms | 4,216 ms |
+| | | | nested | 237 ms | 0.84 ms | 212 ms |
+| linear | 1,000 | 499,500 | semi-naive | 78,053 ms | 355 ms | 57,309 ms |
+| | | | nested | 998 ms | 1.4 ms | 1,002 ms |
+| non-linear | 200 | 19,900 | semi-naive | 680 ms | 22 ms | 1,679 ms |
+| | | | nested | 592 ms | 4.8 ms | 1,227 ms |
+| non-linear | 500 | 124,750 | semi-naive | 13,442 ms | 232 ms | 24,451 ms |
+| | | | nested | 10,948 ms | 53 ms | 19,040 ms |
+| non-linear | 1,000 | 499,500 | semi-naive | 141,761 ms | 1,186 ms | 231,305 ms |
+| | | | nested | 106,670 ms | 217 ms | 175,297 ms |
+
+The nested circuit is ahead on every measure, so `SemiNaiveFixpointOperator`, the naive `FixpointOperator`, their
+`NestedScopeBuilder` and import traces, and Core's `Fixpoint` and `SemiNaiveFixpoint` are removed. Through SQL the
+linear closure costs about what it costs in Core (1.0 s against 0.64 s to load at n = 1,000); the non-linear one
+costs about seventeen times as much (107 s against 6.3 s), which is not examined yet (§ Next).
 
 ## Snapshots
 
@@ -300,11 +325,11 @@ them to SQL (`RETURN AT` / `ERROR AT RECURSION LIMIT`).
   `RecursiveCteDuckDbTests` (six monotone `UNION` queries against DuckDB 2 over the final tables),
   `RecursiveCteSnapshotTests`, and the `recursive`, `recursive_min` and `recursive_left` shapes of
   `PersistenceConformanceTests`.
-- Mutants `nested-*` in `tests/mutants/core.toml`: each undoes one rule above (`nested-snapshot-*` for snapshots,
-  `recursive-*` for the SQL compile).
+- Mutants `nested-*` in `tests/mutants/core.toml` (`nested-snapshot-*` for snapshots) and `recursive-*` in
+  `tests/mutants/sql.toml` (the resolver's rules and the loop's compile): each undoes one rule above.
 
 ## Next
 
-- `WITH MUTUALLY RECURSIVE` (Materialize's syntax and meaning); the end of
-  `SemiNaiveFixpointOperator`, `FixpointOperator` and `NestedScopeBuilder` once a SQL benchmark has compared them.
-- Cost: sorted per-key histories, spine-backed traces, sharing an import's trace with the outer circuit.
+- `WITH MUTUALLY RECURSIVE` (Materialize's syntax and meaning).
+- Cost: the non-linear closure through SQL, seventeen times its cost in Core (§ Cost); sorted per-key histories,
+  spine-backed traces, sharing an import's trace with the outer circuit.
