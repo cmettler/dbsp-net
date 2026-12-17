@@ -125,6 +125,10 @@ public class RecursionAgainstIteratedDuckDbTests
         ["structs-as-group-keys-in-rounds"] = Mutual(["starts", "edges"], 4, "SELECT k.n, k.m, c FROM r",
             B("r", "k STRUCT(n INT, m INT), c BIGINT", "SELECT {n: x, m: x}, CAST(1 AS BIGINT) FROM starts " +
                 "UNION ALL SELECT {n: e.dst, m: r.k.m}, COUNT(*) FROM r JOIN edges e ON r.k.n = e.src GROUP BY {n: e.dst, m: r.k.m}")),
+        ["paths-as-lists-in-rounds"] = Mutual(["starts", "edges"], 4, "SELECT n, len(path), path[1], path[-1], list_sort(path)[1] FROM r",
+            B("r", "n INT, path INT[]", "SELECT x, [x] FROM starts UNION ALL SELECT e.dst, list_append(r.path, e.dst) FROM r JOIN edges e ON r.n = e.src")),
+        ["unnest-in-the-loop"] = Mutual(["starts", "edges"], null, "SELECT n FROM r",
+            B("r", "n INT", "SELECT x FROM starts UNION SELECT u.y FROM r, (SELECT src, list(dst) AS ds FROM edges GROUP BY src) a, UNNEST(a.ds) AS u(y) WHERE a.src = r.n")),
         ["having"] = Mutual(["starts", "edges"], null, "SELECT n FROM r",
             B("r", "n INT", "SELECT x FROM starts UNION SELECT e.dst FROM r JOIN edges e ON r.n = e.src GROUP BY e.dst HAVING COUNT(*) >= 2")),
         ["sum-multiset-rounds"] = Mutual(["starts", "edges"], 4, "SELECT n, v FROM s",

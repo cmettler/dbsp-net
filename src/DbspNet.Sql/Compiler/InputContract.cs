@@ -134,7 +134,7 @@ internal sealed class InputContract
                 SqlDateType => ValueCheck.Date,
                 SqlTimestampType => ValueCheck.Timestamp,
                 SqlTimeType => ValueCheck.Time,
-                SqlStructType => ValueCheck.Struct,
+                SqlStructType or SqlListType => ValueCheck.Struct,
                 _ => ValueCheck.None,
             };
         }
@@ -289,7 +289,7 @@ internal sealed class InputContract
         switch (_check[column])
         {
             case ValueCheck.Struct:
-                if (StructError((StructuralRow)v, (SqlStructType)Schema[column].Type) is { } problem)
+                if (NestedError((StructuralRow)v, Schema[column].Type) is { } problem)
                 {
                     error = IngestErrors.Row(IngestErrorCode.WrongType, problem, Table, Schema[column].Name, row);
                 }
@@ -397,31 +397,33 @@ internal sealed class InputContract
     /// type (a string for a VARCHAR or DECIMAL field, which the boundary encodes), a nested STRUCT
     /// checked the same way.
     /// </summary>
-    private static string? StructError(StructuralRow value, SqlStructType type)
+    private static string? NestedError(StructuralRow value, SqlType type)
     {
-        if (value.Count != type.Fields.Count)
+        if (type is SqlStructType s && value.Count != s.Fields.Count)
         {
             return $"a STRUCT value of {value.Count} fields was pushed to a {type.Name} column";
         }
 
         for (var i = 0; i < value.Count; i++)
         {
-            var field = type.Fields[i];
+            var (name, cellType) = type is SqlStructType st
+                ? ($"the field {st.Fields[i].Name}", st.Fields[i].Type)
+                : ("an element", ((SqlListType)type).Element);
             switch (value[i])
             {
                 case null:
                     break;
-                case string when field.Type is SqlVarcharType or SqlDecimalType:
+                case string when cellType is SqlVarcharType or SqlDecimalType:
                     break;
-                case StructuralRow nested when field.Type is SqlStructType nestedType:
-                    if (StructError(nested, nestedType) is { } problem)
+                case StructuralRow nested when cellType is SqlStructType or SqlListType:
+                    if (NestedError(nested, cellType) is { } problem)
                     {
                         return problem;
                     }
 
                     break;
-                case var v when v.GetType() != field.Type.ClrType:
-                    return $"a {v.GetType().Name} was pushed to the field {field.Name} of a {type.Name} column, which takes {field.Type.ClrType.Name}";
+                case var v when cellType is SqlNullType || v.GetType() != cellType.ClrType:
+                    return $"a {v.GetType().Name} was pushed to {name} of a {type.Name} column, which takes {cellType.ClrType.Name}";
             }
         }
 

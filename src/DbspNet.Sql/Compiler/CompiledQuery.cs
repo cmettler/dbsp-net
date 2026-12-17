@@ -156,10 +156,10 @@ internal static class BoundaryEncoder
         object?[]? encoded = null;
         for (var i = 0; i < values.Length; i++)
         {
-            if (values[i] is StructuralRow row && schema[i].Type is SqlStructType structType)
+            if (values[i] is StructuralRow row && schema[i].Type is SqlStructType or SqlListType)
             {
-                // A STRUCT's fields as text are encoded as the columns of their types are.
-                var fields = EncodeStruct(structType, row);
+                // A STRUCT's fields and a LIST's elements as text are encoded as the columns of their types are.
+                var fields = EncodeNested(schema[i].Type, row);
                 if (!ReferenceEquals(fields, row))
                 {
                     encoded ??= (object?[])values.Clone();
@@ -191,7 +191,7 @@ internal static class BoundaryEncoder
         return encoded ?? values;
     }
 
-    private static StructuralRow EncodeStruct(SqlStructType type, StructuralRow row)
+    private static StructuralRow EncodeNested(SqlType type, StructuralRow row)
     {
         var cells = new object?[row.Count];
         for (var i = 0; i < cells.Length; i++)
@@ -199,7 +199,9 @@ internal static class BoundaryEncoder
             cells[i] = row[i];
         }
 
-        var schema = new Schema(type.Fields.Select(f => new SchemaColumn(f.Name, f.Type)).ToList());
+        var schema = type is SqlStructType structType
+            ? new Schema(structType.Fields.Select(f => new SchemaColumn(f.Name, f.Type)).ToList())
+            : new Schema(Enumerable.Range(0, cells.Length).Select(i => new SchemaColumn("$" + i, ((SqlListType)type).Element)).ToList());
         var encoded = Encode(schema, cells);
         return ReferenceEquals(encoded, cells) ? row : new StructuralRow(encoded);
     }

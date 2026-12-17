@@ -3,8 +3,43 @@
 Status: **ROW/struct flattening shipped.** First-class composite types (struct + array)
 **deferred** — this note is the reminder of why, and what to build when the time comes.
 
-**Update (2026-12): a first-class STRUCT is built** (§ STRUCT as a value, below), beside the
-flattening, which stays for `ROW(...)` column declarations. ARRAY/LIST is next.
+**Update (2026-12): a first-class STRUCT and LIST are built** (§ STRUCT as a value, § LIST as a
+value, below), beside the flattening, which stays for `ROW(...)` column declarations.
+
+## LIST as a value
+
+DuckDB's `LIST`, written `T[]` (Feldera's ARRAY), is one column holding one sequence:
+
+- **Type and value.** `SqlListType(Element)`, elements always nullable; the value is a
+  `StructuralRow` of the elements, as a struct's is of its fields, so equality, hashing and order
+  are the same: element by element, a NULL element equal to a NULL element and above every value,
+  a prefix first (DuckDB's list order). An empty or all-NULL literal has elements of
+  `SqlNullType`, `NULL[]`, which unifies with any list.
+- **Spellings.** `T[]` in DDL, casts and bindings; `[a, b]`, `ARRAY[a, b]`, `list_value`; `x[i]`
+  (1-based, negative from the end, NULL outside), `x[a:b]` (both ends included, clamped);
+  `x::T[]` and `CAST` element by element.
+- **Functions** (`ListFunctions.cs`, DuckDB's names and NULL rules, Feldera's names as aliases):
+  `len`/`length`/`array_length`, `list_contains`/`array_contains`/`list_has`, `list_position`,
+  `list_concat`/`array_concat` (a NULL list reads as empty) and `||` (NULL if either is),
+  `list_append`, `list_prepend`, `list_sort`/`array_sort`/`sort_array` (NULLs last by default),
+  `list_reverse_sort`, `list_distinct` (no NULLs, first occurrence order), `list_reverse`,
+  `array_to_string`/`array_join` (an empty list `''`, all NULLs NULL), `flatten`, `range`,
+  `list_has_any`/`arrays_overlap`, `list_min`/`list_max`. No lambdas (`list_transform`,
+  `list_filter`, `list_reduce`), so none of their functions.
+- **Aggregates.** `LIST(x [ORDER BY …])` / `ARRAY_AGG` keep NULLs, as DuckDB does, `DISTINCT`
+  once each; `ARG_MIN(a, v, n)` / `ARG_MAX` give the list of the first n. Without an order they
+  order by value (DuckDB takes the order it reads). `FILTER` is refused for `LIST`, which keeps
+  NULLs, so a filter cannot be read as a NULL value.
+- **UNNEST** (`UnnestPlan`, a flat-map, linear): `unnest(x)` in a select list, `UNNEST(x) [AS]
+  t[(c)]` in FROM, and DuckDB's `(SELECT unnest(x) AS c) AS t` (Logicanet's spelling of `x in l`),
+  each lateral over the FROM items before it; a NULL or empty list gives no row. In a recursive
+  loop too.
+- **Boundaries.** Pushed as a `StructuralRow` of the elements, checked and encoded like a struct;
+  Arrow list columns (offsets, child, validity) both ways.
+- **Tests.** `ListTests` (the type, every function with DuckDB's results, refusals, aggregates),
+  `UnnestTests`, `ListsDuckDbTests` (fourteen queries against DuckDB 2.0.1 after every step of
+  random histories on four compile paths), `ListSnapshotTests`, and list loops in
+  `RecursionAgainstIteratedDuckDbTests`.
 
 ## STRUCT as a value
 

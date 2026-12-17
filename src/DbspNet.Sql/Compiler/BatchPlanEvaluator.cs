@@ -38,6 +38,21 @@ internal static class BatchPlanEvaluator
             case CteScanPlan c:
                 return ctx.GetCte(c.Cte);
 
+            case UnnestPlan u:
+                {
+                    var expand = PlanToCircuit.UnnestRows(u, ctx.Codec);
+                    var unnested = new ZSetBuilder<StructuralRow, Z64>();
+                    foreach (var (row, w) in Evaluate(u.Input, ctx))
+                    {
+                        foreach (var element in expand(row))
+                        {
+                            unnested.Add(element, w);
+                        }
+                    }
+
+                    return unnested.Build();
+                }
+
             case FilterPlan f:
                 {
                     var input = Evaluate(f.Input, ctx);
@@ -1093,7 +1108,7 @@ internal static class BatchPlanEvaluator
         AggregateKind.VarPop => new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: false, sqrt: false, exactDouble),
         AggregateKind.StddevSamp => new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: true, sqrt: true, exactDouble),
         AggregateKind.StddevPop => new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: false, sqrt: true, exactDouble),
-        AggregateKind.ArgMin or AggregateKind.ArgMax or AggregateKind.StringAgg => PlanToCircuit.BuildOrderedAggregator(call),
+        AggregateKind.ArgMin or AggregateKind.ArgMax or AggregateKind.StringAgg or AggregateKind.ListAgg => PlanToCircuit.BuildOrderedAggregator(call),
         _ => throw new InvalidOperationException($"unknown aggregate kind {call.Kind}"),
     };
 
