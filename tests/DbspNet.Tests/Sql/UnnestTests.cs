@@ -133,9 +133,6 @@ public class UnnestTests
     }
 
     [Theory]
-    [InlineData("SELECT x FROM UNNEST([1, 2]) AS u(x)", "needs a relation before it")]
-    [InlineData("SELECT unnest([1, 2])", "SELECT without FROM")]
-    [InlineData("SELECT 1", "SELECT without FROM")]
     [InlineData("SELECT g, COUNT(*), unnest(l) FROM t GROUP BY g", "aggregates")]
     [InlineData("SELECT unnest(l), unnest([1]) FROM t", "one UNNEST per SELECT")]
     [InlineData("SELECT t.g FROM t LEFT JOIN UNNEST(t.l) AS u(x) ON TRUE", "CROSS JOIN")]

@@ -38,6 +38,9 @@ internal static class BatchPlanEvaluator
             case CteScanPlan c:
                 return ctx.GetCte(c.Cte);
 
+            case ValuesPlan v:
+                return PlanToCircuit.ValuesRows(v, ctx.Codec)();
+
             case UnnestPlan u:
                 {
                     var expand = PlanToCircuit.UnnestRows(u, ctx.Codec);

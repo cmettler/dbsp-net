@@ -53,6 +53,9 @@ internal static class PlanWeightPositivity
         // --- declared ---
         ScanPlan s => s.AppendOnly,
 
+        // Rows of weight one, inserted once and never retracted.
+        ValuesPlan => true,
+
         // --- sign-laundering: non-negative regardless of what feeds them ---
 
         // Cumulative output weight is 1 (input cumulative weight positive) or 0.

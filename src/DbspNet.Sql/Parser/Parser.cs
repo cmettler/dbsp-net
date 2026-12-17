@@ -59,7 +59,8 @@ public sealed class Parser
             TokenKind.With => ParseQuery(),
             TokenKind.Create => ParseCreate(),
             TokenKind.Select => ParseQuery(),
-            _ => throw Error(t, $"expected WITH, CREATE or SELECT, got {Describe(t)}"),
+            _ when IsContextualKeyword("values") && PeekAt(1).Kind == TokenKind.LParen => ParseQuery(),
+            _ => throw Error(t, $"expected WITH, CREATE, SELECT or VALUES, got {Describe(t)}"),
         };
     }
 
@@ -637,7 +638,7 @@ public sealed class Parser
     // intersect_level ::= simple_select ( INTERSECT simple_select )*
     private SqlQuery ParseIntersectLevel()
     {
-        SqlQuery left = ParseSimpleSelect();
+        SqlQuery left = ParseSelectOrValues();
         while (Peek().Kind == TokenKind.Intersect)
         {
             Advance();
@@ -646,7 +647,7 @@ public sealed class Parser
                 throw Error(Peek(), "INTERSECT ALL is not supported in v1; use plain INTERSECT");
             }
 
-            var right = ParseSimpleSelect();
+            var right = ParseSelectOrValues();
             left = Append(left, SetOpKind.Intersect, right);
         }
 
@@ -682,6 +683,53 @@ public sealed class Parser
             OrderLimitQuery o => o with { Ctes = ctes },
             _ => throw new InvalidOperationException($"cannot attach CTEs to {q.GetType().Name}"),
         };
+    }
+
+    /// <summary>
+    /// A SELECT, or <c>VALUES (…), …</c>, which is <c>SELECT *</c> of its rows (DuckDB's columns <c>col0</c>,
+    /// <c>col1</c>, …). VALUES is contextual, so it stays usable as a name.
+    /// </summary>
+    private SelectStatement ParseSelectOrValues()
+    {
+        if (IsContextualKeyword("values") && PeekAt(1).Kind == TokenKind.LParen)
+        {
+            Advance();
+            var rows = ParseValuesRows();
+            return new SelectStatement(
+                new SelectItem[] { new StarSelectItem(null) },
+                new ValuesTableReference(rows, Alias: null, Columns: null),
+                Where: null,
+                GroupBy: Array.Empty<Expression>(),
+                Having: null,
+                Ctes: Array.Empty<CteDefinition>());
+        }
+
+        return ParseSimpleSelect();
+    }
+
+    // The rows after VALUES: ( expr, … ) [, ( expr, … ) …].
+    private List<IReadOnlyList<Expression>> ParseValuesRows()
+    {
+        var rows = new List<IReadOnlyList<Expression>>();
+        while (true)
+        {
+            Expect(TokenKind.LParen);
+            var row = new List<Expression> { ParseExpression() };
+            while (Peek().Kind == TokenKind.Comma)
+            {
+                Advance();
+                row.Add(ParseExpression());
+            }
+
+            Expect(TokenKind.RParen);
+            rows.Add(row);
+            if (Peek().Kind != TokenKind.Comma)
+            {
+                return rows;
+            }
+
+            Advance();
+        }
     }
 
     private SelectStatement ParseSimpleSelect()
@@ -1153,6 +1201,41 @@ public sealed class Parser
         if (Peek().Kind == TokenKind.Table)
         {
             return ParseWindowTableFunction();
+        }
+
+        // `(VALUES (…), …) [AS] alias [(column, …)]`: constant rows; the alias may be left out.
+        if (Peek().Kind == TokenKind.LParen && IsContextualKeywordAt(1, "values") && PeekAt(2).Kind == TokenKind.LParen)
+        {
+            Advance();
+            Advance();
+            var rows = ParseValuesRows();
+            Expect(TokenKind.RParen);
+            string? valuesAlias = null;
+            if (Peek().Kind == TokenKind.As)
+            {
+                Advance();
+                valuesAlias = ExpectIdentifier("VALUES alias");
+            }
+            else if (Peek().Kind == TokenKind.Identifier)
+            {
+                valuesAlias = Advance().Text;
+            }
+
+            List<string>? columns = null;
+            if (valuesAlias is not null && Peek().Kind == TokenKind.LParen)
+            {
+                Advance();
+                columns = new List<string> { ExpectIdentifier("VALUES column name") };
+                while (Peek().Kind == TokenKind.Comma)
+                {
+                    Advance();
+                    columns.Add(ExpectIdentifier("VALUES column name"));
+                }
+
+                Expect(TokenKind.RParen);
+            }
+
+            return new ValuesTableReference(rows, valuesAlias, columns);
         }
 
         // `( a CROSS JOIN b )` / `( a JOIN b ON … )`: a parenthesized join, which
