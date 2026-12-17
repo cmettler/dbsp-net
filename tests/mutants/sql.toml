@@ -1128,8 +1128,8 @@ expect  = "killed"
 [[mutant]]
 id      = "recursive-cte-not-a-set"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = "relation.Body = new DistinctPlan(CombineBranches(aligned, unifiedSchema));"
-replace = "relation.Body = CombineBranches(aligned, unifiedSchema);"
+find    = "relation.Body = new DistinctPlan(CombineBranches(Aligned(baseResolved, recResolved, unifiedSchema), unifiedSchema));"
+replace = "relation.Body = CombineBranches(Aligned(baseResolved, recResolved, unifiedSchema), unifiedSchema);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests"
 expect  = "killed"
 
@@ -1333,4 +1333,13 @@ file    = "src/DbspNet.Sql/Plan/Resolver.cs"
 find    = "        if (aggregate.GroupKeys.Count > 0)\n        {\n            return null;\n        }\n\n        var values = PlanToCircuit.EmptySetRow(aggregate);"
 replace = "        var values = PlanToCircuit.EmptySetRow(aggregate);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarSubqueryTests"
+expect  = "killed"
+
+# A column of WITH RECURSIVE is nullable when a step can give it NULL, not only when the base can.
+[[mutant]]
+id      = "recursive-step-nullability-ignored"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "var widened = WithNullableFrom(unifiedSchema, recResolved);"
+replace = "var widened = unifiedSchema;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests"
 expect  = "killed"
