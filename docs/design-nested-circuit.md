@@ -244,7 +244,10 @@ itself and those after it at their current value), until an iteration changes no
 query. `WITH RECURSIVE r AS (base UNION [ALL] step)` is a loop of one relation whose body is
 `DISTINCT(base UNION ALL step)`: a set, whichever union joins the branches. The resolver partitions the branches by
 whether they read `r` anywhere (derived tables and subqueries included); a CTE of a `WITH RECURSIVE` clause that
-never reads itself is an ordinary CTE.
+never reads itself is an ordinary CTE. The base branches give the columns' types; a column is nullable when any
+branch can give it NULL, so when a step gives NULL where the base does not (a `LEFT JOIN`, a NULL literal), the
+column becomes nullable and the steps are resolved again (what they give may depend on it) until no column changes.
+Until 2026-12 the base alone decided, and the typed path failed on the first NULL in a column it held NOT NULL.
 
 `WITH MUTUALLY RECURSIVE [(option)] name (column type, …) AS (query), … query` is Materialize's syntax and meaning:
 a loop whose relations are the bindings in their order, each body as written (a multiset unless it says `UNION` or
@@ -350,7 +353,7 @@ RECURSION LIMIT`).
   `WITH MUTUALLY RECURSIVE` ones against DuckDB's recursion over tagged rows), `RecursionAgainstIteratedDuckDbTests`
   (an oracle sharing no code with DbspNet: the definition iterated binding by binding, each body evaluated by DuckDB
   2 over tables that hold the bindings' values, after every step of random multiset inserts and deletes, on the
-  typed, structural, spine and optimized paths: 36 queries with multisets, rounds, aggregates read back, outer
+  typed, structural, spine and optimized paths: 37 queries with multisets, rounds, aggregates read back, outer
   joins, NULLs, `NOT IN`, negation, correlated and uncorrelated subqueries, `EXCEPT`, `INTERSECT`), `RecursiveCteSnapshotTests`, and the
   `recursive`, `recursive_min`, `recursive_left` and `recursive_mutual` shapes of `PersistenceConformanceTests`.
 - `WITH MUTUALLY RECURSIVE`: `MutuallyRecursiveTests` (the parser, its options and refusals; the resolver's

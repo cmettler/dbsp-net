@@ -745,7 +745,11 @@ public sealed class Resolver
     /// joined by <c>UNION</c> or <c>UNION ALL</c>, computed from the empty relation until it no
     /// longer changes. Branches are partitioned at the AST level by whether they read the CTE's
     /// name; the branches that do not (at least one) give the schema, and the others are resolved
-    /// in a scope that holds the CTE with that schema.
+    /// in a scope that holds the CTE with that schema. A column is nullable when a branch can give
+    /// it NULL: when a step gives NULL in a column the base cases do not (a <c>LEFT JOIN</c>, a NULL
+    /// literal), the column becomes nullable and the steps are resolved again, as what they give
+    /// can depend on it (a step passing the column on), until no column changes; each pass makes
+    /// at least one more column nullable.
     /// </summary>
     private CteRef ResolveRecursiveCte(CteDefinition cte, IReadOnlyDictionary<string, CteRef> outerScope)
     {
@@ -788,32 +792,66 @@ public sealed class Resolver
         }
 
         var unifiedSchema = UnifyBranchSchemas(baseResolved, $"recursive CTE '{cte.Name}' base case");
-
-        // The relation and its reference exist before the step branches are resolved: they read
-        // the reference, whose plan is the relation's value at the end of the loop.
-        var selfRef = new CteRef(cte.Name, CombineBranches(baseResolved, unifiedSchema));
-        var relation = new RecursiveRelation(selfRef, selfRef.Plan);
-        var loop = new RecursiveLoop([relation]);
-        selfRef.Plan = new RecursivePlan(loop, 0, unifiedSchema);
-        var extendedScope = new Dictionary<string, CteRef>(unionScope, StringComparer.Ordinal)
+        while (true)
         {
-            [cte.Name] = selfRef,
-        };
+            // The relation and its reference exist before the step branches are resolved: they
+            // read the reference, whose plan is the relation's value at the end of the loop.
+            var selfRef = new CteRef(cte.Name, CombineBranches(baseResolved, unifiedSchema));
+            var relation = new RecursiveRelation(selfRef, selfRef.Plan);
+            var loop = new RecursiveLoop([relation]);
+            selfRef.Plan = new RecursivePlan(loop, 0, unifiedSchema);
+            var extendedScope = new Dictionary<string, CteRef>(unionScope, StringComparer.Ordinal)
+            {
+                [cte.Name] = selfRef,
+            };
 
-        var recResolved = new List<LogicalPlan>(recAst.Count);
-        foreach (var b in recAst)
+            var recResolved = new List<LogicalPlan>(recAst.Count);
+            foreach (var b in recAst)
+            {
+                recResolved.Add(ResolveQuery(b, extendedScope));
+            }
+
+            var widened = WithNullableFrom(unifiedSchema, recResolved);
+            if (!ReferenceEquals(widened, unifiedSchema))
+            {
+                unifiedSchema = widened;
+                continue;
+            }
+
+            relation.Body = new DistinctPlan(CombineBranches(Aligned(baseResolved, recResolved, unifiedSchema), unifiedSchema));
+            return selfRef;
+        }
+    }
+
+    /// <summary>
+    /// <paramref name="schema"/> with every column made nullable that one of
+    /// <paramref name="branches"/> gives as nullable; the same instance when there is none.
+    /// </summary>
+    private static Schema WithNullableFrom(Schema schema, IReadOnlyList<LogicalPlan> branches)
+    {
+        List<SchemaColumn>? columns = null;
+        for (var c = 0; c < schema.Count; c++)
         {
-            recResolved.Add(ResolveQuery(b, extendedScope));
+            if (!schema[c].Type.Nullable
+                && branches.Any(b => b.Schema.Count == schema.Count && b.Schema[c].Type.Nullable))
+            {
+                columns ??= [.. schema.Columns];
+                columns[c] = columns[c] with { Type = columns[c].Type.WithNullable(true) };
+            }
         }
 
+        return columns is null ? schema : new Schema(columns);
+    }
+
+    private static List<LogicalPlan> Aligned(List<LogicalPlan> baseResolved, List<LogicalPlan> recResolved, Schema unifiedSchema)
+    {
         var aligned = new List<LogicalPlan>(baseResolved.Count + recResolved.Count);
         foreach (var b in baseResolved.Concat(recResolved))
         {
             aligned.Add(AlignBranchToUnion(b, unifiedSchema));
         }
 
-        relation.Body = new DistinctPlan(CombineBranches(aligned, unifiedSchema));
-        return selfRef;
+        return aligned;
     }
 
     private static Schema UnifyBranchSchemas(IReadOnlyList<LogicalPlan> branches, string contextForErrors)
