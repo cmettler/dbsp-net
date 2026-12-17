@@ -289,7 +289,7 @@ relation.
     `aggregate − map(aggregate → zero) + zero`, the zero row a constant imported into the loop;
   - `IN`, `EXISTS` and their negations (a semi-join on the subquery's distinct keys without NULL; the anti-join
     is the outer rows less the matched), uncorrelated and correlated scalar subqueries (a left join appending the
-    scalar, NULL where nothing matches).
+    scalar, and where nothing matches the subquery's value over no rows: 0 for `COUNT`, NULL for the rest).
 
   Rejected there, with a message that names it: window functions, `ORDER BY … LIMIT` and rankings, filters on
   `NOW()`, and a recursive query nested in the body that reads the outer recursion (as Feldera). Iterated from
@@ -347,7 +347,11 @@ RECURSION LIMIT`).
   hoisted aggregate, an ordinary CTE beside, a derived-table step, negation of an input, `IN` on the recursion,
   `MIN` distances, `LEFT` and `FULL` joins, uncorrelated and correlated scalar subqueries),
   `RecursiveCteDuckDbTests` (six monotone `UNION` queries against DuckDB 2 over the final tables, and three
-  `WITH MUTUALLY RECURSIVE` ones against DuckDB's recursion over tagged rows), `RecursiveCteSnapshotTests`, and the
+  `WITH MUTUALLY RECURSIVE` ones against DuckDB's recursion over tagged rows), `RecursionAgainstIteratedDuckDbTests`
+  (an oracle sharing no code with DbspNet: the definition iterated binding by binding, each body evaluated by DuckDB
+  2 over tables that hold the bindings' values, after every step of random multiset inserts and deletes, on the
+  typed, structural, spine and optimized paths: 36 queries with multisets, rounds, aggregates read back, outer
+  joins, NULLs, `NOT IN`, negation, correlated and uncorrelated subqueries, `EXCEPT`, `INTERSECT`), `RecursiveCteSnapshotTests`, and the
   `recursive`, `recursive_min`, `recursive_left` and `recursive_mutual` shapes of `PersistenceConformanceTests`.
 - `WITH MUTUALLY RECURSIVE`: `MutuallyRecursiveTests` (the parser, its options and refusals; the resolver's
   refusals, widening, the option as the loop's rounds or limit; worked-out results on both compile paths and in the

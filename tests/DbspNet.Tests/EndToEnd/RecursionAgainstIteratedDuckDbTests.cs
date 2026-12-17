@@ -1,0 +1,437 @@
+// Copyright (c) clast-project. All rights reserved.
+// Licensed under the MIT License. See LICENSE in the project root for license information.
+using System.Globalization;
+using CsCheck;
+using DbspNet.Core.Algebra;
+using DbspNet.Core.Collections;
+using DbspNet.Sql.Compiler;
+using DbspNet.Sql.Optimizer;
+using DbspNet.Sql.Parser;
+using DbspNet.Sql.Plan;
+using DuckDB.NET.Data;
+
+namespace DbspNet.Tests.EndToEnd;
+
+/// <summary>
+/// Recursion against an oracle that shares no code with DbspNet: the meaning of
+/// <c>WITH MUTUALLY RECURSIVE</c> (Materialize's) iterated step by step, each binding a DuckDB table
+/// that starts empty, each iteration evaluating the bodies in order with DuckDB's engine and replacing
+/// each binding's rows before the next body runs, until no binding changes as a multiset or for the
+/// <c>RETURN AT</c> rounds. <c>WITH RECURSIVE r AS (b UNION [ALL] s)</c> is the binding
+/// <c>SELECT DISTINCT * FROM (b UNION ALL s)</c>. Unlike DuckDB's own recursive CTE, which reads only
+/// the last iteration's new rows (<see cref="RecursiveCteDuckDbTests"/>), this is valid for multisets,
+/// aggregates, outer joins, NULLs, negation and non-linear bodies.
+/// <para>After every step of random multiset inserts and deletes (duplicates, one copy deleted, all
+/// copies deleted, empty steps), the accumulated output of every compile path equals the oracle's rows
+/// over the tables as they stand. The batch oracle (<see cref="BatchPlanEvaluator"/>) evaluates the
+/// resolver's plan, so a fault in a rewrite is invisible to it; this test found the decorrelated
+/// <c>COUNT</c> that read NULL instead of 0 for an outer row with no match.</para>
+/// </summary>
+public class RecursionAgainstIteratedDuckDbTests
+{
+    private enum CompilePath
+    {
+        Typed,
+        Structural,
+        Spine,
+        Optimized,
+    }
+
+    private sealed record Binding(string Name, string Columns, string Body);
+
+    private sealed record Case(string[] Tables, string Sql, Binding[] Bindings, int? Rounds, string Final);
+
+    /// <summary>The input tables: pairs, single values, and single values with NULLs.</summary>
+    private static readonly Dictionary<string, string> TableColumns = new(StringComparer.Ordinal)
+    {
+        ["edges"] = "src INT NOT NULL, dst INT NOT NULL",
+        ["links"] = "src INT NOT NULL, dst INT NOT NULL",
+        ["moves"] = "src INT NOT NULL, dst INT NOT NULL",
+        ["starts"] = "x INT NOT NULL",
+        ["t"] = "x INT NOT NULL",
+        ["vals"] = "x INT",
+        ["nstarts"] = "x INT",
+    };
+
+    private static Case Mutual(string[] tables, int? rounds, string final, params Binding[] bindings)
+    {
+        var option = rounds is { } r ? $"(RETURN AT RECURSION LIMIT {r}) " : string.Empty;
+        var sql = "WITH MUTUALLY RECURSIVE " + option +
+                  string.Join(", ", bindings.Select(b => $"{b.Name} ({b.Columns}) AS ({b.Body})")) + " " + final;
+        return new Case(tables, sql, bindings, rounds, final);
+    }
+
+    private static Case Recursive(string[] tables, string name, string columns, string baseSql, string stepSql, string final) =>
+        new(
+            tables,
+            $"WITH RECURSIVE {name} AS ({baseSql} UNION ALL {stepSql}) {final}",
+            [new Binding(name, columns, $"SELECT DISTINCT * FROM ({baseSql} UNION ALL {stepSql}) AS u")],
+            null,
+            final);
+
+    private static Binding B(string name, string columns, string body) => new(name, columns, body);
+
+    private static readonly Dictionary<string, Case> Cases = new(StringComparer.Ordinal)
+    {
+        ["closure"] = Recursive(["edges"], "reach", "src INT, dst INT",
+            "SELECT src, dst FROM edges", "SELECT r.src, e.dst FROM reach r JOIN edges e ON r.dst = e.src",
+            "SELECT src, dst FROM reach"),
+        ["non-linear-closure"] = Recursive(["edges"], "tc", "src INT, dst INT",
+            "SELECT src, dst FROM edges", "SELECT a.src, b.dst FROM tc a JOIN tc b ON a.dst = b.src",
+            "SELECT src, dst FROM tc"),
+        ["walks-as-a-multiset"] = Mutual(["edges"], 4, "SELECT src, dst FROM walk",
+            B("walk", "src INT, dst INT", "SELECT src, dst FROM edges UNION ALL SELECT w.src, e.dst FROM walk w JOIN edges e ON w.dst = e.src")),
+        ["walks-counted-in-a-later-binding"] = Mutual(["edges"], 3, "SELECT src, n, s FROM cnt",
+            B("walk", "src INT, dst INT", "SELECT src, dst FROM edges UNION ALL SELECT w.src, e.dst FROM walk w JOIN edges e ON w.dst = e.src"),
+            B("cnt", "src INT, n BIGINT, s BIGINT", "SELECT src, COUNT(*), SUM(dst) FROM walk GROUP BY src")),
+        ["global-aggregate"] = Mutual(["t", "edges"], null, "SELECT k, m, s FROM c",
+            B("r", "n INT", "SELECT x FROM t UNION SELECT e.dst FROM r JOIN edges e ON r.n = e.src"),
+            B("c", "k BIGINT, m INT, s BIGINT", "SELECT COUNT(*), MAX(n), SUM(n) FROM r")),
+        ["global-aggregate-read-back"] = Mutual(["t", "edges"], 6, "SELECT 'r', n, NULL FROM r UNION ALL SELECT 'c', k, m FROM c",
+            B("r", "n INT", "SELECT x FROM t UNION SELECT e.dst FROM r JOIN edges e ON r.n = e.src WHERE e.dst > (SELECT COALESCE(MAX(m), -1) FROM c) - 3"),
+            B("c", "k BIGINT, m INT", "SELECT COUNT(*), MAX(n) FROM r")),
+        ["global-aggregate-read-forward"] = Mutual(["starts", "edges"], null, "SELECT 'r', n, NULL FROM r UNION ALL SELECT 'c', k, NULL FROM c",
+            B("c", "k BIGINT", "SELECT COUNT(*) FROM r"),
+            B("r", "n INT", "SELECT x FROM starts UNION SELECT e.dst FROM r JOIN edges e ON r.n = e.src")),
+        ["win-move"] = Mutual(["moves"], 5, "SELECT n FROM win",
+            B("win", "n INT", "SELECT DISTINCT m.src FROM moves m WHERE NOT EXISTS (SELECT 1 FROM win w WHERE w.n = m.dst)")),
+        ["left-join"] = Mutual(["starts", "links"], null, "SELECT n, d FROM r",
+            B("r", "n INT, d INT", "SELECT x, x FROM starts UNION SELECT r.n, l.dst FROM r LEFT JOIN links l ON r.d = l.src WHERE r.d IS NOT NULL")),
+        ["left-join-multiset"] = Mutual(["starts", "links"], 3, "SELECT n, d FROM r",
+            B("r", "n INT, d INT", "SELECT x, x FROM starts UNION ALL SELECT r.n, l.dst FROM r LEFT JOIN links l ON r.d = l.src WHERE r.d IS NOT NULL")),
+        ["left-join-residual"] = Mutual(["starts", "links"], null, "SELECT n, d FROM r",
+            B("r", "n INT, d INT", "SELECT x, x FROM starts UNION SELECT r.n, l.dst FROM r LEFT JOIN links l ON r.d = l.src AND l.dst > r.n WHERE r.d IS NOT NULL")),
+        ["right-join"] = Mutual(["starts", "links"], null, "SELECT n FROM r",
+            B("r", "n INT", "SELECT x FROM starts UNION SELECT COALESCE(r.n, l.src) FROM links l RIGHT JOIN r ON r.n = l.dst")),
+        ["full-join"] = Mutual(["starts", "links"], null, "SELECT n FROM r",
+            B("r", "n INT", "SELECT x FROM starts UNION SELECT COALESCE(l.dst, r.n) FROM r FULL JOIN links l ON r.n = l.src")),
+        ["cross-join-residual"] = Mutual(["starts", "edges"], null, "SELECT n FROM r",
+            B("r", "n INT", "SELECT x FROM starts UNION SELECT e.dst FROM r JOIN edges e ON r.n < e.src")),
+        ["min-distance"] = Mutual(["starts", "edges"], null, "SELECT n, MIN(dist) FROM d GROUP BY n",
+            B("d", "n INT, dist INT", "SELECT x, 0 FROM starts UNION SELECT e.dst, MIN(d.dist + 1) FROM d JOIN edges e ON d.n = e.src GROUP BY e.dst")),
+        ["having"] = Mutual(["starts", "edges"], null, "SELECT n FROM r",
+            B("r", "n INT", "SELECT x FROM starts UNION SELECT e.dst FROM r JOIN edges e ON r.n = e.src GROUP BY e.dst HAVING COUNT(*) >= 2")),
+        ["sum-multiset-rounds"] = Mutual(["starts", "edges"], 4, "SELECT n, v FROM s",
+            B("s", "n INT, v BIGINT", "SELECT x, CAST(1 AS BIGINT) FROM starts UNION ALL SELECT e.dst, SUM(s.v) FROM s JOIN edges e ON s.n = e.src GROUP BY e.dst")),
+        ["count-rounds"] = Mutual(["starts", "edges"], 5, "SELECT n, c FROM s",
+            B("s", "n INT, c BIGINT", "SELECT x, CAST(0 AS BIGINT) FROM starts UNION SELECT e.dst, COUNT(*) FROM s JOIN edges e ON s.n = e.src GROUP BY e.dst")),
+        ["three-bindings-in-order"] = Mutual(["edges", "links"], 3, "SELECT 'a', s, d FROM a UNION ALL SELECT 'b', s, d FROM b UNION ALL SELECT 'c', s, d FROM c",
+            B("a", "s INT, d INT", "SELECT src, dst FROM edges UNION SELECT c.s, e.dst FROM c JOIN edges e ON c.d = e.src"),
+            B("b", "s INT, d INT", "SELECT a.s, l.dst FROM a JOIN links l ON a.d = l.src"),
+            B("c", "s INT, d INT", "SELECT DISTINCT b.s, b.d FROM b UNION ALL SELECT a.s, a.d FROM a WHERE a.s = a.d")),
+        ["mutual-multisets-rounds"] = Mutual(["edges", "links"], 4, "SELECT 'a', s, d FROM a UNION ALL SELECT 'b', s, d FROM b",
+            B("a", "s INT, d INT", "SELECT src, dst FROM edges UNION ALL SELECT b.s, e.dst FROM b JOIN edges e ON b.d = e.src"),
+            B("b", "s INT, d INT", "SELECT a.s, l.dst FROM a JOIN links l ON a.d = l.src")),
+        ["mutual-sets"] = Mutual(["edges", "links"], null, "SELECT 'a', s, d FROM a UNION ALL SELECT 'b', s, d FROM b",
+            B("a", "s INT, d INT", "SELECT src, dst FROM edges UNION SELECT a.s, e.dst FROM a JOIN edges e ON a.d = e.src"),
+            B("b", "s INT, d INT", "SELECT a.s, l.dst FROM a JOIN links l ON a.d = l.src UNION SELECT b.s, a.d FROM b JOIN a ON b.d = a.s")),
+        ["distinct-of-a-multiset"] = Mutual(["edges"], 3, "SELECT src, dst FROM d",
+            B("w", "src INT, dst INT", "SELECT src, dst FROM edges UNION ALL SELECT w.src, e.dst FROM w JOIN edges e ON w.dst = e.src"),
+            B("d", "src INT, dst INT", "SELECT DISTINCT src, dst FROM w WHERE src <> dst")),
+        ["not-in-an-input-with-nulls"] = Mutual(["starts", "edges", "vals"], null, "SELECT n FROM r",
+            B("r", "n INT", "SELECT x FROM starts UNION SELECT e.dst FROM r JOIN edges e ON r.n = e.src WHERE e.dst NOT IN (SELECT x FROM vals)")),
+        ["not-in-a-null-probe"] = Mutual(["nstarts", "edges", "vals"], null, "SELECT n FROM r",
+            B("r", "n INT", "SELECT x FROM nstarts UNION SELECT e.dst FROM r JOIN edges e ON r.n = e.src WHERE r.n NOT IN (SELECT x FROM vals)")),
+        ["not-in-the-recursion"] = Mutual(["nstarts", "edges"], 4, "SELECT n FROM r",
+            B("r", "n INT", "SELECT x FROM nstarts UNION SELECT e.dst FROM edges e WHERE e.src IN (SELECT n FROM r) AND e.dst NOT IN (SELECT n FROM r)")),
+        ["null-keys"] = Mutual(["nstarts", "edges"], null, "SELECT n, m FROM r",
+            B("r", "n INT, m INT", "SELECT x, x FROM nstarts UNION SELECT e.dst, r.m FROM r JOIN edges e ON r.n = e.src UNION SELECT r.n, NULL FROM r WHERE r.m IS NULL")),
+        ["exists-correlated"] = Mutual(["starts", "edges"], null, "SELECT n FROM r",
+            B("r", "n INT", "SELECT x FROM starts UNION SELECT e.dst FROM edges e WHERE EXISTS (SELECT 1 FROM r WHERE r.n = e.src)")),
+        ["not-exists-uncorrelated-rounds"] = Mutual(["starts", "edges"], 5, "SELECT n FROM r",
+            B("r", "n INT", "SELECT x FROM starts UNION SELECT e.dst FROM edges e WHERE NOT EXISTS (SELECT 1 FROM r)")),
+        ["correlated-count-zero"] = Mutual(["starts", "edges"], 4, "SELECT n FROM r",
+            B("r", "n INT", "SELECT x FROM starts UNION SELECT e.dst FROM edges e WHERE (SELECT COUNT(*) FROM r r2 WHERE r2.n = e.src) = 0")),
+        ["correlated-min"] = Mutual(["starts", "edges"], null, "SELECT n FROM r",
+            B("r", "n INT", "SELECT x FROM starts UNION SELECT e.dst FROM edges e WHERE e.dst > (SELECT MIN(r2.n) FROM r r2 WHERE r2.n = e.src)")),
+        ["uncorrelated-scalar"] = Mutual(["starts", "edges"], null, "SELECT n FROM r",
+            B("r", "n INT", "SELECT x FROM starts UNION SELECT e.dst FROM r JOIN edges e ON r.n = e.src WHERE e.dst > (SELECT MIN(n) FROM r)")),
+        ["uncorrelated-count"] = Mutual(["starts", "edges"], 5, "SELECT n FROM r",
+            B("r", "n INT", "SELECT x FROM starts UNION SELECT e.dst FROM r JOIN edges e ON r.n = e.src WHERE e.dst <= (SELECT COUNT(*) FROM r) + 1")),
+        ["equal-to-the-maximum"] = Mutual(["starts", "edges"], 6, "SELECT n FROM r",
+            B("r", "n INT", "SELECT x FROM starts UNION SELECT e.dst FROM edges e WHERE e.src = (SELECT MAX(n) FROM r)")),
+        ["except-rounds"] = Mutual(["starts", "edges"], 5, "SELECT n FROM r",
+            B("r", "n INT", "SELECT x FROM starts UNION SELECT q.n FROM (SELECT e.dst AS n FROM r JOIN edges e ON r.n = e.src EXCEPT SELECT n FROM r) q")),
+        ["intersect"] = Mutual(["starts", "edges", "links"], null, "SELECT n FROM r",
+            B("r", "n INT", "SELECT x FROM starts UNION SELECT q.n FROM (SELECT e.dst AS n FROM r JOIN edges e ON r.n = e.src INTERSECT SELECT l.dst FROM links l) q")),
+        ["ordinary-cte-read-twice"] = Mutual(["starts", "edges"], null, "SELECT n FROM r",
+            B("r", "n INT", "WITH s AS (SELECT e.dst AS n FROM r JOIN edges e ON r.n = e.src) SELECT x FROM starts UNION SELECT a.n FROM s a JOIN s b ON a.n = b.n")),
+    };
+
+    public static TheoryData<string> CaseNames()
+    {
+        var data = new TheoryData<string>();
+        foreach (var name in Cases.Keys)
+        {
+            data.Add(name);
+        }
+
+        return data;
+    }
+
+    [Theory]
+    [MemberData(nameof(CaseNames))]
+    public void EveryStep_EqualsTheIteratedDefinition(string name)
+    {
+        var c = Cases[name];
+        var plan = Resolve(c);
+
+        // A step: up to six operations, each (table, two values, kind, which existing row).
+        var genOp = Gen.Select(Gen.Int[0, c.Tables.Length - 1], Gen.Int[0, 7], Gen.Int[0, 7], Gen.Int[0, 9], Gen.Int[0, 999]);
+        Gen.Select(Gen.OneOfConst(3, 4, 6, 8), genOp.Array[0, 6].Array[1, 8]).Sample((domain, steps) =>
+        {
+            using var oracle = new IteratedDuckDb(c);
+            var queries = Enum.GetValues<CompilePath>().ToDictionary(p => p, p => Compile(plan, p));
+            var accumulated = queries.Keys.ToDictionary(p => p, _ => ZSet<StructuralRow, Z64>.Empty);
+            var contents = c.Tables.ToDictionary(t => t, _ => new Dictionary<string, (object?[] Row, long Count)>(), StringComparer.Ordinal);
+            var history = new List<string>();
+            for (var s = 0; s < steps.Length; s++)
+            {
+                var deltas = Apply(c, contents, steps[s], domain, history);
+                foreach (var (path, q) in queries)
+                {
+                    foreach (var (table, delta) in deltas)
+                    {
+                        if (delta.Count > 0)
+                        {
+                            q.Table(table).Push(delta);
+                        }
+                    }
+
+                    q.Step();
+                    accumulated[path] += q.Current;
+                }
+
+                var expected = oracle.Evaluate(contents);
+                foreach (var (path, rows) in accumulated)
+                {
+                    var actual = Normalize(rows);
+                    Assert.True(
+                        Same(actual, expected),
+                        $"{name}, {path} path, step {s}: expected {Show(expected)}, got {Show(actual)}\n  " +
+                        string.Join("\n  ", history));
+                }
+            }
+        }, iter: 8);
+    }
+
+    /// <summary>One step's operations on the tables' multisets; returns each table's delta.</summary>
+    private static Dictionary<string, List<(object?[] Row, long Weight)>> Apply(
+        Case c,
+        Dictionary<string, Dictionary<string, (object?[] Row, long Count)>> contents,
+        (int Table, int A, int B, int Kind, int Pick)[] ops,
+        int domain,
+        List<string> history)
+    {
+        var deltas = c.Tables.ToDictionary(t => t, _ => new Dictionary<string, (object?[] Row, long Weight)>(), StringComparer.Ordinal);
+        var log = new List<string>();
+        foreach (var (tableIndex, a, b, kind, pick) in ops)
+        {
+            var table = c.Tables[tableIndex];
+            var bag = contents[table];
+            object?[] row;
+            long weight;
+            if (kind < 6 || bag.Count == 0)
+            {
+                // Insert one copy: a new row, or (kind 0, 1) one more copy of an existing one.
+                row = kind < 2 && bag.Count > 0 ? bag.Values.ElementAt(pick % bag.Count).Row : NewRow(table, a, b, domain);
+                weight = 1;
+            }
+            else
+            {
+                // Delete one copy (kind 6 to 8), or every copy (kind 9).
+                var existing = bag.Values.ElementAt(pick % bag.Count);
+                row = existing.Row;
+                weight = kind == 9 ? -existing.Count : -1;
+            }
+
+            var key = Key(row);
+            var count = (bag.TryGetValue(key, out var e) ? e.Count : 0) + weight;
+            if (count == 0)
+            {
+                bag.Remove(key);
+            }
+            else
+            {
+                bag[key] = (row, count);
+            }
+
+            var delta = deltas[table];
+            delta[key] = (row, (delta.TryGetValue(key, out var d) ? d.Weight : 0) + weight);
+            log.Add($"{table} {(weight > 0 ? "+" : string.Empty)}{weight} ({key})");
+        }
+
+        history.Add($"step {history.Count}: " + string.Join(", ", log));
+        return deltas.ToDictionary(
+            kv => kv.Key,
+            kv => kv.Value.Values.Where(x => x.Weight != 0).ToList(),
+            StringComparer.Ordinal);
+    }
+
+    private static object?[] NewRow(string table, int a, int b, int domain)
+    {
+        var columns = TableColumns[table];
+        if (columns.Contains(',', StringComparison.Ordinal))
+        {
+            return [a % domain, b % domain];
+        }
+
+        // A nullable single column holds NULL about one time in eight.
+        return [!columns.Contains("NOT NULL", StringComparison.Ordinal) && a == 7 ? null : a % domain];
+    }
+
+    private static LogicalPlan Resolve(Case c)
+    {
+        var resolver = new Resolver(new Catalog());
+        foreach (var table in c.Tables)
+        {
+            resolver.Resolve(Parser.ParseStatement($"CREATE TABLE {table} ({TableColumns[table]})"));
+        }
+
+        return ((SelectPlan)resolver.Resolve(Parser.ParseStatement(c.Sql))).Query;
+    }
+
+    private static CompiledQuery Compile(LogicalPlan plan, CompilePath path) => path switch
+    {
+        CompilePath.Typed => PlanToCircuit.Compile(plan),
+        CompilePath.Structural => PlanToCircuit.Compile(plan, options: new CompileOptions { ShareArrangements = true }),
+        CompilePath.Spine => PlanToCircuit.Compile(plan, options: new CompileOptions { TraceFamily = TraceFamily.Spine }),
+        CompilePath.Optimized => PlanToCircuit.Compile(PlanOptimizer.Optimize(plan)),
+        _ => throw new ArgumentOutOfRangeException(nameof(path)),
+    };
+
+    private static string Key(object?[] row) => string.Join("|", row.Select(Cell));
+
+    private static string Cell(object? v) => v switch
+    {
+        null => "NULL",
+        sbyte or byte or short or ushort or int or uint or long => Convert.ToInt64(v, CultureInfo.InvariantCulture).ToString(CultureInfo.InvariantCulture),
+        System.Numerics.BigInteger i => i.ToString(CultureInfo.InvariantCulture),
+        Int128 i => i.ToString(CultureInfo.InvariantCulture),
+        double d => d.ToString("R", CultureInfo.InvariantCulture),
+        decimal m => m.ToString(CultureInfo.InvariantCulture),
+        bool b => b ? "true" : "false",
+        _ => v.ToString()!,
+    };
+
+    private static Dictionary<string, long> Normalize(ZSet<StructuralRow, Z64> rows)
+    {
+        var result = new Dictionary<string, long>(StringComparer.Ordinal);
+        foreach (var (row, weight) in rows)
+        {
+            var key = string.Join("|", Enumerable.Range(0, row.Count).Select(i => Cell(row[i])));
+            result[key] = result.GetValueOrDefault(key) + weight.Value;
+        }
+
+        foreach (var key in result.Where(kv => kv.Value == 0).Select(kv => kv.Key).ToList())
+        {
+            result.Remove(key);
+        }
+
+        return result;
+    }
+
+    private static bool Same(Dictionary<string, long> a, Dictionary<string, long> b) =>
+        a.Count == b.Count && a.All(kv => b.TryGetValue(kv.Key, out var w) && w == kv.Value);
+
+    private static string Show(Dictionary<string, long> rows) =>
+        "{" + string.Join(", ", rows.OrderBy(kv => kv.Key, StringComparer.Ordinal)
+            .Select(kv => kv.Value == 1 ? kv.Key : $"{kv.Key} x{kv.Value}")) + "}";
+
+    /// <summary>The definition, iterated in DuckDB: each binding a table of its declared columns.</summary>
+    private sealed class IteratedDuckDb : IDisposable
+    {
+        private const int MaxIterations = 1000;
+        private readonly Case _case;
+        private readonly DuckDBConnection _duck = new("Data Source=:memory:");
+
+        public IteratedDuckDb(Case c)
+        {
+            _case = c;
+            _duck.Open();
+            foreach (var table in c.Tables)
+            {
+                Execute($"CREATE TABLE {table} ({TableColumns[table]})");
+            }
+        }
+
+        public void Dispose() => _duck.Dispose();
+
+        /// <summary>The final query's rows over <paramref name="contents"/>, the loop run from empty bindings.</summary>
+        public Dictionary<string, long> Evaluate(Dictionary<string, Dictionary<string, (object?[] Row, long Count)>> contents)
+        {
+            foreach (var (table, bag) in contents)
+            {
+                Execute($"DELETE FROM {table}");
+                var values = bag.Values.SelectMany(e => Enumerable.Repeat("(" + string.Join(", ", e.Row.Select(Literal)) + ")", (int)e.Count)).ToList();
+                if (values.Count > 0)
+                {
+                    Execute($"INSERT INTO {table} VALUES " + string.Join(", ", values));
+                }
+            }
+
+            foreach (var b in _case.Bindings)
+            {
+                Execute($"CREATE OR REPLACE TABLE {b.Name} ({b.Columns})");
+            }
+
+            for (var i = 0; i < (_case.Rounds ?? int.MaxValue); i++)
+            {
+                if (i == MaxIterations)
+                {
+                    throw new InvalidOperationException($"the definition did not converge in {MaxIterations} iterations");
+                }
+
+                var changed = false;
+                foreach (var b in _case.Bindings)
+                {
+                    // The body's rows, cast to the binding's declared columns.
+                    Execute($"CREATE OR REPLACE TEMP TABLE next_rows AS SELECT * FROM {b.Name} LIMIT 0");
+                    Execute($"INSERT INTO next_rows SELECT * FROM ({b.Body}) AS body");
+                    var differ = Scalar(
+                        $"SELECT COUNT(*) FROM ((SELECT * FROM next_rows EXCEPT ALL SELECT * FROM {b.Name}) " +
+                        $"UNION ALL (SELECT * FROM {b.Name} EXCEPT ALL SELECT * FROM next_rows))");
+                    if (differ != 0)
+                    {
+                        changed = true;
+                        Execute($"DELETE FROM {b.Name}");
+                        Execute($"INSERT INTO {b.Name} SELECT * FROM next_rows");
+                    }
+                }
+
+                if (!changed)
+                {
+                    break;
+                }
+            }
+
+            using var cmd = _duck.CreateCommand();
+            cmd.CommandText = _case.Final;
+            using var reader = cmd.ExecuteReader();
+            var rows = new Dictionary<string, long>(StringComparer.Ordinal);
+            while (reader.Read())
+            {
+                var key = string.Join("|", Enumerable.Range(0, reader.FieldCount).Select(i => Cell(reader.IsDBNull(i) ? null : reader.GetValue(i))));
+                rows[key] = rows.GetValueOrDefault(key) + 1;
+            }
+
+            return rows;
+        }
+
+        private static string Literal(object? v) => v is null ? "NULL" : Convert.ToString(v, CultureInfo.InvariantCulture)!;
+
+        private void Execute(string sql)
+        {
+            using var cmd = _duck.CreateCommand();
+            cmd.CommandText = sql;
+            cmd.ExecuteNonQuery();
+        }
+
+        private long Scalar(string sql)
+        {
+            using var cmd = _duck.CreateCommand();
+            cmd.CommandText = sql;
+            return Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+        }
+    }
+}
