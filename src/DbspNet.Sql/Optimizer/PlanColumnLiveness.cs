@@ -136,7 +136,7 @@ public static class PlanColumnLiveness
     {
         switch (p)
         {
-            case ScanPlan:
+            case ScanPlan or ValuesPlan:
                 return p;
 
             case CteScanPlan c:
@@ -407,6 +407,10 @@ public static class PlanColumnLiveness
         {
             case ScanPlan s:
                 Demand(acc, s.TableName, Clamp(liveOut, s.Schema.Count));
+                break;
+
+            // Constant rows: nothing below them to demand.
+            case ValuesPlan:
                 break;
 
             case CteScanPlan c:

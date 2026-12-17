@@ -43,10 +43,14 @@ reflect that shape, not a backlog.
   AST node and a re-plan-with-bindings API.
 - **[P3]** `EXPLAIN`. The plan is reachable via the in-process API; no
   SQL surface for it.
-- **[P2]** `SELECT` without `FROM` (`SELECT 1 + 2`). Calcite, and so
-  Feldera, read it as a one-row `VALUES`. The sqllogictest harness
-  rewrites it to read a one-row table (`SltDialect.FromOneRow`), so the
-  corpus runs it; the parser still expects `FROM`.
+- `SELECT` without `FROM` (`SELECT 1 + 2`) — **implemented**, as Calcite and
+  so Feldera read it: one row of no column (`ValuesPlan.OneRow`), which the
+  select list, WHERE, GROUP BY and UNNEST read like any input. A constant
+  relation's rows enter on the first step and never again (`FirstTick`; a
+  restore restores the tick count). It blocks the parallel compile: its rows
+  enter on one replica and nothing routes them yet. The sqllogictest harness
+  still rewrites a FROM-less SELECT to read a one-row table
+  (`SltDialect.FromOneRow`), which it inserts, retracts and reinserts.
 
 ### Query constructs
 - `IN (subquery)` / `EXISTS` / `NOT EXISTS` — **implemented** for the
@@ -253,8 +257,8 @@ reflect that shape, not a backlog.
   Feldera supports neither `INTERSECT ALL` nor `EXCEPT ALL`.
 - `UNNEST` — **implemented** for a list: in a select list, `UNNEST(x) [AS] t[(c)]` in FROM and
   DuckDB's `(SELECT unnest(x) AS c) AS t`, each lateral over the FROM items before it
-  (`UnnestPlan`, a flat-map). Open: an UNNEST alone in FROM or a SELECT without FROM (needs a
-  constant relation), an UNNEST in a correlated subquery, `WITH ORDINALITY`, `LEFT JOIN UNNEST`.
+  (`UnnestPlan`, a flat-map); alone in FROM over a constant relation of one row, so a LEFT JOIN
+  can preserve it. Open: an UNNEST in a correlated subquery, `WITH ORDINALITY`, `LEFT JOIN UNNEST`.
 - **[P2]** `LATERAL` in general. Feldera supports it.
 - **[P2]** `GROUPING SETS`, `ROLLUP`, `CUBE`.
 - `ORDER BY` / `LIMIT` / `OFFSET` / `FETCH FIRST` (incremental TOP-K) —
@@ -418,9 +422,12 @@ reflect that shape, not a backlog.
   `t1.*`). Bare-name access is unaffected (an unqualified reference ignores the
   qualifier). Output order is SQL-standard: merged USING columns, then remaining
   left, then remaining right. Supported for INNER / LEFT / RIGHT / FULL.
-- **[P2]** `VALUES (...), (...) AS t(a, b)` as a row source.
-  `ParsePrimaryTableRef` accepts only `(SELECT ...)` or a base table;
-  would need a literal-table constructor.
+- `VALUES (...), (...)` — **implemented** as a query (a statement, a view's
+  body, a set operation's branch) and as `(VALUES ...) [AS] t[(a, b)]` in
+  FROM: a constant relation (`ValuesPlan`), each column of the rows' common
+  type, named `col0`, `col1`, … as DuckDB names them where the alias does not.
+  `VALUES` is a contextual keyword, so it stays usable as a name. A row reads
+  no column (no subquery, no correlation).
 - `||` string concatenation operator — **implemented**. A run of `||`
   parses to a single flat `FunctionCallExpression("||", …)` (not a binary
   chain), keeping walkers shallow and compiling each operand once. Unlike

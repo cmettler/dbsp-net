@@ -260,6 +260,10 @@ public static class MonotonicityAnalyzer
             case UnnestPlan u:
                 return ResizeTo(Visit(u.Input, memo), u.Schema.Count);
 
+            // Constant rows: no column advances with time.
+            case ValuesPlan v:
+                return new MonotoneColumn?[v.Schema.Count];
+
             case DifferencePlan diff:
                 return Visit(diff.Left, memo);
 

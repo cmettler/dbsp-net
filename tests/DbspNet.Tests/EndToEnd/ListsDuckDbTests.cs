@@ -55,7 +55,11 @@ public class ListsDuckDbTests
 
     [Theory]
     [MemberData(nameof(Queries))]
-    public void EveryStep_EqualsDuckDb(string name, string sql, string? duckDbSql)
+    public void EveryStep_EqualsDuckDb(string name, string sql, string? duckDbSql) => EveryStepEqualsDuckDb(name, sql, duckDbSql);
+
+    /// <summary>The check of <see cref="EveryStep_EqualsDuckDb"/> for a query over <see cref="Ddl"/>'s table: after
+    /// every step of random inserts and deletes, every compile path's accumulated output equals DuckDB's rows.</summary>
+    internal static void EveryStepEqualsDuckDb(string name, string sql, string? duckDbSql)
     {
         var plan = Resolve(sql);
         // A list: NULL (length -1), or 0 to 3 elements from a small domain, an element NULL now and then.
