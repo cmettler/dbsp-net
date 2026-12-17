@@ -1121,30 +1121,125 @@ tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TypedPlanCompilerTests|FullyQual
 expect  = "killed"
 
 # ---------------------------------------------------------------------------------------------
-# Recursive CTEs (Compiler/PlanToCircuit.cs)
+# Recursive CTEs: WITH RECURSIVE on the nested circuit (Plan/Resolver.cs, Compiler/PlanToCircuit.cs,
+# docs/design-nested-circuit.md § SQL): the resolver's rules and the loop's compile.
 
-# An inlined view read by a recursive body is left without a stream: the compile fails.
+# A recursive CTE is a set whichever union joins its branches: without the DISTINCT a cycle never converges.
 [[mutant]]
-id      = "recursive-body-inlined-view-not-compiled"
+id      = "recursive-cte-not-a-set"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "relation.Body = new DistinctPlan(CombineBranches(aligned, unifiedSchema));"
+replace = "relation.Body = CombineBranches(aligned, unifiedSchema);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests"
+expect  = "killed"
+
+# WITH RECURSIVE marks the clause: a CTE in it that never reads itself is ordinary.
+[[mutant]]
+id      = "recursive-flag-makes-every-cte-recursive"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "cte.IsRecursive && QueryReferencesName(cte.Query, cte.Name)"
+replace = "cte.IsRecursive"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests"
+expect  = "killed"
+
+# A self-reference in a derived table makes its branch recursive.
+[[mutant]]
+id      = "recursive-derived-table-unseen"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "DerivedTableReference d => QueryReferencesName(d.Query, name),"
+replace = "DerivedTableReference => false,"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests"
+expect  = "killed"
+
+# A self-reference in an IN subquery makes its branch recursive.
+[[mutant]]
+id      = "recursive-in-subquery-unseen"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "|| ExpressionReferencesName(ins.Subquery, name),"
+replace = "|| false,"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests"
+expect  = "killed"
+
+# The loop exports its bodies, the relations' values after the last iteration; the variables lag one behind.
+[[mutant]]
+id      = "recursive-loop-exports-variables"
 file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
-find    = "builder, plan, LoopInputs(builder, plan, ctx), ctx.TableSchemas,"
-replace = "builder, plan, ctx.Scans, ctx.TableSchemas,"
+find    = "return [.. bodies.Select(scope.Export)];"
+replace = "return [.. variables.Select(v => scope.Export(v.Stream))];"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests"
+expect  = "killed"
+
+# A loop's rounds are its meaning.
+[[mutant]]
+id      = "recursive-loop-rounds-ignored"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "            Rounds = loop.Rounds,"
+replace = "            Rounds = null,"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests"
+expect  = "killed"
+
+# The oracle runs exactly the rounds.
+[[mutant]]
+id      = "recursive-oracle-one-round-more"
+file    = "src/DbspNet.Sql/Compiler/BatchPlanEvaluator.cs"
+find    = "for (var iteration = 0; iteration < rounds; iteration++)"
+replace = "for (var iteration = 0; iteration <= rounds && iteration < int.MaxValue; iteration++)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests"
+expect  = "killed"
+
+# The recursive path's operators (docs/design-nested-circuit.md § SQL).
+
+# NOT IN / NOT EXISTS keep the outer rows that did not match.
+[[mutant]]
+id      = "recursive-anti-join-keeps-the-matched"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "return plan.IsAnti ? scope.Minus(outer, matched) : matched;"
+replace = "return matched;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests"
+expect  = "killed"
+
+# A LEFT or FULL join pads the left rows that made no pair.
+[[mutant]]
+id      = "recursive-outer-join-left-unpadded"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "if (j.JoinType is DbspNet.Sql.Parser.Ast.JoinType.LeftOuter or DbspNet.Sql.Parser.Ast.JoinType.FullOuter)"
+replace = "if (j.JoinType is DbspNet.Sql.Parser.Ast.JoinType.FullOuter)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests"
+expect  = "killed"
+
+# An aggregate without GROUP BY has a row over no input.
+[[mutant]]
+id      = "recursive-global-aggregate-no-empty-row"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "if (groupCount > 0 || aggCount == 0)"
+replace = "if (groupCount >= 0 || aggCount == 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests"
+expect  = "killed"
+
+# What the bodies read beside the recursion compiles in front of the loop, all of it: a hoist that stops at the first
+# node reading the loop leaves the inputs below it without a stream, and the compile fails.
+[[mutant]]
+id      = "recursive-hoist-stops-at-the-loop"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "ForEachChild(p, Hoist);"
+replace = "_ = p;"
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RecursiveCtePbtTests.ProgramShape"
 expect  = "killed"
 
 # The recursion limit of the options not passed to the loop: the default 10,000 applies.
 [[mutant]]
-id      = "recursive-limit-ignored-typed"
-file    = "src/DbspNet.Sql/Compiler/TypedPlanCompiler.cs"
-find    = "ctx.Options.ResolvedRecursionLimit,"
-replace = "10_000,"
+id      = "recursive-limit-ignored"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "var global = ctx.Options.ResolvedRecursionLimit;"
+replace = "var global = 10_000;"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests.RecursionLimit"
 expect  = "killed"
 
+# The typed path compiles its loops with its own options, the limit among them.
 [[mutant]]
-id      = "recursive-limit-ignored"
-file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
-find    = "ctx.Options.ResolvedRecursionLimit, RecursiveSpineConfig(ctx.Options));"
-replace = "10_000, RecursiveSpineConfig(ctx.Options));"
+id      = "recursive-limit-ignored-typed"
+file    = "src/DbspNet.Sql/Compiler/TypedPlanCompiler.cs"
+find    = "ctx.Loops ??= new PlanToCircuit.BoundaryLoops(ctx.Builder, ctx.Root, ctx.StructuralScans, ctx.SnapshotCodecs, ctx.Options);"
+replace = "ctx.Loops ??= new PlanToCircuit.BoundaryLoops(ctx.Builder, ctx.Root, ctx.StructuralScans, ctx.SnapshotCodecs, ctx.Options with { RecursionLimit = 10_000 });"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests.RecursionLimit"
 expect  = "killed"

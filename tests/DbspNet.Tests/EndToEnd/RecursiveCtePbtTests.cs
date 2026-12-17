@@ -17,7 +17,7 @@ namespace DbspNet.Tests.EndToEnd;
 /// asserts, after every tick, that the accumulated output equals the batch
 /// transitive closure of the current edge set. Exercises the retraction path
 /// that the hand-written cases only spot-check — and is the safety net for the
-/// incremental (semi-naive / DRED) iteration work.
+/// loop's incremental work across steps.
 /// </summary>
 public class RecursiveCtePbtTests
 {
