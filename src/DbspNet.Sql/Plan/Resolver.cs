@@ -247,9 +247,7 @@ public sealed class Resolver
                 throw new ResolveException($"duplicate CTE name '{cte.Name}'");
             }
 
-            cteScope[cte.Name] = cte.IsRecursive
-                ? ResolveRecursiveCte(cte, cteScope)
-                : new CteRef(cte.Name, ResolveQuery(cte.Query, cteScope));
+            cteScope[cte.Name] = ResolveCte(cte, cteScope);
         }
 
         IReadOnlyDictionary<string, CteRef> scope = cteScope ?? outerCteScope;
@@ -590,19 +588,30 @@ public sealed class Resolver
     // ---------- Recursive CTE ----------
 
     /// <summary>
-    /// Resolve a <c>WITH RECURSIVE</c> CTE. The body must be a
-    /// <c>UNION ALL</c> query; branches are partitioned at the AST level by
-    /// whether they reference the CTE's name. Base-case branches are
-    /// resolved first (without the CTE in scope) to derive the output
-    /// schema; the recursive-step branches are then resolved in a scope
-    /// that includes a stub CteRef with that schema.
+    /// Resolve one CTE of a <c>WITH</c> clause. Under <c>WITH RECURSIVE</c> a CTE that reads itself
+    /// is recursive; one that does not is an ordinary CTE (the keyword marks the clause, not each
+    /// CTE, as in standard SQL).
+    /// </summary>
+    private CteRef ResolveCte(CteDefinition cte, IReadOnlyDictionary<string, CteRef> scope) =>
+        cte.IsRecursive && QueryReferencesName(cte.Query, cte.Name)
+            ? ResolveRecursiveCte(cte, scope)
+            : new CteRef(cte.Name, ResolveQuery(cte.Query, scope));
+
+    /// <summary>
+    /// Resolve a recursive CTE, <c>r AS (base UNION [ALL] step(r))</c>, as a
+    /// <see cref="RecursiveLoop"/> of one relation whose body is
+    /// <c>DISTINCT(base UNION ALL step(r))</c>: a recursive CTE is a set whether its branches are
+    /// joined by <c>UNION</c> or <c>UNION ALL</c>, computed from the empty relation until it no
+    /// longer changes. Branches are partitioned at the AST level by whether they read the CTE's
+    /// name; the branches that do not (at least one) give the schema, and the others are resolved
+    /// in a scope that holds the CTE with that schema.
     /// </summary>
     private CteRef ResolveRecursiveCte(CteDefinition cte, IReadOnlyDictionary<string, CteRef> outerScope)
     {
-        if (cte.Query is not SetOpQuery { Kind: SetOpKind.UnionAll } unionBody)
+        if (cte.Query is not SetOpQuery { Kind: SetOpKind.UnionAll or SetOpKind.Union } unionBody)
         {
             throw new ResolveException(
-                $"recursive CTE '{cte.Name}' must be a UNION ALL of a base case and a recursive step");
+                $"recursive CTE '{cte.Name}' must be a UNION or UNION ALL of a base case and a recursive step");
         }
 
         // AST-level partition: which branches mention the CTE's name?
@@ -626,56 +635,58 @@ public sealed class Resolver
                 $"recursive CTE '{cte.Name}' needs at least one non-self-referencing branch (base case)");
         }
 
-        if (recAst.Count == 0)
+        // CTEs declared on the union itself are visible to every branch.
+        var unionScope = outerScope;
+        if (unionBody.Ctes.Count > 0)
         {
-            throw new ResolveException(
-                $"recursive CTE '{cte.Name}' is declared RECURSIVE but never references itself");
+            var scope = new Dictionary<string, CteRef>(outerScope, StringComparer.Ordinal);
+            foreach (var inner in unionBody.Ctes)
+            {
+                if (scope.ContainsKey(inner.Name))
+                {
+                    throw new ResolveException($"duplicate CTE name '{inner.Name}'");
+                }
+
+                scope[inner.Name] = ResolveCte(inner, scope);
+            }
+
+            unionScope = scope;
         }
 
-        // Resolve base branches in the outer scope (without the stub) and
-        // unify their schemas to derive the CTE's declared shape.
+        // Resolve base branches without the CTE in scope and unify their schemas to derive the
+        // CTE's shape.
         var baseResolved = new List<LogicalPlan>(baseAst.Count);
         foreach (var b in baseAst)
         {
-            baseResolved.Add(ResolveQuery(b, outerScope));
+            baseResolved.Add(ResolveQuery(b, unionScope));
         }
 
         var unifiedSchema = UnifyBranchSchemas(baseResolved, $"recursive CTE '{cte.Name}' base case");
 
-        var baseAligned = new List<LogicalPlan>(baseResolved.Count);
-        foreach (var b in baseResolved)
-        {
-            baseAligned.Add(AlignBranchToUnion(b, unifiedSchema));
-        }
-
-        var basePlan = CombineBranches(baseAligned, unifiedSchema);
-
-        // Create the self-ref with the base plan; this lets CteScanPlan
-        // inside the recursive branches see the correct schema. We'll
-        // overwrite selfRef.Plan with the final RecursiveCtePlan below.
-        var selfRef = new CteRef(cte.Name, basePlan);
-        var extendedScope = new Dictionary<string, CteRef>(outerScope, StringComparer.Ordinal)
+        // The relation and its reference exist before the step branches are resolved: they read
+        // the reference, whose plan is the relation's value at the end of the loop.
+        var selfRef = new CteRef(cte.Name, CombineBranches(baseResolved, unifiedSchema));
+        var relation = new RecursiveRelation(selfRef, selfRef.Plan);
+        var loop = new RecursiveLoop([relation]);
+        selfRef.Plan = new RecursivePlan(loop, 0, unifiedSchema);
+        var extendedScope = new Dictionary<string, CteRef>(unionScope, StringComparer.Ordinal)
         {
             [cte.Name] = selfRef,
         };
 
-        // Resolve recursive branches in the extended scope and re-align.
         var recResolved = new List<LogicalPlan>(recAst.Count);
         foreach (var b in recAst)
         {
             recResolved.Add(ResolveQuery(b, extendedScope));
         }
 
-        var recAligned = new List<LogicalPlan>(recResolved.Count);
-        foreach (var b in recResolved)
+        var aligned = new List<LogicalPlan>(baseResolved.Count + recResolved.Count);
+        foreach (var b in baseResolved.Concat(recResolved))
         {
-            recAligned.Add(AlignBranchToUnion(b, unifiedSchema));
+            aligned.Add(AlignBranchToUnion(b, unifiedSchema));
         }
 
-        var recPlan = CombineBranches(recAligned, unifiedSchema);
-
-        var rcp = new RecursiveCtePlan(basePlan, recPlan, selfRef, unifiedSchema);
-        selfRef.Plan = rcp; // close the cycle
+        relation.Body = new DistinctPlan(CombineBranches(aligned, unifiedSchema));
         return selfRef;
     }
 
@@ -717,11 +728,11 @@ public sealed class Resolver
     }
 
     /// <summary>
-    /// AST-level check for whether a query (recursively, through its
-    /// subqueries and FROM joins) mentions <paramref name="name"/> as a
-    /// table reference. Used to partition UNION ALL branches for a
-    /// recursive CTE. Over-approximates when a same-named table or inner
-    /// CTE shadows the outer recursive CTE — good enough for v1.
+    /// AST-level check for whether a query mentions <paramref name="name"/> as a table reference
+    /// anywhere: in FROM (joins, derived tables, window table functions), and in every expression
+    /// (subqueries of WHERE, HAVING, the select list, join conditions, CASE, IN, EXISTS, window
+    /// specifications, ORDER BY). Used to tell recursive CTEs and their recursive branches apart.
+    /// Over-approximates when a same-named inner CTE shadows the outer one.
     /// </summary>
     private static bool QueryReferencesName(SqlQuery q, string name) => q switch
     {
@@ -735,17 +746,25 @@ public sealed class Resolver
         SetOpQuery u =>
             u.Branches.Any(b => QueryReferencesName(b, name))
             || u.Ctes.Any(c => QueryReferencesName(c.Query, name)),
-        _ => false,
+        OrderLimitQuery o =>
+            QueryReferencesName(o.Input, name)
+            || o.OrderBy.Any(i => ExpressionReferencesName(i.Expression, name))
+            || o.Ctes.Any(c => QueryReferencesName(c.Query, name)),
+        _ => throw new InvalidOperationException($"unexpected query node {q.GetType().Name}"),
     };
 
-    private static bool FromReferencesName(FromClause from, string name) => from switch
+    private static bool FromReferencesName(FromClause? from, string name) => from switch
     {
+        null => false,
         TableReference tr => string.Equals(tr.TableName, name, StringComparison.Ordinal),
+        DerivedTableReference d => QueryReferencesName(d.Query, name),
+        WindowTableFunction w =>
+            FromReferencesName(w.Source, name) || w.SizeArgs.Any(a => ExpressionReferencesName(a, name)),
         JoinClause jc =>
             FromReferencesName(jc.Left, name)
             || FromReferencesName(jc.Right, name)
             || (jc.OnCondition is not null && ExpressionReferencesName(jc.OnCondition, name)),
-        _ => false,
+        _ => throw new InvalidOperationException($"unexpected FROM node {from.GetType().Name}"),
     };
 
     private static bool SelectItemReferencesName(SelectItem item, string name) => item switch
@@ -756,15 +775,27 @@ public sealed class Resolver
 
     private static bool ExpressionReferencesName(Expression expr, string name) => expr switch
     {
+        LiteralExpression or ColumnReference or NowExpression => false,
         BinaryExpression b => ExpressionReferencesName(b.Left, name) || ExpressionReferencesName(b.Right, name),
         UnaryExpression u => ExpressionReferencesName(u.Operand, name),
         IsNullExpression isn => ExpressionReferencesName(isn.Operand, name),
         CastExpression c => ExpressionReferencesName(c.Operand, name),
         FunctionCallExpression fn => fn.Arguments.Any(a => ExpressionReferencesName(a, name)),
+        WindowFunctionExpression w =>
+            w.Arguments.Any(a => ExpressionReferencesName(a, name))
+            || w.Over.PartitionBy.Any(a => ExpressionReferencesName(a, name))
+            || w.Over.OrderBy.Any(i => ExpressionReferencesName(i.Expression, name)),
         SubqueryExpression sq => QueryReferencesName(sq.Query, name),
         InListExpression il => ExpressionReferencesName(il.Probe, name)
             || il.Values.Any(v => ExpressionReferencesName(v, name)),
-        _ => false,
+        InSubqueryExpression ins => ExpressionReferencesName(ins.Probe, name)
+            || ExpressionReferencesName(ins.Subquery, name),
+        ExistsExpression ex => ExpressionReferencesName(ex.Subquery, name)
+            || ExpressionReferencesName(ex.CountSubquery, name),
+        CaseExpression ce => ce.Whens.Any(w => ExpressionReferencesName(w.Condition, name)
+                                               || ExpressionReferencesName(w.Result, name))
+            || (ce.ElseResult is not null && ExpressionReferencesName(ce.ElseResult, name)),
+        _ => throw new InvalidOperationException($"unexpected expression node {expr.GetType().Name}"),
     };
 
     // ---------- Set operations (UNION [ALL] / INTERSECT / EXCEPT) ----------
@@ -788,9 +819,7 @@ public sealed class Resolver
                 throw new ResolveException($"duplicate CTE name '{cte.Name}'");
             }
 
-            cteScope[cte.Name] = cte.IsRecursive
-                ? ResolveRecursiveCte(cte, cteScope)
-                : new CteRef(cte.Name, ResolveQuery(cte.Query, cteScope));
+            cteScope[cte.Name] = ResolveCte(cte, cteScope);
         }
 
         IReadOnlyDictionary<string, CteRef> scope = cteScope ?? outerCteScope;
@@ -878,9 +907,7 @@ public sealed class Resolver
                 throw new ResolveException($"duplicate CTE name '{cte.Name}'");
             }
 
-            cteScope[cte.Name] = cte.IsRecursive
-                ? ResolveRecursiveCte(cte, cteScope)
-                : new CteRef(cte.Name, ResolveQuery(cte.Query, cteScope));
+            cteScope[cte.Name] = ResolveCte(cte, cteScope);
         }
 
         IReadOnlyDictionary<string, CteRef> scope = cteScope ?? outerCteScope;

@@ -867,3 +867,69 @@ find    = "if (_operators[i].MissingCodec is { } missing)"
 replace = "if (_operators[i].MissingCodec is { } missing && i < 0)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitSnapshotTests"
 expect  = "killed"
+
+# WITH RECURSIVE on the nested circuit (docs/design-nested-circuit.md § SQL): the resolver's rules and the loop's
+# compile.
+
+# A recursive CTE is a set whichever union joins its branches: without the DISTINCT a cycle never converges.
+[[mutant]]
+id      = "recursive-cte-not-a-set"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "relation.Body = new DistinctPlan(CombineBranches(aligned, unifiedSchema));"
+replace = "relation.Body = CombineBranches(aligned, unifiedSchema);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests"
+expect  = "killed"
+
+# WITH RECURSIVE marks the clause: a CTE in it that never reads itself is ordinary.
+[[mutant]]
+id      = "recursive-flag-makes-every-cte-recursive"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "cte.IsRecursive && QueryReferencesName(cte.Query, cte.Name)"
+replace = "cte.IsRecursive"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests"
+expect  = "killed"
+
+# A self-reference in a derived table makes its branch recursive.
+[[mutant]]
+id      = "recursive-derived-table-unseen"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "DerivedTableReference d => QueryReferencesName(d.Query, name),"
+replace = "DerivedTableReference => false,"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests"
+expect  = "killed"
+
+# A self-reference in an IN subquery makes its branch recursive.
+[[mutant]]
+id      = "recursive-in-subquery-unseen"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "|| ExpressionReferencesName(ins.Subquery, name),"
+replace = "|| false,"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests"
+expect  = "killed"
+
+# The loop exports its bodies, the relations' values after the last iteration; the variables lag one behind.
+[[mutant]]
+id      = "recursive-loop-exports-variables"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "return [.. bodies.Select(scope.Export)];"
+replace = "return [.. variables.Select(v => scope.Export(v.Stream))];"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests"
+expect  = "killed"
+
+# A loop's rounds are its meaning.
+[[mutant]]
+id      = "recursive-loop-rounds-ignored"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "            Rounds = loop.Rounds,"
+replace = "            Rounds = null,"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests"
+expect  = "killed"
+
+# The oracle runs exactly the rounds.
+[[mutant]]
+id      = "recursive-oracle-one-round-more"
+file    = "src/DbspNet.Sql/Compiler/BatchPlanEvaluator.cs"
+find    = "for (var iteration = 0; iteration < rounds; iteration++)"
+replace = "for (var iteration = 0; iteration <= rounds && iteration < int.MaxValue; iteration++)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests"
+expect  = "killed"

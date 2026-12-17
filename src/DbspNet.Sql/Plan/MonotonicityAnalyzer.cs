@@ -280,7 +280,7 @@ public static class MonotonicityAnalyzer
                 return ResizeTo(Visit(csp.Input, memo), csp.Schema.Count);
 
             // Recursion + frontier is unsolved here; conservatively not monotone.
-            case RecursiveCtePlan r:
+            case RecursivePlan r:
                 return new MonotoneColumn?[r.Schema.Count];
 
             case WindowAggregatePlan wa:

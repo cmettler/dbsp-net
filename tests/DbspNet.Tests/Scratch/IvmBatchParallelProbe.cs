@@ -157,7 +157,7 @@ public class IvmBatchParallelProbe
             case DifferencePlan:
                 blockers.Add("set difference (EXCEPT)");
                 return;
-            case RecursiveCtePlan:
+            case RecursivePlan:
                 blockers.Add("recursive CTE");
                 return;
             case TemporalFilterPlan:
