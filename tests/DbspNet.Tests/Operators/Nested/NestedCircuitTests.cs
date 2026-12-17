@@ -244,6 +244,84 @@ public class NestedCircuitTests
                 new NestedLoopOptions { Rounds = 6 }),
             (_, seeds) => Rounds(Empty<int>(), 6, x => Bag(seeds.Select(p => p.Item1 * 10).Concat(Keys(x).Select(n => n + 1)).Distinct())));
 
+    // ---- the cost of an aggregate in the loop ----
+
+    /// <summary>A COUNT that counts the rows it is given, through Compute and Update alike.</summary>
+    private sealed class CountingCount : IAggregator<int, long>
+    {
+        public long RowsFolded;
+
+        public Optional<long> Compute(IMultiset<int, Z64> multiset)
+        {
+            long n = 0;
+            foreach (var (_, w) in multiset)
+            {
+                RowsFolded++;
+                n += w.Value;
+            }
+
+            return n == 0 ? Optional<long>.None : Optional<long>.Some(n);
+        }
+
+        public Optional<long> Update(ref object? state, Optional<long> oldValue, ZSet<int, Z64> delta, IMultiset<int, Z64> afterMultiset)
+        {
+            var n = state as long? ?? 0;
+            foreach (var (_, w) in delta)
+            {
+                RowsFolded++;
+                n += w.Value;
+            }
+
+            state = n;
+            return n == 0 ? Optional<long>.None : Optional<long>.Some(n);
+        }
+    }
+
+    /// <summary>
+    /// Reachability from 0 along a chain of n edges, counted in one group whose count changes at each
+    /// of the n iterations. Deleting the middle edge removes the second half: the group is folded
+    /// once in the step and then by its changes, about n rows, not anew at each iteration it is
+    /// evaluated (about n²/2 rows, which made a step quadratic in the depth).
+    /// </summary>
+    [Fact]
+    public void AnAggregateInTheLoop_FoldsAGroupOncePerStep_ThenItsChanges()
+    {
+        const int n = 400;
+        var count = new CountingCount();
+        InputHandle<ZSet<int, Z64>>? seeds = null;
+        InputHandle<ZSet<(int, int), Z64>>? edges = null;
+        OutputHandle<ZSet<long, Z64>>? output = null;
+        var circuit = RootCircuit.Build(b =>
+        {
+            var (seedHandle, seedStream) = b.ZSetInput<int, Z64>();
+            var (edgeHandle, edgeStream) = b.ZSetInput<(int, int), Z64>();
+            seeds = seedHandle;
+            edges = edgeHandle;
+            output = b.Output(b.Nested(s =>
+            {
+                var reach = s.Variable<int>();
+                var next = s.Distinct(s.Plus(
+                    s.Import(seedStream),
+                    s.Join(reach.Stream, s.Import(edgeStream), r => r, e => e.Item1, (_, e) => e.Item2)));
+                reach.Define(next);
+                return s.Export(s.Aggregate(next, _ => 0, r => r, count, (_, c) => c));
+            }));
+        });
+
+        seeds!.Push(ZSet.Singleton(0, Z64.One));
+        edges!.Push(ZSet.FromEntries(Enumerable.Range(0, n).Select(i => ((i, i + 1), Z64.One))));
+        circuit.Step();
+        Assert.Equal(new Dictionary<long, long> { [n + 1] = 1 }, output!.Current.ToDictionary(kv => kv.Key, kv => kv.Value.Value));
+
+        count.RowsFolded = 0;
+        edges.Push(ZSet.Singleton((n / 2, (n / 2) + 1), new Z64(-1)));
+        circuit.Step();
+        Assert.Equal(
+            new Dictionary<long, long> { [n + 1] = -1, [(n / 2) + 1] = 1 },
+            output.Current.ToDictionary(kv => kv.Key, kv => kv.Value.Value));
+        Assert.InRange(count.RowsFolded, 1, 3 * n);
+    }
+
     // ---- termination, rounds and the limit ----
 
     private static (RootCircuit Circuit, InputHandle<ZSet<int, Z64>> Input, OutputHandle<ZSet<int, Z64>> Output,

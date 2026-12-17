@@ -522,9 +522,10 @@ internal static class BatchPlanEvaluator
         var groupKeySchema = new Schema(keyCols);
 
         var sqlAggs = new SqlAggregator[plan.Aggregates.Count];
+        var exactDouble = ctx.IsLoopAggregate(plan);
         for (var i = 0; i < plan.Aggregates.Count; i++)
         {
-            sqlAggs[i] = BuildSqlAggregator(plan.Aggregates[i]);
+            sqlAggs[i] = BuildSqlAggregator(plan.Aggregates[i], exactDouble);
         }
 
         // Partition input rows by group key into per-group Z-set builders.
@@ -1071,7 +1072,7 @@ internal static class BatchPlanEvaluator
         }
     }
 
-    private static SqlAggregator BuildSqlAggregator(AggregateCall call) => call.Kind switch
+    private static SqlAggregator BuildSqlAggregator(AggregateCall call, bool exactDouble = false) => call.Kind switch
     {
         AggregateKind.CountStar => new SqlCountStarAggregator(),
         AggregateKind.Count => new SqlCountAggregator(ExpressionCompiler.CompileScalar(call.Argument!)),
@@ -1082,16 +1083,16 @@ internal static class BatchPlanEvaluator
         AggregateKind.ApproxCountDistinct when SignedInputsMode.Enabled => new SqlApproxCountDistinctPerValueAggregator(ExpressionCompiler.CompileScalar(call.Argument!)),
         AggregateKind.ApproxCountDistinct => new SqlApproxCountDistinctAggregator(ExpressionCompiler.CompileScalar(call.Argument!)),
         AggregateKind.ApproxPercentile => DdSketchSupport.BuildStructuralPercentile(call),
-        AggregateKind.Sum => new SqlSumAggregator(ExpressionCompiler.CompileScalar(call.Argument!), call.ResultType, summedWeightPresence: SignedInputsMode.Enabled && call.Argument!.Type.Nullable),
+        AggregateKind.Sum => new SqlSumAggregator(ExpressionCompiler.CompileScalar(call.Argument!), call.ResultType, summedWeightPresence: SignedInputsMode.Enabled && call.Argument!.Type.Nullable, exactDouble),
         AggregateKind.Min when SignedInputsMode.Enabled => new SqlMinMaxPerValueAggregator(ExpressionCompiler.CompileScalar(call.Argument!), wantMin: true),
         AggregateKind.Min => new SqlMinMaxAggregator(ExpressionCompiler.CompileScalar(call.Argument!), wantMin: true),
         AggregateKind.Max when SignedInputsMode.Enabled => new SqlMinMaxPerValueAggregator(ExpressionCompiler.CompileScalar(call.Argument!), wantMin: false),
         AggregateKind.Max => new SqlMinMaxAggregator(ExpressionCompiler.CompileScalar(call.Argument!), wantMin: false),
-        AggregateKind.Avg => new SqlAvgAggregator(ExpressionCompiler.CompileScalar(call.Argument!), call.ResultType, call.Argument!.Type),
-        AggregateKind.VarSamp => new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: true, sqrt: false),
-        AggregateKind.VarPop => new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: false, sqrt: false),
-        AggregateKind.StddevSamp => new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: true, sqrt: true),
-        AggregateKind.StddevPop => new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: false, sqrt: true),
+        AggregateKind.Avg => new SqlAvgAggregator(ExpressionCompiler.CompileScalar(call.Argument!), call.ResultType, call.Argument!.Type, exactDouble),
+        AggregateKind.VarSamp => new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: true, sqrt: false, exactDouble),
+        AggregateKind.VarPop => new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: false, sqrt: false, exactDouble),
+        AggregateKind.StddevSamp => new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: true, sqrt: true, exactDouble),
+        AggregateKind.StddevPop => new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: false, sqrt: true, exactDouble),
         _ => throw new InvalidOperationException($"unknown aggregate kind {call.Kind}"),
     };
 
@@ -1389,6 +1390,7 @@ internal static class BatchPlanEvaluator
     {
         var loop = plan.Loop;
         var relations = loop.Relations;
+        ctx.MarkLoopAggregates(loop);
         var values = new ZSet<StructuralRow, Z64>[relations.Count];
         Array.Fill(values, ZSet<StructuralRow, Z64>.Empty);
         var rounds = loop.Rounds ?? int.MaxValue;
@@ -1561,11 +1563,59 @@ internal sealed class BatchEvalContext
     /// <summary>Bind <paramref name="cte"/> to <paramref name="value"/>: a relation of a recursive loop, per iteration.</summary>
     public void Bind(CteRef cte, ZSet<StructuralRow, Z64> value) => _ctes[cte] = value;
 
+    // The aggregates on a loop's recursive path, which the circuit computes with exact DOUBLE sums.
+    private HashSet<AggregatePlan> _loopAggregates = new(ReferenceEqualityComparer.Instance);
+
+    /// <summary>Whether <paramref name="plan"/> reads a recursive loop's relation: the circuit compiles
+    /// it in the loop, with exact DOUBLE sums (an aggregate beside the recursion is hoisted out).</summary>
+    public bool IsLoopAggregate(AggregatePlan plan) => _loopAggregates.Contains(plan);
+
+    /// <summary>Marks the aggregates of <paramref name="loop"/>'s bodies that read it, through the
+    /// ordinary CTEs that read it, as the circuit's loop body compiler takes them.</summary>
+    public void MarkLoopAggregates(RecursiveLoop loop)
+    {
+        var reads = new PlanToCircuit.LoopReads(loop);
+        var visited = new HashSet<CteRef>(ReferenceEqualityComparer.Instance);
+        foreach (var relation in loop.Relations)
+        {
+            Mark(relation.Body);
+        }
+
+        void Mark(LogicalPlan p)
+        {
+            if (!reads.Reads(p))
+            {
+                return;
+            }
+
+            switch (p)
+            {
+                case AggregatePlan a:
+                    _loopAggregates.Add(a);
+                    Mark(a.Input);
+                    return;
+                case CteScanPlan c when loop.IndexOf(c.Cte) < 0:
+                    if (visited.Add(c.Cte))
+                    {
+                        Mark(c.Cte.Plan);
+                    }
+
+                    return;
+                case CteScanPlan or RecursivePlan:
+                    return;
+                default:
+                    PlanToCircuit.ForEachChild(p, Mark);
+                    return;
+            }
+        }
+    }
+
     /// <summary>
     /// A context over the same tables, clock and codec whose CTE values start as this one's and
     /// are memoized apart: one iteration of a recursive loop.
     /// </summary>
-    public BatchEvalContext Child() => new(_tables, new Dictionary<CteRef, ZSet<StructuralRow, Z64>>(_ctes), Codec, Now);
+    public BatchEvalContext Child() =>
+        new(_tables, new Dictionary<CteRef, ZSet<StructuralRow, Z64>>(_ctes), Codec, Now) { _loopAggregates = _loopAggregates };
 
     public ZSet<StructuralRow, Z64> GetCte(CteRef cte)
     {
