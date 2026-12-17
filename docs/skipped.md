@@ -151,9 +151,14 @@ reflect that shape, not a backlog.
     the schema); `WITH RECURSIVE` marks the clause, so a CTE in it that does not
     read itself is an ordinary CTE; a self-reference counts anywhere, in a
     derived table or a subquery too
-  - where the body reads the recursion: filters, projections, inner joins,
-    `DISTINCT` and `UNION [ALL]`; aggregates, outer joins, subqueries and
-    negation there are next. What it reads beside the recursion is unrestricted.
+  - where the body reads the recursion: filters, projections, joins of every
+    kind, `GROUP BY` and global aggregates, `UNION [ALL]`, `INTERSECT`,
+    `EXCEPT`, `DISTINCT`, `[NOT] IN`, `[NOT] EXISTS` and scalar subqueries;
+    window functions, `ORDER BY … LIMIT`, rankings and `NOW()` there are
+    rejected by name (as Feldera). Negation or aggregation of the recursion
+    itself is not checked for stratification: iterated from the empty relation,
+    it may not converge, and the limit fails the step. What a body reads beside
+    the recursion is unrestricted.
   - no nested recursion that reads the outer recursion; mutual recursion is
     next (`WITH MUTUALLY RECURSIVE`)
   - set semantics (a `DISTINCT` over the union, `UNION ALL` too) — deliberate
