@@ -208,3 +208,19 @@ public sealed record SqlStructType(IReadOnlyList<SqlStructField> Fields, bool Nu
 
     public override int GetHashCode() => HashCode.Combine(Nullable, Fields.Count);
 }
+
+/// <summary>
+/// DuckDB's <c>LIST</c>, written <c>T[]</c>: a sequence of values of one type as one value. The runtime value
+/// is a <see cref="DbspNet.Core.Collections.StructuralRow"/> of the elements in order, as a STRUCT's is of its
+/// fields, so equality, hashing and order are the same: element by element, a NULL element equal to a NULL
+/// element and above every value, the shorter list first when one is a prefix of the other (DuckDB's order).
+/// Elements are always nullable; an empty or all-NULL literal has elements of <see cref="SqlNullType"/>.
+/// </summary>
+public sealed record SqlListType(SqlType Element, bool Nullable) : SqlType(Nullable)
+{
+    public override Type ClrType => typeof(DbspNet.Core.Collections.StructuralRow);
+
+    public override string Name => Element.Name + "[]";
+
+    public override SqlType WithNullable(bool nullable) => new SqlListType(Element, nullable);
+}

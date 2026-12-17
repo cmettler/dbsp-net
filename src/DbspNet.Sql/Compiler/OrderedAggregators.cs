@@ -88,7 +88,8 @@ internal abstract class OrderedValuesAggregator : SqlAggregator
 internal sealed class SqlArgMinMaxAggregator(
     Func<StructuralRow, object?> argExtract,
     Func<StructuralRow, object?> valueExtract,
-    bool wantMin) : OrderedValuesAggregator
+    bool wantMin,
+    int? topN = null) : OrderedValuesAggregator
 {
     private readonly ByValue _order = new(wantMin);
 
@@ -100,6 +101,26 @@ internal sealed class SqlArgMinMaxAggregator(
 
     protected override object? Result(SortedDictionary<StructuralRow, long> weights)
     {
+        if (topN is { } n)
+        {
+            // ARG_MIN(a, v, n): the a of the first n rows, a row as often as it occurs; NULL with none.
+            var chosen = new List<object?>(n);
+            foreach (var (key, w) in weights)
+            {
+                for (var k = 0L; k < w && chosen.Count < n; k++)
+                {
+                    chosen.Add(key[1]);
+                }
+
+                if (chosen.Count == n)
+                {
+                    break;
+                }
+            }
+
+            return chosen.Count == 0 ? null : new StructuralRow(chosen.ToArray());
+        }
+
         foreach (var (key, w) in weights)
         {
             if (w > 0)
@@ -201,6 +222,74 @@ internal sealed class SqlStringAggAggregator : OrderedValuesAggregator
             }
 
             return SqlValueOrder.Compare(x![keys.Length]!, y![keys.Length]!);
+        }
+    }
+}
+
+/// <summary>
+/// <c>LIST(x [ORDER BY …])</c> / <c>ARRAY_AGG</c>: the values as a list, NULLs included (DuckDB keeps them),
+/// each as often as its summed weight (once under <c>DISTINCT</c>), in the ORDER BY's order and then by
+/// value, NULL last (an unordered call by value: DuckDB takes the order it reads). NULL for no rows.
+/// </summary>
+internal sealed class SqlListAggAggregator : OrderedValuesAggregator
+{
+    private readonly Func<StructuralRow, object?> _valueExtract;
+    private readonly Func<IReadOnlyList<object?>, object?>[] _keys;
+    private readonly bool _distinct;
+    private readonly ByKeys _order;
+
+    public SqlListAggAggregator(Func<StructuralRow, object?> valueExtract, IReadOnlyList<SortKey> orderBy, bool distinct)
+    {
+        _valueExtract = valueExtract;
+        _keys = orderBy.Select(k => ExpressionCompiler.CompileScalar(k.Expression)).ToArray();
+        _distinct = distinct;
+        _order = new ByKeys(orderBy.Select(k => (k.Descending, k.NullsFirst)).ToArray());
+    }
+
+    protected override IComparer<StructuralRow> Order => _order;
+
+    // [keys…, value]; a NULL value is kept.
+    protected override StructuralRow? KeyOf(StructuralRow row)
+    {
+        var cells = new object?[_keys.Length + 1];
+        for (var i = 0; i < _keys.Length; i++)
+        {
+            cells[i] = _keys[i](row);
+        }
+
+        cells[^1] = _valueExtract(row);
+        return new StructuralRow(cells);
+    }
+
+    protected override object? Result(SortedDictionary<StructuralRow, long> weights)
+    {
+        var items = new List<object?>();
+        foreach (var (key, w) in weights)
+        {
+            var copies = _distinct ? Math.Min(w, 1) : w;
+            for (var c = 0L; c < copies; c++)
+            {
+                items.Add(key[^1]);
+            }
+        }
+
+        return items.Count == 0 && weights.Values.All(w => w <= 0) ? null : new StructuralRow(items.ToArray());
+    }
+
+    private sealed class ByKeys((bool Descending, bool NullsFirst)[] keys) : IComparer<StructuralRow>
+    {
+        public int Compare(StructuralRow? x, StructuralRow? y)
+        {
+            for (var k = 0; k < keys.Length; k++)
+            {
+                var c = CompareKey(x![k], y![k], keys[k].Descending, keys[k].NullsFirst);
+                if (c != 0)
+                {
+                    return c;
+                }
+            }
+
+            return CompareKey(x![keys.Length], y![keys.Length], descending: false, nullsFirst: false);
         }
     }
 }

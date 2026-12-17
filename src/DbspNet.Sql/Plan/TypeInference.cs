@@ -35,6 +35,7 @@ internal static class TypeInference
             spec.IntervalQualifier ?? throw new ResolveException("INTERVAL requires a field qualifier"),
             nullable),
         "STRUCT" => StructFromSpec(spec, nullable),
+        "LIST" => new SqlListType(FromSpec(spec.Fields![0].Type, nullable: true), nullable),
         _ => throw new ResolveException($"unsupported type '{spec.Name}'"),
     };
 
@@ -158,6 +159,12 @@ internal static class TypeInference
         if (a is SqlTimeType && b is SqlTimeType)
         {
             return new SqlTimeType(a.Nullable || b.Nullable);
+        }
+
+        // Two lists: element by element.
+        if (a is SqlListType listA && b is SqlListType listB)
+        {
+            return new SqlListType(CommonComparableType(listA.Element, listB.Element).WithNullable(true), a.Nullable || b.Nullable);
         }
 
         // Two structs with the same field names, in order: field by field (DuckDB's implicit cast of a

@@ -90,8 +90,12 @@ internal sealed class Md5Function : IScalarFunction
 internal sealed class ConcatStrictFunction : IScalarFunction
 {
     public string Name => "||";
+
+    // On lists, `||` concatenates them (NULL if either is, unlike list_concat).
     public ResolvedFunctionCall Resolve(IReadOnlyList<ResolvedExpression> args) =>
-        BuiltinScalarFunctions.ResolveConcatStrict(args);
+        args.Any(a => a.Type is DbspNet.Sql.TypeSystem.SqlListType)
+            ? ListFunctions.Concat("$list_concat_strict", args)
+            : BuiltinScalarFunctions.ResolveConcatStrict(args);
     public Expression BuildStructural(ResolvedFunctionCall fn, Func<ResolvedExpression, Expression> buildArg) =>
         BuiltinScalarFunctions.BuildConcatStrict(BuiltinScalarFunctions.CompileArgs(fn, buildArg));
     public Expression? BuildTyped(ResolvedFunctionCall fn, IReadOnlyList<ResolvedExpression> a, Expression[] t) =>

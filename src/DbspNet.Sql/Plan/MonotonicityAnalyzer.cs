@@ -256,6 +256,10 @@ public static class MonotonicityAnalyzer
             case DistinctPlan d:
                 return Visit(d.Input, memo);
 
+            // The input's columns keep their monotonicity; the element column has none.
+            case UnnestPlan u:
+                return ResizeTo(Visit(u.Input, memo), u.Schema.Count);
+
             case DifferencePlan diff:
                 return Visit(diff.Left, memo);
 

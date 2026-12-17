@@ -170,14 +170,16 @@ internal static class ScalarFunctionRegistry
             new StructPackFunction(),
             new StructFieldFunction(),
             new StructExtractFunction("struct_extract"),
-            new StructExtractFunction("array_extract"),
         };
 
         var map = new Dictionary<string, IScalarFunction>(StringComparer.Ordinal);
-        foreach (var f in fns)
+        foreach (var f in fns.Concat(ListFunctions.All()))
         {
             map[f.Name] = f;
         }
+
+        // LENGTH of a list is its length (DuckDB), of a string the string function's.
+        map["length"] = new LengthDispatchFunction("length");
 
         // Aliases (same instance under another spelling).
         map["date_part"] = map["extract"]; // DATE_PART(field, source) ≡ EXTRACT(field FROM source)

@@ -375,8 +375,8 @@ RECURSION LIMIT`).
   `WITH MUTUALLY RECURSIVE` ones against DuckDB's recursion over tagged rows), `RecursionAgainstIteratedDuckDbTests`
   (an oracle sharing no code with DbspNet: the definition iterated binding by binding, each body evaluated by DuckDB
   2 over tables that hold the bindings' values, after every step of random multiset inserts and deletes, on the
-  typed, structural, spine and optimized paths: 40 queries with multisets, rounds, aggregates read back, outer
-  joins, NULLs, `NOT IN`, negation, correlated and uncorrelated subqueries, `EXCEPT`, `INTERSECT`, `ARG_MIN`, STRUCT columns), `RecursiveCteSnapshotTests`, and the
+  typed, structural, spine and optimized paths: 42 queries with multisets, rounds, aggregates read back, outer
+  joins, NULLs, `NOT IN`, negation, correlated and uncorrelated subqueries, `EXCEPT`, `INTERSECT`, `ARG_MIN`, STRUCT and LIST columns, `UNNEST`), `RecursiveCteSnapshotTests`, and the
   `recursive`, `recursive_min`, `recursive_left` and `recursive_mutual` shapes of `PersistenceConformanceTests`.
 - `WITH MUTUALLY RECURSIVE`: `MutuallyRecursiveTests` (the parser, its options and refusals; the resolver's
   refusals, widening, the option as the loop's rounds or limit; worked-out results on both compile paths and in the

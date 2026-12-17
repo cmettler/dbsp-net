@@ -140,12 +140,20 @@ internal static class ArrowColumns
                     && array.Data.DataType is FixedSizeBinaryType { ByteWidth: 12 }),
             SqlDecimalType => array is Decimal128Array or Decimal64Array or Decimal32Array,
             SqlStructType s => array is StructArray sa && sa.Fields.Count == s.Fields.Count,
+            SqlListType => array is ListArray,
             _ => false,
         };
         if (!ok)
         {
             return (IngestErrorCode.ArrowType,
                 $"the Arrow column is {Describe(array.Data.DataType)}, which does not hold {type.Display}");
+        }
+
+        // A LIST's elements hold its element type.
+        if (type is SqlListType listType
+            && ShapeError(((ListArray)array).Values, ArrowSchemaBridge.ListElement(listType)) is { } elementError)
+        {
+            return elementError;
         }
 
         // A STRUCT's fields hold their types in turn.
@@ -255,8 +263,33 @@ internal static class ArrowColumns
                 $"DECIMAL source column is {array.GetType().Name}; ShapeError admits only Decimal32/64/128Array"),
         },
         SqlStructType s => ExtractStruct((StructArray)array, s, from, rowCount, strings),
+        SqlListType l => ExtractList((ListArray)array, l, from, rowCount, strings),
         _ => throw new NotSupportedException($"no Arrow extractor for {type.Display}"),
     };
+
+    /// <summary>A LIST column: the elements of rows <c>[from, from + n)</c> read at once, each row's slice of
+    /// them a value (<c>StructuralRow</c>), NULL where the list is.</summary>
+    private static object?[] ExtractList(ListArray lists, SqlListType type, int from, int n, StringDecoding strings)
+    {
+        var offsets = lists.ValueOffsets;
+        var first = n == 0 ? 0 : offsets[from];
+        var last = n == 0 ? 0 : offsets[from + n];
+        var elements = Extract(lists.Values, ArrowSchemaBridge.ListElement(type), first, last - first, strings);
+        var result = new object?[n];
+        for (var i = 0; i < n; i++)
+        {
+            if (lists.IsNull(from + i))
+            {
+                continue;
+            }
+
+            var start = offsets[from + i] - first;
+            var length = offsets[from + i + 1] - offsets[from + i];
+            result[i] = new DbspNet.Core.Collections.StructuralRow(elements.AsSpan(start, length).ToArray());
+        }
+
+        return result;
+    }
 
     /// <summary>A STRUCT column: each field's column read in turn, a value per row of the fields
     /// (<c>StructuralRow</c>), NULL where the struct is. A child holds the parent's rows from the
@@ -786,8 +819,44 @@ internal static class ArrowColumns
         SqlTimestampType => BuildTimestamp(values),
         SqlDecimalType d => BuildDecimal(values, d.Precision, d.Scale),
         SqlStructType s => BuildStruct(values, s),
+        SqlListType l => BuildList(values, l),
         _ => throw new NotSupportedException($"no Arrow builder for {type.Display}"),
     };
+
+    /// <summary>A LIST column: the elements of every row in one child column, the rows' offsets into it,
+    /// and the lists' validity.</summary>
+    private static IArrowArray BuildList<TCells>(TCells vs, SqlListType type)
+        where TCells : struct, ICells
+    {
+        var n = vs.Count;
+        var elements = new List<object?>();
+        var offsets = new ArrowBuffer.Builder<int>(n + 1);
+        var validity = new ArrowBuffer.BitmapBuilder(n);
+        var nulls = 0;
+        offsets.Append(0);
+        for (var i = 0; i < n; i++)
+        {
+            if (vs[i] is DbspNet.Core.Collections.StructuralRow list)
+            {
+                for (var k = 0; k < list.Count; k++)
+                {
+                    elements.Add(list[k]);
+                }
+
+                validity.Append(true);
+            }
+            else
+            {
+                validity.Append(false);
+                nulls++;
+            }
+
+            offsets.Append(elements.Count);
+        }
+
+        var child = Build(ArrowSchemaBridge.ListElement(type), elements.ToArray());
+        return new ListArray(ArrowSchemaBridge.ToArrowType(type), n, offsets.Build(), child, validity.Build(), nulls);
+    }
 
     /// <summary>A STRUCT column: one column per field from the values' fields, and the struct's
     /// validity.</summary>

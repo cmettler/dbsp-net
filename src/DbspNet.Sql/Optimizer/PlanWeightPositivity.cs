@@ -68,6 +68,7 @@ internal static class PlanWeightPositivity
         // together. Sums of non-negatives stay non-negative.
         FilterPlan f => IsNonNegative(f.Input, activeCtes),
         TemporalFilterPlan tf => IsNonNegative(tf.Input, activeCtes),
+        UnnestPlan u => IsNonNegative(u.Input, activeCtes),
         ProjectPlan p => IsNonNegative(p.Input, activeCtes),
 
         // Join weights multiply; UnionAll sums.

@@ -308,6 +308,7 @@ internal static class RankTopK
         {
             FilterPlan f => f with { Input = M(f.Input) },
             TemporalFilterPlan tf => tf with { Input = M(tf.Input) },
+            UnnestPlan u => u with { Input = M(u.Input) },
             ProjectPlan pr => pr with { Input = M(pr.Input) },
             JoinPlan j => j with { Left = M(j.Left), Right = M(j.Right) },
             AggregatePlan a => a with { Input = M(a.Input) },
