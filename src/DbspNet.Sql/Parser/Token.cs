@@ -49,6 +49,9 @@ public enum TokenKind
     // Punctuation
     LParen, RParen, Comma, Semicolon, Dot, Star,
 
+    // DuckDB's nested values: { } for a struct, [ ] for a subscript, : and := for a field, :: for a cast.
+    LBrace, RBrace, LBracket, RBracket, Colon, ColonEquals, DoubleColon,
+
     // Operators
     Plus, Minus, Slash, Percent, BarBar,
     Eq, NotEq, Less, LessEq, Greater, GreaterEq,

@@ -159,3 +159,52 @@ public sealed record SqlIntervalType(IntervalQualifier Qualifier, bool Nullable)
     /// <summary>True for the year-month class (months); false for day-time (microseconds).</summary>
     public bool IsYearMonth => IntervalQualifiers.IsYearMonth(Qualifier);
 }
+
+/// <summary>One field of a <see cref="SqlStructType"/>: its name as written and its type, always nullable.</summary>
+public sealed record SqlStructField(string Name, SqlType Type);
+
+/// <summary>
+/// DuckDB's <c>STRUCT(name type, …)</c>: a record of named fields as one value. The runtime value is a
+/// <see cref="DbspNet.Core.Collections.StructuralRow"/> of the field values in order, so equality and
+/// hashing are a row's, by content: a NULL field equals a NULL field, as in DuckDB (also for a join key,
+/// <c>GROUP BY</c> and <c>DISTINCT</c>). Ordering is by field, a NULL field above every value
+/// (<see cref="DbspNet.Core.Collections.SqlValueOrder"/>). Every field is nullable, as in DuckDB. Field
+/// names match without regard to case, as DuckDB matches them; two struct types are the same when their
+/// fields are, in order. Unlike a <c>ROW(…)</c> column declaration, which is flattened into leaf columns
+/// (<c>docs/design-nested-types.md</c>), a STRUCT stays one column.
+/// </summary>
+public sealed record SqlStructType(IReadOnlyList<SqlStructField> Fields, bool Nullable) : SqlType(Nullable)
+{
+    public override Type ClrType => typeof(DbspNet.Core.Collections.StructuralRow);
+
+    public override string Name => "STRUCT(" + string.Join(", ", Fields.Select(f => $"{f.Name} {f.Type.Name}")) + ")";
+
+    public override SqlType WithNullable(bool nullable) => new SqlStructType(Fields, nullable);
+
+    /// <summary>The index of the field named <paramref name="name"/> (any case), or -1.</summary>
+    public int IndexOf(string name)
+    {
+        for (var i = 0; i < Fields.Count; i++)
+        {
+            if (string.Equals(Fields[i].Name, name, StringComparison.OrdinalIgnoreCase))
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    /// <summary>Whether <paramref name="other"/> has the same field names, in order.</summary>
+    public bool SameNames(SqlStructType other) =>
+        Fields.Count == other.Fields.Count
+        && Fields.Select(f => f.Name).SequenceEqual(other.Fields.Select(f => f.Name), StringComparer.OrdinalIgnoreCase);
+
+    public bool Equals(SqlStructType? other) =>
+        other is not null
+        && Nullable == other.Nullable
+        && SameNames(other)
+        && Fields.Select(f => f.Type).SequenceEqual(other.Fields.Select(f => f.Type));
+
+    public override int GetHashCode() => HashCode.Combine(Nullable, Fields.Count);
+}

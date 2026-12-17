@@ -34,8 +34,25 @@ internal static class TypeInference
         "INTERVAL" => new SqlIntervalType(
             spec.IntervalQualifier ?? throw new ResolveException("INTERVAL requires a field qualifier"),
             nullable),
+        "STRUCT" => StructFromSpec(spec, nullable),
         _ => throw new ResolveException($"unsupported type '{spec.Name}'"),
     };
+
+    private static SqlStructType StructFromSpec(SqlTypeSpec spec, bool nullable)
+    {
+        var fields = new List<SqlStructField>(spec.Fields!.Count);
+        foreach (var f in spec.Fields)
+        {
+            if (fields.Any(g => string.Equals(g.Name, f.Name, StringComparison.OrdinalIgnoreCase)))
+            {
+                throw new ResolveException($"duplicate field '{f.Name}' in a STRUCT");
+            }
+
+            fields.Add(new SqlStructField(f.Name, FromSpec(f.Type, nullable: true)));
+        }
+
+        return new SqlStructType(fields, nullable);
+    }
 
     /// <summary>The width a CAST to <paramref name="spec"/> range-checks to: 16 for SMALLINT,
     /// 8 for TINYINT, 0 for any other type.</summary>
@@ -141,6 +158,24 @@ internal static class TypeInference
         if (a is SqlTimeType && b is SqlTimeType)
         {
             return new SqlTimeType(a.Nullable || b.Nullable);
+        }
+
+        // Two structs with the same field names, in order: field by field (DuckDB's implicit cast of a
+        // struct matches its fields).
+        if (a is SqlStructType sa && b is SqlStructType sb)
+        {
+            if (!sa.SameNames(sb))
+            {
+                throw new ResolveException($"types {a.Display} and {b.Display} are not comparable: their fields differ");
+            }
+
+            var fields = new List<SqlStructField>(sa.Fields.Count);
+            for (var i = 0; i < sa.Fields.Count; i++)
+            {
+                fields.Add(new SqlStructField(sa.Fields[i].Name, CommonComparableType(sa.Fields[i].Type, sb.Fields[i].Type).WithNullable(true)));
+            }
+
+            return new SqlStructType(fields, a.Nullable || b.Nullable);
         }
 
         if (a is SqlTimestampType && b is SqlTimestampType)

@@ -284,9 +284,36 @@ public sealed class Parser
                 return new SqlTypeSpec("DOUBLE PRECISION");
             case TokenKind.Row:
                 return ParseRowTypeSpec();
+            case TokenKind.Identifier when t.Text == "struct" && PeekAt(1).Kind == TokenKind.LParen:
+                return ParseStructTypeSpec();
             default:
                 throw Error(t, $"expected SQL type, got {Describe(t)}");
         }
+    }
+
+    /// <summary>
+    /// Parse DuckDB's <c>STRUCT(field TYPE, …)</c>: a struct value of one column, every field nullable
+    /// (unlike <c>ROW(…)</c>, which the resolver flattens into leaf columns).
+    /// </summary>
+    private SqlTypeSpec ParseStructTypeSpec()
+    {
+        Advance(); // struct
+        Expect(TokenKind.LParen);
+        var fields = new List<RowFieldSpec>();
+        do
+        {
+            if (fields.Count > 0)
+            {
+                Advance(); // ,
+            }
+
+            var name = ExpectFieldName("STRUCT field name");
+            fields.Add(new RowFieldSpec(name, ParseTypeSpec(), Nullable: true));
+        }
+        while (Peek().Kind == TokenKind.Comma);
+
+        Expect(TokenKind.RParen);
+        return new SqlTypeSpec("STRUCT", Fields: fields);
     }
 
     /// <summary>
@@ -1726,7 +1753,72 @@ public sealed class Parser
             return ParseUnary();
         }
 
-        return ParsePrimary();
+        return ParsePostfix(ParsePrimary());
+    }
+
+    /// <summary>
+    /// DuckDB's postfix operators, binding tighter than a sign: <c>x::TYPE</c> (a cast),
+    /// <c>x[i]</c> (DuckDB's <c>array_extract</c>: a struct's field by name), and <c>(x).field</c>
+    /// (<c>struct_extract</c>; a dotted name of columns is read by the identifier rule instead).
+    /// </summary>
+    private Expression ParsePostfix(Expression expr)
+    {
+        while (true)
+        {
+            switch (Peek().Kind)
+            {
+                case TokenKind.DoubleColon:
+                    Advance();
+                    expr = new CastExpression(expr, ParseTypeSpec());
+                    break;
+                case TokenKind.LBracket:
+                    Advance();
+                    var index = ParseExpression();
+                    Expect(TokenKind.RBracket);
+                    expr = new FunctionCallExpression("array_extract", [expr, index], IsStar: false);
+                    break;
+                case TokenKind.Dot when PeekAt(1).Kind == TokenKind.Identifier || Lexer.IsKeywordKind(PeekAt(1).Kind):
+                    Advance();
+                    var field = Advance().Text;
+                    expr = new FunctionCallExpression(
+                        "struct_extract", [expr, new LiteralExpression(LiteralKind.String, field)], IsStar: false);
+                    break;
+                default:
+                    return expr;
+            }
+        }
+    }
+
+    /// <summary>
+    /// The struct constructor's call: <c>{a: x, 'b': y}</c> and <c>struct_pack(a := x)</c> are
+    /// <c>$struct('a', x, 'b', y)</c>, each field's name a string literal before its value. The name
+    /// cannot be written in SQL (<c>$</c> starts no identifier), so only these spellings reach it.
+    /// </summary>
+    internal const string StructPackName = DbspNet.Sql.Expressions.StructValues.PackName;
+
+    private Expression ParseStructLiteral()
+    {
+        Expect(TokenKind.LBrace);
+        var args = new List<Expression>();
+        if (Peek().Kind != TokenKind.RBrace)
+        {
+            do
+            {
+                if (args.Count > 0)
+                {
+                    Advance(); // ,
+                }
+
+                var key = Peek().Kind == TokenKind.StringLiteral ? Advance().Text : ExpectFieldName("struct field name");
+                Expect(TokenKind.Colon);
+                args.Add(new LiteralExpression(LiteralKind.String, key));
+                args.Add(ParseExpression());
+            }
+            while (Peek().Kind == TokenKind.Comma);
+        }
+
+        Expect(TokenKind.RBrace);
+        return new FunctionCallExpression(StructPackName, args, IsStar: false);
     }
 
     private Expression ParsePrimary()
@@ -1794,6 +1886,8 @@ public sealed class Parser
                 return ParseCaseExpression();
             case TokenKind.Exists:
                 return ParseExistsExpression();
+            case TokenKind.LBrace:
+                return ParseStructLiteral();
             case TokenKind.Identifier:
                 return ParseIdentifierExpression();
             default:
@@ -2183,6 +2277,28 @@ public sealed class Parser
                 var haystack = ParseExpression();
                 Expect(TokenKind.RParen);
                 return new FunctionCallExpression("position", new[] { needle, haystack }, IsStar: false);
+            }
+
+            // STRUCT_PACK(a := x, b := y): DuckDB's named-field constructor, the struct literal's call.
+            if (first.Text == "struct_pack")
+            {
+                var fields = new List<Expression>();
+                do
+                {
+                    if (fields.Count > 0)
+                    {
+                        Advance(); // ,
+                    }
+
+                    var name = ExpectFieldName("STRUCT_PACK field name");
+                    Expect(TokenKind.ColonEquals);
+                    fields.Add(new LiteralExpression(LiteralKind.String, name));
+                    fields.Add(ParseExpression());
+                }
+                while (Peek().Kind == TokenKind.Comma);
+
+                Expect(TokenKind.RParen);
+                return ParsePostfix(new FunctionCallExpression(StructPackName, fields, IsStar: false));
             }
 
             // DISTINCT argument modifier — COUNT(DISTINCT x). Captured here for

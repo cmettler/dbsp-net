@@ -497,7 +497,27 @@ public static class ExpressionCompiler
             Expression.Equal(r, NullObject));
 
         Expression compute;
-        if (leftType is SqlDecimalType || rightType is SqlDecimalType)
+        if (leftType is SqlStructType || rightType is SqlStructType)
+        {
+            // STRUCT values in DuckDB's order (SqlValueOrder): field by field, a NULL field equal to a
+            // NULL field and above every value. Both sides have the common struct type.
+            var cmp = Expression.Call(
+                typeof(DbspNet.Core.Collections.SqlValueOrder).GetMethod(
+                    nameof(DbspNet.Core.Collections.SqlValueOrder.Compare), [typeof(object), typeof(object)])!,
+                l, r);
+            var zero = Expression.Constant(0);
+            compute = op switch
+            {
+                BinOp.Equal => Expression.Equal(cmp, zero),
+                BinOp.NotEqual => Expression.NotEqual(cmp, zero),
+                BinOp.Less => Expression.LessThan(cmp, zero),
+                BinOp.LessEqual => Expression.LessThanOrEqual(cmp, zero),
+                BinOp.Greater => Expression.GreaterThan(cmp, zero),
+                BinOp.GreaterEqual => Expression.GreaterThanOrEqual(cmp, zero),
+                _ => throw new InvalidOperationException(),
+            };
+        }
+        else if (leftType is SqlDecimalType || rightType is SqlDecimalType)
         {
             // Decimal comparison: rescale operands to common scale before
             // comparing Int128 mantissas. Mixed-type comparisons (e.g.
@@ -593,6 +613,28 @@ public static class ExpressionCompiler
     internal static Expression CastValue(ResolvedCast cast, Expression operand) =>
         cast.Operand.Type == cast.Type && cast.NarrowIntegerBits == 0 ? operand : BuildCastValue(cast, operand);
 
+    /// <summary>
+    /// A STRUCT cast to a STRUCT with the same field names (the resolver allows no other): each field cast
+    /// to its new type, as a scalar cast over a one-column row; a NULL struct stays NULL.
+    /// </summary>
+    private static Expression BuildStructCast(ResolvedCast cast, Expression operand)
+    {
+        var from = (SqlStructType)cast.Operand.Type;
+        var to = (SqlStructType)cast.Type;
+        var fields = new Func<IReadOnlyList<object?>, object?>?[to.Fields.Count];
+        for (var i = 0; i < fields.Length; i++)
+        {
+            var source = from.Fields[i].Type;
+            var target = to.Fields[i].Type;
+            fields[i] = source.WithNullable(true) == target.WithNullable(true)
+                ? null
+                : CompileScalar(new ResolvedCast(new ResolvedColumn(0, source), target, cast.Safe));
+        }
+
+        return Expression.Call(
+            typeof(StructValues).GetMethod(nameof(StructValues.Cast))!, operand, Expression.Constant(fields));
+    }
+
     private static Expression BuildCastValue(ResolvedCast cast, Expression operand)
     {
         var value = BuildCastValueCore(cast, operand);
@@ -607,6 +649,11 @@ public static class ExpressionCompiler
         if (cast.Operand.Type is SqlNullType)
         {
             return NullObject;
+        }
+
+        if (cast.Type is SqlStructType || cast.Operand.Type is SqlStructType)
+        {
+            return BuildStructCast(cast, operand);
         }
         var srcClr = ClrOf(cast.Operand.Type);
         var dstClr = ClrOf(cast.Type);
