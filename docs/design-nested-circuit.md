@@ -1,8 +1,8 @@
 # Nested circuits: DBSP's incremental recursion
 
 Status: **shipped** (`DbspNet.Core.Operators.Nested`: `NestedOperators.Nested`, `NestedScope`). `WITH RECURSIVE`
-compiles onto it (§ SQL); where a body reads the recursion it takes filters, projections, inner joins, `DISTINCT`
-and `UNION [ALL]` so far. Snapshots save the loop's traces through the outer operators' codecs (§ Snapshots).
+compiles onto it (§ SQL), with joins of every kind, aggregates, subqueries and negation where a body reads the
+recursion. Snapshots save the loop's traces through the outer operators' codecs (§ Snapshots).
 
 The reference is Feldera's `dbsp` crate at `44cbd0dd6` (2026-12-11); citations are `path:line` in
 `crates/dbsp/src/` there.
@@ -227,10 +227,26 @@ never reads itself is an ordinary CTE.
   bodies too) compiles in front of the loop with the whole compiler, and enters the loop as an import, once per
   stream. So whatever a body reads beside the recursion is any query: aggregates, outer joins, subqueries, window
   functions, other CTEs.
-- **The recursive path.** What reads a relation is built of the scope's operators (`LoopBodyCompiler`): the
-  relation's variable (or, for a relation before the body's own, its body's stream of the same iteration),
-  filters, projections, inner equi-joins with a residual, `UNION ALL`, `DISTINCT`, and an ordinary CTE that reads
-  the loop, compiled in place. Anything else there fails the compile and names what it met.
+- **The recursive path.** What reads a relation is built of the scope's operators (`LoopBodyCompiler`), each as
+  the outer compiler builds it from operators:
+  - the relation's variable (or, for a relation before the body's own, its body's stream of the same iteration),
+    and an ordinary CTE that reads the loop, compiled in place;
+  - filters, projections, `UNION ALL`, `DISTINCT`, `EXCEPT` (a difference), `INTERSECT` (the resolver's distinct
+    join);
+  - joins of every kind: the inner equi-join with its residual, and for `LEFT`, `RIGHT` and `FULL` the rows of a
+    preserved side found in no matched pair (by whole row, presence `≠ 0`) padded with NULL, as
+    `CompileOuterJoinWithResidual` does outside;
+  - `GROUP BY` and global aggregates on the nested aggregate with the composite aggregator; without `GROUP BY`
+    the empty-set row (COUNT 0, the rest NULL) stands in while the input is empty,
+    `aggregate − map(aggregate → zero) + zero`, the zero row a constant imported into the loop;
+  - `IN`, `EXISTS` and their negations (a semi-join on the subquery's distinct keys without NULL; the anti-join
+    is the outer rows less the matched), uncorrelated and correlated scalar subqueries (a left join appending the
+    scalar, NULL where nothing matches).
+
+  Rejected there, with a message that names it: window functions, `ORDER BY … LIMIT` and rankings, filters on
+  `NOW()`, and a recursive query nested in the body that reads the outer recursion (as Feldera). Iterated from
+  the empty relation, a body that negates or aggregates its own recursion need not reach a fixpoint: no
+  stratification is checked, and the limit fails such a step.
 - **Options.** `Rounds` and `ErrorLimit` become the loop's `NestedLoopOptions`; without `ErrorLimit` the compile
   options' limit (`DBSPNET_RECURSION_LIMIT`) applies, raised to the rounds when they exceed it.
 - **Snapshots.** With snapshot codecs, every join and distinct of the recursive path gets `NestedSqlCodecs`.
@@ -275,16 +291,20 @@ them to SQL (`RETURN AT` / `ERROR AT RECURSION LIMIT`).
   load into a body with other rounds, one operator more, or another kind of operator in the same place; a body
   without a codec fails the snapshot.
 - SQL: `RecursiveCteTests` (closure, cycles, retraction, the limit; ordinary CTEs beside, `UNION`, self-references in a
-  derived table and an `IN` subquery, an aggregate read beside the recursion; rounds and a loop's own limit set in
-  the plan, against the oracle, on both compile paths), `RecursiveCtePbtTests` (random inserts and deletes against
-  `BatchPlanEvaluator`, flat and spine, among them a hoisted aggregate, an ordinary CTE beside and a derived-table
-  step), `RecursiveCteSnapshotTests`, and the `recursive` shape of `PersistenceConformanceTests`.
+  derived table and an `IN` subquery, an aggregate read beside the recursion; on the recursive path `IN`, `NOT
+  EXISTS`, `EXCEPT`, `LEFT JOIN`, `MIN`, a global `MIN` and `COUNT(*)` in scalar subqueries, and the rejected forms
+  by name; rounds and a loop's own limit set in the plan, against the oracle, on both compile paths),
+  `RecursiveCtePbtTests` (random inserts and deletes against `BatchPlanEvaluator`, flat and spine: among them a
+  hoisted aggregate, an ordinary CTE beside, a derived-table step, negation of an input, `IN` on the recursion,
+  `MIN` distances, `LEFT` and `FULL` joins, uncorrelated and correlated scalar subqueries),
+  `RecursiveCteDuckDbTests` (six monotone `UNION` queries against DuckDB 2 over the final tables),
+  `RecursiveCteSnapshotTests`, and the `recursive`, `recursive_min` and `recursive_left` shapes of
+  `PersistenceConformanceTests`.
 - Mutants `nested-*` in `tests/mutants/core.toml`: each undoes one rule above (`nested-snapshot-*` for snapshots,
   `recursive-*` for the SQL compile).
 
 ## Next
 
-- SQL on the recursive path: aggregates, outer joins, `IN` / `EXISTS` and their negations, scalar subqueries,
-  `INTERSECT` / `EXCEPT`; `WITH MUTUALLY RECURSIVE` (Materialize's syntax and meaning); the end of
+- `WITH MUTUALLY RECURSIVE` (Materialize's syntax and meaning); the end of
   `SemiNaiveFixpointOperator`, `FixpointOperator` and `NestedScopeBuilder` once a SQL benchmark has compared them.
 - Cost: sorted per-key histories, spine-backed traces, sharing an import's trace with the outer circuit.

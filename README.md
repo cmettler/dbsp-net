@@ -182,8 +182,7 @@ The full list is in [`docs/skipped.md`](docs/skipped.md).
 - SESSION windows. HOP windows work but are not garbage-collected.
 - `NATURAL JOIN`, `INTERSECT ALL` and `EXCEPT ALL`.
 - Correlation more than one level deep. Where a `WITH RECURSIVE` body reads the
-  recursion it is limited to filters, projections, inner joins, `DISTINCT` and
-  `UNION [ALL]`.
+  recursion: window functions, `ORDER BY … LIMIT` and rankings.
 - Trigonometric functions and `MOD`. Use `%` instead of `MOD`.
 - The `SUBSTRING(s FROM a FOR b)` and `TRIM(LEADING … FROM …)` keyword forms.
 - `INTERVAL` as a stored (Arrow) column.

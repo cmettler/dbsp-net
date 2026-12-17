@@ -5244,7 +5244,7 @@ public static partial class PlanToCircuit
             MaxIterations = loop.ErrorLimit ?? (loop.Rounds is { } rounds ? Math.Max(rounds, global) : global),
         };
 
-        return builder.Nested(scope => new LoopBodyCompiler(scope, loop, hoisted, ctx).Build(), options);
+        return builder.Nested(scope => new LoopBodyCompiler(builder, scope, loop, hoisted, ctx).Build(), options);
 
         void Hoist(LogicalPlan p)
         {
@@ -5350,6 +5350,7 @@ public static partial class PlanToCircuit
     /// everything else arrives compiled (<c>hoisted</c>) and is imported once per stream.
     /// </summary>
     private sealed class LoopBodyCompiler(
+        CircuitBuilder builder,
         NestedScope scope,
         RecursiveLoop loop,
         IReadOnlyDictionary<LogicalPlan, Stream<ZSet<StructuralRow, Z64>>> hoisted,
@@ -5449,38 +5450,6 @@ public static partial class PlanToCircuit
                     });
                 }
 
-                case JoinPlan { JoinType: DbspNet.Sql.Parser.Ast.JoinType.Inner } j:
-                {
-                    var left = Compile(j.Left);
-                    var right = Compile(j.Right);
-                    var (leftIndices, rightIndices) = ExtractEquiKeyIndices(j);
-
-                    // INNER: NULL-keyed rows never match (as CompileInnerJoin).
-                    var leftFiltered = j.AllowNullKeys ? left : scope.Filter(left, row => HasNoNullKey(row, leftIndices));
-                    var rightFiltered = j.AllowNullKeys ? right : scope.Filter(right, row => HasNoNullKey(row, rightIndices));
-
-                    var codec = Codec;
-                    var joinedSchema = j.Schema;
-                    var leftCount = j.Left.Schema.Count;
-                    var rightCount = j.Right.Schema.Count;
-                    var joined = scope.Join(
-                        leftFiltered,
-                        rightFiltered,
-                        leftKey: KeyOf(codec, j.Left.Schema.SubsetByIndex(leftIndices), leftIndices),
-                        rightKey: KeyOf(codec, j.Right.Schema.SubsetByIndex(rightIndices), rightIndices),
-                        combine: (lrow, rrow) => MergeRows(codec, joinedSchema, lrow, rrow, leftCount, rightCount),
-                        leftCodec: RowCodec(j.Left.Schema),
-                        rightCodec: RowCodec(j.Right.Schema));
-
-                    if (j.Residual is { } residual)
-                    {
-                        var residualPredicate = ExpressionCompiler.CompilePredicate(residual);
-                        joined = scope.Filter(joined, row => residualPredicate(row));
-                    }
-
-                    return joined;
-                }
-
                 case UnionAllPlan u:
                 {
                     var result = Compile(u.Branches[0]);
@@ -5495,28 +5464,398 @@ public static partial class PlanToCircuit
                 case DistinctPlan d:
                     return scope.Distinct(Compile(d.Input), RowCodec(d.Schema));
 
+                case JoinPlan j:
+                    return OuterJoin(j);
+
+                case DifferencePlan diff:
+                    return scope.Minus(Compile(diff.Left), Compile(diff.Right));
+
+                case AggregatePlan a:
+                    return Aggregate(a);
+
+                case SemiJoinPlan sj:
+                    return SemiJoin(sj);
+
+                case ScalarSubqueryJoinPlan s:
+                {
+                    var current = Compile(s.Input);
+                    var currentSchema = s.Input.Schema;
+                    foreach (var sub in s.Subqueries)
+                    {
+                        var codec = Codec;
+                        current = LeftJoin(
+                            current,
+                            Compile(sub),
+                            static _ => s_unitKey,
+                            static _ => s_unitKey,
+                            (outerRow, scalarRow) => AppendColumn(codec, null, outerRow, scalarRow[0]),
+                            outerRow => AppendColumn(codec, null, outerRow, null),
+                            currentSchema,
+                            sub.Schema,
+                            Schema.Empty);
+                        currentSchema = currentSchema.Concat(sub.Schema);
+                    }
+
+                    return current;
+                }
+
+                case CorrelatedScalarSubqueryJoinPlan c:
+                    return CorrelatedScalarSubquery(c);
+
+                case WindowAggregatePlan or WindowOffsetPlan:
+                    throw Unsupported("a window function");
+
+                case TopKPlan or PartitionedTopKPlan or PartitionedRankPlan:
+                    throw Unsupported("ORDER BY … LIMIT or a ranking (ROW_NUMBER, RANK, DENSE_RANK)");
+
+                case TemporalFilterPlan:
+                    throw Unsupported("a filter on NOW()");
+
+                case RecursivePlan:
+                    throw Unsupported("a recursive query nested in a recursive body");
+
                 default:
-                    throw new InvalidOperationException(
-                        $"{Describe(plan)} is not supported where it reads the recursion (in the recursive body of '{Names()}')");
+                    throw Unsupported(plan.GetType().Name);
             }
         }
+
+        private InvalidOperationException Unsupported(string what) =>
+            new($"{what} is not supported where it reads the recursion (in the recursive body of '{Names()}')");
+
+        /// <summary>
+        /// An outer join as the operator-free template does it outside
+        /// (<see cref="CompileOuterJoinWithResidual"/>): the inner join with its residual, plus each
+        /// preserved side's rows that made no matched pair, NULL-padded. A preserved row with a NULL
+        /// key matches nothing and is padded.
+        /// </summary>
+        private NestedStream<StructuralRow> OuterJoin(JoinPlan j)
+        {
+            var left = Compile(j.Left);
+            var right = Compile(j.Right);
+            var (leftIndices, rightIndices) = ExtractEquiKeyIndices(j);
+            var codec = Codec;
+            var joinedSchema = j.Schema;
+            var leftCount = j.Left.Schema.Count;
+            var rightCount = j.Right.Schema.Count;
+
+            // INNER: NULL-keyed rows never match (as CompileInnerJoin); an outer join's equi-keys
+            // never match NULL either.
+            var allowNull = j.AllowNullKeys && j.JoinType == DbspNet.Sql.Parser.Ast.JoinType.Inner;
+            var matched = scope.Join(
+                allowNull ? left : scope.Filter(left, row => HasNoNullKey(row, leftIndices)),
+                allowNull ? right : scope.Filter(right, row => HasNoNullKey(row, rightIndices)),
+                leftKey: KeyOf(codec, j.Left.Schema.SubsetByIndex(leftIndices), leftIndices),
+                rightKey: KeyOf(codec, j.Right.Schema.SubsetByIndex(rightIndices), rightIndices),
+                combine: (lrow, rrow) => MergeRows(codec, joinedSchema, lrow, rrow, leftCount, rightCount),
+                leftCodec: RowCodec(j.Left.Schema),
+                rightCodec: RowCodec(j.Right.Schema));
+
+            if (j.Residual is { } residual)
+            {
+                var residualPredicate = ExpressionCompiler.CompilePredicate(residual);
+                matched = scope.Filter(matched, row => residualPredicate(row));
+            }
+
+            if (j.JoinType == DbspNet.Sql.Parser.Ast.JoinType.Inner)
+            {
+                return matched;
+            }
+
+            var result = matched;
+            if (j.JoinType is DbspNet.Sql.Parser.Ast.JoinType.LeftOuter or DbspNet.Sql.Parser.Ast.JoinType.FullOuter)
+            {
+                var unmatched = Unmatched(left, matched, joinedSchema, j.Left.Schema, offset: 0);
+                result = scope.Plus(result, scope.Map(unmatched, row => NullPadRight(codec, joinedSchema, row, leftCount, rightCount)));
+            }
+
+            if (j.JoinType is DbspNet.Sql.Parser.Ast.JoinType.RightOuter or DbspNet.Sql.Parser.Ast.JoinType.FullOuter)
+            {
+                var unmatched = Unmatched(right, matched, joinedSchema, j.Right.Schema, offset: leftCount);
+                result = scope.Plus(result, scope.Map(unmatched, row => NullPadLeft(codec, joinedSchema, row, leftCount, rightCount)));
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// The rows of a preserved side that made no matched pair (<see cref="UnmatchedPreservedRows"/>):
+        /// the side less its rows found, whole, among the matched pairs present (weight ≠ 0).
+        /// </summary>
+        private NestedStream<StructuralRow> Unmatched(
+            NestedStream<StructuralRow> side,
+            NestedStream<StructuralRow> matched,
+            Schema matchedSchema,
+            Schema sideSchema,
+            int offset)
+        {
+            var codec = Codec;
+            var width = sideSchema.Count;
+            var present = scope.Plus(
+                scope.Distinct(matched, RowCodec(matchedSchema)),
+                scope.Distinct(scope.Negate(matched), RowCodec(matchedSchema)));
+            var projected = scope.Map(present, row =>
+            {
+                var vs = new object?[width];
+                for (var i = 0; i < width; i++)
+                {
+                    vs[i] = row[offset + i];
+                }
+
+                return codec.AdoptRow(sideSchema, vs);
+            });
+            return scope.AntiJoin(side, projected, static row => row, static row => row, RowCodec(sideSchema), RowCodec(sideSchema));
+        }
+
+        /// <summary>
+        /// <c>outer ⟕ inner</c> on keys: every matching pair combined, and every outer row whose key
+        /// no inner row has, padded.
+        /// </summary>
+        private NestedStream<StructuralRow> LeftJoin(
+            NestedStream<StructuralRow> outer,
+            NestedStream<StructuralRow> inner,
+            Func<StructuralRow, StructuralRow> outerKey,
+            Func<StructuralRow, StructuralRow> innerKey,
+            Func<StructuralRow, StructuralRow, StructuralRow> combine,
+            Func<StructuralRow, StructuralRow> pad,
+            Schema outerSchema,
+            Schema innerSchema,
+            Schema keySchema)
+        {
+            var matched = scope.Join(outer, inner, outerKey, innerKey, combine, RowCodec(outerSchema), RowCodec(innerSchema));
+            var unmatched = scope.AntiJoin(outer, inner, outerKey, innerKey, RowCodec(outerSchema), RowCodec(keySchema));
+            return scope.Plus(matched, scope.Map(unmatched, pad));
+        }
+
+        /// <summary>
+        /// GROUP BY (or a global aggregate) as <see cref="CompileAggregate"/> builds it, on the
+        /// nested aggregate: rows keyed by the group key, the composite aggregator, rows
+        /// <c>[keys…, aggregates…]</c>. Without GROUP BY the empty-set row (COUNT 0, the rest NULL)
+        /// stands in for the aggregate's row whenever the input is empty
+        /// (<see cref="WithEmptySetRow"/>): <c>aggregate − map(aggregate → zero) + zero</c>, the zero
+        /// row a constant imported into the loop.
+        /// </summary>
+        private NestedStream<StructuralRow> Aggregate(AggregatePlan plan)
+        {
+            var input = Compile(plan.Input);
+            var codec = Codec;
+            var keyFns = new Func<IReadOnlyList<object?>, object?>[plan.GroupKeys.Count];
+            var groupKeyCols = new SchemaColumn[plan.GroupKeys.Count];
+            for (var i = 0; i < plan.GroupKeys.Count; i++)
+            {
+                keyFns[i] = ExpressionCompiler.CompileScalar(plan.GroupKeys[i]);
+                groupKeyCols[i] = new SchemaColumn("$gk" + i, plan.GroupKeys[i].Type);
+            }
+
+            var groupKeySchema = new Schema(groupKeyCols);
+            var aggs = new SqlAggregator[plan.Aggregates.Count];
+            var aggColumns = new SchemaColumn[plan.Aggregates.Count];
+            for (var i = 0; i < plan.Aggregates.Count; i++)
+            {
+                aggs[i] = BuildSqlAggregator(plan.Aggregates[i]);
+                aggColumns[i] = new SchemaColumn("$agg" + i, plan.Aggregates[i].ResultType);
+            }
+
+            var aggOnlySchema = new Schema(aggColumns);
+            var composite = new CompositeAggregator(aggs, codec, aggOnlySchema);
+            var groupCount = plan.GroupKeys.Count;
+            var aggCount = plan.Aggregates.Count;
+
+            StructuralRow KeyRowOf(StructuralRow row)
+            {
+                var vs = new object?[keyFns.Length];
+                for (var i = 0; i < keyFns.Length; i++)
+                {
+                    vs[i] = keyFns[i](row);
+                }
+
+                return codec.AdoptRow(groupKeySchema, vs);
+            }
+
+            StructuralRow Flatten(StructuralRow key, StructuralRow aggRow)
+            {
+                var vs = new object?[groupCount + aggCount];
+                for (var i = 0; i < groupCount; i++)
+                {
+                    vs[i] = key[i];
+                }
+
+                for (var i = 0; i < aggCount; i++)
+                {
+                    vs[groupCount + i] = aggRow[i];
+                }
+
+                return codec.AdoptRow(null, vs);
+            }
+
+            var outputSchema = new Schema([.. groupKeySchema.Columns, .. aggOnlySchema.Columns]);
+            var aggregated = scope.Aggregate(
+                input,
+                KeyRowOf,
+                static row => row,
+                composite,
+                Flatten,
+                KeyedCodec(groupKeySchema, plan.Input.Schema),
+                KeyedCodec(groupKeySchema, outputSchema));
+
+            if (groupCount > 0 || aggCount == 0)
+            {
+                return aggregated;
+            }
+
+            var zero = codec.AdoptRow(null, EmptySetRow(plan));
+            var once = builder.Apply(
+                builder.FirstTick(1L, 0L),
+                w => w == 0 ? ZSet<StructuralRow, Z64>.Empty : ZSet.Singleton(zero, new Z64(w)));
+            var zeroInLoop = scope.Import(once);
+            return scope.Plus(scope.Minus(aggregated, scope.Map(aggregated, _ => zero)), zeroInLoop);
+        }
+
+        /// <summary>
+        /// IN / EXISTS and their negations as <see cref="CompileSemiJoin"/> builds them: the
+        /// subquery's distinct key tuples (none with a NULL), joined with the outer rows whose probe
+        /// has no NULL; the anti-join is the outer rows less the matched ones.
+        /// </summary>
+        private NestedStream<StructuralRow> SemiJoin(SemiJoinPlan plan)
+        {
+            if (plan.EquiKeys.Count == 0)
+            {
+                throw new InvalidOperationException("internal: SemiJoinPlan with no equi-keys");
+            }
+
+            var outer = Compile(plan.Input);
+            var subquery = Compile(plan.Subquery);
+            var codec = Codec;
+            var probeFns = new Func<IReadOnlyList<object?>, object?>[plan.EquiKeys.Count];
+            var innerIndices = new int[plan.EquiKeys.Count];
+            var keyCols = new SchemaColumn[plan.EquiKeys.Count];
+            for (var i = 0; i < plan.EquiKeys.Count; i++)
+            {
+                probeFns[i] = ExpressionCompiler.CompileScalar(plan.EquiKeys[i].OuterKey);
+                innerIndices[i] = plan.EquiKeys[i].InnerColumnIndex;
+                keyCols[i] = new SchemaColumn("__semi_key_" + i, plan.EquiKeys[i].Type, null);
+            }
+
+            var keySchema = new Schema(keyCols);
+            var keys = scope.Distinct(
+                scope.Map(subquery, row =>
+                {
+                    var vs = new object?[innerIndices.Length];
+                    for (var i = 0; i < innerIndices.Length; i++)
+                    {
+                        vs[i] = row[innerIndices[i]];
+                    }
+
+                    return codec.AdoptRow(keySchema, vs);
+                }),
+                RowCodec(keySchema));
+
+            StructuralRow ProbeKeyOf(StructuralRow row)
+            {
+                var vs = new object?[probeFns.Length];
+                for (var i = 0; i < probeFns.Length; i++)
+                {
+                    vs[i] = probeFns[i](row);
+                }
+
+                return codec.AdoptRow(keySchema, vs);
+            }
+
+            var matched = scope.Join(
+                scope.Filter(outer, row => HasNoNullProbe(probeFns, row)),
+                scope.Filter(keys, row => HasNoNullKeyRow(row)),
+                ProbeKeyOf,
+                static key => key,
+                static (outerRow, _) => outerRow,
+                RowCodec(plan.Input.Schema),
+                RowCodec(keySchema));
+
+            return plan.IsAnti ? scope.Minus(outer, matched) : matched;
+        }
+
+        /// <summary>
+        /// A correlated scalar subquery as <see cref="CompileCorrelatedScalarSubqueryJoin"/> builds it:
+        /// a left join on the correlation key appending the scalar (NULL on no match); outer rows with
+        /// a NULL in their key are padded directly.
+        /// </summary>
+        private NestedStream<StructuralRow> CorrelatedScalarSubquery(CorrelatedScalarSubqueryJoinPlan plan)
+        {
+            if (plan.CorrelationKeys.Count == 0)
+            {
+                throw new InvalidOperationException(
+                    "internal: CorrelatedScalarSubqueryJoinPlan with no correlation keys");
+            }
+
+            var outer = Compile(plan.Input);
+            var subquery = Compile(plan.Subquery);
+            var codec = Codec;
+            var joinedSchema = plan.Schema;
+            var probeFns = new Func<IReadOnlyList<object?>, object?>[plan.CorrelationKeys.Count];
+            var innerIndices = new int[plan.CorrelationKeys.Count];
+            var keyCols = new SchemaColumn[plan.CorrelationKeys.Count];
+            for (var i = 0; i < plan.CorrelationKeys.Count; i++)
+            {
+                probeFns[i] = ExpressionCompiler.CompileScalar(plan.CorrelationKeys[i].OuterKey);
+                innerIndices[i] = plan.CorrelationKeys[i].InnerColumnIndex;
+                keyCols[i] = new SchemaColumn("__corr_key_" + i, plan.CorrelationKeys[i].Type, null);
+            }
+
+            var keySchema = new Schema(keyCols);
+            var scalarColumnIndex = plan.ScalarColumnIndex;
+            var validInner = scope.Filter(subquery, row =>
+            {
+                for (var i = 0; i < innerIndices.Length; i++)
+                {
+                    if (row[innerIndices[i]] is null)
+                    {
+                        return false;
+                    }
+                }
+
+                return true;
+            });
+
+            var matched = LeftJoin(
+                scope.Filter(outer, row => HasNoNullProbe(probeFns, row)),
+                validInner,
+                row =>
+                {
+                    var vs = new object?[probeFns.Length];
+                    for (var i = 0; i < probeFns.Length; i++)
+                    {
+                        vs[i] = probeFns[i](row);
+                    }
+
+                    return codec.AdoptRow(keySchema, vs);
+                },
+                row =>
+                {
+                    var vs = new object?[innerIndices.Length];
+                    for (var i = 0; i < innerIndices.Length; i++)
+                    {
+                        vs[i] = row[innerIndices[i]];
+                    }
+
+                    return codec.AdoptRow(keySchema, vs);
+                },
+                (outerRow, innerRow) => AppendColumn(codec, joinedSchema, outerRow, innerRow[scalarColumnIndex]),
+                outerRow => AppendColumn(codec, joinedSchema, outerRow, null),
+                plan.Input.Schema,
+                plan.Subquery.Schema,
+                keySchema);
+
+            var nullKeyOuter = scope.Map(
+                scope.Filter(outer, row => !HasNoNullProbe(probeFns, row)),
+                row => AppendColumn(codec, joinedSchema, row, null));
+            return scope.Plus(matched, nullKeyOuter);
+        }
+
+        private INestedKeyedCodec<StructuralRow, StructuralRow>? KeyedCodec(Schema keySchema, Schema valueSchema) =>
+            ctx.SnapshotCodecs is { } codecs ? NestedSqlCodecs.Keyed(codecs, keySchema, valueSchema) : null;
 
         private INestedRowCodec<StructuralRow>? RowCodec(Schema schema) =>
             ctx.SnapshotCodecs is { } codecs ? NestedSqlCodecs.Rows(codecs, schema) : null;
 
         private string Names() => string.Join("', '", loop.Relations.Select(r => r.Ref.Name));
-
-        private static string Describe(LogicalPlan plan) => plan switch
-        {
-            JoinPlan j => $"a {j.JoinType} join",
-            AggregatePlan => "an aggregate (GROUP BY)",
-            DifferencePlan => "EXCEPT",
-            SemiJoinPlan { IsAnti: true } => "NOT IN / NOT EXISTS",
-            SemiJoinPlan => "IN / EXISTS",
-            ScalarSubqueryJoinPlan or CorrelatedScalarSubqueryJoinPlan => "a scalar subquery",
-            RecursivePlan => "a nested recursive query",
-            _ => plan.GetType().Name,
-        };
     }
 
     // ---- Scalar subquery cross-product ----

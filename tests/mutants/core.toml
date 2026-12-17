@@ -933,3 +933,32 @@ find    = "for (var iteration = 0; iteration < rounds; iteration++)"
 replace = "for (var iteration = 0; iteration <= rounds && iteration < int.MaxValue; iteration++)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests"
 expect  = "killed"
+
+# The recursive path's operators (docs/design-nested-circuit.md § SQL).
+
+# NOT IN / NOT EXISTS keep the outer rows that did not match.
+[[mutant]]
+id      = "recursive-anti-join-keeps-the-matched"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "return plan.IsAnti ? scope.Minus(outer, matched) : matched;"
+replace = "return matched;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests"
+expect  = "killed"
+
+# A LEFT or FULL join pads the left rows that made no pair.
+[[mutant]]
+id      = "recursive-outer-join-left-unpadded"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "if (j.JoinType is DbspNet.Sql.Parser.Ast.JoinType.LeftOuter or DbspNet.Sql.Parser.Ast.JoinType.FullOuter)"
+replace = "if (j.JoinType is DbspNet.Sql.Parser.Ast.JoinType.FullOuter)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests"
+expect  = "killed"
+
+# An aggregate without GROUP BY has a row over no input.
+[[mutant]]
+id      = "recursive-global-aggregate-no-empty-row"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "if (groupCount > 0 || aggCount == 0)"
+replace = "if (groupCount >= 0 || aggCount == 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests"
+expect  = "killed"
