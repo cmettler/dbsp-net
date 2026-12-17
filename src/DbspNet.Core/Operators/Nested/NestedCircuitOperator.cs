@@ -28,6 +28,12 @@ public sealed record NestedLoopOptions
     /// </summary>
     public int MaxIterations { get; init; } = 10_000;
 
+    /// <summary>
+    /// What the loop computes, for messages: a step that fails at <see cref="MaxIterations"/> names it
+    /// (the SQL compiler gives the recursive query's relations). Not part of the loop's identity.
+    /// </summary>
+    public string? Name { get; init; }
+
     internal void Validate()
     {
         if (Rounds is { } rounds)
@@ -70,6 +76,7 @@ internal sealed class NestedCircuitOperator : IOperator, ISnapshotable, IIntrosp
     private readonly INestedExport[] _exports;
     private readonly int _rounds;
     private readonly int _maxIterations;
+    private readonly string? _name;
     private readonly int? _roundsOption;
     private string? _fingerprint;
 
@@ -87,6 +94,7 @@ internal sealed class NestedCircuitOperator : IOperator, ISnapshotable, IIntrosp
         _rounds = options.Rounds ?? int.MaxValue;
         _roundsOption = options.Rounds;
         _maxIterations = options.MaxIterations;
+        _name = options.Name;
     }
 
     /// <summary>The iterations the last outer step computed (iterations skipped as empty not counted).</summary>
@@ -106,7 +114,9 @@ internal sealed class NestedCircuitOperator : IOperator, ISnapshotable, IIntrosp
             if (next >= _maxIterations)
             {
                 throw new InvalidOperationException(
-                    $"nested circuit did not converge after {_maxIterations} iterations");
+                    _name is null
+                        ? $"nested circuit did not converge after {_maxIterations} iterations"
+                        : $"recursive query '{_name}' did not converge after {_maxIterations} iterations");
             }
 
             var iteration = next;

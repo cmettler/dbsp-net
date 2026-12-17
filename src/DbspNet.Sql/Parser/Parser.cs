@@ -789,6 +789,13 @@ public sealed class Parser
     private List<CteDefinition> ParseWithClause()
     {
         Expect(TokenKind.With);
+        if (IsContextualKeyword("mutually") && PeekAt(1).Kind == TokenKind.Recursive)
+        {
+            Advance();
+            Advance();
+            return ParseMutuallyRecursiveClause();
+        }
+
         // `WITH RECURSIVE` sets the flag on every CTE in this clause. SQL
         // standard: RECURSIVE permits self-reference; whether a CTE is
         // actually recursive is determined later by inspection.
@@ -807,6 +814,111 @@ public sealed class Parser
         }
 
         return ctes;
+    }
+
+    /// <summary>
+    /// The rest of <c>WITH MUTUALLY RECURSIVE [(option)] name (column type, …) AS (query), …</c>,
+    /// Materialize's syntax: at most one option, <c>RETURN AT RECURSION LIMIT n</c>,
+    /// <c>ERROR AT RECURSION LIMIT n</c> or <c>RECURSION LIMIT n</c> (the same as <c>ERROR AT</c>),
+    /// and every binding declares its columns with their types.
+    /// </summary>
+    private List<CteDefinition> ParseMutuallyRecursiveClause()
+    {
+        RecursionLimitOption? limit = null;
+        if (Peek().Kind == TokenKind.LParen)
+        {
+            Advance();
+            limit = ParseRecursionLimitOption();
+            if (Peek().Kind == TokenKind.Comma)
+            {
+                throw Error(
+                    Peek(),
+                    "more than one recursion limit given; give at most one of RECURSION LIMIT, ERROR AT RECURSION LIMIT, " +
+                    "RETURN AT RECURSION LIMIT");
+            }
+
+            Expect(TokenKind.RParen);
+        }
+
+        var clause = new MutuallyRecursiveClause(limit);
+        var bindings = new List<CteDefinition> { ParseMutuallyRecursiveBinding(clause) };
+        while (Peek().Kind == TokenKind.Comma)
+        {
+            Advance();
+            bindings.Add(ParseMutuallyRecursiveBinding(clause));
+        }
+
+        return bindings;
+    }
+
+    private RecursionLimitOption ParseRecursionLimitOption()
+    {
+        var action = RecursionLimitAction.Error;
+        if (IsContextualKeyword("return") || IsContextualKeyword("error"))
+        {
+            action = IsContextualKeyword("return") ? RecursionLimitAction.Return : RecursionLimitAction.Error;
+            Advance();
+            ExpectContextualKeyword("at");
+        }
+
+        ExpectContextualKeyword("recursion");
+        Expect(TokenKind.Limit);
+        var at = Peek();
+        var limit = ExpectLongLiteral("recursion limit");
+        if (limit is < 1 or > int.MaxValue)
+        {
+            throw Error(at, $"the recursion limit has to be between 1 and {int.MaxValue}, got {limit}");
+        }
+
+        return new RecursionLimitOption(action, (int)limit);
+    }
+
+    private CteDefinition ParseMutuallyRecursiveBinding(MutuallyRecursiveClause clause)
+    {
+        var name = ExpectIdentifier("binding name");
+        if (Peek().Kind != TokenKind.LParen)
+        {
+            throw Error(
+                Peek(),
+                $"WITH MUTUALLY RECURSIVE binding '{name}' must declare its columns and their types: " +
+                $"{name} (column type, ...) AS (...)");
+        }
+
+        Advance();
+        var columns = new List<CteColumn> { ParseMutuallyRecursiveColumn(name) };
+        while (Peek().Kind == TokenKind.Comma)
+        {
+            Advance();
+            columns.Add(ParseMutuallyRecursiveColumn(name));
+        }
+
+        Expect(TokenKind.RParen);
+        Expect(TokenKind.As);
+        Expect(TokenKind.LParen);
+        var query = ParseQuery();
+        Expect(TokenKind.RParen);
+        return new CteDefinition(name, query, IsRecursive: false, columns, clause);
+    }
+
+    private CteColumn ParseMutuallyRecursiveColumn(string binding)
+    {
+        var name = ExpectIdentifier("column name");
+        var type = ParseTypeSpec();
+        var t = Peek();
+        if (t.Kind == TokenKind.Not)
+        {
+            throw Error(
+                t,
+                $"column '{name}' of WITH MUTUALLY RECURSIVE binding '{binding}': the columns are nullable, NOT NULL " +
+                "is not supported");
+        }
+
+        if (t.Kind == TokenKind.Primary)
+        {
+            throw Error(t, $"column '{name}' of WITH MUTUALLY RECURSIVE binding '{binding}': keys are not supported");
+        }
+
+        return new CteColumn(name, type);
     }
 
     private CteDefinition ParseCteDefinition(bool recursive)
@@ -2442,6 +2554,16 @@ public sealed class Parser
     // ---------------- Token helpers ----------------
 
     private Token Peek() => _tokens[_pos];
+
+    private void ExpectContextualKeyword(string word)
+    {
+        if (!IsContextualKeyword(word))
+        {
+            throw Error(Peek(), $"expected {word.ToUpperInvariant()}, got {Describe(Peek())}");
+        }
+
+        Advance();
+    }
 
     private Token PeekAt(int offset)
     {

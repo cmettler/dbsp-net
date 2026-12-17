@@ -90,6 +90,12 @@ public class PersistenceConformanceTests : IDisposable
         ["recursive_left"] = "WITH RECURSIVE r AS (SELECT k AS n, 0 AS d FROM t UNION " +
                              "SELECT r.n, COALESCE(u.k, -1) AS d FROM r LEFT JOIN u ON r.d = u.k - 1 WHERE r.d >= 0) " +
                              "SELECT n, d FROM r",
+        // WITH MUTUALLY RECURSIVE: three relations of one loop, a set, a multiset and an aggregate.
+        ["recursive_mutual"] = "WITH MUTUALLY RECURSIVE " +
+                               "a (k INT, g INT) AS (SELECT k, g FROM t UNION SELECT b.k, t.g FROM b JOIN t ON b.g = t.k), " +
+                               "b (k INT, g INT) AS (SELECT a.k, a.g FROM a JOIN u ON a.g = u.k), " +
+                               "c (k INT, g INT) AS (SELECT k, MIN(g) FROM b GROUP BY k) " +
+                               "SELECT k, g FROM c",
         ["topk_partitioned"] = "SELECT k, g, v FROM (" +
                                "SELECT k, g, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY v DESC, k) AS rn FROM t" +
                                ") AS ranked WHERE rn <= 2",
