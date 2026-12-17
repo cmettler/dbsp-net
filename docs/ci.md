@@ -202,7 +202,7 @@ expect  = "killed"                    # killed | equivalent | open
 
 **Scope.** The core operators: in `DbspNet.Core`, Z-set collections and row comparison, the linear
 operators, integrate/distinct, the joins (incl. residuals and deferred residual errors), aggregation,
-TOP-K and rank, window aggregates, LATENESS and temporal filters, and the semi-naive fixpoint; in
+TOP-K and rank, window aggregates, LATENESS and temporal filters, and the nested circuit; in
 `DbspNet.Sql`, the structural and typed aggregators, the two expression compilers (3VL, NULLs,
 checked arithmetic), join and aggregate emission in `PlanToCircuit`, and the optimizer's narrowing
 gates. Left out: `BatchPlanEvaluator` (the oracle), the parser and resolver (sqllogictest covers

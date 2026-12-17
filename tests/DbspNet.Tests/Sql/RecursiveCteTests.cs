@@ -610,12 +610,12 @@ public class RecursiveCteTests
         Assert.Equal(2, q.Current.Count);
     }
 
-    // ---- Semi-naïve incremental path ----
+    // ---- Incremental steps ----
 
     [Fact]
     public void TransitiveClosure_ManySequentialInsertTicks_MatchesBatch()
     {
-        // Stress the semi-naïve incremental extension path: build a
+        // Stress the incremental extension across steps: build a
         // 10-node path graph one edge at a time across 9 separate ticks,
         // and confirm the final accumulated output matches what a single
         // batch tick would produce.
@@ -656,8 +656,8 @@ public class RecursiveCteTests
     [Fact]
     public void TransitiveClosure_InsertThenRetractThenInsert_StaysCorrect()
     {
-        // Exercise the retraction path: after semi-naïve extension, retract an
-        // edge (incremental delete-and-re-derive), then extend again.
+        // Exercise the retraction path: after an incremental extension,
+        // retract an edge, then extend again.
         var q = Compile(
             ["CREATE TABLE edges (src INT NOT NULL, dst INT NOT NULL)"],
             "WITH RECURSIVE reach AS ( " +
@@ -666,13 +666,13 @@ public class RecursiveCteTests
             "    SELECT r.src, e.dst FROM reach r JOIN edges e ON r.dst = e.src) " +
             "SELECT src, dst FROM reach");
 
-        // Tick 1: build 1→2→3 incrementally (second edge via semi-naïve).
+        // Ticks 1 and 2: build 1→2→3 incrementally (the second edge in a step of its own).
         q.Table("edges").Insert(1, 2);
         q.Step();
         q.Table("edges").Insert(2, 3);
         q.Step();
 
-        // Tick 3: retract the bridge → R drops to {(1,2)} via DRED.
+        // Tick 3: retract the bridge → R drops to {(1,2)}.
         q.Table("edges").Delete(2, 3);
         q.Step();
         Assert.Equal(-1, q.Current.WeightOf(new StructuralRow(2, 3)).Value);

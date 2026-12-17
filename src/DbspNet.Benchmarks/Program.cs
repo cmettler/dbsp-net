@@ -1437,7 +1437,7 @@ static void RunTransitiveClosureBenchmark(StringBuilder output)
     foreach (var n in new[] { 50, 100, 200, 500 })
     {
         // Path graph: 1→2→3→…→n. Closure has n(n−1)/2 pairs (quadratic
-        // output). The semi-naïve loop converges in O(n) iterations.
+        // output). The loop converges in O(n) iterations.
         var edgesDelta = new List<(object?[] Values, long Weight)>(n - 1);
         for (var i = 1; i < n; i++)
         {
@@ -1477,7 +1477,7 @@ static void RunTransitiveClosureBenchmark(StringBuilder output)
     }
 
     AppendTable(output, "Transitive closure — recursive CTE over a path graph",
-        "`WITH RECURSIVE reach AS (…)` over edges where the graph is a path `1→2→…→n`. Batch: fresh fixed-point, iterations × |R|. Incremental: the semi-naïve operator propagates only the rows newly reachable through the single added leaf edge (O(n) per update).",
+        "`WITH RECURSIVE reach AS (…)` over edges where the graph is a path `1→2→…→n`. Batch: fresh fixed-point, iterations × |R|. Incremental: the nested circuit propagates only the rows newly reachable through the single added leaf edge (O(n) per update).",
         rows);
 }
 
