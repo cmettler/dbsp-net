@@ -501,6 +501,66 @@ public class RecursiveCteTests
         Assert.Equal(1, q.Current.Count);
     }
 
+    /// <summary>
+    /// The base case gives <c>d</c> and <c>e</c> NOT NULL; the step's <c>LEFT JOIN</c> gives NULL in
+    /// <c>d</c> where the links end, and <c>e</c> takes the previous <c>d</c>, so it can be NULL once
+    /// <c>d</c> can. Both columns are nullable: a column of the recursion is nullable when a branch
+    /// can give it NULL, found by resolving the step again until no column changes (the typed path
+    /// lifted the loop's rows into a NOT NULL field and failed on the first NULL).
+    /// </summary>
+    private const string FollowLinks =
+        "WITH RECURSIVE r AS (SELECT src AS n, dst AS d, dst AS e FROM edges UNION " +
+        "SELECT r.n, l.dst, r.d FROM r LEFT JOIN links l ON r.d = l.src) SELECT n, d, e FROM r";
+
+    [Fact]
+    public void AStepThatGivesNull_MakesTheColumnNullable_AndWhatItFeeds()
+    {
+        var resolver = new Resolver(new Catalog());
+        foreach (var ddl in Graph)
+        {
+            resolver.Resolve(Parser.ParseStatement(ddl));
+        }
+
+        var columns = ((SelectPlan)resolver.Resolve(Parser.ParseStatement(FollowLinks))).Query.Schema.Columns;
+        Assert.False(columns[0].Type.Nullable);
+        Assert.True(columns[1].Type.Nullable);
+        Assert.True(columns[2].Type.Nullable);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AStepThatGivesNull_RunsOnBothPaths(bool structural)
+    {
+        var q = Compile(Graph, FollowLinks, new CompileOptions { ShareArrangements = structural });
+        q.Table("edges").Insert(1, 2);
+        q.Table("links").Insert(2, 3);
+        q.Step();
+
+        // (1,2,2), then (1,3,2) through the link, (1,NULL,3) where it ends, (1,NULL,NULL) after.
+        Assert.Equal(1, WeightOf(q.Current, 1, 2, 2));
+        Assert.Equal(1, WeightOf(q.Current, 1, 3, 2));
+        Assert.Equal(1, WeightOf(q.Current, 1, null, 3));
+        Assert.Equal(1, WeightOf(q.Current, 1, null, null));
+        Assert.Equal(4, q.Current.Count);
+
+        // 3 links on to 4: the end moves from 3 to 4.
+        q.Table("links").Insert(3, 4);
+        q.Step();
+        Assert.Equal(-1, WeightOf(q.Current, 1, null, 3));
+        Assert.Equal(1, WeightOf(q.Current, 1, 4, 3));
+        Assert.Equal(1, WeightOf(q.Current, 1, null, 4));
+        Assert.Equal(3, q.Current.Count);
+
+        q.Table("links").Delete(2, 3);
+        q.Step();
+        Assert.Equal(-1, WeightOf(q.Current, 1, 3, 2));
+        Assert.Equal(-1, WeightOf(q.Current, 1, 4, 3));
+        Assert.Equal(-1, WeightOf(q.Current, 1, null, 4));
+        Assert.Equal(1, WeightOf(q.Current, 1, null, 2));
+        Assert.Equal(4, q.Current.Count);
+    }
+
     [Fact]
     public void MinOnTheRecursion_ShortestDistances()
     {
