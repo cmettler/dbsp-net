@@ -153,6 +153,39 @@ public class RecursiveCtePbtTests
             "    SELECT a.src, b.dst FROM r a JOIN edges e ON a.dst = e.src JOIN r b ON e.dst = b.src) " +
             "SELECT src, dst FROM r"
         },
+        // UNION, and an aggregate the step reads beside the recursion: it compiles in front of
+        // the loop, and its retractions (a deleted maximum) enter the loop as changes.
+        {
+            "union-hoisted-aggregate",
+            ["edges"],
+            "WITH RECURSIVE far AS ( " +
+            "    SELECT src, dst FROM edges " +
+            "    UNION " +
+            "    SELECT f.src, m.dst FROM far f JOIN (SELECT src, MAX(dst) AS dst FROM edges GROUP BY src) m " +
+            "    ON f.dst = m.src) " +
+            "SELECT src, dst FROM far"
+        },
+        // An ordinary CTE in the WITH RECURSIVE clause, read by the base and the step.
+        {
+            "ordinary-cte-beside",
+            ["edges"],
+            "WITH RECURSIVE e AS (SELECT src, dst FROM edges WHERE src <> dst), r AS ( " +
+            "    SELECT src, dst FROM e " +
+            "    UNION ALL " +
+            "    SELECT r.src, e.dst FROM r JOIN e ON r.dst = e.src) " +
+            "SELECT src, dst FROM r"
+        },
+        // The self-reference inside a derived table of the step.
+        {
+            "derived-table-step",
+            ["edges", "links"],
+            "WITH RECURSIVE r AS ( " +
+            "    SELECT src, dst FROM links " +
+            "    UNION ALL " +
+            "    SELECT d.src, d.dst FROM (SELECT r.src, e.dst FROM r JOIN edges e ON r.dst = e.src " +
+            "    WHERE r.src <> e.dst) AS d) " +
+            "SELECT src, dst FROM r"
+        },
     };
 
     [Theory]

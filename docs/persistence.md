@@ -773,8 +773,8 @@ pass against the batch oracle, and the persistence suite covers spine
 snapshot round-trips for distinct / aggregate / inner / left-join
 compositions (`tests/.../Persistence/SpineSnapshotTests.cs`).
 
-Both earlier limits are gone. Recursive CTEs honour spine mode: the
-fixpoint's import-relation integral is a `SpineZSetTrace`. The typed-row
+Both earlier limits are gone, but for recursion: a recursive CTE's loop keeps its
+timed traces in memory in either family (`docs/design-nested-circuit.md`). The typed-row
 fast path also emits the spine family, using the emitted structs'
 generated `IComparable<TSelf>`. Spine is still not the default
 ([`decision-trace-family.md`](decision-trace-family.md) explains why). The

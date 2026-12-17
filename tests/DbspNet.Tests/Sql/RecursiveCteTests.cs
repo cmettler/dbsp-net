@@ -59,26 +59,28 @@ public class RecursiveCteTests
     // ---- Resolver errors ----
 
     [Fact]
-    public void Resolver_RecursiveCteMustBeUnionAll()
+    public void Resolver_RecursiveCteMustBeAUnion()
     {
         var cat = new Catalog();
         var r = new Resolver(cat);
         r.Resolve(Parser.ParseStatement("CREATE TABLE t (a INT NOT NULL)"));
 
-        Assert.Throws<ResolveException>(() => r.Resolve(Parser.ParseStatement(
-            "WITH RECURSIVE r AS (SELECT a FROM t) SELECT a FROM r")));
+        var e = Assert.Throws<ResolveException>(() => r.Resolve(Parser.ParseStatement(
+            "WITH RECURSIVE r AS (SELECT a FROM r) SELECT a FROM r")));
+        Assert.Contains("must be a UNION or UNION ALL", e.Message, StringComparison.Ordinal);
     }
 
     [Fact]
-    public void Resolver_RecursiveCteWithoutSelfReference_Throws()
+    public void WithRecursive_ACteThatDoesNotReadItself_IsAnOrdinaryCte()
     {
-        var cat = new Catalog();
-        var r = new Resolver(cat);
-        r.Resolve(Parser.ParseStatement("CREATE TABLE t (a INT NOT NULL)"));
-
-        // RECURSIVE declared but body never references itself.
-        Assert.Throws<ResolveException>(() => r.Resolve(Parser.ParseStatement(
-            "WITH RECURSIVE r AS (SELECT a FROM t UNION ALL SELECT a FROM t) SELECT a FROM r")));
+        // RECURSIVE marks the clause, not each CTE (standard SQL): a CTE that never reads itself is
+        // an ordinary CTE, a multiset like any query.
+        var q = Compile(
+            ["CREATE TABLE t (a INT NOT NULL)"],
+            "WITH RECURSIVE r AS (SELECT a FROM t UNION ALL SELECT a FROM t) SELECT a FROM r");
+        q.Table("t").Insert(1);
+        q.Step();
+        Assert.Equal(2, WeightOf(q.Current, 1));
     }
 
     [Fact]
@@ -292,18 +294,152 @@ public class RecursiveCteTests
         Assert.Equal(30 * 31 / 2, Chain(null).Current.Count); // DBSPNET_RECURSION_LIMIT's default, 10,000
     }
 
-    // ---- Non-recursive CTE still works ----
+    // ---- A loop's rounds and limit, set in the plan (what Logicanet's lowering does) ----
+
+    /// <summary>The plan of <paramref name="query"/>, its recursive loop given these rounds and limit.</summary>
+    private static LogicalPlan WithLoop(string[] ddl, string query, int? rounds, int? errorLimit)
+    {
+        var resolver = new Resolver(new Catalog());
+        foreach (var s in ddl)
+        {
+            resolver.Resolve(Parser.ParseStatement(s));
+        }
+
+        var plan = ((SelectPlan)resolver.Resolve(Parser.ParseStatement(query))).Query;
+        var scan = plan switch
+        {
+            CteScanPlan c => c,
+            ProjectPlan { Input: CteScanPlan c } => c,
+            _ => throw new InvalidOperationException("expected SELECT … FROM the recursive CTE"),
+        };
+        var old = (RecursivePlan)scan.Cte.Plan;
+        scan.Cte.Plan = new RecursivePlan(new RecursiveLoop(old.Loop.Relations, rounds, errorLimit), old.Index, old.Schema);
+        return plan;
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Rounds_GiveTheBoundedIteration_IncrementallyAndInTheOracle(bool structural)
+    {
+        var plan = WithLoop(["CREATE TABLE t (x INT NOT NULL)"], Counter, rounds: 5, errorLimit: null);
+        var q = PlanToCircuit.Compile(plan, options: new CompileOptions { ShareArrangements = structural });
+        var accumulated = ZSet<StructuralRow, Z64>.Empty;
+
+        q.Table("t").Insert(0);
+        q.Step();
+        accumulated += q.Current;
+        Assert.Equal(5, q.Current.Count); // 0 … 4: five applications of the body to the empty set
+
+        q.Table("t").Insert(10);
+        q.Step();
+        accumulated += q.Current;
+        Assert.Equal(5, q.Current.Count); // 10 … 14
+        Assert.Equal(1, WeightOf(q.Current, 14));
+
+        var oracle = BatchPlanEvaluator.Evaluate(plan, new BatchEvalContext(
+            new Dictionary<string, ZSet<StructuralRow, Z64>>(StringComparer.Ordinal)
+            {
+                ["t"] = ZSet.FromEntries([(new StructuralRow(0), Z64.One), (new StructuralRow(10), Z64.One)]),
+            },
+            []));
+        Assert.Equal(oracle, accumulated);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ALoopsOwnLimit_FailsTheStep_AndRoundsAboveTheGlobalLimitDoNot(bool structural)
+    {
+        var limited = PlanToCircuit.Compile(
+            WithLoop(["CREATE TABLE t (x INT NOT NULL)"], Counter, rounds: null, errorLimit: 7),
+            options: new CompileOptions { ShareArrangements = structural });
+        limited.Table("t").Insert(0);
+        var e = Assert.Throws<InvalidOperationException>(() => limited.Step());
+        Assert.Contains("did not converge after 7 iterations", e.Message, StringComparison.Ordinal);
+
+        // Rounds are a meaning, not a divergence: 60 of them under a global limit of 50 run.
+        var bounded = PlanToCircuit.Compile(
+            WithLoop(["CREATE TABLE t (x INT NOT NULL)"], Counter, rounds: 60, errorLimit: null),
+            options: new CompileOptions { RecursionLimit = 50, ShareArrangements = structural });
+        bounded.Table("t").Insert(0);
+        bounded.Step();
+        Assert.Equal(60, bounded.Current.Count);
+    }
+
+    // ---- WITH RECURSIVE: ordinary CTEs beside, UNION, self-references in subqueries, hoisting ----
 
     [Fact]
-    public void RecursiveFlagOnNonSelfReferencingCte_Rejected()
+    public void OrdinaryCtesBesideARecursiveOne_AndUnion_Work()
     {
-        // Consistency check: a CTE declared RECURSIVE must self-reference.
-        var cat = new Catalog();
-        var r = new Resolver(cat);
-        r.Resolve(Parser.ParseStatement("CREATE TABLE t (x INT NOT NULL)"));
+        // An ordinary CTE in the same WITH RECURSIVE clause, read by the recursive one; the
+        // recursive CTE joined by UNION rather than UNION ALL (a set either way).
+        var q = Compile(
+            ["CREATE TABLE edges (src INT NOT NULL, dst INT NOT NULL)"],
+            "WITH RECURSIVE e AS (SELECT src, dst FROM edges WHERE src <> dst), " +
+            "reach AS (SELECT src, dst FROM e UNION SELECT r.src, x.dst FROM reach r JOIN e x ON r.dst = x.src) " +
+            "SELECT src, dst FROM reach");
+        q.Table("edges").Insert(1, 2);
+        q.Table("edges").Insert(2, 3);
+        q.Table("edges").Insert(3, 3);
+        q.Step();
+        Assert.Equal(3, q.Current.Count);
+        Assert.Equal(1, WeightOf(q.Current, 1, 3));
+        Assert.Equal(0, WeightOf(q.Current, 3, 3));
+    }
 
-        Assert.Throws<ResolveException>(() => r.Resolve(Parser.ParseStatement(
-            "WITH RECURSIVE r AS (SELECT x FROM t UNION ALL SELECT x FROM t) SELECT x FROM r")));
+    [Fact]
+    public void ASelfReferenceInADerivedTable_IsRecursive()
+    {
+        // Before, only FROM's table references and expression subqueries counted: this branch was
+        // taken for a base case and failed to resolve.
+        var q = Compile(
+            ["CREATE TABLE t (x INT NOT NULL)"],
+            "WITH RECURSIVE r AS (SELECT x FROM t UNION ALL " +
+            "SELECT x FROM (SELECT x + 1 AS x FROM r WHERE x < 5) AS d) SELECT x FROM r");
+        q.Table("t").Insert(0);
+        q.Step();
+        Assert.Equal(6, q.Current.Count);
+        Assert.Equal(1, WeightOf(q.Current, 5));
+    }
+
+    [Fact]
+    public void ASelfReferenceInAnInSubquery_IsRecursive()
+    {
+        // Recognised as a recursive branch; IN on the recursion does not compile yet, and says so.
+        var e = Assert.Throws<InvalidOperationException>(() => Compile(
+            ["CREATE TABLE edges (src INT NOT NULL, dst INT NOT NULL)"],
+            "WITH RECURSIVE r AS (SELECT src AS n FROM edges UNION ALL " +
+            "SELECT dst AS n FROM edges WHERE src IN (SELECT n FROM r)) SELECT n FROM r"));
+        Assert.Contains("IN / EXISTS is not supported where it reads the recursion", e.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void WhatTheBodyReadsBesideTheRecursion_IsFullSql()
+    {
+        // The aggregate reads no recursion: it compiles in front of the loop, which imports it.
+        var q = Compile(
+            ["CREATE TABLE edges (src INT NOT NULL, dst INT NOT NULL)"],
+            "WITH RECURSIVE far AS (SELECT src, dst FROM edges UNION " +
+            "SELECT f.src, m.dst FROM far f JOIN (SELECT src, MAX(dst) AS dst FROM edges GROUP BY src) m " +
+            "ON f.dst = m.src) SELECT src, dst FROM far");
+        q.Table("edges").Insert(1, 2);
+        q.Table("edges").Insert(2, 3);
+        q.Table("edges").Insert(2, 4);
+        q.Step();
+
+        // Edges, then each farthest next hop: (1,4) through MAX(2 -> 3, 2 -> 4).
+        Assert.Equal(4, q.Current.Count);
+        Assert.Equal(1, WeightOf(q.Current, 1, 4));
+        Assert.Equal(0, WeightOf(q.Current, 1, 3));
+
+        q.Table("edges").Insert(2, 1);
+        q.Step();
+
+        // The edge, and through 1's farthest hop 1 -> 2 the pair (2, 2).
+        Assert.Equal(1, WeightOf(q.Current, 2, 1));
+        Assert.Equal(1, WeightOf(q.Current, 2, 2));
+        Assert.Equal(2, q.Current.Count);
     }
 
     // ---- Semi-naïve incremental path ----

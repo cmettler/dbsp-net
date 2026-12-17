@@ -129,43 +129,34 @@ reflect that shape, not a backlog.
       (`(SELECT count(*) FROM t1 AS x WHERE x.b<t1.b)`). Feldera
       decorrelates these through Calcite.
 - ~~**[P2]** DBSP-paper-faithful retraction propagation for recursive CTEs.~~
-  **Done.** `WITH RECURSIVE` evaluation is fully incremental on both trace
-  families. Insert ticks extend the preserved fixpoint `R` semi-naïvely (per-tick
-  cost proportional to the newly-reachable output, not the full closure).
-  Retraction ticks use Delete-and-Re-Derive: over-delete the R-tuples whose
-  derivation used a deleted input (propagated transitively through the old
-  graph), then re-derive those still reachable from the survivors via surviving
-  edges — correct under cycles and alternative derivation paths. Recursion
-  compiles onto a reusable Core nested-circuit (fixpoint) primitive
-  (`SemiNaiveFixpointOperator`); the old `RecursiveCteOp` is gone.
-  Correctness is held by a random insert/delete incremental≡batch PBT
-  (`RecursiveCtePbtTests`, flat and spine). The body reads its inputs as sets,
-  so a tick changes an input where it changes the input's support: a row of a
-  view with duplicate rows whose weight changes and stays positive is neither
-  inserted nor deleted (before, it counted as inserted and DRED's over-deletion
-  missed what was derived through it).
+  **Done.** `WITH RECURSIVE` compiles onto DBSP's nested circuit
+  (`NestedOperators.Nested`, `docs/design-nested-circuit.md`): every stream of
+  the loop carries its change in two dimensions, outer step and iteration, so a
+  step costs what it changes, inserts and deletes alike, under cycles and
+  alternative derivations. The plan is a `RecursiveLoop` read through
+  `RecursivePlan`: the relation starts empty and its body is applied until it no
+  longer changes. Whatever the body reads beside the recursion compiles in front
+  of the loop with the whole compiler and enters it as an import. Before, it
+  compiled onto `SemiNaiveFixpointOperator` (semi-naive inserts,
+  delete-and-re-derive deletes, inputs read as sets), which stays in Core until
+  a SQL benchmark has compared the two. Correctness is held by a random
+  insert/delete incremental≡batch PBT (`RecursiveCtePbtTests`, flat and spine)
+  against `BatchPlanEvaluator`, which iterates the body from scratch.
   <br/>
   The body may read the self-reference more than once (non-linear, `tc ⋈ tc`)
-  and a table more than once (`e1 ⋈ e2`, `edges a JOIN edges b`): every read is
-  an occurrence of its own, and the operator takes the change of the body one
-  occurrence at a time (`Δ ⋈ R_old ∪ R_new ⋈ Δ`, `ΔA ⋈ B_old ∪ A_new ⋈ ΔB`), for
-  inserts and for DRED's over-deletion alike. The PBT covers these shapes too,
-  against a naive fixpoint in `BatchPlanEvaluator`.
+  and a table more than once (`e1 ⋈ e2`, `edges a JOIN edges b`).
   <br/>
-  The general construction that lifts most of what follows, DBSP's nested
-  circuit with incremental joins, `DISTINCT`, aggregates and differences inside
-  the loop and several recursive variables, is in Core
-  (`NestedOperators.Nested`, `docs/design-nested-circuit.md`); `WITH
-  RECURSIVE` does not compile onto it yet.
-  <br/>
-  Remaining v1 restrictions on the recursive body:
-  - body must be a `UNION ALL` with at least one base case and one recursive branch
-  - body may reference only tables, views and the self-reference (not other
-    CTEs); a view the program inlines (no output, read once) compiles in front
-    of the loop, which imports it as it imports a table
-  - no aggregates, no subqueries, no outer joins inside the recursive body
-  - no nested recursion (recursive CTE inside recursive CTE)
-  - set semantics (duplicates collapsed per iteration) — deliberate
+  Rules and remaining restrictions:
+  - the body is a `UNION` or `UNION ALL` with at least one base case (it gives
+    the schema); `WITH RECURSIVE` marks the clause, so a CTE in it that does not
+    read itself is an ordinary CTE; a self-reference counts anywhere, in a
+    derived table or a subquery too
+  - where the body reads the recursion: filters, projections, inner joins,
+    `DISTINCT` and `UNION [ALL]`; aggregates, outer joins, subqueries and
+    negation there are next. What it reads beside the recursion is unrestricted.
+  - no nested recursion that reads the outer recursion; mutual recursion is
+    next (`WITH MUTUALLY RECURSIVE`)
+  - set semantics (a `DISTINCT` over the union, `UNION ALL` too) — deliberate
     deviation from strict `UNION ALL` bag semantics to guarantee termination
     on finite inputs. A limit of 10,000 iterations per step fails the step if
     a query diverges regardless, or if a derivation is longer than that (a
@@ -723,7 +714,7 @@ reflect that shape, not a backlog.
   built-in `LocalFileBlobStore` and `InMemoryBlobStore`. Every
   stateful SQL operator — `DistinctOp`, `IncrementalAggregateOp`,
   `IncrementalJoinOp`, `IncrementalLeftJoinOp`, `IncrementalFullJoinOp`,
-  `SemiNaiveFixpointOperator` (recursive CTEs) —
+  `NestedCircuitOperator` (recursive CTEs, its traces with their iterations) —
   implements `ISnapshotable` and round-trips its trace(s) as Arrow IPC
   via the `ArrowSqlSnapshotCodecs` registry. Snapshot manifests carry
   both a plan fingerprint (operator-type sequence with generic args)
@@ -837,9 +828,8 @@ reflect that shape, not a backlog.
   Deferred follow-ons: duration-literal sugar (`'1' HOUR`) and a first-class
   `INTERVAL` type (the bound is written today as a plain integer in native
   units); GC on the typed-row fast path (`LATENESS` forces the structural
-  compile); and a recursive-fixpoint retain-keys story
-  (`SemiNaiveFixpointOperator`'s materialised `_r` still grows unbounded — only
-  joins / aggregates / distinct are bounded so far).
+  compile); and a retain-keys story for recursion (the nested circuit's traces
+  still grow unbounded — only joins / aggregates / distinct are bounded so far).
 - **Temporal filters (`NOW()` / `CURRENT_TIMESTAMP`)** — **implemented** (the
   `mz_now()`-style advancing-clock model; the headline streaming feature). An
   injected, monotone, persisted per-circuit logical clock (`RootCircuit.AdvanceTime`,
@@ -990,9 +980,8 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
   `NestedOperators.Nested` (`NestedScope`), DBSP's incremental recursion after
   Feldera's `recursive()`, with joins, `DISTINCT`, aggregates and differences in
   the loop, several variables, bounded rounds (`docs/design-nested-circuit.md`).
-  Open: the SQL compiler onto it (`WITH RECURSIVE` still uses
-  `SemiNaiveFixpointOperator`), snapshots of a nested scope (a checkpoint of a
-  circuit holding one fails), spine-backed and parallel nested traces.
+  `WITH RECURSIVE` compiles onto it, and its snapshots save the loop's traces
+  with their iterations. Open: spine-backed and parallel nested traces.
 - Spine-backed Trace (layered LSM-style). Implemented in
   `DbspNet.Core.Operators.Stateful.Spine` —
   `SpineZSetTrace<TKey,TWeight>` and
@@ -1027,13 +1016,10 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
   spine-PBT and SQL compile tests plus dedicated
   `SpineCompileTests.Spine{Distinct,Aggregate,InnerJoin,LeftJoin}_ClosesOverTypedRow`
   that inspect the spine ops' closed generic args. Deferred follow-ons:
-    - ~~**[P1]** `RecursiveCteOp` has no spine sibling.~~ **Done.** Recursive
-      CTEs honour `TraceFamily.Spine`: the nested fixpoint circuit's import-
-      relation integrals use a `SpineZSetTrace` (via the `IImportTrace`
-      abstraction, with per-batch snapshot), the same family as every other
-      stateful site. The recursive body itself is stateless, so the import
-      integral is the only trace. Covered by the spine arm of
-      `RecursiveCtePbtTests` and a spine snapshot round-trip.
+    - **[P1]** The nested circuit has no spine sibling: under
+      `TraceFamily.Spine` a recursive CTE's loop keeps its timed traces in
+      memory (what it reads beside the recursion compiles in the spine family).
+      Before, `SemiNaiveFixpointOperator`'s import integrals were spine traces.
     - **[P2]** Trace-size-driven automatic flat/spine decision — today
       it's an explicit caller toggle.
 - Trace compaction / waterline — **implemented** for the spine traces.

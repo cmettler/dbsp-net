@@ -152,10 +152,10 @@ public sealed record SetOpQuery(
 /// <summary>
 /// A single CTE. When <see cref="IsRecursive"/> is true, the CTE body may
 /// reference itself by <see cref="Name"/>; the resolver partitions the
-/// query's UNION ALL branches into base cases (non-self-referencing) and
-/// recursive cases and produces a <c>RecursiveCtePlan</c>. A
-/// <c>WITH RECURSIVE</c> clause sets this flag on every CTE in the clause
-/// (self-reference is then allowed but not required for each).
+/// query's UNION [ALL] branches into base cases (non-self-referencing) and
+/// recursive cases and produces a recursive loop (<c>RecursivePlan</c>). A
+/// <c>WITH RECURSIVE</c> clause sets this flag on every CTE in the clause; a
+/// CTE that does not reference itself resolves as an ordinary CTE.
 /// </summary>
 public sealed record CteDefinition(string Name, SqlQuery Query, bool IsRecursive = false);
 

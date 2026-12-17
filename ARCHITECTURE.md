@@ -244,15 +244,16 @@ incrementalises against it. All of them implement `ISnapshotable`.
 | `LatenessOperator` | drops late rows; advances the `LATENESS` frontier |
 | `IntegrateOp` | stored output (the full view, not just deltas) |
 
-Recursion uses the nested-circuit primitives in `Core/Operators/Nested/`.
-`WITH RECURSIVE` compiles onto `SemiNaiveFixpointOperator` (body wired through
-`NestedScopeBuilder`): inserts are semi-naive and deletes use
-delete-and-re-derive (DRED); the body reads its inputs as sets.
+Recursion uses the nested circuit in `Core/Operators/Nested/`.
 `NestedOperators.Nested` (`NestedScope`) is DBSP's incremental recursion: a loop
 whose streams carry changes in two dimensions (outer step and iteration), with
 joins, `DISTINCT`, aggregates and differences inside and several recursive
-variables (`docs/design-nested-circuit.md`); the SQL compiler does not use it
-yet. `FixpointOperator` is the naive, recompute-every-tick form.
+variables (`docs/design-nested-circuit.md`). `WITH RECURSIVE` compiles onto it:
+its plan is a `RecursiveLoop` read through `RecursivePlan`; whatever the bodies
+read beside the recursion compiles in front of the loop and enters it as an
+import, and the part that reads the recursion is built of the scope's operators.
+`SemiNaiveFixpointOperator` (semi-naive inserts, delete-and-re-derive) and
+`FixpointOperator` (naive) are no longer built by the SQL compiler.
 
 Semi-joins and anti-joins are compiled in SQL from these operators. They have
 no dedicated operator.
