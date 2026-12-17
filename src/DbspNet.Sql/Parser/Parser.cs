@@ -186,7 +186,21 @@ public sealed class Parser
         return new ColumnDefinition(name, type, notNull, primaryKey, lateness);
     }
 
+    /// <summary>A type, and DuckDB's list of it: <c>T[]</c>, <c>T[][]</c>.</summary>
     private SqlTypeSpec ParseTypeSpec()
+    {
+        var spec = ParseBaseTypeSpec();
+        while (Peek().Kind == TokenKind.LBracket && PeekAt(1).Kind == TokenKind.RBracket)
+        {
+            Advance();
+            Advance();
+            spec = new SqlTypeSpec("LIST", Fields: [new RowFieldSpec("element", spec, Nullable: true)]);
+        }
+
+        return spec;
+    }
+
+    private SqlTypeSpec ParseBaseTypeSpec()
     {
         var t = Peek();
         switch (t.Kind)
@@ -688,8 +702,13 @@ public sealed class Parser
         }
 
         var items = ParseSelectItems();
-        Expect(TokenKind.From);
-        var from = ParseFromClause();
+        FromClause from = NoFromClause.Instance;
+        if (Peek().Kind == TokenKind.From)
+        {
+            Advance();
+            from = ParseFromClause();
+        }
+
         Expression? where = null;
         if (Peek().Kind == TokenKind.Where)
         {
@@ -1174,6 +1193,35 @@ public sealed class Parser
             }
 
             return new DerivedTableReference(inner, derivedAlias);
+        }
+
+        // UNNEST(list) [AS] alias [(column)]: a row per element, lateral.
+        if (IsContextualKeyword("unnest") && PeekAt(1).Kind == TokenKind.LParen)
+        {
+            Advance();
+            Expect(TokenKind.LParen);
+            var list = ParseExpression();
+            Expect(TokenKind.RParen);
+            string? unnestAlias = null;
+            if (Peek().Kind == TokenKind.As)
+            {
+                Advance();
+                unnestAlias = ExpectIdentifier("UNNEST alias");
+            }
+            else if (Peek().Kind == TokenKind.Identifier)
+            {
+                unnestAlias = Advance().Text;
+            }
+
+            string? column = null;
+            if (unnestAlias is not null && Peek().Kind == TokenKind.LParen)
+            {
+                Advance();
+                column = ExpectIdentifier("UNNEST column name");
+                Expect(TokenKind.RParen);
+            }
+
+            return new UnnestTableReference(list, unnestAlias, column);
         }
 
         var name = ExpectIdentifier("table name");
@@ -1772,11 +1820,31 @@ public sealed class Parser
                     expr = new CastExpression(expr, ParseTypeSpec());
                     break;
                 case TokenKind.LBracket:
-                    Advance();
-                    var index = ParseExpression();
-                    Expect(TokenKind.RBracket);
-                    expr = new FunctionCallExpression("array_extract", [expr, index], IsStar: false);
-                    break;
+                    {
+                        // x[i] (array_extract), or a slice x[a:b], x[:b], x[a:] (array_slice; both ends
+                        // included, an omitted one the list's first or last element).
+                        Advance();
+                        Expression? begin = Peek().Kind == TokenKind.Colon ? null : ParseExpression();
+                        if (Peek().Kind == TokenKind.Colon)
+                        {
+                            Advance();
+                            Expression? end = Peek().Kind == TokenKind.RBracket ? null : ParseExpression();
+                            Expect(TokenKind.RBracket);
+                            expr = new FunctionCallExpression(
+                                "array_slice",
+                                [
+                                    expr,
+                                    begin ?? new LiteralExpression(LiteralKind.Integer, 1L),
+                                    end ?? new LiteralExpression(LiteralKind.Integer, -1L),
+                                ],
+                                IsStar: false);
+                            break;
+                        }
+
+                        Expect(TokenKind.RBracket);
+                        expr = new FunctionCallExpression("array_extract", [expr, begin!], IsStar: false);
+                        break;
+                    }
                 case TokenKind.Dot when PeekAt(1).Kind == TokenKind.Identifier || Lexer.IsKeywordKind(PeekAt(1).Kind):
                     Advance();
                     var field = Advance().Text;
@@ -1795,6 +1863,25 @@ public sealed class Parser
     /// cannot be written in SQL (<c>$</c> starts no identifier), so only these spellings reach it.
     /// </summary>
     internal const string StructPackName = DbspNet.Sql.Expressions.StructValues.PackName;
+
+    /// <summary>A list literal <c>[a, b, c]</c>: DuckDB's <c>list_value(a, b, c)</c>.</summary>
+    private Expression ParseListLiteral()
+    {
+        Expect(TokenKind.LBracket);
+        var items = new List<Expression>();
+        if (Peek().Kind != TokenKind.RBracket)
+        {
+            items.Add(ParseExpression());
+            while (Peek().Kind == TokenKind.Comma)
+            {
+                Advance();
+                items.Add(ParseExpression());
+            }
+        }
+
+        Expect(TokenKind.RBracket);
+        return new FunctionCallExpression("list_value", items, IsStar: false);
+    }
 
     private Expression ParseStructLiteral()
     {
@@ -1888,6 +1975,11 @@ public sealed class Parser
                 return ParseExistsExpression();
             case TokenKind.LBrace:
                 return ParseStructLiteral();
+            case TokenKind.LBracket:
+                return ParseListLiteral();
+            case TokenKind.Identifier when t.Text == "array" && PeekAt(1).Kind == TokenKind.LBracket:
+                Advance(); // ARRAY[…], the standard's spelling
+                return ParseListLiteral();
             case TokenKind.Identifier:
                 return ParseIdentifierExpression();
             default:
@@ -2408,6 +2500,12 @@ public sealed class Parser
                 if (IsContextualKeyword("over"))
                 {
                     throw Error(first, "FILTER is not supported with a window function");
+                }
+
+                if (first.Text is "list" or "array_agg")
+                {
+                    // LIST keeps NULLs, so a filter cannot be read as a NULL value.
+                    throw Error(first, $"FILTER is not supported with {first.Text.ToUpperInvariant()}, which keeps NULL values");
                 }
 
                 // The first argument becomes NULL where the filter fails. Every aggregate ignores a

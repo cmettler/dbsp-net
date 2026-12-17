@@ -126,6 +126,9 @@ internal static class StateAttribution
                     case TemporalFilterPlan tf:
                         p = tf.Input;
                         continue;
+                    case UnnestPlan u:
+                        p = u.Input;
+                        continue;
                     case ScanPlan s when Inline.TryGetValue(s.TableName, out var inlined):
                         p = inlined;
                         continue;
@@ -1020,6 +1023,9 @@ internal static class StateAttribution
                         continue;
                     case TemporalFilterPlan tf:
                         node = tf.Input;
+                        continue;
+                    case UnnestPlan u:
+                        node = u.Input;
                         continue;
                     case ScanPlan s when m.Inline.TryGetValue(s.TableName, out var inlined):
                         node = inlined;

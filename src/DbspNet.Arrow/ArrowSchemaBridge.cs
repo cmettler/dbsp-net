@@ -56,6 +56,8 @@ public static class ArrowSchemaBridge
             SqlTimestampType => new TimestampType(TimeUnit.Microsecond, (string?)null),
             // A STRUCT is an Arrow struct of its fields, every one nullable.
             SqlStructType s => new StructType(s.Fields.Select(f => new Field(f.Name, ToArrowType(f.Type), nullable: true)).ToList()),
+            // A LIST is an Arrow list of its (nullable) elements; one of NULLs only stores them as INTEGER.
+            SqlListType l => new ListType(new Field("item", ToArrowType(ListElement(l)), nullable: true)),
             _ => throw new NotSupportedException(
                 $"no Arrow mapping for SQL type {type.Display}"),
         };
@@ -90,6 +92,10 @@ public static class ArrowSchemaBridge
     /// rejected — a connector must flatten or project them away first (the ROW-flatten
     /// precedent).
     /// </summary>
+    /// <summary>The element type a LIST is stored with: its own, or INTEGER for a list of NULLs only.</summary>
+    public static SqlType ListElement(SqlListType list) =>
+        list.Element is SqlNullType ? new SqlIntegerType(true) : list.Element;
+
     public static SqlType FromArrowType(IArrowType type, bool nullable = true)
     {
         ArgumentNullException.ThrowIfNull(type);

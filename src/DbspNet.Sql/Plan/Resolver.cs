@@ -407,9 +407,15 @@ public sealed class Resolver
 
             plan = WrapWithScalarSubqueries(plan, scope, selectSubs, out var selectSubMap);
             var preBound = BuildPreBoundFromBoolMaps(existsMap, inMap);
+            (plan, preBound) = WrapWithSelectUnnest(plan, stmt.Items, preBound);
             var projections = ResolveProjections(stmt.Items, plan.Schema, selectSubMap, preBound);
             LogicalPlan projected = new ProjectPlan(plan, projections, BuildProjectSchema(projections));
             return stmt.Distinct ? new DistinctPlan(projected) : projected;
+        }
+
+        if (stmt.Items.Any(i => i is ExpressionSelectItem esi && FindUnnests(esi.Expression).Count > 0))
+        {
+            throw new ResolveException("UNNEST in a SELECT that aggregates is not supported");
         }
 
         // Aggregation path. Resolve GROUP BY keys against the pre-aggregate
@@ -923,6 +929,8 @@ public sealed class Resolver
         null => false,
         TableReference tr => string.Equals(tr.TableName, name, StringComparison.Ordinal),
         DerivedTableReference d => QueryReferencesName(d.Query, name),
+        UnnestTableReference u => ExpressionReferencesName(u.List, name),
+        NoFromClause => false,
         WindowTableFunction w =>
             FromReferencesName(w.Source, name) || w.SizeArgs.Any(a => ExpressionReferencesName(a, name)),
         JoinClause jc =>
@@ -1878,7 +1886,7 @@ public sealed class Resolver
                 var w = (WindowFunctionExpression)wi.Expression;
                 var asCall = new FunctionCallExpression(w.FunctionName, w.Arguments, w.IsStar);
                 var kind = ToAggregateKind(asCall);
-                if (kind is AggregateKind.ApproxPercentile or AggregateKind.ArgMin or AggregateKind.ArgMax or AggregateKind.StringAgg)
+                if (kind is AggregateKind.ApproxPercentile or AggregateKind.ArgMin or AggregateKind.ArgMax or AggregateKind.StringAgg or AggregateKind.ListAgg)
                 {
                     throw new ResolveException(
                         $"{w.FunctionName.ToUpperInvariant()} is not supported as a window function");
@@ -2373,13 +2381,92 @@ public sealed class Resolver
         IReadOnlyDictionary<string, CteRef> cteScope,
         Schema? outerSchema = null) => from switch
     {
+        _ when LateralUnnest(from) is not null => throw new ResolveException(
+            "UNNEST needs a relation before it in FROM (a FROM of UNNEST alone, or a SELECT without FROM, is not supported yet)"),
         TableReference tr => ResolveTableReference(tr, cteScope),
         JoinClause jc => ResolveJoin(jc, cteScope),
         DerivedTableReference dt => ResolveDerivedTable(dt, cteScope, outerSchema),
         WindowTableFunction wtf => ResolveWindowTableFunction(wtf, cteScope, outerSchema),
         PreResolvedRelation pr => pr.Plan,
+        NoFromClause => throw new ResolveException("SELECT without FROM is not supported"),
         _ => throw new ResolveException($"unsupported FROM clause: {from.GetType().Name}"),
     };
+
+    /// <summary>
+    /// A FROM item that unnests a list over the items before it: <c>UNNEST(x) [AS] t[(c)]</c>, and DuckDB's
+    /// <c>(SELECT unnest(x) [AS c]) [AS] t</c> (a SELECT of one unnest and nothing else). Its list, the
+    /// table alias and the element column's name; null for any other item.
+    /// </summary>
+    private static (Expression List, string? Alias, string Column)? LateralUnnest(FromClause from) => from switch
+    {
+        UnnestTableReference u => (u.List, u.Alias, u.Column ?? u.Alias ?? "unnest"),
+        DerivedTableReference
+        {
+            Query: SelectStatement
+            {
+                From: NoFromClause, Where: null, Having: null, Distinct: false, GroupBy.Count: 0, Ctes.Count: 0,
+                Items: [ExpressionSelectItem { Expression: FunctionCallExpression { FunctionName: "unnest", Arguments: [var list], IsStar: false } } item],
+            },
+            Alias: var alias,
+        } => (list, alias, item is ExpressionSelectItem { Alias: { } column } ? column : "unnest"),
+        _ => null,
+    };
+
+    /// <summary>
+    /// <paramref name="input"/> with a row per element of <paramref name="list"/> over it (an
+    /// <see cref="UnnestPlan"/>), the element a column <paramref name="column"/> qualified by
+    /// <paramref name="alias"/>.
+    /// </summary>
+    private static UnnestPlan Unnest(LogicalPlan input, Expression list, string? alias, string column)
+    {
+        var resolved = ResolveScalarExpression(list, input.Schema);
+        var element = resolved.Type switch
+        {
+            SqlListType l => l.Element.WithNullable(true),
+            SqlNullType => SqlNullType.Instance,
+            _ => throw new ResolveException($"UNNEST takes a list, not {resolved.Type.Display}"),
+        };
+        return new UnnestPlan(input, resolved, input.Schema.Concat(new Schema([new SchemaColumn(column, element, alias)])));
+    }
+
+    /// <summary>A join whose one side unnests a list (<see cref="LateralUnnest"/>): the other side, unnested,
+    /// then the join's condition as a filter. The unnest reads the items before it; on the left it has none,
+    /// so it is unnested over the right and its column moved to the front.</summary>
+    private LogicalPlan ResolveUnnestJoin(JoinClause join, IReadOnlyDictionary<string, CteRef> cteScope)
+    {
+        if (join.Type != JoinType.Inner || join.UsingColumns is not null)
+        {
+            throw new ResolveException("UNNEST joins only as CROSS JOIN, a comma, or JOIN … ON");
+        }
+
+        LogicalPlan plan;
+        if (LateralUnnest(join.Right) is { } right)
+        {
+            plan = Unnest(ResolveFrom(join.Left, cteScope), right.List, right.Alias, right.Column);
+        }
+        else
+        {
+            var left = LateralUnnest(join.Left)!.Value;
+            var other = ResolveFrom(join.Right, cteScope);
+            ResolveScalarExpression(left.List, Schema.Empty); // nothing before it to read
+            var unnested = Unnest(other, left.List, left.Alias, left.Column);
+            var n = other.Schema.Count;
+            var reordered = Enumerable.Range(0, n + 1).Select(i => i == 0 ? n : i - 1).ToList();
+            var projections = reordered
+                .Select(i => new ProjectionItem(new ResolvedColumn(i, unnested.Schema[i].Type), unnested.Schema[i].Name, unnested.Schema[i].Qualifier))
+                .ToList();
+            plan = new ProjectPlan(unnested, projections, new Schema([.. reordered.Select(i => unnested.Schema[i])]));
+        }
+
+        if (join.OnCondition is LiteralExpression { Kind: LiteralKind.Boolean, Value: true })
+        {
+            return plan;
+        }
+
+        var on = ResolveScalarExpression(join.OnCondition!, plan.Schema);
+        EnsureBooleanCoercible(on, "JOIN ON");
+        return new FilterPlan(plan, on);
+    }
 
     /// <summary>
     /// Resolve a streaming windowing TVF (<c>TABLE(TUMBLE|HOP(…))</c>) to a window
@@ -2577,6 +2664,11 @@ public sealed class Resolver
 
     private LogicalPlan ResolveJoin(JoinClause join, IReadOnlyDictionary<string, CteRef> cteScope)
     {
+        if (LateralUnnest(join.Left) is not null || LateralUnnest(join.Right) is not null)
+        {
+            return ResolveUnnestJoin(join, cteScope);
+        }
+
         var left = ResolveFrom(join.Left, cteScope);
         var right = ResolveFrom(join.Right, cteScope);
         CheckNoDuplicateQualifiers(left.Schema, right.Schema);
@@ -4471,6 +4563,10 @@ public sealed class Resolver
                 WalkResolvedExpressions(sj.Input, action);
                 WalkResolvedExpressions(sj.Subquery, action);
                 break;
+            case UnnestPlan u:
+                action(u.List);
+                WalkResolvedExpressions(u.Input, action);
+                break;
             // Scan / CteScan / RecursiveCte: no resolved expressions to walk
             // (they're handled by their own machinery).
         }
@@ -4828,6 +4924,86 @@ public sealed class Resolver
     /// consults this dictionary at the top of its dispatch to short-circuit
     /// bound nodes into their lifted column reference.
     /// </summary>
+    /// <summary>
+    /// <c>unnest(x)</c> in a select list (DuckDB): the relation unnested by it (an <see cref="UnnestPlan"/>),
+    /// the call read as the element column wherever it stands. One unnest per SELECT.
+    /// </summary>
+    private static (LogicalPlan Plan, IReadOnlyDictionary<Expression, ResolvedExpression>? PreBound) WrapWithSelectUnnest(
+        LogicalPlan plan, IReadOnlyList<SelectItem> items, IReadOnlyDictionary<Expression, ResolvedExpression>? preBound)
+    {
+        var calls = items.OfType<ExpressionSelectItem>().SelectMany(i => FindUnnests(i.Expression)).Distinct().ToList();
+        if (calls.Count == 0)
+        {
+            return (plan, preBound);
+        }
+
+        if (calls.Count > 1)
+        {
+            throw new ResolveException("one UNNEST per SELECT is supported");
+        }
+
+        if (calls[0].Arguments.Count != 1)
+        {
+            throw new ResolveException("UNNEST takes one list");
+        }
+
+        var unnested = Unnest(plan, calls[0].Arguments[0], alias: null, "unnest");
+        var bound = preBound is null ? new Dictionary<Expression, ResolvedExpression>() : new Dictionary<Expression, ResolvedExpression>(preBound);
+        bound[calls[0]] = new ResolvedColumn(plan.Schema.Count, unnested.Schema[plan.Schema.Count].Type);
+        return (unnested, bound);
+    }
+
+    /// <summary>The <c>unnest(…)</c> calls in an expression (not inside a subquery).</summary>
+    private static List<FunctionCallExpression> FindUnnests(Expression expr)
+    {
+        var found = new List<FunctionCallExpression>();
+        Visit(expr);
+        return found;
+
+        void Visit(Expression e)
+        {
+            switch (e)
+            {
+                case FunctionCallExpression { FunctionName: "unnest" } call:
+                    found.Add(call);
+                    break;
+                case FunctionCallExpression fn:
+                    foreach (var a in fn.Arguments)
+                    {
+                        Visit(a);
+                    }
+
+                    break;
+                case BinaryExpression b:
+                    Visit(b.Left);
+                    Visit(b.Right);
+                    break;
+                case UnaryExpression u:
+                    Visit(u.Operand);
+                    break;
+                case CastExpression c:
+                    Visit(c.Operand);
+                    break;
+                case IsNullExpression n:
+                    Visit(n.Operand);
+                    break;
+                case CaseExpression ce:
+                    foreach (var w in ce.Whens)
+                    {
+                        Visit(w.Condition);
+                        Visit(w.Result);
+                    }
+
+                    if (ce.ElseResult is not null)
+                    {
+                        Visit(ce.ElseResult);
+                    }
+
+                    break;
+            }
+        }
+    }
+
     private static IReadOnlyDictionary<Expression, ResolvedExpression>? BuildPreBoundFromBoolMaps(
         IReadOnlyDictionary<ExistsExpression, BooleanSubqueryBinding> existsMap,
         IReadOnlyDictionary<InSubqueryExpression, BooleanSubqueryBinding> inMap)
@@ -5726,10 +5902,15 @@ public sealed class Resolver
         var operand = ResolveScalarExpression(cast.Operand, schema, subqueryMap, outerSchema, preBound);
         var target = TypeInference.FromSpec(cast.TargetType, nullable: cast.Safe || operand.Type.Nullable);
 
-        // A STRUCT casts to a STRUCT of the same field names, field by field; nothing else casts to or
-        // from one.
+        // A STRUCT casts to a STRUCT of the same field names, field by field, a LIST to a LIST, element by
+        // element; nothing else casts to or from one.
         if ((target is SqlStructType || operand.Type is SqlStructType) && operand.Type is not SqlNullType
             && !(target is SqlStructType ts && operand.Type is SqlStructType os && ts.SameNames(os)))
+        {
+            throw new ResolveException($"cannot cast {operand.Type.Display} to {target.Display}");
+        }
+
+        if ((target is SqlListType) != (operand.Type is SqlListType) && operand.Type is not SqlNullType)
         {
             throw new ResolveException($"cannot cast {operand.Type.Display} to {target.Display}");
         }
@@ -5857,7 +6038,7 @@ public sealed class Resolver
                 or "stddev" or "stddev_samp" or "stddev_pop"
                 or "variance" or "var_samp" or "var_pop"
                 or "arg_min" or "argmin" or "min_by" or "arg_max" or "argmax" or "max_by"
-                or "string_agg" or "group_concat" or "listagg" => true,
+                or "string_agg" or "group_concat" or "listagg" or "list" or "array_agg" => true,
             _ => false,
         };
     }
@@ -5930,6 +6111,7 @@ public sealed class Resolver
                 || a.Discrete != b.Discrete
                 || a.Distinct != b.Distinct
                 || !string.Equals(a.Separator, b.Separator, StringComparison.Ordinal)
+                || a.TopN != b.TopN
                 || !ResolvedExprEqual(a.Argument, b.Argument)
                 || !ResolvedExprEqual(a.Argument2, b.Argument2)
                 || (a.OrderBy?.Count ?? 0) != (b.OrderBy?.Count ?? 0))
@@ -5964,7 +6146,7 @@ public sealed class Resolver
     {
         var kind = ToAggregateKind(call);
         var name = call.FunctionName.ToUpperInvariant();
-        if (call.OrderBy is not null && kind != AggregateKind.StringAgg)
+        if (call.OrderBy is not null && kind is not (AggregateKind.StringAgg or AggregateKind.ListAgg))
         {
             throw new ResolveException($"ORDER BY inside the arguments is not supported for {name}");
         }
@@ -5974,19 +6156,36 @@ public sealed class Resolver
             case AggregateKind.ArgMin:
             case AggregateKind.ArgMax:
                 {
-                    if (call.Arguments.Count == 3)
+                    if (call.Arguments.Count is not (2 or 3))
                     {
-                        throw new ResolveException($"{name} with a count returns a list, which is not supported yet");
-                    }
-
-                    if (call.Arguments.Count != 2)
-                    {
-                        throw new ResolveException($"{name} takes a value and the argument it is chosen by");
+                        throw new ResolveException($"{name} takes a value, the argument it is chosen by, and an optional count");
                     }
 
                     var arg = ResolveScalarExpression(call.Arguments[0], schema);
                     var by = ResolveScalarExpression(call.Arguments[1], schema);
-                    return new AggregateCall(kind, arg, ComputeAggregateResultType(kind, arg.Type), Argument2: by);
+                    if (call.Arguments.Count == 2)
+                    {
+                        return new AggregateCall(kind, arg, ComputeAggregateResultType(kind, arg.Type), Argument2: by);
+                    }
+
+                    // ARG_MIN(a, v, n): the list of the a of the n first rows by v.
+                    var topN = call.Arguments[2] is LiteralExpression { Kind: LiteralKind.Integer, Value: long n } && n is > 0 and <= int.MaxValue
+                        ? (int)n
+                        : throw new ResolveException($"{name}'s count must be a positive integer constant");
+                    return new AggregateCall(kind, arg, new SqlListType(arg.Type.WithNullable(true), Nullable: true), Argument2: by, TopN: topN);
+                }
+
+            case AggregateKind.ListAgg:
+                {
+                    if (call.Arguments.Count != 1)
+                    {
+                        throw new ResolveException($"{name} takes one value");
+                    }
+
+                    var arg = ResolveScalarExpression(call.Arguments[0], schema);
+                    return new AggregateCall(
+                        kind, arg, ComputeAggregateResultType(kind, arg.Type),
+                        OrderBy: ResolveAggregateOrder(call, schema, name), Distinct: call.Distinct);
                 }
 
             case AggregateKind.StringAgg:
@@ -6011,32 +6210,9 @@ public sealed class Resolver
                             : throw new ResolveException($"{name}'s separator must be a constant string");
                     }
 
-                    List<SortKey>? orderBy = null;
-                    if (call.OrderBy is not null)
-                    {
-                        orderBy = new List<SortKey>(call.OrderBy.Count);
-                        foreach (var item in call.OrderBy)
-                        {
-                            if (call.Distinct && !AstEqual(item.Expression, call.Arguments[0]))
-                            {
-                                throw new ResolveException(
-                                    $"in {name}(DISTINCT …) the ORDER BY may only name the aggregated value");
-                            }
-
-                            var descending = item.Direction == SortDirection.Descending;
-                            var nullsFirst = item.Nulls switch
-                            {
-                                NullOrdering.NullsFirst => true,
-                                NullOrdering.NullsLast => false,
-                                _ => NullCollationMode.DefaultNullsFirst(descending),
-                            };
-                            orderBy.Add(new SortKey(ResolveScalarExpression(item.Expression, schema), descending, nullsFirst));
-                        }
-                    }
-
                     return new AggregateCall(
                         kind, arg, ComputeAggregateResultType(kind, arg.Type),
-                        OrderBy: orderBy, Distinct: call.Distinct, Separator: separator);
+                        OrderBy: ResolveAggregateOrder(call, schema, name), Distinct: call.Distinct, Separator: separator);
                 }
 
             default:
@@ -6045,6 +6221,36 @@ public sealed class Resolver
                     return new AggregateCall(kind, arg, ComputeAggregateResultType(kind, arg?.Type), fraction, discrete);
                 }
         }
+    }
+
+    /// <summary>An ordered aggregate's ORDER BY over the pre-aggregate schema; under DISTINCT it may only name
+    /// the aggregated value (DuckDB's rule).</summary>
+    private static List<SortKey>? ResolveAggregateOrder(FunctionCallExpression call, Schema schema, string name)
+    {
+        if (call.OrderBy is null)
+        {
+            return null;
+        }
+
+        var orderBy = new List<SortKey>(call.OrderBy.Count);
+        foreach (var item in call.OrderBy)
+        {
+            if (call.Distinct && !AstEqual(item.Expression, call.Arguments[0]))
+            {
+                throw new ResolveException($"in {name}(DISTINCT …) the ORDER BY may only name the aggregated value");
+            }
+
+            var descending = item.Direction == SortDirection.Descending;
+            var nullsFirst = item.Nulls switch
+            {
+                NullOrdering.NullsFirst => true,
+                NullOrdering.NullsLast => false,
+                _ => NullCollationMode.DefaultNullsFirst(descending),
+            };
+            orderBy.Add(new SortKey(ResolveScalarExpression(item.Expression, schema), descending, nullsFirst));
+        }
+
+        return orderBy;
     }
 
     /// <summary>
@@ -6372,6 +6578,7 @@ public sealed class Resolver
                 "min" => AggregateKind.Min,
                 "max" => AggregateKind.Max,
                 "string_agg" or "group_concat" or "listagg" => AggregateKind.StringAgg,
+                "list" or "array_agg" => AggregateKind.ListAgg,
                 _ => throw new ResolveException(
                     $"DISTINCT is not supported for {call.FunctionName.ToUpperInvariant()}"),
             };
@@ -6396,6 +6603,7 @@ public sealed class Resolver
             "arg_min" or "argmin" or "min_by" => AggregateKind.ArgMin,
             "arg_max" or "argmax" or "max_by" => AggregateKind.ArgMax,
             "string_agg" or "group_concat" or "listagg" => AggregateKind.StringAgg,
+            "list" or "array_agg" => AggregateKind.ListAgg,
             _ => throw new ResolveException($"unknown aggregate '{call.FunctionName}'"),
         };
     }
@@ -6408,6 +6616,8 @@ public sealed class Resolver
             case AggregateKind.ArgMax:
                 // The chosen row's first argument; NULL for a group with no row to choose.
                 return argType!.WithNullable(true);
+            case AggregateKind.ListAgg:
+                return new SqlListType(argType!.WithNullable(true), Nullable: true);
             case AggregateKind.StringAgg:
                 return new SqlVarcharType(null, true);
             case AggregateKind.CountStar:

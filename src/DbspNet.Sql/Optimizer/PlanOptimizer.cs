@@ -133,6 +133,8 @@ public static class PlanOptimizer
             // LAG/LEAD is likewise a pushdown barrier — a filter or projection
             // moved across it would change per-partition row positions.
             WindowOffsetPlan wo => wo with { Input = OptimizeNode(wo.Input) },
+            // UNNEST is a pushdown barrier too (its list reads the input's columns by position).
+            UnnestPlan u => u with { Input = OptimizeNode(u.Input) },
             DifferencePlan diff => new DifferencePlan(
                 OptimizeNode(diff.Left), OptimizeNode(diff.Right)),
             ScalarSubqueryJoinPlan s => s with

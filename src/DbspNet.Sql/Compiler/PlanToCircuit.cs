@@ -1316,6 +1316,10 @@ public static partial class PlanToCircuit
             case TemporalFilterPlan tf:
                 return Walk(tf.Input);
 
+            // Per row, like a projection: each row's elements stay on its worker.
+            case UnnestPlan u:
+                return Walk(u.Input);
+
             case CteScanPlan c:
                 return Walk(c.Cte.Plan);
 
@@ -2456,6 +2460,9 @@ public static partial class PlanToCircuit
             case ProjectPlan pr:
                 visit(pr.Input);
                 break;
+            case UnnestPlan u:
+                visit(u.Input);
+                break;
             case JoinPlan j:
                 visit(j.Left);
                 visit(j.Right);
@@ -2569,6 +2576,9 @@ public static partial class PlanToCircuit
                     break;
                 case FilterPlan f:
                     Walk(f.Input);
+                    break;
+                case UnnestPlan u:
+                    Walk(u.Input);
                     break;
                 case TemporalFilterPlan tf:
                     // A disappear-bounded temporal filter whose time key reduces to an
@@ -2745,6 +2755,9 @@ public static partial class PlanToCircuit
                     break;
                 case TemporalFilterPlan tf:
                     Walk(tf.Input);
+                    break;
+                case UnnestPlan u:
+                    Walk(u.Input);
                     break;
                 case ProjectPlan pr:
                     Walk(pr.Input);
@@ -2960,6 +2973,12 @@ public static partial class PlanToCircuit
 
             case TemporalFilterPlan tf:
                 return CompileTemporalFilter(builder, tf, ctx);
+
+            case UnnestPlan u:
+                {
+                    var input = CompilePlan(builder, u.Input, ctx);
+                    return builder.FlatMapRows<StructuralRow, StructuralRow, Z64>(input, UnnestRows(u, ctx.Codec));
+                }
 
             case JoinPlan j:
                 return CompileJoin(builder, j, ctx);
@@ -5548,6 +5567,9 @@ public static partial class PlanToCircuit
                 case TemporalFilterPlan:
                     throw Unsupported("a filter on NOW()");
 
+                case UnnestPlan u:
+                    return scope.FlatMap(Compile(u.Input), UnnestRows(u, Codec));
+
                 case RecursivePlan:
                     throw Unsupported("a recursive query nested in a recursive body");
 
@@ -6279,6 +6301,17 @@ public static partial class PlanToCircuit
         return () => scalar([]);
     }
 
+    /// <summary>An <see cref="UnnestPlan"/>'s rows for one input row: the row once per element of its list,
+    /// the element appended; none for a NULL or empty list.</summary>
+    internal static Func<StructuralRow, IEnumerable<StructuralRow>> UnnestRows(UnnestPlan plan, IRowCodec<StructuralRow> codec)
+    {
+        var list = ExpressionCompiler.CompileScalar(plan.List);
+        var schema = plan.Schema;
+        return row => list(row) is StructuralRow elements
+            ? Enumerable.Range(0, elements.Count).Select(i => AppendColumn(codec, schema, row, elements[i]))
+            : [];
+    }
+
     private static StructuralRow AppendColumn(IRowCodec<StructuralRow> codec, Schema? schema, StructuralRow row, object? value)
     {
         var vs = new object?[row.Count + 1];
@@ -6709,7 +6742,12 @@ public static partial class PlanToCircuit
         AggregateKind.ArgMin or AggregateKind.ArgMax => new SqlArgMinMaxAggregator(
             ExpressionCompiler.CompileScalar(call.Argument!),
             ExpressionCompiler.CompileScalar(call.Argument2!),
-            wantMin: call.Kind == AggregateKind.ArgMin),
+            wantMin: call.Kind == AggregateKind.ArgMin,
+            call.TopN),
+        AggregateKind.ListAgg => new SqlListAggAggregator(
+            ExpressionCompiler.CompileScalar(call.Argument!),
+            call.OrderBy ?? [],
+            call.Distinct),
         AggregateKind.StringAgg => new SqlStringAggAggregator(
             ExpressionCompiler.CompileScalar(call.Argument!),
             call.OrderBy ?? [],
@@ -6775,6 +6813,7 @@ public static partial class PlanToCircuit
             case AggregateKind.ArgMin:
             case AggregateKind.ArgMax:
             case AggregateKind.StringAgg:
+            case AggregateKind.ListAgg:
                 return BuildOrderedAggregator(call);
             default:
                 throw new InvalidOperationException($"unsupported aggregate kind {call.Kind}");

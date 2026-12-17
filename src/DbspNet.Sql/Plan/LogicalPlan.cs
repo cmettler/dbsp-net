@@ -515,6 +515,15 @@ public sealed record CorrelatedScalarSubqueryJoinPlan(
     Schema Schema,
     ResolvedExpression? EmptyValue = null) : LogicalPlan(Schema);
 
+/// <summary>
+/// DuckDB's <c>UNNEST</c> of a list: each row of <see cref="Input"/> once per element of
+/// <see cref="List"/> over it (a NULL or empty list gives none), the element appended as the last column.
+/// Linear, so incremental as a flat-map: a row's weight goes to each of its elements' rows. The resolver
+/// builds it for <c>unnest(x)</c> in a select list, for <c>UNNEST(x) AS t(c)</c> in FROM and for DuckDB's
+/// <c>(SELECT unnest(x) AS c) AS t</c>, each over the FROM items before it (lateral).
+/// </summary>
+public sealed record UnnestPlan(LogicalPlan Input, ResolvedExpression List, Schema Schema) : LogicalPlan(Schema);
+
 /// <summary>One equi-join conjunct: <c>left[LeftIndex] = right[RightIndex]</c>.</summary>
 public sealed record JoinEquality(int LeftIndex, int RightIndex, SqlType KeyType);
 
@@ -560,6 +569,13 @@ public enum AggregateKind
     ArgMax,
 
     /// <summary>
+    /// <c>LIST(x [ORDER BY …])</c> / <c>ARRAY_AGG</c> (DuckDB): the values as a list, NULLs included, each as
+    /// often as it occurs (once under <see cref="AggregateCall.Distinct"/>), in the order's order, ties and an
+    /// unordered call by the value (NULL last); NULL for a group with no rows.
+    /// </summary>
+    ListAgg,
+
+    /// <summary>
     /// <c>STRING_AGG(x [, sep] [ORDER BY …])</c> (also <c>GROUP_CONCAT</c>, <c>LISTAGG</c>): the non-NULL
     /// values as text joined by <see cref="AggregateCall.Separator"/> (<c>,</c> by default), each as often
     /// as it occurs, in <see cref="AggregateCall.OrderBy"/>'s order, ties and an unordered call by the
@@ -580,7 +596,8 @@ public enum AggregateKind
 /// approximate either way). <see cref="Argument2"/> is a second argument (the ordering value of
 /// <see cref="AggregateKind.ArgMin"/> and <see cref="AggregateKind.ArgMax"/>); <see cref="OrderBy"/> an
 /// ordered aggregate's order (<see cref="AggregateKind.StringAgg"/>); <see cref="Distinct"/> its
-/// <c>DISTINCT</c>; <see cref="Separator"/> <see cref="AggregateKind.StringAgg"/>'s constant separator. A
+/// <c>DISTINCT</c>; <see cref="Separator"/> <see cref="AggregateKind.StringAgg"/>'s constant separator;
+/// <see cref="TopN"/> the count of <c>ARG_MIN(a, v, n)</c>, which gives a list of the first n. A
 /// rewrite of the input's columns goes through <see cref="MapExpressions"/>, which reaches them all.
 /// </summary>
 public sealed record AggregateCall(
@@ -589,7 +606,8 @@ public sealed record AggregateCall(
     ResolvedExpression? Argument2 = null,
     IReadOnlyList<SortKey>? OrderBy = null,
     bool Distinct = false,
-    string? Separator = null)
+    string? Separator = null,
+    int? TopN = null)
 {
     /// <summary>Every expression the call evaluates over its input row.</summary>
     public IEnumerable<ResolvedExpression> Expressions()

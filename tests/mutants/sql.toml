@@ -1501,8 +1501,8 @@ expect  = "killed"
 [[mutant]]
 id      = "struct-comparison-not-by-field"
 file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
-find    = "if (leftType is SqlStructType || rightType is SqlStructType)"
-replace = "if (leftType is SqlStructType && rightType is SqlNullType)"
+find    = "if (leftType is SqlStructType or SqlListType || rightType is SqlStructType or SqlListType)"
+replace = "if (leftType is SqlStructType or SqlListType && rightType is SqlNullType)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.StructTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.StructsDuckDbTests"
 expect  = "killed"
 
@@ -1528,8 +1528,8 @@ expect  = "killed"
 [[mutant]]
 id      = "struct-input-unchecked"
 file    = "src/DbspNet.Sql/Compiler/InputContract.cs"
-find    = "SqlStructType => ValueCheck.Struct,"
-replace = "SqlStructType => ValueCheck.None,"
+find    = "SqlStructType or SqlListType => ValueCheck.Struct,"
+replace = "SqlStructType or SqlListType => ValueCheck.None,"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.StructTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.StructsDuckDbTests"
 expect  = "killed"
 
@@ -1540,4 +1540,94 @@ file    = "src/DbspNet.Arrow/ArrowColumns.cs"
 find    = "if (structs.IsNull(from + i))"
 replace = "if (structs.IsNull(from + i) && i < 0)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.StructSnapshotTests"
+expect  = "killed"
+
+# LIST (DuckDB's). An index is 1-based...
+[[mutant]]
+id      = "list-index-zero-based"
+file    = "src/DbspNet.Sql/Expressions/ListFunctions.cs"
+find    = "var p = index > 0 ? index - 1 : index < 0 ? list.Count + index : -1;"
+replace = "var p = index > 0 ? index : index < 0 ? list.Count + index : -1;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListsDuckDbTests|FullyQualifiedName~DbspNet.Tests.Sql.UnnestTests"
+expect  = "killed"
+
+# ...a slice includes both ends...
+[[mutant]]
+id      = "list-slice-end-excluded"
+file    = "src/DbspNet.Sql/Expressions/ListFunctions.cs"
+find    = "Of(Items(l).Skip((int)b - 1).Take((int)(e - b + 1)))"
+replace = "Of(Items(l).Skip((int)b - 1).Take((int)(e - b)))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListsDuckDbTests|FullyQualifiedName~DbspNet.Tests.Sql.UnnestTests"
+expect  = "killed"
+
+# ...list_contains of NULL is NULL...
+[[mutant]]
+id      = "list-contains-null-is-false"
+file    = "src/DbspNet.Sql/Expressions/ListFunctions.cs"
+find    = "return value is null ? null : Items(l).Any("
+replace = "return value is null ? false : Items(l).Any("
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListsDuckDbTests|FullyQualifiedName~DbspNet.Tests.Sql.UnnestTests"
+expect  = "killed"
+
+# ...`||` on lists is NULL if either is (list_concat reads NULL as empty)...
+[[mutant]]
+id      = "list-or-operator-reads-null-as-empty"
+file    = "src/DbspNet.Sql/Expressions/ListFunctions.cs"
+find    = "lists.Any(l => l is null) ? null : Concat(lists);"
+replace = "Concat(lists);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListsDuckDbTests|FullyQualifiedName~DbspNet.Tests.Sql.UnnestTests"
+expect  = "killed"
+
+# ...list_sort puts NULLs last by default...
+[[mutant]]
+id      = "list-sort-nulls-first"
+file    = "src/DbspNet.Sql/Expressions/ListFunctions.cs"
+find    = "        var nullsFirst = false;\n        foreach (var o in options)"
+replace = "        var nullsFirst = true;\n        foreach (var o in options)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListsDuckDbTests|FullyQualifiedName~DbspNet.Tests.Sql.UnnestTests"
+expect  = "killed"
+
+# ...array_to_string of NULLs only is NULL...
+[[mutant]]
+id      = "array-to-string-of-nulls-empty"
+file    = "src/DbspNet.Sql/Expressions/ListFunctions.cs"
+find    = "if (parts.Count == 0 && l.Count > 0)"
+replace = "if (parts.Count == 0 && l.Count < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListsDuckDbTests|FullyQualifiedName~DbspNet.Tests.Sql.UnnestTests"
+expect  = "killed"
+
+# ...LIST keeps NULL values...
+[[mutant]]
+id      = "list-agg-drops-nulls"
+file    = "src/DbspNet.Sql/Compiler/OrderedAggregators.cs"
+find    = "cells[^1] = _valueExtract(row);"
+replace = "cells[^1] = _valueExtract(row); if (cells[^1] is null) return null;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListsDuckDbTests|FullyQualifiedName~DbspNet.Tests.Sql.UnnestTests"
+expect  = "killed"
+
+# ...ARG_MIN(a, v, n) counts a row as often as it occurs...
+[[mutant]]
+id      = "arg-min-n-row-once"
+file    = "src/DbspNet.Sql/Compiler/OrderedAggregators.cs"
+find    = "for (var k = 0L; k < w && chosen.Count < n; k++)"
+replace = "for (var k = 0L; k < 1 && chosen.Count < n; k++)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListsDuckDbTests|FullyQualifiedName~DbspNet.Tests.Sql.UnnestTests"
+expect  = "killed"
+
+# ...UNNEST gives a row per element...
+[[mutant]]
+id      = "unnest-first-element-only"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "? Enumerable.Range(0, elements.Count).Select(i => AppendColumn(codec, schema, row, elements[i]))"
+replace = "? Enumerable.Range(0, Math.Min(elements.Count, 1)).Select(i => AppendColumn(codec, schema, row, elements[i]))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListsDuckDbTests|FullyQualifiedName~DbspNet.Tests.Sql.UnnestTests"
+expect  = "killed"
+
+# ...and Arrow keeps a NULL list apart from an empty one.
+[[mutant]]
+id      = "arrow-list-validity-lost"
+file    = "src/DbspNet.Arrow/ArrowColumns.cs"
+find    = "if (lists.IsNull(from + i))"
+replace = "if (lists.IsNull(from + i) && i < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ListSnapshotTests"
 expect  = "killed"

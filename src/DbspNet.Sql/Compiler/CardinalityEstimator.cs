@@ -47,6 +47,9 @@ internal static class CardinalityEstimator
             case TemporalFilterPlan tf:
                 return Estimate(tf.Input, lookup);
 
+            case UnnestPlan u:
+                return Estimate(u.Input, lookup);
+
             case DistinctPlan d:
                 return Estimate(d.Input, lookup); // distinct rows <= input rows.
 

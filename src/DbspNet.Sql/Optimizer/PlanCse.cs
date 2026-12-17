@@ -84,6 +84,7 @@ public static class PlanCse
             WindowAggregatePlan wa => wa with { Input = Intern(wa.Input, interner) },
             WindowOffsetPlan wo => wo with { Input = Intern(wo.Input, interner) },
             TemporalFilterPlan tf => tf with { Input = Intern(tf.Input, interner) },
+            UnnestPlan u => u with { Input = Intern(u.Input, interner) },
             ScalarSubqueryJoinPlan s => s with
             {
                 Input = Intern(s.Input, interner),

@@ -497,7 +497,7 @@ public static class ExpressionCompiler
             Expression.Equal(r, NullObject));
 
         Expression compute;
-        if (leftType is SqlStructType || rightType is SqlStructType)
+        if (leftType is SqlStructType or SqlListType || rightType is SqlStructType or SqlListType)
         {
             // STRUCT values in DuckDB's order (SqlValueOrder): field by field, a NULL field equal to a
             // NULL field and above every value. Both sides have the common struct type.
@@ -635,6 +635,17 @@ public static class ExpressionCompiler
             typeof(StructValues).GetMethod(nameof(StructValues.Cast))!, operand, Expression.Constant(fields));
     }
 
+    /// <summary>A LIST cast to a LIST (the resolver allows no other): each element cast to the new element
+    /// type; a NULL list stays NULL.</summary>
+    private static Expression BuildListCast(ResolvedCast cast, Expression operand)
+    {
+        var from = ((SqlListType)cast.Operand.Type).Element;
+        var to = ((SqlListType)cast.Type).Element;
+        var element = CompileScalar(new ResolvedCast(new ResolvedColumn(0, from), to, cast.Safe));
+        return Expression.Call(
+            typeof(ListValues).GetMethod(nameof(ListValues.Cast))!, operand, Expression.Constant(element));
+    }
+
     private static Expression BuildCastValue(ResolvedCast cast, Expression operand)
     {
         var value = BuildCastValueCore(cast, operand);
@@ -654,6 +665,11 @@ public static class ExpressionCompiler
         if (cast.Type is SqlStructType || cast.Operand.Type is SqlStructType)
         {
             return BuildStructCast(cast, operand);
+        }
+
+        if (cast.Type is SqlListType || cast.Operand.Type is SqlListType)
+        {
+            return BuildListCast(cast, operand);
         }
         var srcClr = ClrOf(cast.Operand.Type);
         var dstClr = ClrOf(cast.Type);

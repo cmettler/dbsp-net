@@ -306,6 +306,7 @@ public static class PlanColumnLiveness
         CteScanPlan => System.Array.Empty<LogicalPlan>(), // body handled by the caller
         FilterPlan f => new[] { f.Input },
         TemporalFilterPlan tf => new[] { tf.Input },
+        UnnestPlan un => new[] { un.Input },
         ProjectPlan pr => new[] { pr.Input },
         JoinPlan j => new[] { j.Left, j.Right },
         AggregatePlan a => new[] { a.Input },
@@ -609,6 +610,9 @@ public static class PlanColumnLiveness
             // --- conservative (all-input-live) for node kinds not yet modelled ---
             case TemporalFilterPlan tf:
                 MarkAllLive(tf.Input, acc, active);
+                break;
+            case UnnestPlan un:
+                MarkAllLive(un.Input, acc, active);
                 break;
             case SemiJoinPlan sj:
                 MarkAllLive(sj.Input, acc, active);

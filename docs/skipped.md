@@ -251,7 +251,11 @@ reflect that shape, not a backlog.
   except — min/clamped-subtract of weights). DbspNet supports the
   set-semantics variants: `UNION` / `UNION ALL` / `INTERSECT` / `EXCEPT`.
   Feldera supports neither `INTERSECT ALL` nor `EXCEPT ALL`.
-- **[P2]** `UNNEST`, `LATERAL`. Feldera supports both.
+- `UNNEST` — **implemented** for a list: in a select list, `UNNEST(x) [AS] t[(c)]` in FROM and
+  DuckDB's `(SELECT unnest(x) AS c) AS t`, each lateral over the FROM items before it
+  (`UnnestPlan`, a flat-map). Open: an UNNEST alone in FROM or a SELECT without FROM (needs a
+  constant relation), an UNNEST in a correlated subquery, `WITH ORDINALITY`, `LEFT JOIN UNNEST`.
+- **[P2]** `LATERAL` in general. Feldera supports it.
 - **[P2]** `GROUPING SETS`, `ROLLUP`, `CUBE`.
 - `ORDER BY` / `LIMIT` / `OFFSET` / `FETCH FIRST` (incremental TOP-K) —
   **implemented**. The parser wraps any query expression in an
@@ -523,8 +527,9 @@ reflect that shape, not a backlog.
   so they are functions of the weights summed per value, like the per-value presence aggregates
   of row A of `docs/input-contract.md`. Structural + spine + batch oracle and recursive loops; the
   typed path falls back; not as window functions. Checked against DuckDB 2.0.1 over random
-  histories (`OrderedAggregatesDuckDbTests`). Open: `ARG_MIN(a, v, n)` (a list) and `ARRAY_AGG`
-  (`RESPECT|IGNORE NULLS`), with the LIST type.
+  histories (`OrderedAggregatesDuckDbTests`). `ARG_MIN(a, v, n)` (a list of the first n) and
+  `LIST(x [ORDER BY …])` / `ARRAY_AGG` (NULLs kept, `DISTINCT`) came with the LIST type
+  (`docs/design-nested-types.md` § LIST as a value); `RESPECT|IGNORE NULLS` is open.
 - **[P2]** Bitwise aggregates: `BIT_AND`, `BIT_OR`, `BIT_XOR`.
 - **[P2]** Boolean aggregates: `BOOL_AND`/`EVERY`, `BOOL_OR`/`SOME`,
   `LOGICAL_AND`, `LOGICAL_OR`, `COUNTIF`.
@@ -791,8 +796,11 @@ reflect that shape, not a backlog.
   a runtime value, round-trippable through Arrow `StructArray`) remains **[P2]** —
   needed only for whole-struct values and as the shared foundation for **ARRAY**
   (which cannot be flattened — variable arity). See `docs/design-nested-types.md`.
-- **[P2]** ARRAY, MAP. Feldera supports both. ARRAY specifically needs the
-  first-class composite-value machinery (see above and `design-nested-types.md`).
+- LIST (DuckDB's `T[]`; Feldera's ARRAY) — **implemented** (2026-12,
+  `docs/design-nested-types.md` § LIST as a value): literals, `[i]`, slices, the list functions
+  with DuckDB's names and Feldera's aliases, casts, comparisons, list aggregates, `UNNEST`,
+  Arrow list columns. Typed path falls back; no lambdas (`list_transform`, `list_filter`).
+- **[P2]** MAP. Feldera supports it.
 - **[P2]** BINARY, VARBINARY, UUID.
 - **[P3]** VARIANT (dynamic / JSON). Feldera supports it but restricts it
   in table schemas.

@@ -215,6 +215,19 @@ public abstract record FromClause;
 public sealed record TableReference(string TableName, string? Alias) : FromClause;
 
 /// <summary>
+/// <c>UNNEST(list) [AS] alias [(column)]</c> in FROM: a row per element of the list, read over the FROM items
+/// before it (lateral). The element column is <see cref="Column"/>, else the alias, else <c>unnest</c>.
+/// </summary>
+public sealed record UnnestTableReference(Expression List, string? Alias, string? Column) : FromClause;
+
+/// <summary>A SELECT without FROM. Only DuckDB's lateral unnest, <c>(SELECT unnest(x) AS c) AS t</c>, is
+/// resolved from it; anything else is refused.</summary>
+public sealed record NoFromClause : FromClause
+{
+    public static readonly NoFromClause Instance = new();
+}
+
+/// <summary>
 /// A subquery appearing in <c>FROM</c>: <c>FROM (SELECT …) AS t</c>. The
 /// alias is required (SQL standard — without it the inner columns have no
 /// referenceable qualifier). Inside the query body every column of the
