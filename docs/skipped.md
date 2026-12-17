@@ -777,7 +777,11 @@ reflect that shape, not a backlog.
   hold (docs/design-data-errors.md). Arithmetic on such a column, and a column declared
   SMALLINT, still run as INTEGER: `s + s` of two SMALLINT 30000s is 60000, where Feldera
   raises.
-- **ROW/STRUCT** — `ROW(field TYPE, …)` column declarations (nested) and
+- **STRUCT** (DuckDB's) as a first-class value — **implemented** (2026-12,
+  `docs/design-nested-types.md` § STRUCT as a value): one column, equality and order by
+  field (a NULL field equal to a NULL field and last, as in DuckDB), `{a: x}`, `struct_pack`,
+  `s.a`, `s['a']`, `struct_extract`, `::` casts, Arrow struct columns. Typed path falls back.
+- **ROW** — `ROW(field TYPE, …)` column declarations (nested) and
   multi-level dotted field access (`cm.Customer.ContactInfo.C_PHONE_1.C_CTRY_CODE`)
   are **[DONE]**, but by FLATTENING at CREATE TABLE — a ROW column expands into
   dotted-name scalar leaf columns, and there is **no runtime struct value**.

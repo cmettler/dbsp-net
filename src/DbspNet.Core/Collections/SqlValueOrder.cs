@@ -18,8 +18,40 @@ public static class SqlValueOrder
     {
         double x when b is double y => Compare(x, y),
         float x when b is float y => Compare(x, y),
+        StructuralRow x when b is StructuralRow y => Compare(x, y),
         _ => ((IComparable)a).CompareTo(b),
     };
+
+    /// <summary>
+    /// Two STRUCT values, field by field: the first field that differs decides, a NULL field above every
+    /// value and equal to a NULL field (DuckDB's order of nested values); a shorter value first.
+    /// </summary>
+    public static int Compare(StructuralRow a, StructuralRow b)
+    {
+        var n = Math.Min(a.Count, b.Count);
+        for (var i = 0; i < n; i++)
+        {
+            var x = a[i];
+            var y = b[i];
+            if (x is null || y is null)
+            {
+                if (x is null && y is null)
+                {
+                    continue;
+                }
+
+                return x is null ? 1 : -1;
+            }
+
+            var c = Compare(x, y);
+            if (c != 0)
+            {
+                return c;
+            }
+        }
+
+        return a.Count.CompareTo(b.Count);
+    }
 
     public static int Compare(double a, double b)
     {

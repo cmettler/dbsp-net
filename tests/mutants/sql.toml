@@ -1478,3 +1478,66 @@ find    = "newAggregates.Add(call.MapExpressions(e => ExpressionRewriter.RemapCo
 replace = "newAggregates.Add(new AggregateCall(call.Kind, call.Argument is null ? null : ExpressionRewriter.RemapColumnIndices(call.Argument, remap), call.ResultType));"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.PlanOptimizerTests"
 expect  = "killed"
+
+# STRUCT (DuckDB's) as one value. A dotted name that names no column reads a struct column's field...
+[[mutant]]
+id      = "struct-dotted-field-unresolved"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "if (TryStructField(cr, schema, outer: false) is { } field)"
+replace = "if (cr.Qualifier is null && TryStructField(cr, schema, outer: false) is { } field)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.StructTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.StructsDuckDbTests"
+expect  = "killed"
+
+# ...a STRUCT column stays one column (only ROW flattens)...
+[[mutant]]
+id      = "struct-column-flattened"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "if (c.Type is { Name: \"ROW\", Fields: not null })"
+replace = "if (c.Type is { Fields: not null })"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.StructTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.StructsDuckDbTests"
+expect  = "killed"
+
+# ...structs compare field by field...
+[[mutant]]
+id      = "struct-comparison-not-by-field"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "if (leftType is SqlStructType || rightType is SqlStructType)"
+replace = "if (leftType is SqlStructType && rightType is SqlNullType)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.StructTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.StructsDuckDbTests"
+expect  = "killed"
+
+# ...a cast casts each field...
+[[mutant]]
+id      = "struct-cast-keeps-the-fields"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "fields[i] = source.WithNullable(true) == target.WithNullable(true)"
+replace = "fields[i] = true"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.StructTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.StructsDuckDbTests"
+expect  = "killed"
+
+# ...two structs unify only with the same field names...
+[[mutant]]
+id      = "struct-unifies-without-names"
+file    = "src/DbspNet.Sql/Plan/TypeInference.cs"
+find    = "if (!sa.SameNames(sb))"
+replace = "if (sa.Fields.Count != sb.Fields.Count)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.StructTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.StructsDuckDbTests"
+expect  = "killed"
+
+# ...a pushed value's shape is checked...
+[[mutant]]
+id      = "struct-input-unchecked"
+file    = "src/DbspNet.Sql/Compiler/InputContract.cs"
+find    = "SqlStructType => ValueCheck.Struct,"
+replace = "SqlStructType => ValueCheck.None,"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.StructTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.StructsDuckDbTests"
+expect  = "killed"
+
+# ...and Arrow keeps a NULL struct apart from a struct of NULL fields.
+[[mutant]]
+id      = "arrow-struct-validity-lost"
+file    = "src/DbspNet.Arrow/ArrowColumns.cs"
+find    = "if (structs.IsNull(from + i))"
+replace = "if (structs.IsNull(from + i) && i < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.StructSnapshotTests"
+expect  = "killed"

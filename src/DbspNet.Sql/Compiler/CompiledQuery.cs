@@ -156,6 +156,19 @@ internal static class BoundaryEncoder
         object?[]? encoded = null;
         for (var i = 0; i < values.Length; i++)
         {
+            if (values[i] is StructuralRow row && schema[i].Type is SqlStructType structType)
+            {
+                // A STRUCT's fields as text are encoded as the columns of their types are.
+                var fields = EncodeStruct(structType, row);
+                if (!ReferenceEquals(fields, row))
+                {
+                    encoded ??= (object?[])values.Clone();
+                    encoded[i] = fields;
+                }
+
+                continue;
+            }
+
             if (values[i] is not string s)
             {
                 continue;
@@ -176,6 +189,19 @@ internal static class BoundaryEncoder
         }
 
         return encoded ?? values;
+    }
+
+    private static StructuralRow EncodeStruct(SqlStructType type, StructuralRow row)
+    {
+        var cells = new object?[row.Count];
+        for (var i = 0; i < cells.Length; i++)
+        {
+            cells[i] = row[i];
+        }
+
+        var schema = new Schema(type.Fields.Select(f => new SchemaColumn(f.Name, f.Type)).ToList());
+        var encoded = Encode(schema, cells);
+        return ReferenceEquals(encoded, cells) ? row : new StructuralRow(encoded);
     }
 }
 

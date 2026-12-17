@@ -139,12 +139,26 @@ internal static class ArrowColumns
                 || (array.GetType() == typeof(Apache.Arrow.Arrays.FixedSizeBinaryArray)
                     && array.Data.DataType is FixedSizeBinaryType { ByteWidth: 12 }),
             SqlDecimalType => array is Decimal128Array or Decimal64Array or Decimal32Array,
+            SqlStructType s => array is StructArray sa && sa.Fields.Count == s.Fields.Count,
             _ => false,
         };
         if (!ok)
         {
             return (IngestErrorCode.ArrowType,
                 $"the Arrow column is {Describe(array.Data.DataType)}, which does not hold {type.Display}");
+        }
+
+        // A STRUCT's fields hold their types in turn.
+        if (type is SqlStructType structType)
+        {
+            var fields = ((StructArray)array).Fields;
+            for (var i = 0; i < fields.Count; i++)
+            {
+                if (ShapeError(fields[i], structType.Fields[i].Type) is { } fieldError)
+                {
+                    return fieldError;
+                }
+            }
         }
 
         // The mantissa is read as-is, so its scale must be the declared one: a different scale would
@@ -240,8 +254,40 @@ internal static class ArrowColumns
             _ => throw new InvalidOperationException(
                 $"DECIMAL source column is {array.GetType().Name}; ShapeError admits only Decimal32/64/128Array"),
         },
+        SqlStructType s => ExtractStruct((StructArray)array, s, from, rowCount, strings),
         _ => throw new NotSupportedException($"no Arrow extractor for {type.Display}"),
     };
+
+    /// <summary>A STRUCT column: each field's column read in turn, a value per row of the fields
+    /// (<c>StructuralRow</c>), NULL where the struct is. A child holds the parent's rows from the
+    /// parent's offset on.</summary>
+    private static object?[] ExtractStruct(StructArray structs, SqlStructType type, int from, int n, StringDecoding strings)
+    {
+        var fields = new object?[type.Fields.Count][];
+        for (var f = 0; f < fields.Length; f++)
+        {
+            fields[f] = Extract(structs.Fields[f], type.Fields[f].Type, structs.Offset + from, n, strings);
+        }
+
+        var result = new object?[n];
+        for (var i = 0; i < n; i++)
+        {
+            if (structs.IsNull(from + i))
+            {
+                continue;
+            }
+
+            var cells = new object?[fields.Length];
+            for (var f = 0; f < cells.Length; f++)
+            {
+                cells[f] = fields[f][i];
+            }
+
+            result[i] = new DbspNet.Core.Collections.StructuralRow(cells);
+        }
+
+        return result;
+    }
 
     private static object?[] ExtractInt32(Int32Array a, int from, int n)
     {
@@ -739,8 +785,39 @@ internal static class ArrowColumns
         SqlTimeType => BuildTime(values),
         SqlTimestampType => BuildTimestamp(values),
         SqlDecimalType d => BuildDecimal(values, d.Precision, d.Scale),
+        SqlStructType s => BuildStruct(values, s),
         _ => throw new NotSupportedException($"no Arrow builder for {type.Display}"),
     };
+
+    /// <summary>A STRUCT column: one column per field from the values' fields, and the struct's
+    /// validity.</summary>
+    private static IArrowArray BuildStruct<TCells>(TCells vs, SqlStructType type)
+        where TCells : struct, ICells
+    {
+        var n = vs.Count;
+        var children = new IArrowArray[type.Fields.Count];
+        for (var f = 0; f < children.Length; f++)
+        {
+            var column = new object?[n];
+            for (var i = 0; i < n; i++)
+            {
+                column[i] = vs[i] is DbspNet.Core.Collections.StructuralRow row ? row[f] : null;
+            }
+
+            children[f] = Build(type.Fields[f].Type, column);
+        }
+
+        var validity = new ArrowBuffer.BitmapBuilder(n);
+        var nulls = 0;
+        for (var i = 0; i < n; i++)
+        {
+            var present = vs[i] is not null;
+            validity.Append(present);
+            nulls += present ? 0 : 1;
+        }
+
+        return new StructArray(ArrowSchemaBridge.ToArrowType(type), n, children, validity.Build(), nulls);
+    }
 
     private static IArrowArray BuildInt32<TCells>(TCells vs)
         where TCells : struct, ICells

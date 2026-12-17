@@ -819,3 +819,21 @@ find    = "if (_operators[i].MissingCodec is { } missing)"
 replace = "if (_operators[i].MissingCodec is { } missing && i < 0)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitSnapshotTests"
 expect  = "killed"
+
+# A STRUCT value orders field by field, a NULL field last (DuckDB)...
+[[mutant]]
+id      = "struct-order-null-field-first"
+file    = "src/DbspNet.Core/Collections/SqlValueOrder.cs"
+find    = "return x is null ? 1 : -1;"
+replace = "return x is null ? -1 : 1;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.StructTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.StructsDuckDbTests"
+expect  = "killed"
+
+# ...and the spine's storage order recurses into it.
+[[mutant]]
+id      = "struct-storage-order-missing"
+file    = "src/DbspNet.Core/Collections/StructuralRowComparer.cs"
+find    = "            return Instance.Compare(ra, rb);"
+replace = "            return ((IComparable)a).CompareTo(b);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.StructTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.StructsDuckDbTests"
+expect  = "killed"

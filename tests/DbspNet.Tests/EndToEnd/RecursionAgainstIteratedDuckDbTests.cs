@@ -120,6 +120,11 @@ public class RecursionAgainstIteratedDuckDbTests
         ["min-distance-and-its-predecessor"] = Spelled(["starts", "edges"], "SELECT n, dist, via FROM d",
             B("d", "n INT, dist INT, via INT", "SELECT x, 0, x FROM starts UNION SELECT e.dst, MIN(d.dist + 1), ARG_MIN(d.n, d.dist) FROM d JOIN edges e ON d.n = e.src GROUP BY e.dst"),
             B("d", "n INT, dist INT, via INT", "SELECT x, 0, x FROM starts UNION SELECT e.dst, MIN(d.dist + 1), arg_min(d.n, (d.dist, d.n)) FROM d JOIN edges e ON d.n = e.src GROUP BY e.dst")),
+        ["closure-of-struct-pairs"] = Mutual(["edges"], null, "SELECT p.s, p.d FROM r",
+            B("r", "p STRUCT(s INT, d INT)", "SELECT {s: src, d: dst} FROM edges UNION SELECT {s: r.p.s, d: e.dst} FROM r JOIN edges e ON r.p.d = e.src")),
+        ["structs-as-group-keys-in-rounds"] = Mutual(["starts", "edges"], 4, "SELECT k.n, k.m, c FROM r",
+            B("r", "k STRUCT(n INT, m INT), c BIGINT", "SELECT {n: x, m: x}, CAST(1 AS BIGINT) FROM starts " +
+                "UNION ALL SELECT {n: e.dst, m: r.k.m}, COUNT(*) FROM r JOIN edges e ON r.k.n = e.src GROUP BY {n: e.dst, m: r.k.m}")),
         ["having"] = Mutual(["starts", "edges"], null, "SELECT n FROM r",
             B("r", "n INT", "SELECT x FROM starts UNION SELECT e.dst FROM r JOIN edges e ON r.n = e.src GROUP BY e.dst HAVING COUNT(*) >= 2")),
         ["sum-multiset-rounds"] = Mutual(["starts", "edges"], 4, "SELECT n, v FROM s",
