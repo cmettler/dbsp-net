@@ -1352,3 +1352,12 @@ find    = "ctx.Builder, ctx.Root, ctx.StructuralScans, ctx.SnapshotCodecs, ctx.O
 replace = "ctx.Builder, ctx.Root, ctx.StructuralScans, ctx.SnapshotCodecs, ctx.Options, PlanToCircuit.NewLoopCache());"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests"
 expect  = "killed"
+
+# A subplan the resolver shares compiles once in a loop body, not once per occurrence.
+[[mutant]]
+id      = "recursive-shared-subplan-per-occurrence"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "                _plans[plan] = compiled;"
+replace = "                _ = compiled;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests"
+expect  = "killed"
