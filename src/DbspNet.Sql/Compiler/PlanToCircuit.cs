@@ -6702,6 +6702,22 @@ public static partial class PlanToCircuit
         return a;
     }
 
+    /// <summary>ARG_MIN, ARG_MAX and STRING_AGG (<see cref="OrderedValuesAggregator"/>), for the circuit
+    /// and the batch oracle alike.</summary>
+    internal static SqlAggregator BuildOrderedAggregator(AggregateCall call) => call.Kind switch
+    {
+        AggregateKind.ArgMin or AggregateKind.ArgMax => new SqlArgMinMaxAggregator(
+            ExpressionCompiler.CompileScalar(call.Argument!),
+            ExpressionCompiler.CompileScalar(call.Argument2!),
+            wantMin: call.Kind == AggregateKind.ArgMin),
+        AggregateKind.StringAgg => new SqlStringAggAggregator(
+            ExpressionCompiler.CompileScalar(call.Argument!),
+            call.OrderBy ?? [],
+            call.Separator ?? ",",
+            call.Distinct),
+        _ => throw new InvalidOperationException($"{call.Kind} is not an ordered aggregate"),
+    };
+
     /// <param name="exactDouble">DOUBLE sums exact (<see cref="ExactDoubleSum"/>): a recursive loop's
     /// aggregate, which folds a group anew in every outer step and must give the same bits each time.</param>
     private static SqlAggregator BuildSqlAggregator(AggregateCall call, bool exactDouble = false)
@@ -6756,6 +6772,10 @@ public static partial class PlanToCircuit
                 return new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: true, sqrt: true, exactDouble);
             case AggregateKind.StddevPop:
                 return new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: false, sqrt: true, exactDouble);
+            case AggregateKind.ArgMin:
+            case AggregateKind.ArgMax:
+            case AggregateKind.StringAgg:
+                return BuildOrderedAggregator(call);
             default:
                 throw new InvalidOperationException($"unsupported aggregate kind {call.Kind}");
         }

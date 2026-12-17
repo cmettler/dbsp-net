@@ -512,13 +512,26 @@ reflect that shape, not a backlog.
   Structural + spine + batch-oracle; the typed fast path falls back to
   structural (one null aggregator bails the whole composite). Serves
   ivm-bench's 11 `STDDEV` sites.
-- **[P2]** `ARG_MIN`, `ARG_MAX`, `ARRAY_AGG` (with `ORDER BY`,
-  `RESPECT|IGNORE NULLS`).
+- `ARG_MIN(a, v)` / `ARG_MAX(a, v)` (also `ARGMIN`, `ARGMAX`, `MIN_BY`, `MAX_BY`) and
+  `STRING_AGG(x [, sep] [ORDER BY …])` (also `GROUP_CONCAT`, `LISTAGG`, with `DISTINCT`) —
+  **implemented**, with DuckDB's names and meaning: the ARGs leave out a row whose `a` or `v`
+  is NULL; `STRING_AGG` reads its value as text, skips NULL, takes `,` by default and orders by
+  its `ORDER BY` inside the parentheses (the parser reads `ORDER BY` there). Where DuckDB's
+  answer depends on the order it reads rows, DbspNet's is fixed: a tie of the ARGs goes to the
+  least `a`, and `STRING_AGG` orders ties and an unordered call by the value
+  (`OrderedValuesAggregator`). They count a value present while its summed weight is positive,
+  so they are functions of the weights summed per value, like the per-value presence aggregates
+  of row A of `docs/input-contract.md`. Structural + spine + batch oracle and recursive loops; the
+  typed path falls back; not as window functions. Checked against DuckDB 2.0.1 over random
+  histories (`OrderedAggregatesDuckDbTests`). Open: `ARG_MIN(a, v, n)` (a list) and `ARRAY_AGG`
+  (`RESPECT|IGNORE NULLS`), with the LIST type.
 - **[P2]** Bitwise aggregates: `BIT_AND`, `BIT_OR`, `BIT_XOR`.
 - **[P2]** Boolean aggregates: `BOOL_AND`/`EVERY`, `BOOL_OR`/`SOME`,
   `LOGICAL_AND`, `LOGICAL_OR`, `COUNTIF`.
-- **[P1]** Multi-argument aggregates. v1 requires exactly one argument for
-  `SUM`/`COUNT`/`MIN`/`MAX`/`AVG`; `COUNT(*)` is the only zero-arg form.
+- **[P1]** Multi-argument aggregates. `AggregateCall` carries a second argument
+  (`Argument2`), an order and a separator, and every rewrite of an aggregate's input reaches
+  them through `AggregateCall.MapExpressions`; `ARG_MIN`/`ARG_MAX` use the second argument.
+  `SUM`/`COUNT`/`MIN`/`MAX`/`AVG` still take exactly one; `COUNT(*)` is the only zero-arg form.
 - **[P1]** Nested aggregates inside scalar expressions inside aggregates
   (e.g. `SUM(CASE WHEN MAX(x) ...)`). Rejected by `Resolver.HasAggregate`.
 

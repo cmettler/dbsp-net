@@ -1406,3 +1406,75 @@ find    = "AddShifted((bits < 0) != (weight < 0) ? _negative : _positive, term, 
 replace = "AddShifted(bits < 0 ? _negative : _positive, term, shift);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ExactDoubleSumTests"
 expect  = "killed"
+
+# ARG_MIN / ARG_MAX (DuckDB's meaning): a tie goes to the least argument...
+[[mutant]]
+id      = "arg-min-tie-to-the-greatest"
+file    = "src/DbspNet.Sql/Compiler/OrderedAggregators.cs"
+find    = "return SqlValueOrder.Compare(x[1]!, y[1]!);"
+replace = "return -SqlValueOrder.Compare(x[1]!, y[1]!);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OrderedAggregateTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.OrderedAggregatesDuckDbTests"
+expect  = "killed"
+
+# ...and a row whose argument is NULL is left out.
+[[mutant]]
+id      = "arg-min-keeps-a-null-argument"
+file    = "src/DbspNet.Sql/Compiler/OrderedAggregators.cs"
+find    = "valueExtract(row) is { } v && argExtract(row) is { } a ? new StructuralRow([v, a]) : null;"
+replace = "valueExtract(row) is { } v ? new StructuralRow([v, argExtract(row)]) : null;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OrderedAggregateTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.OrderedAggregatesDuckDbTests"
+expect  = "killed"
+
+# STRING_AGG follows its ORDER BY...
+[[mutant]]
+id      = "string-agg-ignores-its-order"
+file    = "src/DbspNet.Sql/Compiler/OrderedAggregators.cs"
+find    = "for (var i = 0; i < keys.Length; i++)"
+replace = "for (var i = 0; i < 0; i++)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OrderedAggregateTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.OrderedAggregatesDuckDbTests"
+expect  = "killed"
+
+# ...repeats a value by its weight, except under DISTINCT...
+[[mutant]]
+id      = "string-agg-distinct-repeats"
+file    = "src/DbspNet.Sql/Compiler/OrderedAggregators.cs"
+find    = "n < (_distinct ? Math.Min(w, 1) : w)"
+replace = "n < w"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OrderedAggregateTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.OrderedAggregatesDuckDbTests"
+expect  = "killed"
+
+# ...and joins with a comma by default.
+[[mutant]]
+id      = "string-agg-default-separator"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "var separator = \",\";"
+replace = "var separator = \";\";"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OrderedAggregateTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.OrderedAggregatesDuckDbTests"
+expect  = "killed"
+
+# The parser keeps an aggregate's ORDER BY.
+[[mutant]]
+id      = "parser-drops-an-aggregates-order"
+file    = "src/DbspNet.Sql/Parser/Parser.cs"
+find    = "return new FunctionCallExpression(first.Text, args, IsStar: false, Distinct: distinct, All: all, OrderBy: orderBy);"
+replace = "return new FunctionCallExpression(first.Text, args, IsStar: false, Distinct: distinct, All: all, OrderBy: null);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OrderedAggregateTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.OrderedAggregatesDuckDbTests"
+expect  = "killed"
+
+# Every expression of an aggregate call is seen by liveness and remapped by narrowing...
+[[mutant]]
+id      = "aggregate-second-argument-unseen"
+file    = "src/DbspNet.Sql/Plan/LogicalPlan.cs"
+find    = "yield return Argument2;"
+replace = "_ = Argument2;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OrderedAggregateTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.OrderedAggregatesDuckDbTests|FullyQualifiedName~DbspNet.Tests.Sql.PlanOptimizerTests"
+expect  = "killed"
+
+# ...and narrowing keeps the rest of the call (a quantile's fraction, the order, the separator).
+[[mutant]]
+id      = "aggregate-narrowing-rebuilds-the-call"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "newAggregates.Add(call.MapExpressions(e => ExpressionRewriter.RemapColumnIndices(e, remap)));"
+replace = "newAggregates.Add(new AggregateCall(call.Kind, call.Argument is null ? null : ExpressionRewriter.RemapColumnIndices(call.Argument, remap), call.ResultType));"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.PlanOptimizerTests"
+expect  = "killed"

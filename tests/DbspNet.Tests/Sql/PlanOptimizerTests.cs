@@ -245,6 +245,36 @@ public class PlanOptimizerTests
         Assert.Equal(2, agg!.Input.Schema.Count);
     }
 
+    /// <summary>
+    /// Narrowing an aggregate's input remaps every expression of its calls and keeps the rest of each
+    /// call: a quantile's fraction, ARG_MIN's ordering argument, STRING_AGG's order and separator. The
+    /// rebuild kept only the kind, the first argument and the type, so a percentile above a join lost its
+    /// fraction (and read the median).
+    /// </summary>
+    [Fact]
+    public void NarrowAggregateInput_KeepsEachCallWhole()
+    {
+        var plan = Plan(
+            [
+                "CREATE TABLE customers (id INT NOT NULL, region VARCHAR NOT NULL, name VARCHAR)",
+                "CREATE TABLE orders (cust_id INT NOT NULL, amount INT NOT NULL, note VARCHAR)",
+            ],
+            "SELECT c.region, PERCENTILE_DISC(0.9) WITHIN GROUP (ORDER BY o.amount), ARG_MIN(c.name, o.amount), " +
+            "STRING_AGG(c.name, '/' ORDER BY o.amount DESC) FROM orders o JOIN customers c ON o.cust_id = c.id GROUP BY c.region");
+        var before = FindAggregate(plan)!;
+        var after = FindAggregate(PlanOptimizer.Optimize(plan))!;
+        Assert.True(after.Input.Schema.Count < before.Input.Schema.Count);
+
+        Assert.Equal(0.9, after.Aggregates[0].Fraction);
+        Assert.True(after.Aggregates[0].Discrete);
+        Assert.Equal("amount", after.Input.Schema[((ResolvedColumn)after.Aggregates[1].Argument2!).Index].Name);
+        Assert.Equal("name", after.Input.Schema[((ResolvedColumn)after.Aggregates[2].Argument!).Index].Name);
+        Assert.Equal("/", after.Aggregates[2].Separator);
+        var key = Assert.Single(after.Aggregates[2].OrderBy!);
+        Assert.True(key.Descending);
+        Assert.Equal("amount", after.Input.Schema[((ResolvedColumn)key.Expression).Index].Name);
+    }
+
     private static AggregatePlan? FindAggregate(LogicalPlan p) => p switch
     {
         AggregatePlan a => a,

@@ -2203,13 +2203,27 @@ public sealed class Parser
             }
 
             var args = new List<Expression>();
-            if (Peek().Kind != TokenKind.RParen)
+            if (Peek().Kind is not (TokenKind.RParen or TokenKind.Order))
             {
                 args.Add(ParseExpression());
                 while (Peek().Kind == TokenKind.Comma)
                 {
                     Advance();
                     args.Add(ParseExpression());
+                }
+            }
+
+            // An ordered aggregate: STRING_AGG(x, ',' ORDER BY y DESC), DuckDB's spelling.
+            List<SortItem>? orderBy = null;
+            if (Peek().Kind == TokenKind.Order)
+            {
+                Advance();
+                Expect(TokenKind.By);
+                orderBy = [ParseSortItem()];
+                while (Peek().Kind == TokenKind.Comma)
+                {
+                    Advance();
+                    orderBy.Add(ParseSortItem());
                 }
             }
 
@@ -2242,7 +2256,17 @@ public sealed class Parser
             if (first.Text is "percentile_cont" or "percentile_disc"
                 && IsContextualKeyword("within"))
             {
+                if (orderBy is not null)
+                {
+                    throw Error(first, "ORDER BY inside the arguments and WITHIN GROUP together");
+                }
+
                 return ParseWithinGroup(first, args);
+            }
+
+            if (orderBy is not null && first.Text is "iif" or "decode")
+            {
+                throw Error(first, $"ORDER BY is not an argument of {first.Text.ToUpperInvariant()}");
             }
 
             // IIF / DECODE are conditional functions; desugar to CASE here so
@@ -2270,7 +2294,12 @@ public sealed class Parser
                     throw Error(first, "FILTER is not supported with a window function");
                 }
 
-                if (args.Count != 1)
+                // The first argument becomes NULL where the filter fails. Every aggregate ignores a
+                // NULL there: the one-argument ones, and ARG_MIN / ARG_MAX and STRING_AGG, whose
+                // first argument is the value (a row whose value or ordering argument is NULL is
+                // skipped; STRING_AGG's second is its separator).
+                if (args.Count != 1 && !(args.Count == 2 && first.Text is "arg_min" or "argmin" or "min_by" or "arg_max"
+                        or "argmax" or "max_by" or "string_agg" or "group_concat" or "listagg"))
                 {
                     throw Error(first, "FILTER requires a single-argument aggregate");
                 }
@@ -2278,7 +2307,7 @@ public sealed class Parser
                 var arm = new CaseExpression(
                     new[] { new CaseWhenClause(filter, args[0]) }, ElseResult: null);
                 return new FunctionCallExpression(
-                    first.Text, new Expression[] { arm }, IsStar: false, Distinct: distinct, All: all);
+                    first.Text, [arm, .. args.Skip(1)], IsStar: false, Distinct: distinct, All: all, OrderBy: orderBy);
             }
 
             // A trailing OVER (...) turns the call into a window function. The
@@ -2292,6 +2321,11 @@ public sealed class Parser
                 if (distinct)
                 {
                     throw Error(first, "DISTINCT is not supported in a window function");
+                }
+
+                if (orderBy is not null)
+                {
+                    throw Error(first, "ORDER BY inside the arguments is not supported in a window function");
                 }
 
                 Advance();
@@ -2325,7 +2359,7 @@ public sealed class Parser
                     : start;
             }
 
-            return new FunctionCallExpression(first.Text, args, IsStar: false, Distinct: distinct, All: all);
+            return new FunctionCallExpression(first.Text, args, IsStar: false, Distinct: distinct, All: all, OrderBy: orderBy);
         }
 
         return new ColumnReference(Qualifier: null, first.Text);

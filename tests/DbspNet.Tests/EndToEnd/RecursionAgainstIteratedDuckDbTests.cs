@@ -61,6 +61,11 @@ public class RecursionAgainstIteratedDuckDbTests
         return new Case(tables, sql, bindings, rounds, final);
     }
 
+    /// <summary>A loop whose DuckDB side spells a body differently: where DuckDB's answer depends on the order it
+    /// reads rows (a tie of ARG_MIN), DbspNet's rule written out.</summary>
+    private static Case Spelled(string[] tables, string final, Binding ours, Binding duckDb) =>
+        new(tables, $"WITH MUTUALLY RECURSIVE {ours.Name} ({ours.Columns}) AS ({ours.Body}) {final}", [duckDb], null, final);
+
     private static Case Recursive(string[] tables, string name, string columns, string baseSql, string stepSql, string final) =>
         new(
             tables,
@@ -112,6 +117,9 @@ public class RecursionAgainstIteratedDuckDbTests
             B("r", "n INT", "SELECT x FROM starts UNION SELECT e.dst FROM r JOIN edges e ON r.n < e.src")),
         ["min-distance"] = Mutual(["starts", "edges"], null, "SELECT n, MIN(dist) FROM d GROUP BY n",
             B("d", "n INT, dist INT", "SELECT x, 0 FROM starts UNION SELECT e.dst, MIN(d.dist + 1) FROM d JOIN edges e ON d.n = e.src GROUP BY e.dst")),
+        ["min-distance-and-its-predecessor"] = Spelled(["starts", "edges"], "SELECT n, dist, via FROM d",
+            B("d", "n INT, dist INT, via INT", "SELECT x, 0, x FROM starts UNION SELECT e.dst, MIN(d.dist + 1), ARG_MIN(d.n, d.dist) FROM d JOIN edges e ON d.n = e.src GROUP BY e.dst"),
+            B("d", "n INT, dist INT, via INT", "SELECT x, 0, x FROM starts UNION SELECT e.dst, MIN(d.dist + 1), arg_min(d.n, (d.dist, d.n)) FROM d JOIN edges e ON d.n = e.src GROUP BY e.dst")),
         ["having"] = Mutual(["starts", "edges"], null, "SELECT n FROM r",
             B("r", "n INT", "SELECT x FROM starts UNION SELECT e.dst FROM r JOIN edges e ON r.n = e.src GROUP BY e.dst HAVING COUNT(*) >= 2")),
         ["sum-multiset-rounds"] = Mutual(["starts", "edges"], 4, "SELECT n, v FROM s",
