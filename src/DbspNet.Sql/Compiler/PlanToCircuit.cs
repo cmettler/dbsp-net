@@ -2441,7 +2441,7 @@ public static partial class PlanToCircuit
     /// <see cref="CteScanPlan"/> is a leaf). Exhaustive, like <see cref="CollectScans"/>:
     /// an unknown node type throws rather than being silently skipped.
     /// </summary>
-    private static void ForEachChild(LogicalPlan p, Action<LogicalPlan> visit)
+    internal static void ForEachChild(LogicalPlan p, Action<LogicalPlan> visit)
     {
         switch (p)
         {
@@ -5332,7 +5332,7 @@ public static partial class PlanToCircuit
     }
 
     /// <summary>Which subplans read a relation of a loop (memoized by reference).</summary>
-    private sealed class LoopReads(RecursiveLoop loop)
+    internal sealed class LoopReads(RecursiveLoop loop)
     {
         private readonly Dictionary<LogicalPlan, bool> _memo = new(ReferenceEqualityComparer.Instance);
 
@@ -5688,7 +5688,9 @@ public static partial class PlanToCircuit
             var aggColumns = new SchemaColumn[plan.Aggregates.Count];
             for (var i = 0; i < plan.Aggregates.Count; i++)
             {
-                aggs[i] = BuildSqlAggregator(plan.Aggregates[i]);
+                // Folded anew in every outer step from the group's history, so a DOUBLE sum is exact
+                // to come out the same each time (also after a restore, and as a fresh run's).
+                aggs[i] = BuildSqlAggregator(plan.Aggregates[i], exactDouble: true);
                 aggColumns[i] = new SchemaColumn("$agg" + i, plan.Aggregates[i].ResultType);
             }
 
@@ -6700,7 +6702,9 @@ public static partial class PlanToCircuit
         return a;
     }
 
-    private static SqlAggregator BuildSqlAggregator(AggregateCall call)
+    /// <param name="exactDouble">DOUBLE sums exact (<see cref="ExactDoubleSum"/>): a recursive loop's
+    /// aggregate, which folds a group anew in every outer step and must give the same bits each time.</param>
+    private static SqlAggregator BuildSqlAggregator(AggregateCall call, bool exactDouble = false)
     {
         switch (call.Kind)
         {
@@ -6728,7 +6732,8 @@ public static partial class PlanToCircuit
                 return new SqlSumAggregator(
                     ExpressionCompiler.CompileScalar(call.Argument!),
                     call.ResultType,
-                    summedWeightPresence: SignedInputsMode.Enabled && call.Argument!.Type.Nullable);
+                    summedWeightPresence: SignedInputsMode.Enabled && call.Argument!.Type.Nullable,
+                    exactDouble);
             case AggregateKind.Min:
                 return StructuralCompactAggregatorStateMode.BuildMinMax(
                     ExpressionCompiler.CompileScalar(call.Argument!),
@@ -6741,15 +6746,16 @@ public static partial class PlanToCircuit
                 return new SqlAvgAggregator(
                     ExpressionCompiler.CompileScalar(call.Argument!),
                     call.ResultType,
-                    call.Argument!.Type);
+                    call.Argument!.Type,
+                    exactDouble);
             case AggregateKind.VarSamp:
-                return new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: true, sqrt: false);
+                return new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: true, sqrt: false, exactDouble);
             case AggregateKind.VarPop:
-                return new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: false, sqrt: false);
+                return new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: false, sqrt: false, exactDouble);
             case AggregateKind.StddevSamp:
-                return new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: true, sqrt: true);
+                return new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: true, sqrt: true, exactDouble);
             case AggregateKind.StddevPop:
-                return new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: false, sqrt: true);
+                return new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: false, sqrt: true, exactDouble);
             default:
                 throw new InvalidOperationException($"unsupported aggregate kind {call.Kind}");
         }

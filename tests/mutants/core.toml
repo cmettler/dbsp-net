@@ -666,7 +666,7 @@ expect  = "killed"
 [[mutant]]
 id      = "nested-aggregate-no-keys-of-interest"
 file    = "src/DbspNet.Core/Operators/Nested/NestedAggregateOp.cs"
-find    = "_scheduled.Schedule(TimedTrace<TKey, TValue>.NextAfter(entries, iteration), k);"
+find    = "_scheduled.Schedule(cursor.NextInput(entries), k);"
 replace = "_ = entries;"
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedOperatorDefinitionTests|FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
 expect  = "killed"
@@ -675,8 +675,26 @@ expect  = "killed"
 [[mutant]]
 id      = "nested-aggregate-retracts-only-this-step"
 file    = "src/DbspNet.Core/Operators/Nested/NestedAggregateOp.cs"
-find    = "change.Add(e.Value, -e.Weight);"
-replace = "if (e.Current) change.Add(e.Value, -e.Weight);"
+find    = "Hold(entries[_foldedOutput].Value, entries[_foldedOutput].Weight);"
+replace = "_ = entries[_foldedOutput];"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedOperatorDefinitionTests|FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
+expect  = "killed"
+
+# Within an outer step a group's cursor walks forward: the group is folded once, then by its changes.
+[[mutant]]
+id      = "nested-aggregate-refolds-each-evaluation"
+file    = "src/DbspNet.Core/Operators/Nested/NestedAggregateOp.cs"
+find    = "            _cursors[k] = cursor;"
+replace = "            _ = cursor;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedOperatorDefinitionTests|FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
+expect  = "killed"
+
+# The cursor needs each key's earlier steps sorted by iteration.
+[[mutant]]
+id      = "nested-aggregate-trace-unordered"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = "ByIteration = (a, b) => a.Iteration.CompareTo(b.Iteration);"
+replace = "ByIteration = (a, b) => b.Iteration.CompareTo(a.Iteration);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedOperatorDefinitionTests|FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
 expect  = "killed"
 

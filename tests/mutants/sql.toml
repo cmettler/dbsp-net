@@ -82,8 +82,8 @@ expect  = "killed"
 [[mutant]]
 id      = "sql-sum-all-null-is-zero-compute"
 file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
-find    = "return SumPresence.Present(_summedWeight, any, n) ? sum : null;"
-replace = "return SumPresence.Present(_summedWeight, any, n) || sum == 0 ? sum : null;"
+find    = "return SumPresence.Present(_summedWeight, any, n) ? exact?.Result() ?? sum : null;"
+replace = "return SumPresence.Present(_summedWeight, any, n) || sum == 0 ? exact?.Result() ?? sum : null;"
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomQueryPbtTests|FullyQualifiedName~DbspNet.Tests.Sql.WindowAggregateTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests.DoubleSumAndAvg"
 expect  = "killed"
 
@@ -99,8 +99,8 @@ expect  = "killed"
 [[mutant]]
 id      = "sql-sum-all-null-is-zero-update"
 file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
-find    = "return SumPresence.Present(_summedWeight, s.DistinctNonNullRows) ? (object)s.Sum : null;"
-replace = "return (object)s.Sum;"
+find    = "return SumPresence.Present(_summedWeight, s.DistinctNonNullRows) ? (object)(s.Exact?.Result() ?? s.Sum) : null;"
+replace = "return (object)(s.Exact?.Result() ?? s.Sum);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql|FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests.DoubleSumAndAvg"
 expect  = "killed"
 
@@ -142,8 +142,8 @@ expect  = "killed"
 [[mutant]]
 id      = "sql-avg-double-all-null-compute"
 file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
-find    = "return count == 0 ? null : sum / count;"
-replace = "return sum / count;"
+find    = "return count == 0 ? null : (exact?.Result() ?? sum) / count;"
+replace = "return (exact?.Result() ?? sum) / count;"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.WindowFrameAggregateTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests.DoubleSumAndAvg"
 expect  = "killed"
 
@@ -926,8 +926,8 @@ expect  = "killed"
 [[mutant]]
 id      = "signed-sum-structural-per-row"
 file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
-find    = "summedWeightPresence: SignedInputsMode.Enabled && call.Argument!.Type.Nullable);"
-replace = "summedWeightPresence: false);"
+find    = "summedWeightPresence: SignedInputsMode.Enabled && call.Argument!.Type.Nullable,"
+replace = "summedWeightPresence: false,"
 tests   = "FullyQualifiedName~SignedPresenceTests"
 expect  = "killed"
 
@@ -1360,4 +1360,49 @@ file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
 find    = "                _plans[plan] = compiled;"
 replace = "                _ = compiled;"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests"
+expect  = "killed"
+
+# A loop's aggregate sums DOUBLE exactly: a group folded anew in every outer step gives the same bits.
+[[mutant]]
+id      = "loop-aggregate-double-not-exact"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "aggs[i] = BuildSqlAggregator(plan.Aggregates[i], exactDouble: true);"
+replace = "aggs[i] = BuildSqlAggregator(plan.Aggregates[i], exactDouble: false);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LoopDoubleAggregateTests"
+expect  = "killed"
+
+# The batch oracle sums a loop's DOUBLE aggregates exactly too.
+[[mutant]]
+id      = "batch-loop-aggregate-not-exact"
+file    = "src/DbspNet.Sql/Compiler/BatchPlanEvaluator.cs"
+find    = "var exactDouble = ctx.IsLoopAggregate(plan);"
+replace = "var exactDouble = false;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LoopDoubleAggregateTests"
+expect  = "killed"
+
+# The exact sum rounds to nearest, ties to even...
+[[mutant]]
+id      = "exact-double-sum-ties-away"
+file    = "src/DbspNet.Sql/Compiler/ExactDoubleSum.cs"
+find    = "if (half && (sticky || (significand & 1) == 1))"
+replace = "if (half)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ExactDoubleSumTests"
+expect  = "killed"
+
+# ...a tie only when nothing below the half bit is set...
+[[mutant]]
+id      = "exact-double-sum-no-sticky"
+file    = "src/DbspNet.Sql/Compiler/ExactDoubleSum.cs"
+find    = "if (half && (sticky || (significand & 1) == 1))"
+replace = "if (half && (significand & 1) == 1)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ExactDoubleSumTests"
+expect  = "killed"
+
+# ...and a negative weight subtracts.
+[[mutant]]
+id      = "exact-double-sum-ignores-weight-sign"
+file    = "src/DbspNet.Sql/Compiler/ExactDoubleSum.cs"
+find    = "AddShifted((bits < 0) != (weight < 0) ? _negative : _positive, term, shift);"
+replace = "AddShifted(bits < 0 ? _negative : _positive, term, shift);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ExactDoubleSumTests"
 expect  = "killed"

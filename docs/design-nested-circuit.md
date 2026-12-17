@@ -110,10 +110,17 @@ State: the input's timed trace.
 
 **Aggregate** (`NestedAggregateOp`; Feldera `operator/dynamic/aggregate.rs:898-969` with
 `operator/dynamic/upsert.rs:286-304`). A group's output at `(t, i)` is the aggregate of its values at or before
-that time, computed from scratch (`IAggregator.Compute`). The operator keeps a timed trace of what it emitted;
-the emitted changes at or before `(t, i)` sum to what the output holds there, so it emits the new row and retracts
-that sum. Times are processed in order, so the retraction is exactly the three earlier corners. Groups are
-scheduled as distinct schedules rows. State: the input's and the output's timed traces.
+that time. The operator keeps a timed trace of what it emitted; the emitted changes at or before `(t, i)` sum to
+what the output holds there, so it emits the new row and retracts that sum. Times are processed in order, so the
+retraction is exactly the three earlier corners. Groups are scheduled as distinct schedules rows. Within an outer
+step a group's evaluations come at increasing iterations, so a cursor per group walks forward through its history,
+which the traces keep sorted by iteration for earlier steps: the first evaluation in a step folds the group's values
+up to its iteration, each later one only the updates since, into the group and the aggregator's incremental state
+(`IAggregator.Update`, as the outer aggregate uses it), and adds the earlier steps' output up to there to what the
+output holds. A step costs a group its size once plus its changes; computed from scratch at every evaluation, a
+global `COUNT` over a recursion that grows a row per iteration was quadratic in the depth (an independent review
+measured 190 ms for one deleted edge of an 800-edge chain, now 9 ms). State: the input's and the output's timed
+traces; the cursors live for one step.
 
 **Antijoin** is `left − left ⋉ distinct(keys(right))` (Feldera `join.rs:753-858`); semijoin the join with the
 distinct keys. Read from a variable, that is negation inside the recursion.
@@ -152,8 +159,8 @@ that freezes the variables once the stop holds (they no longer change), and the 
 - Iterations per step: about the deepest derivation, old or new, among the rows the step touches; none for a step
   without change.
 - Work per iteration: the changes, plus the rows and groups scheduled at it, each paying a pass over its history
-  (every iteration at which it changed). A join pays, per change, every update of the matching key on the other
-  side.
+  (every iteration at which it changed); an aggregate's group pays its size once per step and then its changes. A
+  join pays, per change, every update of the matching key on the other side.
 - Memory: each join keeps both sides, distinct its input, aggregate its input and output, each update with its
   iteration: the inner changes of the latest run, consolidated across steps. An import read by a join is held
   again in the join's trace (as in Feldera: the parent's trace is not shared).
@@ -228,10 +235,13 @@ needs no saving, since every step starts at iteration 0.
   every inner operator, import, variable and export by type, with the codecs' fingerprints and the rounds, so a
   snapshot does not load into another body. Like the outer fingerprint, it does not see a changed predicate or
   projection.
-- **Aggregates.** The nested aggregate needs nothing beyond its traces: it computes a group from its values
-  (`IAggregator.Compute`) and retracts what its output trace holds, so a restored group retracts exactly what was
-  emitted. The failure of `docs/design-incremental-persistence.md` §7.2, a retraction recomputed differently after a
-  restore, cannot arise.
+- **Aggregates.** The nested aggregate needs nothing beyond its traces: it folds a group anew in every step from its
+  values and retracts what its output trace holds, so a restored group retracts exactly what was emitted. The failure
+  of `docs/design-incremental-persistence.md` §7.2, a retraction recomputed differently after a restore, cannot
+  arise. Its DOUBLE sums (`SUM`, `AVG`, the moments of `STDDEV` and `VARIANCE`) are exact (`ExactDoubleSum`): the
+  exact sum of the group, rounded once, so the bits do not depend on the order a step folds the group in, and a
+  restored or a fresh circuit gives the same bits as the uninterrupted one (with a running double sum an independent
+  review found 35 of 40 histories differing from a fresh run in the last bits).
 - **Cost.** A snapshot writes every entry once, one file per trace; a restore reads them back whole, as they are held.
 
 ## SQL
@@ -289,9 +299,9 @@ relation.
   - joins of every kind: the inner equi-join with its residual, and for `LEFT`, `RIGHT` and `FULL` the rows of a
     preserved side found in no matched pair (by whole row, presence `≠ 0`) padded with NULL, as
     `CompileOuterJoinWithResidual` does outside;
-  - `GROUP BY` and global aggregates on the nested aggregate with the composite aggregator; without `GROUP BY`
-    the empty-set row (COUNT 0, the rest NULL) stands in while the input is empty,
-    `aggregate − map(aggregate → zero) + zero`, the zero row a constant imported into the loop;
+  - `GROUP BY` and global aggregates on the nested aggregate with the composite aggregator, its DOUBLE sums exact
+    (§ Snapshots), as in the oracle; without `GROUP BY` the empty-set row (COUNT 0, the rest NULL) stands in while
+    the input is empty, `aggregate − map(aggregate → zero) + zero`, the zero row a constant imported into the loop;
   - `IN`, `EXISTS` and their negations (a semi-join on the subquery's distinct keys without NULL; the anti-join
     is the outer rows less the matched), uncorrelated and correlated scalar subqueries (a left join appending the
     scalar, and where nothing matches the subquery's value over no rows: 0 for `COUNT`, NULL for the rest).
@@ -323,7 +333,7 @@ RECURSION LIMIT`).
 | changes in two dimensions, `δ₀`, exports summed per step | yes | yes |
 | join: pairs at their upper bound, rows computed ahead added up | `JoinTrace` | `NestedJoinOp` |
 | distinct: four corners, keys of interest | `DistinctIncremental` | `NestedDistinctOp` |
-| aggregate: recompute, retract via an output trace | `AggregateIncremental` + `upsert` | `NestedAggregateOp` |
+| aggregate: recompute, retract via an output trace | `AggregateIncremental` + `upsert` (per key and time, from the group) | `NestedAggregateOp` (per key, a cursor through the step) |
 | antijoin, semijoin | composed | composed |
 | time | `Product<u32,u32>`, frontier `(t, 0)` applied lazily at merges | `(iteration, earlier/current)`, folded at the end of each step |
 | `DISTINCT` on variables | always (`recursive()`) | the body's choice |
@@ -342,7 +352,13 @@ RECURSION LIMIT`).
   deletes: linear and non-linear closure, mutual recursion, shortest paths with MIN on cycles, totals read back by
   the recursion (SUM), reachability that avoids blocked nodes (antijoin of an input), win-move for four rounds
   (antijoin of the recursion), walk counts over a DAG (multisets), five rounds of sums on cycles, a counter for six
-  rounds; the limit, rounds up to the limit, a step without change, and building errors.
+  rounds; the limit, rounds up to the limit, a step without change, and building errors; an aggregate's rows folded
+  in a step of a deep chain (about n, not n²/2).
+- `ExactDoubleSumTests`: the exact sum against the exact value written out and rounded by `double.Parse`, on random
+  terms and weights, subnormals, the largest double and overflow; the same bits in any order with transient terms
+  added and retracted; ties to even; infinities and NaN counted and cancelled; products split exactly.
+- `LoopDoubleAggregateTests`: DOUBLE `SUM`, `AVG` and `STDDEV_POP` in a loop give the same bits incrementally, in a
+  fresh circuit, in the oracle and after a restore midway, over random histories.
 - `NestedCircuitSnapshotTests`: save, restore into a fresh circuit and step on, twice in a row at random steps, against
   the same steps uninterrupted, by value: closure, mutual recursion, MIN, antijoin of an input and of the recursion,
   bounded SUM, a body that keeps nothing; closure and MIN over SQL rows through the Arrow codecs. A snapshot does not
