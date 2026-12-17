@@ -104,7 +104,8 @@ public sealed class Resolver
 
             // A ROW column carries no runtime struct value: it flattens into one
             // dotted-name scalar leaf per nested field (docs/design-nested-types.md).
-            if (c.Type.Fields is not null)
+            // A STRUCT column is one value (SqlStructType).
+            if (c.Type is { Name: "ROW", Fields: not null })
             {
                 if (c.Lateness is not null)
                 {
@@ -200,7 +201,7 @@ public sealed class Resolver
             var leafName = prefix + "." + field.Name;
             var leafNullable = parentNullable || field.Nullable;
 
-            if (field.Type.Fields is not null)
+            if (field.Type is { Name: "ROW", Fields: not null })
             {
                 ExpandRowColumn(leafName, field.Type, leafNullable, tableName, cols, seen);
                 continue;
@@ -670,7 +671,7 @@ public sealed class Resolver
                     $"WITH MUTUALLY RECURSIVE binding '{binding.Name}' declares column '{column.Name}' twice");
             }
 
-            if (column.Type.Fields is not null)
+            if (column.Type is { Name: "ROW", Fields: not null })
             {
                 throw new ResolveException(
                     $"column '{column.Name}' of WITH MUTUALLY RECURSIVE binding '{binding.Name}': ROW columns are " +
@@ -5342,11 +5343,57 @@ public sealed class Resolver
             }
         }
 
+        // A field of a STRUCT column: `s.a` (the qualifier is the column) or `t.s.a`.
+        if (TryStructField(cr, schema, outer: false) is { } field)
+        {
+            return field;
+        }
+
+        if (outerSchema is not null && TryStructField(cr, outerSchema, outer: true) is { } outerField)
+        {
+            return outerField;
+        }
+
         // Re-call the throwing form on the local schema so the error message
         // matches what callers see today (column-not-found pointing at the
         // local scope, not the outer scope).
         schema.Resolve(cr.Qualifier, cr.Name);
         throw new InvalidOperationException("unreachable");
+    }
+
+    /// <summary>
+    /// A dotted name that names no column, read as a STRUCT column and a path of fields, as DuckDB
+    /// reads it: <c>s.a.b</c> (the parser's qualifier <c>s</c>, name <c>a.b</c>) is the field <c>b</c> of
+    /// the field <c>a</c> of the column <c>s</c>; failing that, <c>t.s.a</c> is the column <c>s</c> of
+    /// <c>t</c> and its field <c>a</c>. Null when neither names a STRUCT column.
+    /// </summary>
+    private static ResolvedExpression? TryStructField(ColumnReference cr, Schema schema, bool outer)
+    {
+        if (cr.Qualifier is null)
+        {
+            return null;
+        }
+
+        var path = cr.Name.Split('.');
+        var start = schema.TryResolve(null, cr.Qualifier) is var bare and >= 0 && schema[bare].Type is SqlStructType
+            ? (Index: bare, Path: path)
+            : path.Length > 1 && schema.TryResolve(cr.Qualifier, path[0]) is var qualified and >= 0 && schema[qualified].Type is SqlStructType
+                ? (Index: qualified, Path: path[1..])
+                : (Index: -1, Path: path);
+        if (start.Index < 0)
+        {
+            return null;
+        }
+
+        ResolvedExpression value = outer
+            ? new ResolvedCorrelationRef(start.Index, schema[start.Index].Type)
+            : new ResolvedColumn(start.Index, schema[start.Index].Type);
+        foreach (var name in start.Path)
+        {
+            value = DbspNet.Sql.Expressions.StructValues.Access(value, name);
+        }
+
+        return value;
     }
 
     private static ResolvedExpression ResolveUnary(
@@ -5678,6 +5725,14 @@ public sealed class Resolver
     {
         var operand = ResolveScalarExpression(cast.Operand, schema, subqueryMap, outerSchema, preBound);
         var target = TypeInference.FromSpec(cast.TargetType, nullable: cast.Safe || operand.Type.Nullable);
+
+        // A STRUCT casts to a STRUCT of the same field names, field by field; nothing else casts to or
+        // from one.
+        if ((target is SqlStructType || operand.Type is SqlStructType) && operand.Type is not SqlNullType
+            && !(target is SqlStructType ts && operand.Type is SqlStructType os && ts.SameNames(os)))
+        {
+            throw new ResolveException($"cannot cast {operand.Type.Display} to {target.Display}");
+        }
 
         // Constant-fold strict CAST('<literal>' AS INTERVAL q) — the shape the parser
         // emits for an INTERVAL literal — into a typed interval value so it is

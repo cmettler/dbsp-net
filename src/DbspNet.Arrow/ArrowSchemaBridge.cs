@@ -54,6 +54,8 @@ public static class ArrowSchemaBridge
             SqlDateType => Date32Type.Default,
             SqlTimeType => new Time64Type(TimeUnit.Microsecond),
             SqlTimestampType => new TimestampType(TimeUnit.Microsecond, (string?)null),
+            // A STRUCT is an Arrow struct of its fields, every one nullable.
+            SqlStructType s => new StructType(s.Fields.Select(f => new Field(f.Name, ToArrowType(f.Type), nullable: true)).ToList()),
             _ => throw new NotSupportedException(
                 $"no Arrow mapping for SQL type {type.Display}"),
         };

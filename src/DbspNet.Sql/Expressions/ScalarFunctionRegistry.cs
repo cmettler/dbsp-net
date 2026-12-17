@@ -165,6 +165,12 @@ internal static class ScalarFunctionRegistry
             new LnExpFunction("ln", isExp: false),
             new LnExpFunction("exp", isExp: true),
             new LogFunction(),
+
+            // STRUCT.
+            new StructPackFunction(),
+            new StructFieldFunction(),
+            new StructExtractFunction("struct_extract"),
+            new StructExtractFunction("array_extract"),
         };
 
         var map = new Dictionary<string, IScalarFunction>(StringComparer.Ordinal);

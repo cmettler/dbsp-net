@@ -3,6 +3,40 @@
 Status: **ROW/struct flattening shipped.** First-class composite types (struct + array)
 **deferred** — this note is the reminder of why, and what to build when the time comes.
 
+**Update (2026-12): a first-class STRUCT is built** (§ STRUCT as a value, below), beside the
+flattening, which stays for `ROW(...)` column declarations. ARRAY/LIST is next.
+
+## STRUCT as a value
+
+DuckDB's `STRUCT(name type, …)` is one column holding one value (Logica's records, which
+Logicanet prints as DuckDB structs):
+
+- **Type.** `SqlStructType` (field names as written, matched without regard to case; every field
+  nullable). Its value is a `StructuralRow` of the field values, so equality and hashing are a
+  row's, by content: a NULL field equals a NULL field, as in DuckDB, for join keys, `GROUP BY`,
+  `DISTINCT`. Ordering (`SqlValueOrder`): field by field, a NULL field above every value, as in
+  DuckDB; the spine traces' storage order (`StructuralRowComparer`) recurses into a struct.
+- **Spellings.** The type `STRUCT(a INT, b VARCHAR)` in DDL, casts and `WITH MUTUALLY RECURSIVE`
+  bindings; constructors `{a: x, 'b': y}` and `struct_pack(a := x)`; field access `s.a`, `t.s.a`
+  (a dotted name that names no column, read as a struct column and its fields), `(expr).a`,
+  `expr['a']`, `struct_extract(expr, 'a')`; `x::TYPE` casts. The parser maps them onto existing
+  nodes (the constructor and the accesses are calls of `$struct`, `struct_extract`,
+  `array_extract`), so every walker of expressions sees them as calls; the function registry
+  resolves them (`StructFunctions.cs`).
+- **Casts and comparisons.** A struct casts to a struct with the same field names, field by
+  field; two such structs unify field by field (`TypeInference.CommonComparableType`).
+  Comparisons follow the order above; a NULL struct compares NULL.
+- **Boundaries.** A pushed value is a `StructuralRow` of the fields (text fields as strings or
+  `Utf8String`); the input contract checks its shape and field types. Arrow (snapshots, batches)
+  maps it to an Arrow struct of its fields, validity kept (`ArrowSchemaBridge`, `ArrowColumns`);
+  `FromArrowType` still rejects Arrow structs, so connectors keep flattening.
+- **Not yet.** The typed path (a query with a struct compiles structurally), `row(…)` (DuckDB's
+  unnamed tuple), a struct cast to or from text, struct functions beyond construction and access.
+- **Tests.** `StructTests` (types, spellings, refusals, results on both paths and in the oracle,
+  the input check), `StructsDuckDbTests` (twelve queries against DuckDB 2.0.1 after every step
+  of random histories on four compile paths), `StructSnapshotTests` (restored midway equals
+  uninterrupted, a loop included), and struct loops in `RecursionAgainstIteratedDuckDbTests`.
+
 ## What ships today
 
 `ROW(field TYPE [NULL|NOT NULL], …)` column declarations (arbitrarily nested) and

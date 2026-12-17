@@ -34,7 +34,8 @@ namespace DbspNet.Core.Collections;
 /// <para>
 /// Non-null elements must implement non-generic <see cref="IComparable"/>; every
 /// SQL scalar value type (<c>long</c>, <c>double</c>, <c>bool</c>, <c>Decimal128</c>,
-/// <c>Utf8String</c>, the temporal types) does. A non-comparable element throws
+/// <c>Utf8String</c>, the temporal types) does. A STRUCT value, itself a
+/// <see cref="StructuralRow"/>, is compared by this order recursively. A non-comparable element throws
 /// <see cref="InvalidCastException"/> — that is a compiler wiring bug, not a data
 /// condition.
 /// </para>
@@ -93,6 +94,12 @@ public sealed class StructuralRowComparer : IComparer<StructuralRow>
         if (b is null)
         {
             return 1;
+        }
+
+        // A STRUCT value is a row of its fields: ordered the same way, field by field.
+        if (a is StructuralRow ra && b is StructuralRow rb)
+        {
+            return Instance.Compare(ra, rb);
         }
 
         return ((IComparable)a).CompareTo(b);

@@ -454,6 +454,24 @@ public sealed class Lexer
             case ';': return new Token(TokenKind.Semicolon, ";", start);
             case '.': return new Token(TokenKind.Dot, ".", start);
             case '*': return new Token(TokenKind.Star, "*", start);
+            case '{': return new Token(TokenKind.LBrace, "{", start);
+            case '}': return new Token(TokenKind.RBrace, "}", start);
+            case '[': return new Token(TokenKind.LBracket, "[", start);
+            case ']': return new Token(TokenKind.RBracket, "]", start);
+            case ':':
+                if (_pos < _source.Length && _source[_pos] == '=')
+                {
+                    _pos++;
+                    return new Token(TokenKind.ColonEquals, ":=", start);
+                }
+
+                if (_pos < _source.Length && _source[_pos] == ':')
+                {
+                    _pos++;
+                    return new Token(TokenKind.DoubleColon, "::", start);
+                }
+
+                return new Token(TokenKind.Colon, ":", start);
             case '+': return new Token(TokenKind.Plus, "+", start);
             case '-': return new Token(TokenKind.Minus, "-", start);
             case '/': return new Token(TokenKind.Slash, "/", start);
