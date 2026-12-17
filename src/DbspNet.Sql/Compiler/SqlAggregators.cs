@@ -249,16 +249,21 @@ internal sealed class SqlSumAggregator : SqlAggregator
     private readonly Func<StructuralRow, object?> _argExtract;
     private readonly SqlType _resultType;
     private readonly bool _summedWeight;
+    private readonly bool _exactDouble;
 
     /// <param name="summedWeightPresence">DBSPNET_SIGNED_INPUTS (#25): the sum is NULL iff the
     /// summed weight of the non-NULL rows is zero (Feldera's linear SUM, and our linear SUM and
     /// AVG), not iff no non-NULL row has non-zero weight. Both agree when no row weight is
     /// negative; only the summed form is independent of the columns below the aggregate.</param>
-    public SqlSumAggregator(Func<StructuralRow, object?> argExtract, SqlType resultType, bool summedWeightPresence = false)
+    /// <param name="exactDouble">A DOUBLE sum is exact, rounded once (<see cref="ExactDoubleSum"/>):
+    /// a function of the group alone, whatever order and grouping the rows were folded in. A
+    /// recursive loop's aggregate takes it, since it folds a group anew in every outer step.</param>
+    public SqlSumAggregator(Func<StructuralRow, object?> argExtract, SqlType resultType, bool summedWeightPresence = false, bool exactDouble = false)
     {
         _argExtract = argExtract;
         _resultType = resultType;
         _summedWeight = summedWeightPresence;
+        _exactDouble = exactDouble;
     }
 
     // State tracks the running sum plus the count of *distinct* non-null-valued
@@ -278,6 +283,7 @@ internal sealed class SqlSumAggregator : SqlAggregator
     private sealed class SumStateDouble
     {
         public double Sum;
+        public ExactDoubleSum? Exact;
         public long DistinctNonNullRows;
     }
 
@@ -325,6 +331,7 @@ internal sealed class SqlSumAggregator : SqlAggregator
             case SqlDoubleType:
                 {
                     double sum = 0;
+                    var exact = _exactDouble ? new ExactDoubleSum() : null;
                     var any = false;
                     long n = 0;
                     Int128 nExact = 0; // #49: summed exactly, narrowed once
@@ -336,14 +343,23 @@ internal sealed class SqlSumAggregator : SqlAggregator
                             continue;
                         }
 
-                        sum += Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value;
+                        var x = Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture);
+                        if (exact is null)
+                        {
+                            sum += x * w.Value;
+                        }
+                        else
+                        {
+                            exact.Add(x, w.Value);
+                        }
+
                         any = true;
                         nExact += w.Value;
                     }
 
                     n = checked((long)(n + nExact));
 
-                    return SumPresence.Present(_summedWeight, any, n) ? sum : null;
+                    return SumPresence.Present(_summedWeight, any, n) ? exact?.Result() ?? sum : null;
                 }
 
             case SqlDecimalType:
@@ -409,7 +425,7 @@ internal sealed class SqlSumAggregator : SqlAggregator
 
             case SqlDoubleType:
                 {
-                    var s = state as SumStateDouble ?? new SumStateDouble();
+                    var s = state as SumStateDouble ?? new SumStateDouble { Exact = _exactDouble ? new ExactDoubleSum() : null };
                     Int128 summed = 0; // #49: the summed presence, exact over the delta
                     foreach (var (row, w) in delta)
                     {
@@ -419,14 +435,23 @@ internal sealed class SqlSumAggregator : SqlAggregator
                             continue;
                         }
 
-                        s.Sum += Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value;
+                        var x = Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture);
+                        if (s.Exact is null)
+                        {
+                            s.Sum += x * w.Value;
+                        }
+                        else
+                        {
+                            s.Exact.Add(x, w.Value);
+                        }
+
                         SumPresence.Track(_summedWeight, ref s.DistinctNonNullRows, ref summed, row, w.Value, after);
                     }
 
                     SumPresence.Settle(ref s.DistinctNonNullRows, summed);
 
                     state = s;
-                    return SumPresence.Present(_summedWeight, s.DistinctNonNullRows) ? (object)s.Sum : null;
+                    return SumPresence.Present(_summedWeight, s.DistinctNonNullRows) ? (object)(s.Exact?.Result() ?? s.Sum) : null;
                 }
 
             case SqlDecimalType:
@@ -466,8 +491,9 @@ internal sealed class SqlSumAggregator : SqlAggregator
 
     // Only the DOUBLE accumulator is order-sensitive. The BIGINT and DECIMAL forms
     // accumulate in exact integer arithmetic (Int128 / Int256), so folding the restored
-    // group reproduces them bit-for-bit and there is nothing to persist.
-    public override bool CanPersistState => _resultType is SqlDoubleType;
+    // group reproduces them bit-for-bit and there is nothing to persist; so does the exact
+    // DOUBLE sum.
+    public override bool CanPersistState => _resultType is SqlDoubleType && !_exactDouble;
 
     public override void WriteState(IBufferWriter<byte> writer, object? state)
     {
@@ -658,22 +684,27 @@ internal sealed class SqlAvgAggregator : SqlAggregator
     private readonly SqlType _resultType;
 
     private readonly bool _exactInteger;
+    private readonly bool _exactDouble;
 
     /// <param name="argumentType">The argument's type. An integer argument is summed exactly
     /// (Int128) even when the mean is DOUBLE, so it doesn't depend on the order the rows arrive in:
     /// a double running total loses a small row beside a huge one, and retracting the huge one
     /// later leaves 0 where the group's mean is the small row (docs/design-data-errors.md).</param>
-    public SqlAvgAggregator(Func<StructuralRow, object?> argExtract, SqlType resultType, SqlType? argumentType = null)
+    /// <param name="exactDouble">A DOUBLE argument is summed exactly too (<see cref="ExactDoubleSum"/>),
+    /// as a recursive loop's aggregate does.</param>
+    public SqlAvgAggregator(Func<StructuralRow, object?> argExtract, SqlType resultType, SqlType? argumentType = null, bool exactDouble = false)
     {
         _argExtract = argExtract;
         _resultType = resultType;
         _exactInteger = resultType is SqlIntegerType or SqlBigintType
             || argumentType is SqlIntegerType or SqlBigintType;
+        _exactDouble = exactDouble;
     }
 
     private sealed class AvgStateDouble
     {
         public double Sum;
+        public ExactDoubleSum? Exact;
         public long NonNullCount;
     }
 
@@ -767,6 +798,7 @@ internal sealed class SqlAvgAggregator : SqlAggregator
         else
         {
             double sum = 0;
+            var exact = _exactDouble ? new ExactDoubleSum() : null;
             long count = 0;
             Int128 countExact = 0; // #49: summed exactly, narrowed once
             foreach (var (row, w) in rows)
@@ -777,13 +809,22 @@ internal sealed class SqlAvgAggregator : SqlAggregator
                     continue;
                 }
 
-                sum += Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value;
+                var x = Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture);
+                if (exact is null)
+                {
+                    sum += x * w.Value;
+                }
+                else
+                {
+                    exact.Add(x, w.Value);
+                }
+
                 countExact += w.Value;
             }
 
             count = checked((long)(count + countExact));
 
-            return count == 0 ? null : sum / count;
+            return count == 0 ? null : (exact?.Result() ?? sum) / count;
         }
     }
 
@@ -840,7 +881,7 @@ internal sealed class SqlAvgAggregator : SqlAggregator
         }
         else
         {
-            var s = state as AvgStateDouble ?? new AvgStateDouble();
+            var s = state as AvgStateDouble ?? new AvgStateDouble { Exact = _exactDouble ? new ExactDoubleSum() : null };
             Int128 nonNullCountExact = 0; // #49: summed exactly, narrowed once
             foreach (var (row, w) in delta)
             {
@@ -850,20 +891,29 @@ internal sealed class SqlAvgAggregator : SqlAggregator
                     continue;
                 }
 
-                s.Sum += Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value;
+                var x = Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture);
+                if (s.Exact is null)
+                {
+                    s.Sum += x * w.Value;
+                }
+                else
+                {
+                    s.Exact.Add(x, w.Value);
+                }
+
                 nonNullCountExact += w.Value;
             }
 
             s.NonNullCount = checked((long)(s.NonNullCount + nonNullCountExact));
 
             state = s;
-            return s.NonNullCount == 0 ? null : (object)(s.Sum / s.NonNullCount);
+            return s.NonNullCount == 0 ? null : (object)((s.Exact?.Result() ?? s.Sum) / s.NonNullCount);
         }
     }
 
     // As with SUM: the DECIMAL and integer forms accumulate exactly, so only the
     // DOUBLE accumulator can drift when re-derived by folding.
-    public override bool CanPersistState => _resultType is SqlDoubleType && !_exactInteger;
+    public override bool CanPersistState => _resultType is SqlDoubleType && !_exactInteger && !_exactDouble;
 
     public override void WriteState(IBufferWriter<byte> writer, object? state)
     {
@@ -904,18 +954,24 @@ internal sealed class SqlStddevAggregator : SqlAggregator
     private readonly Func<StructuralRow, object?> _argExtract;
     private readonly bool _sample;
     private readonly bool _sqrt;
+    private readonly bool _exactDouble;
 
-    public SqlStddevAggregator(Func<StructuralRow, object?> argExtract, bool sample, bool sqrt)
+    /// <param name="exactDouble">The moments are exact sums (<see cref="ExactDoubleSum"/>, each
+    /// square as its rounded value and rounding error), as a recursive loop's aggregate takes them.</param>
+    public SqlStddevAggregator(Func<StructuralRow, object?> argExtract, bool sample, bool sqrt, bool exactDouble = false)
     {
         _argExtract = argExtract;
         _sample = sample;
         _sqrt = sqrt;
+        _exactDouble = exactDouble;
     }
 
     private sealed class MomentState
     {
         public double Sum;
         public double SumSq;
+        public ExactDoubleSum? ExactSum;
+        public ExactDoubleSum? ExactSumSq;
         public long NonNullCount;
     }
 
@@ -938,11 +994,29 @@ internal sealed class SqlStddevAggregator : SqlAggregator
         return (object)(_sqrt ? Math.Sqrt(variance) : variance);
     }
 
-    public override object? Compute(IMultiset<StructuralRow, Z64> rows)
+    public override object? Compute(IMultiset<StructuralRow, Z64> rows) => Fold(NewState(), rows);
+
+    public override object? Update(
+        ref object? state,
+        object? oldValue,
+        ZSet<StructuralRow, Z64> delta,
+        IMultiset<StructuralRow, Z64> after)
     {
-        double sum = 0, sumSq = 0;
-        long n = 0;
-        Int128 nExact = 0; // #49: summed exactly, narrowed once
+        var s = state as MomentState ?? NewState();
+        state = s;
+        return Fold(s, delta);
+    }
+
+    private MomentState NewState() => new()
+    {
+        ExactSum = _exactDouble ? new ExactDoubleSum() : null,
+        ExactSumSq = _exactDouble ? new ExactDoubleSum() : null,
+    };
+
+    // Folds `rows` into `s` and returns the statistic of what it holds.
+    private object? Fold(MomentState s, IEnumerable<KeyValuePair<StructuralRow, Z64>> rows)
+    {
+        Int128 nonNullCountExact = 0; // #49: summed exactly, narrowed once
         foreach (var (row, w) in rows)
         {
             var v = _argExtract(row);
@@ -952,46 +1026,29 @@ internal sealed class SqlStddevAggregator : SqlAggregator
             }
 
             var x = Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture);
-            sum += x * w.Value;
-            sumSq += x * x * w.Value;
-            nExact += w.Value;
-        }
-
-        n = checked((long)(n + nExact));
-
-        return Finish(sum, sumSq, n);
-    }
-
-    public override object? Update(
-        ref object? state,
-        object? oldValue,
-        ZSet<StructuralRow, Z64> delta,
-        IMultiset<StructuralRow, Z64> after)
-    {
-        var s = state as MomentState ?? new MomentState();
-        Int128 nonNullCountExact = 0; // #49: summed exactly, narrowed once
-        foreach (var (row, w) in delta)
-        {
-            var v = _argExtract(row);
-            if (v is null)
+            if (s.ExactSum is null)
             {
-                continue;
+                s.Sum += x * w.Value;
+                s.SumSq += x * x * w.Value;
+            }
+            else
+            {
+                s.ExactSum.Add(x, w.Value);
+                s.ExactSumSq!.AddProduct(x, x, w.Value);
             }
 
-            var x = Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture);
-            s.Sum += x * w.Value;
-            s.SumSq += x * x * w.Value;
             nonNullCountExact += w.Value;
         }
 
         s.NonNullCount = checked((long)(s.NonNullCount + nonNullCountExact));
 
-        state = s;
-        return Finish(s.Sum, s.SumSq, s.NonNullCount);
+        return s.ExactSum is null
+            ? Finish(s.Sum, s.SumSq, s.NonNullCount)
+            : Finish(s.ExactSum.Result(), s.ExactSumSq!.Result(), s.NonNullCount);
     }
 
-    // Both moments are double accumulators, so this form is always order-sensitive.
-    public override bool CanPersistState => true;
+    // Both moments are double accumulators, so this form is order-sensitive unless they are exact.
+    public override bool CanPersistState => !_exactDouble;
 
     public override void WriteState(IBufferWriter<byte> writer, object? state)
     {

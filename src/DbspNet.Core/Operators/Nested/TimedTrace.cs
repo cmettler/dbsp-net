@@ -27,15 +27,21 @@ internal readonly record struct NoValue;
 /// outer step and the consolidated updates of earlier steps, each with its inner iteration.
 /// </summary>
 /// <remarks>
-/// At iteration <c>i</c> of the current step, an update is at or before the current time when its
-/// iteration is at most <c>i</c>, whatever its step; an update of an earlier step at a later
+/// <para>At iteration <c>i</c> of the current step, an update is at or before the current time when
+/// its iteration is at most <c>i</c>, whatever its step; an update of an earlier step at a later
 /// iteration <c>j</c> lies ahead, and joins the current time at <c>(t, j)</c>. Updates of the current
-/// step never lie ahead: they were made at iterations up to <c>i</c>.
+/// step never lie ahead: they were made at iterations up to <c>i</c>.</para>
+/// <para>A key's list holds its updates of earlier steps first, then those of the current step in
+/// the order they were made (so by iteration). An ordered trace keeps the first part sorted by
+/// iteration too, so a reader can walk a key's history forward with a cursor
+/// (<see cref="NestedAggregateOp{TIn,TKey,TValue,TAgg,TOut}"/>).</para>
 /// </remarks>
-internal sealed class TimedTrace<TKey, TValue>
+internal sealed class TimedTrace<TKey, TValue>(bool ordered = false)
     where TKey : notnull
     where TValue : notnull
 {
+    private static readonly Comparison<TimedEntry<TValue>> ByIteration = (a, b) => a.Iteration.CompareTo(b.Iteration);
+
     private readonly Dictionary<TKey, List<TimedEntry<TValue>>> _byKey = [];
     private readonly HashSet<TKey> _touched = [];
     private long _count;
@@ -92,6 +98,10 @@ internal sealed class TimedTrace<TKey, TValue>
             {
                 _byKey.Remove(key);
             }
+            else if (ordered)
+            {
+                list.Sort(ByIteration);
+            }
         }
 
         _touched.Clear();
@@ -142,6 +152,14 @@ internal sealed class TimedTrace<TKey, TValue>
             list ??= [];
             list.Add(new TimedEntry<TValue>(value, iteration, Current: false, weight));
             _count++;
+        }
+
+        if (ordered)
+        {
+            foreach (var list in _byKey.Values)
+            {
+                list.Sort(ByIteration);
+            }
         }
     }
 
