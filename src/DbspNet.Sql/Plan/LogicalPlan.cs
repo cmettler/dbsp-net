@@ -68,26 +68,109 @@ public sealed class CteRef
 public sealed record CteScanPlan(CteRef Cte, Schema Schema) : LogicalPlan(Schema);
 
 /// <summary>
-/// A recursive CTE: <c>WITH RECURSIVE r AS (base UNION ALL step(r))</c>.
-/// <see cref="BasePlan"/> is the union of the non-self-referencing branches;
-/// <see cref="RecursivePlan"/> is the union of the branches that reference
-/// <see cref="SelfRef"/>. This compiles onto the Core nested-circuit (fixpoint)
-/// primitive, which drives the body to a per-tick least fixpoint.
+/// One relation of a <see cref="RecursiveLoop"/>: the reference its body, the other bodies and the
+/// outer query read it through (<see cref="CteScanPlan"/> of <see cref="Ref"/>), and its body.
 /// </summary>
 /// <remarks>
-/// Equality on this record is reference-based to avoid cycles (the plan
-/// contains a CteRef whose Plan points back at this record, and inside
-/// RecursivePlan there can be CteScanPlans referencing that CteRef).
+/// <see cref="Body"/> is settable because the bodies read the relations: resolution creates the
+/// relations and their references first, then resolves the bodies in a scope that holds them.
 /// </remarks>
-public sealed record RecursiveCtePlan(
-    LogicalPlan BasePlan,
-    LogicalPlan RecursivePlan,
-    CteRef SelfRef,
-    Schema Schema) : LogicalPlan(Schema)
+public sealed class RecursiveRelation
 {
-    // Override structural equality — records' default walks into every field,
-    // which would infinite-loop across the CteRef.Plan back-edge.
-    public bool Equals(RecursiveCtePlan? other) => ReferenceEquals(this, other);
+    public RecursiveRelation(CteRef reference, LogicalPlan body)
+    {
+        ArgumentNullException.ThrowIfNull(reference);
+        ArgumentNullException.ThrowIfNull(body);
+        Ref = reference;
+        Body = body;
+    }
+
+    /// <summary>What the bodies and the outer query scan.</summary>
+    public CteRef Ref { get; }
+
+    /// <summary>The relation's next value, computed from the current values of the loop's relations.</summary>
+    public LogicalPlan Body { get; internal set; }
+}
+
+/// <summary>
+/// The loop of a recursive query: relations whose bodies read one another, computed from the
+/// empty relations by evaluating the bodies again and again until no relation changes.
+/// </summary>
+/// <remarks>
+/// <para><b>Meaning</b> (Materialize's <c>WITH MUTUALLY RECURSIVE</c>): every relation starts empty;
+/// each iteration updates the relations in order, a body reading the new values of the relations
+/// before it and the current values of itself and those after it; the loop ends when an iteration
+/// changes nothing. A body is a multiset like any query: a relation is a set when its body says so
+/// (<c>WITH RECURSIVE</c>'s body ends in a <see cref="DistinctPlan"/>).</para>
+/// <para><see cref="Rounds"/> ends the loop after that many iterations, its value then the result
+/// (<c>RETURN AT RECURSION LIMIT</c>); <see cref="ErrorLimit"/> fails the step that would need more
+/// (<c>ERROR AT RECURSION LIMIT</c>), and without it the compile options' limit does.</para>
+/// <para>A loop compiles onto the nested circuit (<c>NestedOperators.Nested</c>) once, however
+/// many <see cref="RecursivePlan"/>s read it; identity is by reference.</para>
+/// </remarks>
+public sealed class RecursiveLoop
+{
+    public RecursiveLoop(IReadOnlyList<RecursiveRelation> relations, int? rounds = null, int? errorLimit = null)
+    {
+        ArgumentNullException.ThrowIfNull(relations);
+        if (relations.Count == 0)
+        {
+            throw new ArgumentException("a recursive loop needs at least one relation", nameof(relations));
+        }
+
+        if (rounds is <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(rounds), rounds, "rounds must be positive");
+        }
+
+        if (errorLimit is <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(errorLimit), errorLimit, "the limit must be positive");
+        }
+
+        Relations = relations;
+        Rounds = rounds;
+        ErrorLimit = errorLimit;
+    }
+
+    /// <summary>The relations, in the order an iteration updates them.</summary>
+    public IReadOnlyList<RecursiveRelation> Relations { get; }
+
+    /// <summary>When set, the loop runs at most this many iterations and its result is their value.</summary>
+    public int? Rounds { get; }
+
+    /// <summary>When set, a step that needs more iterations than this fails.</summary>
+    public int? ErrorLimit { get; }
+
+    /// <summary>The index of the relation <paramref name="reference"/> names, or -1.</summary>
+    public int IndexOf(CteRef reference)
+    {
+        for (var i = 0; i < Relations.Count; i++)
+        {
+            if (ReferenceEquals(Relations[i].Ref, reference))
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+}
+
+/// <summary>
+/// The value of relation <see cref="Index"/> of <see cref="Loop"/> at the end of the loop: the plan
+/// of that relation's <see cref="CteRef"/>.
+/// </summary>
+/// <remarks>
+/// Equality is by reference: the plan holds the loop, whose bodies scan the reference whose plan
+/// is this record; structural equality would walk that cycle.
+/// </remarks>
+public sealed record RecursivePlan(RecursiveLoop Loop, int Index, Schema Schema) : LogicalPlan(Schema)
+{
+    /// <summary>The relation this plan reads.</summary>
+    public RecursiveRelation Relation => Loop.Relations[Index];
+
+    public bool Equals(RecursivePlan? other) => ReferenceEquals(this, other);
 
     public override int GetHashCode() => System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(this);
 }

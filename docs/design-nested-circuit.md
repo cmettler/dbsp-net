@@ -1,8 +1,8 @@
 # Nested circuits: DBSP's incremental recursion
 
-Status: **Core shipped** (`DbspNet.Core.Operators.Nested`: `NestedOperators.Nested`, `NestedScope`). The SQL
-compiler does not use it yet: `WITH RECURSIVE` still compiles onto `SemiNaiveFixpointOperator`; that is the next
-step. Snapshots save the loop's traces through the outer operators' codecs (§ Snapshots).
+Status: **shipped** (`DbspNet.Core.Operators.Nested`: `NestedOperators.Nested`, `NestedScope`). `WITH RECURSIVE`
+compiles onto it (§ SQL); where a body reads the recursion it takes filters, projections, inner joins, `DISTINCT`
+and `UNION [ALL]` so far. Snapshots save the loop's traces through the outer operators' codecs (§ Snapshots).
 
 The reference is Feldera's `dbsp` crate at `44cbd0dd6` (2026-12-11); citations are `path:line` in
 `crates/dbsp/src/` there.
@@ -209,6 +209,39 @@ needs no saving, since every step starts at iteration 0.
   restore, cannot arise.
 - **Cost.** A snapshot writes every entry once, one file per trace; a restore reads them back whole, as they are held.
 
+## SQL
+
+The plan of a recursive query is a `RecursiveLoop` (`Plan/LogicalPlan.cs`): relations, each with a `CteRef` and a
+body, and optionally `Rounds` and `ErrorLimit`; a `RecursivePlan` reads one relation's value at the end of the loop
+and is that relation's `CteRef.Plan`. Its meaning is Materialize's `WITH MUTUALLY RECURSIVE`: every relation starts
+empty, each iteration updates the relations in order (a body reads the relations before it at their new value and
+itself and those after it at their current value), until an iteration changes nothing. A body is a multiset like any
+query. `WITH RECURSIVE r AS (base UNION [ALL] step)` is a loop of one relation whose body is
+`DISTINCT(base UNION ALL step)`: a set, whichever union joins the branches. The resolver partitions the branches by
+whether they read `r` anywhere (derived tables and subqueries included); a CTE of a `WITH RECURSIVE` clause that
+never reads itself is an ordinary CTE.
+
+`PlanToCircuit.CompileLoop` compiles a loop once, however many `RecursivePlan`s read it:
+
+- **Hoisting.** Every largest subplan of the bodies that reads no relation of the loop (`LoopReads`, through CTE
+  bodies too) compiles in front of the loop with the whole compiler, and enters the loop as an import, once per
+  stream. So whatever a body reads beside the recursion is any query: aggregates, outer joins, subqueries, window
+  functions, other CTEs.
+- **The recursive path.** What reads a relation is built of the scope's operators (`LoopBodyCompiler`): the
+  relation's variable (or, for a relation before the body's own, its body's stream of the same iteration),
+  filters, projections, inner equi-joins with a residual, `UNION ALL`, `DISTINCT`, and an ordinary CTE that reads
+  the loop, compiled in place. Anything else there fails the compile and names what it met.
+- **Options.** `Rounds` and `ErrorLimit` become the loop's `NestedLoopOptions`; without `ErrorLimit` the compile
+  options' limit (`DBSPNET_RECURSION_LIMIT`) applies, raised to the rounds when they exceed it.
+- **Snapshots.** With snapshot codecs, every join and distinct of the recursive path gets `NestedSqlCodecs`.
+- **Typed path.** The typed compiler compiles a loop and what it reads structurally over the boundary's scans
+  (`PlanToCircuit.BoundaryLoops`) and lifts its exports, so a query around a recursion stays typed.
+- **Oracle.** `BatchPlanEvaluator` iterates the bodies from the empty relations in the same order, each iteration in
+  a context of its own (an ordinary CTE that reads the loop is evaluated again); nothing is shared with the circuit.
+
+`Rounds` and `ErrorLimit` are reachable from plans today (Logicanet's lowering); `WITH MUTUALLY RECURSIVE` brings
+them to SQL (`RETURN AT` / `ERROR AT RECURSION LIMIT`).
+
 ## Against Feldera
 
 | | Feldera | here |
@@ -241,11 +274,17 @@ needs no saving, since every step starts at iteration 0.
   bounded SUM, a body that keeps nothing; closure and MIN over SQL rows through the Arrow codecs. A snapshot does not
   load into a body with other rounds, one operator more, or another kind of operator in the same place; a body
   without a codec fails the snapshot.
-- Mutants `nested-*` in `tests/mutants/core.toml`: each undoes one rule above (`nested-snapshot-*` for snapshots).
+- SQL: `RecursiveCteTests` (closure, cycles, retraction, the limit; ordinary CTEs beside, `UNION`, self-references in a
+  derived table and an `IN` subquery, an aggregate read beside the recursion; rounds and a loop's own limit set in
+  the plan, against the oracle, on both compile paths), `RecursiveCtePbtTests` (random inserts and deletes against
+  `BatchPlanEvaluator`, flat and spine, among them a hoisted aggregate, an ordinary CTE beside and a derived-table
+  step), `RecursiveCteSnapshotTests`, and the `recursive` shape of `PersistenceConformanceTests`.
+- Mutants `nested-*` in `tests/mutants/core.toml`: each undoes one rule above (`nested-snapshot-*` for snapshots,
+  `recursive-*` for the SQL compile).
 
 ## Next
 
-- The SQL compiler onto it: `WITH RECURSIVE` (with `DISTINCT` on the variables, as SQL's `UNION`), several
-  recursive relations, aggregates and negation in the body, `DECLARE RECURSIVE VIEW`; the end of
-  `SemiNaiveFixpointOperator` once the nested circuit is at least as fast.
+- SQL on the recursive path: aggregates, outer joins, `IN` / `EXISTS` and their negations, scalar subqueries,
+  `INTERSECT` / `EXCEPT`; `WITH MUTUALLY RECURSIVE` (Materialize's syntax and meaning); the end of
+  `SemiNaiveFixpointOperator`, `FixpointOperator` and `NestedScopeBuilder` once a SQL benchmark has compared them.
 - Cost: sorted per-key histories, spine-backed traces, sharing an import's trace with the outer circuit.

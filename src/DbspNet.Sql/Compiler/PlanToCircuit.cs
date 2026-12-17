@@ -1429,7 +1429,7 @@ public static partial class PlanToCircuit
                     ScalarSubqueryJoinPlan => "scalar subquery",
                     CorrelatedScalarSubqueryJoinPlan => "correlated scalar subquery",
                     DifferencePlan => "EXCEPT / set difference",
-                    RecursiveCtePlan => "recursive CTE",
+                    RecursivePlan => "recursive CTE",
                     _ => plan.GetType().Name,
                 };
                 Block(why);
@@ -1661,6 +1661,10 @@ public static partial class PlanToCircuit
         /// underlying subplan; every subsequent scan returns the cached stream.
         /// </summary>
         public Dictionary<CteRef, Stream<ZSet<StructuralRow, Z64>>> CteCache { get; } = new();
+
+        /// <summary>The exports of every recursive loop compiled so far, by loop: a loop compiles once.</summary>
+        public Dictionary<RecursiveLoop, IReadOnlyList<Stream<ZSet<StructuralRow, Z64>>>> LoopCache { get; } =
+            new(ReferenceEqualityComparer.Instance);
 
         /// <summary>
         /// Program views compiled inline at their single reference instead of as their own
@@ -2360,8 +2364,12 @@ public static partial class PlanToCircuit
                     }
 
                     break;
-                case RecursiveCtePlan r:
-                    recursive.Add(r.SelfRef);
+                case RecursivePlan r:
+                    foreach (var relation in r.Loop.Relations)
+                    {
+                        recursive.Add(relation.Ref);
+                    }
+
                     ForEachChild(r, Walk);
                     break;
                 default:
@@ -2405,8 +2413,12 @@ public static partial class PlanToCircuit
                     }
 
                     break;
-                case RecursiveCtePlan r:
-                    ctes.Add(r.SelfRef);
+                case RecursivePlan r:
+                    foreach (var relation in r.Loop.Relations)
+                    {
+                        ctes.Add(relation.Ref);
+                    }
+
                     ForEachChild(r, Walk);
                     break;
                 default:
@@ -2488,9 +2500,12 @@ public static partial class PlanToCircuit
                 visit(diff.Left);
                 visit(diff.Right);
                 break;
-            case RecursiveCtePlan r:
-                visit(r.BasePlan);
-                visit(r.RecursivePlan);
+            case RecursivePlan r:
+                foreach (var relation in r.Loop.Relations)
+                {
+                    visit(relation.Body);
+                }
+
                 break;
             default:
                 throw new InvalidOperationException($"unsupported plan node {p.GetType().Name}");
@@ -2616,14 +2631,20 @@ public static partial class PlanToCircuit
                     Walk(diff.Left);
                     Walk(diff.Right);
                     break;
-                case RecursiveCtePlan r:
-                    // Walk both the base and recursive subplans to register
-                    // every base-table scan they depend on as a circuit input.
-                    // Mark the self-ref as visited so we don't re-enter the
-                    // recursive plan through the self-ref CteScanPlan's back-edge.
-                    visitedCtes.Add(r.SelfRef);
-                    Walk(r.BasePlan);
-                    Walk(r.RecursivePlan);
+                case RecursivePlan r:
+                    // Walk every body of the loop to register every base-table scan they
+                    // depend on as a circuit input. Mark the loop's references as visited so
+                    // we don't re-enter the loop through their CteScanPlans' back-edges.
+                    foreach (var relation in r.Loop.Relations)
+                    {
+                        visitedCtes.Add(relation.Ref);
+                    }
+
+                    foreach (var relation in r.Loop.Relations)
+                    {
+                        Walk(relation.Body);
+                    }
+
                     break;
                 default:
                     throw new InvalidOperationException($"unsupported plan node {p.GetType().Name}");
@@ -2773,10 +2794,17 @@ public static partial class PlanToCircuit
                     Walk(diff.Left);
                     Walk(diff.Right);
                     break;
-                case RecursiveCtePlan r:
-                    visitedCtes.Add(r.SelfRef);
-                    Walk(r.BasePlan);
-                    Walk(r.RecursivePlan);
+                case RecursivePlan r:
+                    foreach (var relation in r.Loop.Relations)
+                    {
+                        visitedCtes.Add(relation.Ref);
+                    }
+
+                    foreach (var relation in r.Loop.Relations)
+                    {
+                        Walk(relation.Body);
+                    }
+
                     break;
                 default:
                     // Unknown node: don't recurse. Missing a nested join only
@@ -2980,8 +3008,8 @@ public static partial class PlanToCircuit
                     return builder.Difference(l, r);
                 }
 
-            case RecursiveCtePlan rcp:
-                return CompileRecursiveCte(builder, rcp, ctx);
+            case RecursivePlan rp:
+                return CompileRecursive(builder, rp, ctx);
 
             case TopKPlan t:
                 return CompileTopK(builder, t, ctx);
@@ -5166,235 +5194,329 @@ public static partial class PlanToCircuit
         }
 
         return codec.AdoptRow(schema, vs);
-    }    // ---- Recursive CTE ----
-    //
-    // The recursive CTE compiles onto the Core nested-circuit (fixpoint)
-    // primitive: the base and step subplans are wired as real Z-set operators
-    // inside a NestedScopeBuilder, the self-reference resolves to the loop's
-    // feedback stream, and each referenced base table is imported once. The
-    // SemiNaiveFixpointOperator preserves the fixpoint across ticks and updates
-    // it incrementally — semi-naive extension on inserts, delete-and-re-derive
-    // on deletes — through the reusable Core construct rather than a bespoke
-    // evaluation loop.
-    //
-    // Restrictions (v1):
-    //   - body may reference only tables and views (ScanPlan) and the self-ref.
-    //     Other CTE references are rejected here.
-    //   - body may not contain aggregates, subqueries, outer joins, or
-    //     nested recursive CTEs. CompileRecursiveBody rejects anything else.
+    }
 
-    private static Stream<ZSet<StructuralRow, Z64>> CompileRecursiveCte(
-        CircuitBuilder builder,
-        RecursiveCtePlan plan,
-        CompileContext ctx) =>
-        CompileRecursiveCteFixpoint(
-            builder, plan, LoopInputs(builder, plan, ctx), ctx.TableSchemas, ctx.Codec, ctx.SnapshotCodecs,
-            ctx.Options.ResolvedRecursionLimit, RecursiveSpineConfig(ctx.Options));
+    // ---- Recursion ----
+    //
+    // A recursive loop (RecursiveLoop: the plan of WITH RECURSIVE) compiles onto the nested circuit
+    // (NestedOperators.Nested, docs/design-nested-circuit.md), once however many RecursivePlans read
+    // it. Whatever the bodies read that does not depend on the loop's relations compiles in front of
+    // the loop with the whole compiler and enters it as an import (δ₀); only the part that reads a
+    // relation is built of the nested scope's operators (LoopBodyCompiler). Each relation is a
+    // variable defined by its body, iterated from the empty relation; a body reads the relations
+    // before it at their new value (their bodies' streams of the same iteration) and itself and the
+    // relations after it at their current value (the variables), and the loop exports each body.
 
-    /// <summary>
-    /// The streams a recursive CTE's loop imports, by name: the tables and views of
-    /// <paramref name="ctx"/>, and every inlined view the body reads. An inlined view (a
-    /// non-output program view read once) has no stream of its own; it compiles here, in
-    /// front of the loop, and the loop imports it as it imports a table.
-    /// </summary>
-    private static IReadOnlyDictionary<string, Stream<ZSet<StructuralRow, Z64>>> LoopInputs(
+    private static Stream<ZSet<StructuralRow, Z64>> CompileRecursive(
         CircuitBuilder builder,
-        RecursiveCtePlan plan,
+        RecursivePlan plan,
         CompileContext ctx)
     {
-        Dictionary<string, Stream<ZSet<StructuralRow, Z64>>>? inputs = null;
-        Collect(plan.BasePlan);
-        Collect(plan.RecursivePlan);
-        return inputs ?? ctx.Scans;
-
-        void Collect(LogicalPlan p)
+        if (!ctx.LoopCache.TryGetValue(plan.Loop, out var exports))
         {
-            if (p is ScanPlan s && !ctx.Scans.ContainsKey(s.TableName) && Unwrap(s, ctx) is { } view)
+            exports = CompileLoop(builder, plan.Loop, ctx);
+            ctx.LoopCache[plan.Loop] = exports;
+        }
+
+        return exports[plan.Index];
+    }
+
+    private static IReadOnlyList<Stream<ZSet<StructuralRow, Z64>>> CompileLoop(
+        CircuitBuilder builder,
+        RecursiveLoop loop,
+        CompileContext ctx)
+    {
+        var reads = new LoopReads(loop);
+
+        // Every largest subplan of the bodies that reads no relation of the loop compiles here, in
+        // front of the loop, and enters it as an import.
+        var hoisted = new Dictionary<LogicalPlan, Stream<ZSet<StructuralRow, Z64>>>(ReferenceEqualityComparer.Instance);
+        var visitedCtes = new HashSet<CteRef>();
+        foreach (var relation in loop.Relations)
+        {
+            Hoist(relation.Body);
+        }
+
+        var global = ctx.Options.ResolvedRecursionLimit;
+        var options = new NestedLoopOptions
+        {
+            Rounds = loop.Rounds,
+            MaxIterations = loop.ErrorLimit ?? (loop.Rounds is { } rounds ? Math.Max(rounds, global) : global),
+        };
+
+        return builder.Nested(scope => new LoopBodyCompiler(scope, loop, hoisted, ctx).Build(), options);
+
+        void Hoist(LogicalPlan p)
+        {
+            if (!reads.Reads(p))
             {
-                inputs ??= new Dictionary<string, Stream<ZSet<StructuralRow, Z64>>>(ctx.Scans, StringComparer.Ordinal);
-                if (!inputs.ContainsKey(s.TableName))
+                if (!hoisted.ContainsKey(p))
                 {
-                    inputs[s.TableName] = CompilePlan(builder, view, ctx);
+                    hoisted[p] = CompilePlan(builder, p, ctx);
                 }
 
                 return;
             }
 
-            ForEachChild(p, Collect);
-        }
-    }
-
-    /// <summary>
-    /// Spine import-trace config for a recursive CTE when the query is compiled
-    /// in <see cref="TraceFamily.Spine"/> mode — the import integrals get the
-    /// same LSM trace family as every other stateful site (structural rows are
-    /// ordered by <see cref="StructuralRowComparer"/>); null for flat mode.
-    /// </summary>
-    internal static SpineImportConfig<StructuralRow>? RecursiveSpineConfig(CompileOptions options) =>
-        options.TraceFamily == TraceFamily.Spine
-            ? new SpineImportConfig<StructuralRow>(StructuralRowComparer.Instance, options.Compaction)
-            : null;
-
-    /// <summary>
-    /// Build the recursive CTE on the Core nested-circuit (fixpoint) primitive.
-    /// Shared by the structural compile and the typed fast path (which compiles
-    /// the recursive body structurally and lifts the output to typed at the
-    /// boundary), so the iteration loop is identical on both.
-    /// </summary>
-    internal static Stream<ZSet<StructuralRow, Z64>> CompileRecursiveCteFixpoint(
-        CircuitBuilder builder,
-        RecursiveCtePlan plan,
-        IReadOnlyDictionary<string, Stream<ZSet<StructuralRow, Z64>>> scans,
-        IReadOnlyDictionary<string, Schema> tableSchemas,
-        IRowCodec<StructuralRow> codec,
-        ISqlSnapshotCodecs? snapshotCodecs,
-        int maxIterations,
-        SpineImportConfig<StructuralRow>? spineConfig = null)
-    {
-        var bodyCtx = new RecursiveBodyCtx(scans, tableSchemas, codec, snapshotCodecs);
-
-        // Result codec persists the previous-tick fixpoint; per-import codecs
-        // are built lazily as base tables are imported in CompileRecursiveBody.
-        var resultCodec = snapshotCodecs?.CreateZSetTraceCodec(plan.Schema);
-
-        // R = distinct(base ∪ step(R)). The driver preserves R across ticks and
-        // updates it incrementally (semi-naive inserts, DRED deletes); both
-        // subplans share one import per base table, and the operator applies the
-        // set-collapse, so base and step are returned raw.
-        return builder.SemiNaiveFixpoint<StructuralRow>(
-            (scope, recRef) =>
+            switch (p)
             {
-                var imports = new Dictionary<string, Stream<ZSet<StructuralRow, Z64>>>(StringComparer.Ordinal);
-                var baseStream = CompileRecursiveBody(scope, recRef, plan.BasePlan, plan.SelfRef, bodyCtx, imports);
-                var stepStream = CompileRecursiveBody(scope, recRef, plan.RecursivePlan, plan.SelfRef, bodyCtx, imports);
-                return (baseStream, stepStream);
-            },
-            resultCodec,
-            spineConfig,
-            maxIterations);
-    }
-
-    /// <summary>Inputs the recursive-body compiler threads through its recursion.</summary>
-    private sealed record RecursiveBodyCtx(
-        IReadOnlyDictionary<string, Stream<ZSet<StructuralRow, Z64>>> Scans,
-        IReadOnlyDictionary<string, Schema> TableSchemas,
-        IRowCodec<StructuralRow> Codec,
-        ISqlSnapshotCodecs? SnapshotCodecs);
-
-    /// <summary>
-    /// Wire one recursive-body subplan (base or step) into the nested scope,
-    /// reproducing the structural-compile row semantics: <see cref="ScanPlan"/>
-    /// imports a base table (once, via <paramref name="imports"/>), the self-ref
-    /// <see cref="CteScanPlan"/> resolves to <paramref name="recRef"/>, and
-    /// Filter / Project / Inner-Join / UnionAll map to the scope's operators.
-    /// </summary>
-    private static Stream<ZSet<StructuralRow, Z64>> CompileRecursiveBody(
-        NestedScopeBuilder<StructuralRow> scope,
-        Stream<ZSet<StructuralRow, Z64>> recRef,
-        LogicalPlan plan,
-        CteRef selfRef,
-        RecursiveBodyCtx ctx,
-        Dictionary<string, Stream<ZSet<StructuralRow, Z64>>> imports)
-    {
-        var codec = ctx.Codec;
-        switch (plan)
-        {
-            case ScanPlan s:
-            {
-                if (imports.TryGetValue(s.TableName, out var cached))
-                {
-                    return cached;
-                }
-
-                var snapshotCodec = ctx.SnapshotCodecs?.CreateZSetTraceCodec(ctx.TableSchemas[s.TableName]);
-                var inner = scope.Import(ctx.Scans[s.TableName], s.TableName, snapshotCodec);
-                imports[s.TableName] = inner;
-                return inner;
-            }
-
-            case CteScanPlan c when ReferenceEquals(c.Cte, selfRef):
-                return recRef;
-
-            case CteScanPlan c:
-                throw new InvalidOperationException(
-                    $"recursive CTE body cannot reference other CTE '{c.Cte.Name}' in v1");
-
-            case FilterPlan f:
-            {
-                var input = CompileRecursiveBody(scope, recRef, f.Input, selfRef, ctx, imports);
-                var predicate = ExpressionCompiler.CompilePredicate(f.Predicate);
-                return scope.Filter(input, row => predicate(row));
-            }
-
-            case ProjectPlan p:
-            {
-                var input = CompileRecursiveBody(scope, recRef, p.Input, selfRef, ctx, imports);
-                var delegates = new Func<IReadOnlyList<object?>, object?>[p.Projections.Count];
-                for (var i = 0; i < p.Projections.Count; i++)
-                {
-                    delegates[i] = ExpressionCompiler.CompileScalar(p.Projections[i].Expression);
-                }
-
-                var outSchema = p.Schema;
-                return scope.Map(input, row =>
-                {
-                    var vs = new object?[delegates.Length];
-                    for (var i = 0; i < delegates.Length; i++)
+                case CteScanPlan c when loop.IndexOf(c.Cte) >= 0:
+                    return;
+                case CteScanPlan c:
+                    // An ordinary CTE that reads the loop compiles inside it, in place.
+                    if (visitedCtes.Add(c.Cte))
                     {
-                        vs[i] = delegates[i](row);
+                        Hoist(c.Cte.Plan);
                     }
 
-                    return codec.AdoptRow(outSchema, vs);
-                });
+                    return;
+                case RecursivePlan:
+                    throw new InvalidOperationException(
+                        "a recursive query inside a recursive body that reads the outer recursion is not supported");
+                default:
+                    ForEachChild(p, Hoist);
+                    return;
             }
-
-            case JoinPlan { JoinType: DbspNet.Sql.Parser.Ast.JoinType.Inner } j:
-            {
-                var left = CompileRecursiveBody(scope, recRef, j.Left, selfRef, ctx, imports);
-                var right = CompileRecursiveBody(scope, recRef, j.Right, selfRef, ctx, imports);
-                var (leftIndices, rightIndices) = ExtractEquiKeyIndices(j);
-
-                // INNER: NULL-keyed rows never match (mirrors CompileInnerJoin).
-                var leftFiltered = j.AllowNullKeys ? left : scope.Filter(left, row => HasNoNullKey(row, leftIndices));
-                var rightFiltered = j.AllowNullKeys ? right : scope.Filter(right, row => HasNoNullKey(row, rightIndices));
-
-                var leftKeySchema = j.Left.Schema.SubsetByIndex(leftIndices);
-                var rightKeySchema = j.Right.Schema.SubsetByIndex(rightIndices);
-                var joinedSchema = j.Schema;
-                var leftCount = j.Left.Schema.Count;
-                var rightCount = j.Right.Schema.Count;
-
-                var joined = scope.Join(
-                    leftFiltered,
-                    rightFiltered,
-                    leftKey: KeyOf(codec, leftKeySchema, leftIndices),
-                    rightKey: KeyOf(codec, rightKeySchema, rightIndices),
-                    combine: (lrow, rrow) => MergeRows(codec, joinedSchema, lrow, rrow, leftCount, rightCount));
-
-                if (j.Residual is { } residual)
-                {
-                    var residualPredicate = ExpressionCompiler.CompilePredicate(residual);
-                    joined = scope.Filter(joined, row => residualPredicate(row));
-                }
-
-                return joined;
-            }
-
-            case UnionAllPlan u:
-            {
-                var result = CompileRecursiveBody(scope, recRef, u.Branches[0], selfRef, ctx, imports);
-                for (var i = 1; i < u.Branches.Count; i++)
-                {
-                    result = scope.Union(result, CompileRecursiveBody(scope, recRef, u.Branches[i], selfRef, ctx, imports));
-                }
-
-                return result;
-            }
-
-            default:
-                throw new InvalidOperationException(
-                    $"{plan.GetType().Name} is not supported inside a recursive CTE body");
         }
+    }
+
+    /// <summary>
+    /// The typed fast path's way into recursion: a loop, and whatever it reads, compile structurally
+    /// over the boundary's structural scans (the typed compiler lifts the exports), each loop once.
+    /// </summary>
+    internal sealed class BoundaryLoops
+    {
+        private readonly CircuitBuilder _builder;
+        private readonly CompileContext _ctx;
+
+        internal BoundaryLoops(
+            CircuitBuilder builder,
+            LogicalPlan root,
+            IReadOnlyDictionary<string, Stream<ZSet<StructuralRow, Z64>>> scans,
+            ISqlSnapshotCodecs? snapshotCodecs,
+            CompileOptions options)
+        {
+            _builder = builder;
+            var tableSchemas = CollectScans(root).Scans.ToDictionary(kv => kv.Key, kv => kv.Value.Schema, StringComparer.Ordinal);
+            _ctx = new CompileContext(
+                scans,
+                tableSchemas,
+                StructuralRowCodec.Instance,
+                snapshotCodecs,
+                options,
+                MonotonicityAnalyzer.Analyze(root),
+                new Dictionary<LatenessSource, IFrontier>(),
+                System.Collections.Immutable.ImmutableHashSet<ArrangementKey>.Empty);
+        }
+
+        public Stream<ZSet<StructuralRow, Z64>> Compile(RecursivePlan plan) => CompileRecursive(_builder, plan, _ctx);
+    }
+
+    /// <summary>Which subplans read a relation of a loop (memoized by reference).</summary>
+    private sealed class LoopReads(RecursiveLoop loop)
+    {
+        private readonly Dictionary<LogicalPlan, bool> _memo = new(ReferenceEqualityComparer.Instance);
+
+        public bool Reads(LogicalPlan plan)
+        {
+            if (_memo.TryGetValue(plan, out var known))
+            {
+                return known;
+            }
+
+            // Assumed false while it is computed: a cycle (another loop's bodies reading that loop)
+            // adds nothing.
+            _memo[plan] = false;
+            var result = plan switch
+            {
+                CteScanPlan c => loop.IndexOf(c.Cte) >= 0 || Reads(c.Cte.Plan),
+                RecursivePlan r => r.Loop.Relations.Any(relation => Reads(relation.Body)),
+                _ => AnyChild(plan),
+            };
+            _memo[plan] = result;
+            return result;
+        }
+
+        private bool AnyChild(LogicalPlan plan)
+        {
+            var any = false;
+            ForEachChild(plan, child => any |= Reads(child));
+            return any;
+        }
+    }
+
+    /// <summary>
+    /// Builds a loop's bodies of the nested scope's operators: the subplans that read a relation;
+    /// everything else arrives compiled (<c>hoisted</c>) and is imported once per stream.
+    /// </summary>
+    private sealed class LoopBodyCompiler(
+        NestedScope scope,
+        RecursiveLoop loop,
+        IReadOnlyDictionary<LogicalPlan, Stream<ZSet<StructuralRow, Z64>>> hoisted,
+        CompileContext ctx)
+    {
+        private readonly Dictionary<Stream<ZSet<StructuralRow, Z64>>, NestedStream<StructuralRow>> _imports =
+            new(ReferenceEqualityComparer.Instance);
+
+        // The value each relation is read at by the body being compiled.
+        private readonly Dictionary<CteRef, NestedStream<StructuralRow>> _relations = new(ReferenceEqualityComparer.Instance);
+
+        // Ordinary CTEs that read the loop, compiled once per body (what they read depends on it).
+        private readonly Dictionary<CteRef, NestedStream<StructuralRow>> _ctes = new(ReferenceEqualityComparer.Instance);
+
+        private IRowCodec<StructuralRow> Codec => ctx.Codec;
+
+        public IReadOnlyList<Stream<ZSet<StructuralRow, Z64>>> Build()
+        {
+            var relations = loop.Relations;
+            var variables = new NestedVariable<StructuralRow>[relations.Count];
+            for (var k = 0; k < relations.Count; k++)
+            {
+                variables[k] = scope.Variable<StructuralRow>();
+                _relations[relations[k].Ref] = variables[k].Stream;
+            }
+
+            var bodies = new NestedStream<StructuralRow>[relations.Count];
+            for (var k = 0; k < relations.Count; k++)
+            {
+                _ctes.Clear();
+                bodies[k] = Compile(relations[k].Body);
+                variables[k].Define(bodies[k]);
+
+                // The bodies after this one read its new value.
+                _relations[relations[k].Ref] = bodies[k];
+            }
+
+            return [.. bodies.Select(scope.Export)];
+        }
+
+        private NestedStream<StructuralRow> Compile(LogicalPlan plan)
+        {
+            if (hoisted.TryGetValue(plan, out var outer))
+            {
+                if (!_imports.TryGetValue(outer, out var imported))
+                {
+                    imported = scope.Import(outer);
+                    _imports[outer] = imported;
+                }
+
+                return imported;
+            }
+
+            switch (plan)
+            {
+                case CteScanPlan c when _relations.TryGetValue(c.Cte, out var relation):
+                    return relation;
+
+                case CteScanPlan c:
+                {
+                    if (!_ctes.TryGetValue(c.Cte, out var body))
+                    {
+                        body = Compile(c.Cte.Plan);
+                        _ctes[c.Cte] = body;
+                    }
+
+                    return body;
+                }
+
+                case FilterPlan f:
+                {
+                    var input = Compile(f.Input);
+                    var predicate = ExpressionCompiler.CompilePredicate(f.Predicate);
+                    return scope.Filter(input, row => predicate(row));
+                }
+
+                case ProjectPlan p:
+                {
+                    var input = Compile(p.Input);
+                    var delegates = new Func<IReadOnlyList<object?>, object?>[p.Projections.Count];
+                    for (var i = 0; i < p.Projections.Count; i++)
+                    {
+                        delegates[i] = ExpressionCompiler.CompileScalar(p.Projections[i].Expression);
+                    }
+
+                    var codec = Codec;
+                    var outSchema = p.Schema;
+                    return scope.Map(input, row =>
+                    {
+                        var vs = new object?[delegates.Length];
+                        for (var i = 0; i < delegates.Length; i++)
+                        {
+                            vs[i] = delegates[i](row);
+                        }
+
+                        return codec.AdoptRow(outSchema, vs);
+                    });
+                }
+
+                case JoinPlan { JoinType: DbspNet.Sql.Parser.Ast.JoinType.Inner } j:
+                {
+                    var left = Compile(j.Left);
+                    var right = Compile(j.Right);
+                    var (leftIndices, rightIndices) = ExtractEquiKeyIndices(j);
+
+                    // INNER: NULL-keyed rows never match (as CompileInnerJoin).
+                    var leftFiltered = j.AllowNullKeys ? left : scope.Filter(left, row => HasNoNullKey(row, leftIndices));
+                    var rightFiltered = j.AllowNullKeys ? right : scope.Filter(right, row => HasNoNullKey(row, rightIndices));
+
+                    var codec = Codec;
+                    var joinedSchema = j.Schema;
+                    var leftCount = j.Left.Schema.Count;
+                    var rightCount = j.Right.Schema.Count;
+                    var joined = scope.Join(
+                        leftFiltered,
+                        rightFiltered,
+                        leftKey: KeyOf(codec, j.Left.Schema.SubsetByIndex(leftIndices), leftIndices),
+                        rightKey: KeyOf(codec, j.Right.Schema.SubsetByIndex(rightIndices), rightIndices),
+                        combine: (lrow, rrow) => MergeRows(codec, joinedSchema, lrow, rrow, leftCount, rightCount),
+                        leftCodec: RowCodec(j.Left.Schema),
+                        rightCodec: RowCodec(j.Right.Schema));
+
+                    if (j.Residual is { } residual)
+                    {
+                        var residualPredicate = ExpressionCompiler.CompilePredicate(residual);
+                        joined = scope.Filter(joined, row => residualPredicate(row));
+                    }
+
+                    return joined;
+                }
+
+                case UnionAllPlan u:
+                {
+                    var result = Compile(u.Branches[0]);
+                    for (var i = 1; i < u.Branches.Count; i++)
+                    {
+                        result = scope.Plus(result, Compile(u.Branches[i]));
+                    }
+
+                    return result;
+                }
+
+                case DistinctPlan d:
+                    return scope.Distinct(Compile(d.Input), RowCodec(d.Schema));
+
+                default:
+                    throw new InvalidOperationException(
+                        $"{Describe(plan)} is not supported where it reads the recursion (in the recursive body of '{Names()}')");
+            }
+        }
+
+        private INestedRowCodec<StructuralRow>? RowCodec(Schema schema) =>
+            ctx.SnapshotCodecs is { } codecs ? NestedSqlCodecs.Rows(codecs, schema) : null;
+
+        private string Names() => string.Join("', '", loop.Relations.Select(r => r.Ref.Name));
+
+        private static string Describe(LogicalPlan plan) => plan switch
+        {
+            JoinPlan j => $"a {j.JoinType} join",
+            AggregatePlan => "an aggregate (GROUP BY)",
+            DifferencePlan => "EXCEPT",
+            SemiJoinPlan { IsAnti: true } => "NOT IN / NOT EXISTS",
+            SemiJoinPlan => "IN / EXISTS",
+            ScalarSubqueryJoinPlan or CorrelatedScalarSubqueryJoinPlan => "a scalar subquery",
+            RecursivePlan => "a nested recursive query",
+            _ => plan.GetType().Name,
+        };
     }
 
     // ---- Scalar subquery cross-product ----

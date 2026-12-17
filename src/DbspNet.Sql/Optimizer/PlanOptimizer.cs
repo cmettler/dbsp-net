@@ -152,9 +152,8 @@ public static class PlanOptimizer
             },
             // ScanPlan / CteScanPlan: leaves (CTE body was already optimized
             // at its defining site or we skip to avoid breaking sharing).
-            // RecursiveCtePlan: the base/step subplans are executed by a
-            // dedicated runtime that handles its own semantics; leaving them
-            // unoptimized is the safe default for v1.
+            // RecursivePlan: the loop's bodies compile onto the nested circuit
+            // as resolved; leaving them unoptimized is the safe default.
             _ => plan,
         };
 

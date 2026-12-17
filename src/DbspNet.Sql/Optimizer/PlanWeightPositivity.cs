@@ -32,7 +32,7 @@ namespace DbspNet.Sql.Optimizer;
 /// <para><b>Conservative by construction.</b> Every node this analysis does not
 /// explicitly understand answers <c>false</c>. <see cref="DifferencePlan"/> answers
 /// <c>false</c> because <c>a − b</c> is precisely how a negative weight is created;
-/// <see cref="RecursiveCtePlan"/> answers <c>false</c> rather than reason about a
+/// <see cref="RecursivePlan"/> answers <c>false</c> rather than reason about a
 /// fixpoint. A wrong <c>false</c> costs an optimization; a wrong <c>true</c> costs
 /// correctness.</para>
 /// </remarks>

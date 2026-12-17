@@ -323,6 +323,7 @@ public static partial class TypedPlanCompiler
             var ctx = new CompileContext(builder, structuralScans, snapshotCodecs, options ?? CompileOptions.Default)
             {
                 ScanRefCounts = PlanToCircuit.CountReferences(plan).Scans,
+                Root = plan,
             };
             var topNode = TryCompileNode(plan, ctx)
                 ?? throw new UnsupportedPlanException();
@@ -409,6 +410,12 @@ public static partial class TypedPlanCompiler
         /// its consumer's fused indexing step (§9.13); null disables the deferral.
         /// </summary>
         public IReadOnlyDictionary<string, int>? ScanRefCounts { get; init; }
+
+        /// <summary>The plan being compiled (boundary-adapter mode): what recursive loops are compiled against.</summary>
+        public LogicalPlan? Root { get; init; }
+
+        /// <summary>The recursive loops compiled structurally so far (boundary-adapter mode).</summary>
+        public PlanToCircuit.BoundaryLoops? Loops { get; set; }
 
         /// <summary>
         /// Cache of structural-row scans already lifted to their typed
@@ -559,7 +566,7 @@ public static partial class TypedPlanCompiler
         DifferencePlan diff => CompileDifference(diff, ctx),
         CteScanPlan c => CompileCteScan(c, ctx),
         ScalarSubqueryJoinPlan s => CompileScalarSubqueryJoin(s, ctx),
-        RecursiveCtePlan r => CompileRecursiveCte(r, ctx),
+        RecursivePlan r => CompileRecursive(r, ctx),
         TopKPlan t => CompileTopK(t, ctx),
         PartitionedTopKPlan pt => CompilePartitionedTopK(pt, ctx),
         // Rank-in-output (ROW_NUMBER / RANK / DENSE_RANK as a column) has no typed
@@ -1248,109 +1255,30 @@ public static partial class TypedPlanCompiler
     }
 
     /// <summary>
-    /// Compiles a <see cref="RecursiveCtePlan"/>: hybrid path that
-    /// keeps the operator structural-internal (it evaluates its
-    /// base / recursive subplans via <see cref="BatchPlanEvaluator"/>
-    /// over <see cref="StructuralRow"/> traces) and wraps the output
-    /// stream with a typed <see cref="LinearOperators.MapRows{TIn,TOut,TWeight}"/>
-    /// so the rest of the typed pipeline can compose with it.
-    /// <para>
-    /// Only available in boundary-adapter mode — relies on
-    /// <see cref="CompileContext.StructuralScans"/> for the external
-    /// table deltas the recursive op needs. Standalone mode bails
-    /// (its tests can use the structural-fallback path instead).
-    /// </para>
+    /// Compiles a <see cref="RecursivePlan"/>: the loop, and whatever its bodies read, compile
+    /// structurally over the boundary's structural scans (<see cref="PlanToCircuit.BoundaryLoops"/>,
+    /// each loop once), and a typed <see cref="LinearOperators.MapRows{TIn,TOut,TWeight}"/> lifts the
+    /// relation's stream so the rest of the typed pipeline composes with it. Boundary-adapter mode
+    /// only; standalone mode returns null.
     /// </summary>
-    private static TypedNode? CompileRecursiveCte(RecursiveCtePlan plan, CompileContext ctx)
+    private static TypedNode? CompileRecursive(RecursivePlan plan, CompileContext ctx)
     {
-        if (ctx.StructuralScans is null) return null;
-
-        // The output schema must be typed-eligible for the
-        // downstream MapRows projection to succeed.
-        var outputRowType = TypedRowEmitter.EmitRowType(plan.Schema);
-        if (outputRowType is null) return null;
-
-        // Walk both subplans to collect (name, schema) for every
-        // external base table the body references. ScanPlan carries
-        // its own Schema, so no separate plumbing required.
-        // Unsupported plan shapes inside the body throw at runtime
-        // via BatchPlanEvaluator — same surface as structural.
-        var externalSchemas = new Dictionary<string, Schema>(StringComparer.Ordinal);
-        try
+        if (ctx.StructuralScans is null || ctx.Root is null)
         {
-            CollectExternalScans(plan.BasePlan, plan.SelfRef, externalSchemas);
-            CollectExternalScans(plan.RecursivePlan, plan.SelfRef, externalSchemas);
-        }
-        catch (InvalidOperationException)
-        {
-            // Body contains a shape we can't statically walk — let
-            // structural handle it.
             return null;
         }
 
-        // Wire the existing structural delta streams; bail if any
-        // referenced table isn't in the boundary's scan map.
-        var externalStreams = new Dictionary<string, Stream<ZSet<StructuralRow, Z64>>>(StringComparer.Ordinal);
-        foreach (var (name, _) in externalSchemas)
+        var outputRowType = TypedRowEmitter.EmitRowType(plan.Schema);
+        if (outputRowType is null)
         {
-            if (!ctx.StructuralScans.TryGetValue(name, out var stream)) return null;
-            externalStreams[name] = stream;
+            return null;
         }
 
-        // Compile the recursive body structurally onto the shared nested-circuit
-        // (fixpoint) primitive — the same construction the structural path uses,
-        // including the spine import-trace family when in spine mode.
-        var structuralOutput = PlanToCircuit.CompileRecursiveCteFixpoint(
-            ctx.Builder,
-            plan,
-            externalStreams,
-            externalSchemas,
-            StructuralRowCodec.Instance,
-            ctx.SnapshotCodecs,
-            ctx.Options.ResolvedRecursionLimit,
-            PlanToCircuit.RecursiveSpineConfig(ctx.Options));
-
-        // Lift the structural output to typed via MapRows. Cost is
-        // paid only at the boundary between the recursive op and the
-        // surrounding typed pipeline — the recursive iteration loop
-        // inside the op stays all-structural.
+        ctx.Loops ??= new PlanToCircuit.BoundaryLoops(ctx.Builder, ctx.Root, ctx.StructuralScans, ctx.SnapshotCodecs, ctx.Options);
+        var structuralOutput = ctx.Loops.Compile(plan);
         var lifter = BuildStructuralToTypedDelegate(plan.Schema, outputRowType);
-        var typedOutput = InvokeMapRows(
-            ctx.Builder, typeof(StructuralRow), outputRowType, structuralOutput, lifter);
+        var typedOutput = InvokeMapRows(ctx.Builder, typeof(StructuralRow), outputRowType, structuralOutput, lifter);
         return new TypedNode(outputRowType, plan.Schema, typedOutput);
-    }
-
-    /// <summary>
-    /// Walks a recursive-CTE subplan and records every external base
-    /// table (ScanPlan) along with its declared schema. Mirrors the
-    /// structural <c>CollectRecursiveExternalTables</c> but captures
-    /// schemas too.
-    /// </summary>
-    private static void CollectExternalScans(
-        LogicalPlan plan, CteRef selfRef, Dictionary<string, Schema> result)
-    {
-        switch (plan)
-        {
-            case ScanPlan s:
-                if (!result.ContainsKey(s.TableName)) result[s.TableName] = s.Schema;
-                break;
-            case CteScanPlan c:
-                if (ReferenceEquals(c.Cte, selfRef)) return; // self-reference, skip
-                throw new InvalidOperationException(
-                    $"recursive CTE body cannot reference other CTE '{c.Cte.Name}' in v1");
-            case FilterPlan f:
-                CollectExternalScans(f.Input, selfRef, result); break;
-            case ProjectPlan p:
-                CollectExternalScans(p.Input, selfRef, result); break;
-            case JoinPlan j:
-                CollectExternalScans(j.Left, selfRef, result);
-                CollectExternalScans(j.Right, selfRef, result); break;
-            case UnionAllPlan u:
-                foreach (var b in u.Branches) CollectExternalScans(b, selfRef, result); break;
-            default:
-                throw new InvalidOperationException(
-                    $"{plan.GetType().Name} is not supported inside a recursive CTE body");
-        }
     }
 
     /// <summary>

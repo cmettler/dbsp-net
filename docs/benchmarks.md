@@ -97,7 +97,7 @@ Identical circuit to the preceding Joined GROUP BY benchmark, but hand-wired in 
 
 ## Transitive closure — recursive CTE over a path graph
 
-`WITH RECURSIVE reach AS (…)` over edges where the graph is a path `1→2→…→n`. Batch: fresh fixed-point, iterations × |R|. Incremental: the semi-naïve operator propagates only the rows newly reachable through the single added leaf edge (O(n) per update).
+`WITH RECURSIVE reach AS (…)` over edges where the graph is a path `1→2→…→n`. Batch: fresh fixed-point, iterations × |R|. Incremental: the semi-naïve operator propagates only the rows newly reachable through the single added leaf edge (O(n) per update). Measured with `SemiNaiveFixpointOperator`, before `WITH RECURSIVE` moved to the nested circuit (`docs/design-nested-circuit.md` § Cost compares the two in Core).
 
 | N          | Batch         | Incremental    | Speedup |
 |-----------:|--------------:|---------------:|--------:|

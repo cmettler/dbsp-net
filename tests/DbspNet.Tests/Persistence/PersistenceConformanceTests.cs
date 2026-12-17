@@ -78,6 +78,9 @@ public class PersistenceConformanceTests : IDisposable
         // whenever anything changes — the case where a failed retraction doubles the whole view.
         ["rank_global"] = "SELECT k, RANK() OVER (ORDER BY v DESC, k) AS r FROM t",
         ["topk_global"] = "SELECT k, v FROM t ORDER BY v DESC, k LIMIT 3",
+        // A recursive CTE: the nested circuit, its traces saved with their iterations.
+        ["recursive"] = "WITH RECURSIVE r AS (SELECT k, g FROM t UNION " +
+                        "SELECT r.k, t.g FROM r JOIN t ON r.g = t.k) SELECT k, g FROM r",
         ["topk_partitioned"] = "SELECT k, g, v FROM (" +
                                "SELECT k, g, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY v DESC, k) AS rn FROM t" +
                                ") AS ranked WHERE rn <= 2",
@@ -267,12 +270,10 @@ public class PersistenceConformanceTests : IDisposable
         {
             ["LatenessOperator"] = "needs a LATENESS declaration; covered by LatenessSnapshotTests",
             ["TemporalFilterOp"] = "needs NOW()-relative predicates; covered by LogicalClockSnapshotTests",
-            ["FixpointOperator"] = "recursive-CTE machinery; RecursiveCteSnapshotTests asserts " +
-                                   "restore-then-step in both trace families",
-            ["SemiNaiveFixpointOperator"] = "recursive-CTE machinery; RecursiveCteSnapshotTests " +
-                                            "asserts restore-then-step in both trace families",
-            ["NestedCircuitOperator"] = "no SQL plan builds it yet; NestedCircuitSnapshotTests asserts restore-then-step " +
-                                        "equals an uninterrupted run for every inner operator, over tuples and over SQL rows through Arrow",
+            ["FixpointOperator"] = "built only by Core's own tests (FixpointOperatorTests): WITH RECURSIVE compiles " +
+                                   "onto the nested circuit, the `recursive` shape",
+            ["SemiNaiveFixpointOperator"] = "built only by Core's own tests (SemiNaiveFixpointOperatorTests): WITH " +
+                                            "RECURSIVE compiles onto the nested circuit, the `recursive` shape",
             ["PartitionedTopKNarrowOp"] = "a narrowed variant the planner picks by shape; not selectable from SQL directly",
             ["LinearAggregateOp"] = "typed single-query path only (the program path compiles structurally); " +
                                     "LinearAggregateTests restores it mid-stream and from a legacy-operator snapshot",

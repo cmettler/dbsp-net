@@ -15,8 +15,8 @@ namespace DbspNet.Sql.Compiler;
 /// <summary>
 /// Pure (non-circuit) evaluator for a <see cref="LogicalPlan"/> against a
 /// snapshot of base-table Z-sets. Handles every plan node; a
-/// <see cref="RecursiveCtePlan"/> is evaluated as its least fixpoint by naive
-/// iteration, independently of the nested fixpoint circuit that maintains it.
+/// <see cref="RecursivePlan"/> is evaluated by naive iteration from the empty
+/// relations, independently of the nested circuit that maintains it.
 /// One use:
 /// <list type="bullet">
 /// <item>Test oracle: a random-query PBT compares the circuit's accumulated
@@ -115,8 +115,8 @@ internal static class BatchPlanEvaluator
             case CorrelatedScalarSubqueryJoinPlan csp:
                 return BatchCorrelatedScalarSubqueryJoin(csp, ctx);
 
-            case RecursiveCtePlan r:
-                return BatchRecursiveCte(r, ctx);
+            case RecursivePlan r:
+                return BatchRecursive(r, ctx);
 
             default:
                 throw new InvalidOperationException($"unsupported plan node: {plan.GetType().Name}");
@@ -1379,30 +1379,56 @@ internal static class BatchPlanEvaluator
     /// <summary>Collapse a Z-set to set semantics — weight 1 per distinct
     /// positive-weight row; non-positive-weight rows drop.</summary>
     /// <summary>
-    /// A recursive CTE as its least fixpoint, by naive iteration: <c>R₀ = ∅</c>,
-    /// <c>Rₙ₊₁ = distinct(base ∪ step(Rₙ))</c>, until <c>Rₙ₊₁ = Rₙ</c>. The circuit
-    /// maintains the same fixpoint incrementally; this shares none of its code,
-    /// so it is that circuit's oracle.
+    /// A recursive loop by naive iteration from scratch: every relation starts empty; each
+    /// iteration evaluates the bodies in order, a body seeing the new values of the relations before
+    /// it and the current values of itself and those after it; the loop ends when an iteration
+    /// changes nothing, or after <see cref="RecursiveLoop.Rounds"/> iterations. The circuit
+    /// maintains the same values incrementally; this shares none of its code, so it is that
+    /// circuit's oracle. Every relation of the loop is bound in <paramref name="ctx"/> afterwards.
     /// </summary>
-    private static ZSet<StructuralRow, Z64> BatchRecursiveCte(RecursiveCtePlan plan, BatchEvalContext ctx)
+    private static ZSet<StructuralRow, Z64> BatchRecursive(RecursivePlan plan, BatchEvalContext ctx)
     {
-        const int MaxIterations = 10_000;
-        var baseRows = Evaluate(plan.BasePlan, ctx);
-        var r = ZSet<StructuralRow, Z64>.Empty;
-        for (var i = 0; i < MaxIterations; i++)
+        var loop = plan.Loop;
+        var relations = loop.Relations;
+        var values = new ZSet<StructuralRow, Z64>[relations.Count];
+        Array.Fill(values, ZSet<StructuralRow, Z64>.Empty);
+        var rounds = loop.Rounds ?? int.MaxValue;
+        var limit = loop.ErrorLimit ?? Math.Max(10_000, loop.Rounds ?? 0);
+        for (var iteration = 0; iteration < rounds; iteration++)
         {
-            ctx.Bind(plan.SelfRef, r);
-            var next = ToSet(baseRows + Evaluate(plan.RecursivePlan, ctx));
-            if (next.Equals(r))
+            if (iteration >= limit)
             {
-                return r;
+                throw new InvalidOperationException(
+                    $"recursive query '{relations[0].Ref.Name}' did not converge after {limit} iterations");
             }
 
-            r = next;
+            var changed = false;
+            for (var k = 0; k < relations.Count; k++)
+            {
+                // A fresh context per body: an ordinary CTE that reads the loop is evaluated again.
+                var inner = ctx.Child();
+                for (var j = 0; j < relations.Count; j++)
+                {
+                    inner.Bind(relations[j].Ref, values[j]);
+                }
+
+                var next = Evaluate(relations[k].Body, inner);
+                changed |= !next.Equals(values[k]);
+                values[k] = next;
+            }
+
+            if (!changed)
+            {
+                break;
+            }
         }
 
-        throw new InvalidOperationException(
-            $"recursive CTE '{plan.SelfRef.Name}' did not converge after {MaxIterations} iterations");
+        for (var j = 0; j < relations.Count; j++)
+        {
+            ctx.Bind(relations[j].Ref, values[j]);
+        }
+
+        return values[plan.Index];
     }
 
     private static ZSet<StructuralRow, Z64> ToSet(ZSet<StructuralRow, Z64> z)
@@ -1532,8 +1558,14 @@ internal sealed class BatchEvalContext
     public ZSet<StructuralRow, Z64> GetTable(string name) =>
         _tables.TryGetValue(name, out var z) ? z : ZSet<StructuralRow, Z64>.Empty;
 
-    /// <summary>Bind <paramref name="cte"/> to <paramref name="value"/>: a recursive CTE's self-reference, per iteration.</summary>
+    /// <summary>Bind <paramref name="cte"/> to <paramref name="value"/>: a relation of a recursive loop, per iteration.</summary>
     public void Bind(CteRef cte, ZSet<StructuralRow, Z64> value) => _ctes[cte] = value;
+
+    /// <summary>
+    /// A context over the same tables, clock and codec whose CTE values start as this one's and
+    /// are memoized apart: one iteration of a recursive loop.
+    /// </summary>
+    public BatchEvalContext Child() => new(_tables, new Dictionary<CteRef, ZSet<StructuralRow, Z64>>(_ctes), Codec, Now);
 
     public ZSet<StructuralRow, Z64> GetCte(CteRef cte)
     {

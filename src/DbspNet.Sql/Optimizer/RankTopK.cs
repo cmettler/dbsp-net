@@ -322,7 +322,7 @@ internal static class RankTopK
             ScalarSubqueryJoinPlan s => s with { Input = M(s.Input), Subqueries = ML(s.Subqueries) },
             SemiJoinPlan sj => sj with { Input = M(sj.Input), Subquery = M(sj.Subquery) },
             CorrelatedScalarSubqueryJoinPlan csp => csp with { Input = M(csp.Input), Subquery = M(csp.Subquery) },
-            _ => p, // ScanPlan, CteScanPlan (handled by the caller), RecursiveCtePlan (left intact)
+            _ => p, // ScanPlan, CteScanPlan (handled by the caller), RecursivePlan (left intact)
         };
 
         return changed ? rebuilt : p;

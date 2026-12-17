@@ -320,7 +320,7 @@ public static class PlanColumnLiveness
         TopKPlan t => new[] { t.Input },
         PartitionedTopKPlan pt => new[] { pt.Input },
         PartitionedRankPlan prk => new[] { prk.Input },
-        RecursiveCtePlan r => new[] { r.BasePlan, r.RecursivePlan },
+        RecursivePlan r => r.Loop.Relations.Select(relation => relation.Body).ToArray(),
         _ => System.Array.Empty<LogicalPlan>(),
     };
 
@@ -632,10 +632,17 @@ public static class PlanColumnLiveness
             case PartitionedRankPlan prk:
                 MarkAllLive(prk.Input, acc, active);
                 break;
-            case RecursiveCtePlan r:
-                active.Add(r.SelfRef);
-                MarkAllLive(r.BasePlan, acc, active);
-                MarkAllLive(r.RecursivePlan, acc, active);
+            case RecursivePlan r:
+                foreach (var relation in r.Loop.Relations)
+                {
+                    active.Add(relation.Ref);
+                }
+
+                foreach (var relation in r.Loop.Relations)
+                {
+                    MarkAllLive(relation.Body, acc, active);
+                }
+
                 break;
 
             default:
