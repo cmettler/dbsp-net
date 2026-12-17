@@ -490,9 +490,9 @@ public static class PlanOptimizer
 
         foreach (var call in agg.Aggregates)
         {
-            if (call.Argument is not null)
+            foreach (var arg in call.Expressions())
             {
-                used.UnionWith(ExpressionRewriter.CollectColumnIndices(call.Argument));
+                used.UnionWith(ExpressionRewriter.CollectColumnIndices(arg));
             }
         }
 
@@ -543,10 +543,8 @@ public static class PlanOptimizer
         var newAggregates = new List<AggregateCall>(agg.Aggregates.Count);
         foreach (var call in agg.Aggregates)
         {
-            var newArg = call.Argument is null
-                ? null
-                : ExpressionRewriter.RemapColumnIndices(call.Argument, remap);
-            newAggregates.Add(new AggregateCall(call.Kind, newArg, call.ResultType));
+            // Every expression remapped, the rest of the call kept (a quantile's fraction among it).
+            newAggregates.Add(call.MapExpressions(e => ExpressionRewriter.RemapColumnIndices(e, remap)));
         }
 
         // The aggregate's output schema is unchanged — group-key
@@ -822,9 +820,9 @@ public static class PlanOptimizer
 
                 foreach (var call in a.Aggregates)
                 {
-                    if (call.Argument is not null)
+                    foreach (var arg in call.Expressions())
                     {
-                        used.UnionWith(ExpressionRewriter.CollectColumnIndices(call.Argument));
+                        used.UnionWith(ExpressionRewriter.CollectColumnIndices(arg));
                     }
                 }
 
@@ -913,9 +911,7 @@ public static class PlanOptimizer
         var result = new List<AggregateCall>(calls.Count);
         foreach (var call in calls)
         {
-            result.Add(call.Argument is null
-                ? call
-                : call with { Argument = ExpressionRewriter.RemapColumnIndices(call.Argument, remap) });
+            result.Add(call.MapExpressions(e => ExpressionRewriter.RemapColumnIndices(e, remap)));
         }
 
         return result;

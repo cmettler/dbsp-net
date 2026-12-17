@@ -257,7 +257,7 @@ public static class PlanColumnLiveness
 
                 foreach (var agg in a.Aggregates)
                 {
-                    if (agg.Argument is { } arg)
+                    foreach (var arg in agg.Expressions())
                     {
                         liveIn.UnionWith(ExpressionRewriter.CollectColumnIndices(arg));
                     }
@@ -503,7 +503,7 @@ public static class PlanColumnLiveness
 
                 foreach (var agg in a.Aggregates)
                 {
-                    if (agg.Argument is { } arg)
+                    foreach (var arg in agg.Expressions())
                     {
                         liveIn.UnionWith(ExpressionRewriter.CollectColumnIndices(arg));
                     }
@@ -539,9 +539,12 @@ public static class PlanColumnLiveness
                     AddWindowKeys(liveIn, wa.PartitionKeys, wa.OrderKey is { } ok ? new[] { ok } : null);
                     for (var k = 0; k < wa.Aggregates.Count; k++)
                     {
-                        if (liveOut.Contains(inCount + k) && wa.Aggregates[k].Argument is { } arg)
+                        if (liveOut.Contains(inCount + k))
                         {
-                            liveIn.UnionWith(ExpressionRewriter.CollectColumnIndices(arg));
+                            foreach (var arg in wa.Aggregates[k].Expressions())
+                            {
+                                liveIn.UnionWith(ExpressionRewriter.CollectColumnIndices(arg));
+                            }
                         }
                     }
                 }
