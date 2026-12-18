@@ -105,15 +105,33 @@ public class CorrelatedExistsTests
     }
 
     [Fact]
-    public void Resolver_NonEquiCorrelation_Rejected()
+    public void NonEquiCorrelation_IsEvaluatedForEachOuterValue()
     {
-        var ex = Assert.Throws<ResolveException>(() => Plan(
+        // vips.region > orders.region has no key to join on: the subquery is evaluated for each distinct
+        // orders.region (its domain) and joined back on it (docs/design-decorrelation.md).
+        var q = Compile(
             [
                 "CREATE TABLE orders (cust INT NOT NULL, region INT NOT NULL)",
                 "CREATE TABLE vips (vid INT NOT NULL, region INT NOT NULL)",
             ],
-            "SELECT cust FROM orders WHERE EXISTS (SELECT 1 FROM vips WHERE vips.region > orders.region)"));
-        Assert.Contains("equi-correlation", ex.Message);
+            "SELECT cust FROM orders WHERE EXISTS (SELECT 1 FROM vips WHERE vips.region > orders.region)");
+        q.Table("orders").Insert(1, 10);
+        q.Table("orders").Insert(2, 20);
+        q.Table("orders").Insert(3, 30);
+        q.Table("vips").Insert(100, 25);
+        q.Step();
+        Assert.Equal(1, WeightOf(q.Current, 1));
+        Assert.Equal(1, WeightOf(q.Current, 2));
+        Assert.Equal(2, q.Current.Count);
+
+        // A VIP above region 30 lets order 3 in; the first VIP's leaving then changes nothing.
+        q.Table("vips").Insert(101, 35);
+        q.Step();
+        Assert.Equal(1, WeightOf(q.Current, 3));
+        Assert.Equal(1, q.Current.Count);
+        q.Table("vips").Delete(100, 25);
+        q.Step();
+        Assert.Equal(0, q.Current.Count);
     }
 
     // ---------- End-to-end ----------
@@ -324,18 +342,24 @@ public class CorrelatedExistsTests
     }
 
     [Fact]
-    public void AnOuterCorrelationKeyUnderALossyCast_IsRefused_ButOneAtTheComparisonTypeIsNot()
+    public void AnOuterCorrelationKeyUnderALossyCast_DecorrelatesOverTheDomain_OneAtTheComparisonTypeIsAKey()
     {
         // The outer key is the bare column, cast only to the comparison type: CAST(e.b AS REAL) compared
-        // at DOUBLE can't be that, CAST(e.b AS DOUBLE) is exactly that.
+        // at DOUBLE can't be that, so the domain of the outer values decorrelates it, the cast computed for
+        // each (it rounds 16777217 to 16777216); CAST(e.b AS DOUBLE) is exactly that, a key.
         string[] ddl =
         [
             "CREATE TABLE orders (cust INT NOT NULL, d DOUBLE NOT NULL)",
             "CREATE TABLE evts (id INT NOT NULL, b BIGINT NOT NULL)",
         ];
-        var e = Assert.Throws<ResolveException>(() => Compile(ddl,
-            "SELECT id FROM evts WHERE EXISTS (SELECT 1 FROM orders WHERE CAST(evts.b AS REAL) = orders.d)"));
-        Assert.Contains("equi-correlation", e.Message, StringComparison.Ordinal);
+        var lossy = Compile(ddl,
+            "SELECT id FROM evts WHERE EXISTS (SELECT 1 FROM orders WHERE CAST(evts.b AS REAL) = orders.d)");
+        lossy.Table("orders").Insert(1, 16777216.0);
+        lossy.Table("evts").Insert(7, 16777217L);
+        lossy.Table("evts").Insert(8, 5L);
+        lossy.Step();
+        Assert.Equal(1, WeightOf(lossy.Current, 7));
+        Assert.Equal(0, WeightOf(lossy.Current, 8));
 
         var q = Compile(ddl, "SELECT id FROM evts WHERE EXISTS (SELECT 1 FROM orders WHERE CAST(evts.b AS DOUBLE) = orders.d)");
         q.Table("orders").Insert(1, 9007199254740992.0); // 2^53
@@ -356,14 +380,14 @@ public class CorrelatedExistsTests
     [InlineData("CAST(evts.s AS INT) = orders.k")]
     [InlineData("CAST(CAST(evts.b AS DECIMAL(38,37)) AS DOUBLE) = orders.d")] // BIGINT 10 overflows (#63 review)
     [InlineData("CAST(CAST(evts.m AS DECIMAL(10,5)) AS DOUBLE) = orders.d")] // 7 integer digits into 5
-    public void ACorrelationKeyUnderARaisingCast_IsRefused(string predicate)
+    public void ACorrelationKeyUnderARaisingCast_DecorrelatesOverTheDomain(string predicate)
     {
         // A cast that can raise (text to a number, a decimal with fewer integer digits than its operand)
-        // as a projected key would raise for an inner row the predicate never reaches, and stripped it
-        // would skip a malformed row silently (#48 review).
-        var e = Assert.Throws<ResolveException>(() => Compile(CastKeyTables,
-            $"SELECT cust FROM orders WHERE EXISTS (SELECT 1 FROM evts WHERE {predicate})"));
-        Assert.Contains("equi-correlation", e.Message, StringComparison.Ordinal);
+        // is no key: as a projected key it would raise for an inner row the predicate never reaches, and
+        // stripped it would skip a malformed row silently (#48 review). The domain of the outer values
+        // decorrelates it instead, the cast computed for each pair the nested query would compute it for
+        // (docs/design-decorrelation.md).
+        Compile(CastKeyTables, $"SELECT cust FROM orders WHERE EXISTS (SELECT 1 FROM evts WHERE {predicate})");
     }
 
     [Theory]
@@ -385,10 +409,15 @@ public class CorrelatedExistsTests
             "CREATE TABLE o (k BIGINT NOT NULL)",
             "CREATE TABLE e (r REAL NOT NULL)",
         };
-        // (BIGINT and REAL meet at REAL.)
-        var ex = Assert.Throws<ResolveException>(() => Compile(ddl,
-            "SELECT k FROM o WHERE EXISTS (SELECT 1 FROM e WHERE CAST(o.k AS DOUBLE) = e.r)"));
-        Assert.Contains("equi-correlation", ex.Message, StringComparison.Ordinal);
+        // (BIGINT and REAL meet at REAL.) The predicate is kept as written: compared at DOUBLE, 16777217 is
+        // not REAL 16777216, and 16777216 is.
+        var cast = Compile(ddl, "SELECT k FROM o WHERE EXISTS (SELECT 1 FROM e WHERE CAST(o.k AS DOUBLE) = e.r)");
+        cast.Table("o").Insert(16_777_217L);
+        cast.Table("o").Insert(16_777_216L);
+        cast.Table("e").Insert(16_777_216f);
+        cast.Step();
+        Assert.Equal(1, WeightOf(cast.Current, 16_777_216L));
+        Assert.Equal(1, cast.Current.Count);
 
         // The resolver's own widening (to the common type) still decorrelates.
         var q = Compile(ddl, "SELECT k FROM o WHERE EXISTS (SELECT 1 FROM e WHERE o.k = e.r)");

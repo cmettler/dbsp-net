@@ -1138,6 +1138,7 @@ internal static class BatchPlanEvaluator
             innerIndices[i] = plan.EquiKeys[i].InnerColumnIndex;
         }
 
+        var nullSafe = PlanToCircuit.NullSafeKeys(plan.EquiKeys);
         var matchSet = new HashSet<TupleKey>();
         foreach (var (row, w) in subquery)
         {
@@ -1146,7 +1147,7 @@ internal static class BatchPlanEvaluator
                 continue;
             }
 
-            var key = BuildTupleKey(row, innerIndices);
+            var key = BuildTupleKey(row, innerIndices, nullSafe);
             if (key is not null)
             {
                 matchSet.Add(key.Value);
@@ -1166,14 +1167,14 @@ internal static class BatchPlanEvaluator
             var hasNull = false;
             for (var i = 0; i < probeFns.Length; i++)
             {
-                var v = probeFns[i](row);
-                if (v is null)
+                var value = probeFns[i](row);
+                if (value is null && !nullSafe[i])
                 {
                     hasNull = true;
                     break;
                 }
 
-                probeVals[i] = v;
+                probeVals[i] = value;
             }
 
             if (hasNull)
@@ -1198,18 +1199,20 @@ internal static class BatchPlanEvaluator
         return builder.Build();
     }
 
-    private static TupleKey? BuildTupleKey(StructuralRow row, int[] indices)
+    /// <summary>The row's key of columns <paramref name="indices"/>, or null when one that is not null-safe is NULL
+    /// (it matches nothing).</summary>
+    private static TupleKey? BuildTupleKey(StructuralRow row, int[] indices, bool[] nullSafe)
     {
         var vs = new object?[indices.Length];
         for (var i = 0; i < indices.Length; i++)
         {
-            var v = row[indices[i]];
-            if (v is null)
+            var cell = row[indices[i]];
+            if (cell is null && !nullSafe[i])
             {
                 return null;
             }
 
-            vs[i] = v;
+            vs[i] = cell;
         }
 
         return new TupleKey(vs);
@@ -1262,12 +1265,13 @@ internal static class BatchPlanEvaluator
         }
 
         // Map composite correlation tuple → scalar value. Inner rows with
-        // any NULL component drop out (no outer can match a NULL key).
+        // any NULL component drop out (no outer can match a NULL key), a null-safe one aside.
+        var nullSafe = PlanToCircuit.NullSafeKeys(plan.CorrelationKeys);
         var lookup = new Dictionary<TupleKey, object?>();
         foreach (var (row, w) in subquery)
         {
             if (!Z64.IsPositive(w)) { continue; }
-            var key = BuildTupleKey(row, innerIndices);
+            var key = BuildTupleKey(row, innerIndices, nullSafe);
             if (key is null) { continue; }
             lookup[key.Value] = row[plan.ScalarColumnIndex];
         }
@@ -1288,7 +1292,7 @@ internal static class BatchPlanEvaluator
             for (var i = 0; i < probeFns.Length; i++)
             {
                 var v = probeFns[i](row);
-                if (v is null) { hasNull = true; break; }
+                if (v is null && !nullSafe[i]) { hasNull = true; break; }
                 probeVals[i] = v;
             }
 
