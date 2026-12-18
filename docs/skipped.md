@@ -63,9 +63,12 @@ reflect that shape, not a backlog.
   too — anti-semi-join plus full three-valued NULL handling; see the
   correlated-subquery bullet below, which covers the uncorrelated form via
   the same machinery.
-- Correlated subqueries — **implemented** for the single-level form
-  across all four shapes: `IN (subquery)`, `EXISTS (subquery)`,
-  scalar subquery, and the anti-semi-join forms
+- Correlated subqueries — **implemented** in general (2026-12-18,
+  `docs/design-decorrelation.md`): a subquery may read the columns of every
+  query it is nested in, anywhere in its body, and is decorrelated over the
+  domain of the outer values it reads when its correlations are not all
+  equalities in its WHERE. The four shapes: `IN (subquery)`,
+  `EXISTS (subquery)`, scalar subquery, and the anti-semi-join forms
   `NOT IN (subquery)` + correlated `NOT EXISTS`. When the subquery's
   body equi-references an outer column (`outer.col = inner.col`),
   the resolver decorrelates by lifting the correlation predicate out
@@ -89,7 +92,7 @@ reflect that shape, not a backlog.
       rows it should keep, the decorrelation "COUNT bug"; the batch
       oracle did the same, and `RecursionAgainstIteratedDuckDbTests`
       found it).
-  All shapes share the same `outerSchema: Schema?` plumbing,
+  All shapes share the same `OuterScope` plumbing,
   `ResolvedCorrelationRef` expression node, and
   `TryMatchEquiCorrelation` / `FindAllCorrelations` helpers. `NOT IN`
   covers the full SQL three-valued logic — nullable probe drops the
@@ -122,24 +125,26 @@ reflect that shape, not a backlog.
   the full SQL three-valued result as a `CASE`: `match>0 → TRUE`, empty
   group → `FALSE`, NULL probe (vs a non-empty group) or a NULL subquery
   value with no match → `NULL`, else `FALSE`; `NOT IN` is the three-valued
-  negation. Deferred:
-    - **[P2]** Correlated scalar subquery without an aggregate — would
-      need a uniqueness guarantee on the inner per correlation key.
-    - **[P2]** Correlation refs inside the aggregate expressions
-      themselves (`SELECT MAX(outer.k + y) FROM t WHERE ...`).
-      Rejected today as "unknown column" via the existing
-      column-resolution path.
-    - **[P2]** Nested correlation (subquery inside subquery
-      referencing grand-outer columns). v1 supports a single level.
-    - **[P2]** Non-equi correlation (`outer.col > inner.col`) and
-      correlation in JOIN ON / HAVING / GROUP BY / aggregates.
-      Rejected with explicit "only equi-correlation in inner WHERE
-      supported" errors; a correlated scalar subquery whose only
-      correlation is non-equi is rejected as "inner aggregate must filter
-      the input directly". The sqllogictest gate classifies both as
-      `non-equi-correlation`: it is most of select1–3's skips
-      (`(SELECT count(*) FROM t1 AS x WHERE x.b<t1.b)`). Feldera
-      decorrelates these through Calcite.
+  negation. Done 2026-12-18 (`docs/design-decorrelation.md`), all once
+  deferred: a correlated scalar subquery without an aggregate (guarded to
+  one row per outer value), correlation inside an aggregate's arguments,
+  nested correlation (any depth), non-equi correlation and correlation in
+  JOIN ON / HAVING / GROUP BY / a select list / a derived table / an
+  UNNEST; a scalar subquery in an aggregate's arguments, a GROUP BY key or
+  an UNNEST's list. Still refused, by name:
+    - **[P3]** An outer value read below the subquery's `ORDER BY … LIMIT`
+      (a per-value top-k), below a window function, or on the NULL-padded
+      side of an outer join.
+    - **[P3]** An aggregate whose arguments read only columns of an
+      enclosing query (`SELECT (SELECT SUM(a.x) FROM b) FROM a`): SQL makes
+      it an aggregate of that query, which would have to be hoisted there.
+    - **[P3]** A select item that repeats, spelled out, a `GROUP BY` key
+      holding a subquery (`SELECT (SELECT …) … GROUP BY (SELECT …)`; `GROUP
+      BY 1` works): the item is evaluated per group, where the outer row's
+      columns are gone.
+    - **[P3]** A CTE declared inside a subquery, a window function's
+      arguments and a temporal filter do not see the enclosing queries'
+      columns.
 - ~~**[P2]** DBSP-paper-faithful retraction propagation for recursive CTEs.~~
   **Done.** `WITH RECURSIVE` compiles onto DBSP's nested circuit
   (`NestedOperators.Nested`, `docs/design-nested-circuit.md`): every stream of

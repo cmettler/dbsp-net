@@ -629,8 +629,9 @@ about finding those failures before users do.
     classified, and a wrong answer only by the one verified rule below. Each class names a
     `docs/skipped.md` entry (checked to exist) or a dialect difference:
     - `aggregate-distinct`: `SUM`/`AVG(DISTINCT x)` (skipped.md, Aggregate functions).
-    - `non-equi-correlation`: correlated subqueries correlated by `<` / `>` (skipped.md, Query
-      constructs); most of select1–3.
+    - `non-equi-correlation` was a class until 2026-12-18: correlated subqueries correlated by `<`
+      / `>`, most of select1–3. The decorrelation over the outer values
+      (`docs/design-decorrelation.md`) made all 2,351 pass.
     - `join-reordering`: a join that would build more than 100,000 pairs, counted exactly before
       it runs (NULL keys pair with nothing; joins inside and between CTEs included) over the final
       tables and over every row the history ever inserted, which bounds each tick of the replay
@@ -652,12 +653,15 @@ about finding those failures before users do.
     `baseline.txt` (every record that does not pass, with its class) exactly. The nightly runs
     select4 and select5 whole and 20 more files a day in rotation, and fails on any failure no
     class explains. Failures print `file:line`, the SQL and a `DBSPNET_SLT_FILES` replay.
-  - *Numbers.* PR slice: 17,820 queries; 14,263 pass, 1,186 excluded by their own conditions,
-    2,371 classified (2,351 `non-equi-correlation`, 20 `aggregate-distinct`), 0 fail: 85.7% of the
-    queries run pass (select1–4 59.6%, every `index/*` and `random/*` slice 97.8–100%).
+  - *Numbers.* PR slice (2026-12-18): 17,820 queries; 16,614 pass, 1,186 excluded by their own
+    conditions, 20 classified (`aggregate-distinct`), 0 fail: 99.9% of the queries run pass
+    (select1–4 100%, every `index/*` and `random/*` slice 97.8–100%). Until the decorrelation over
+    the outer values, 2,351 more were classified `non-equi-correlation` and 85.7% passed.
     The whole corpus, all 610 files (swept on the M4, 2026-12-09, Release; the files that failed
     the first pass were rerun after their fixes): no query fails, and 99.24% of the queries run
     pass. Classified: 38,157 `aggregate-distinct`, 2,351 `non-equi-correlation`, 642 `join-reordering`, 163 `integer-overflow`, 93 `division-by-zero`.
+    The 2,351 are select1–3's, which the PR slice holds whole and which all pass since 2026-12-18:
+    counted again, select1–5 pass 8,242 (92.8%) and the whole corpus 99.29%.
 
   | corpus | files | pass | skip (condition) | skip (classified) | fail | pass rate (of run) |
   |---|---:|---:|---:|---:|---:|---:|
