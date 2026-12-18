@@ -89,6 +89,59 @@ internal sealed class ExactDoubleSum
         }
     }
 
+    /// <summary>The exact sum in units of 2^−1074, or null when an infinity or a NaN is counted.</summary>
+    public BigInteger? Exact() =>
+        _nan != 0 || _positiveInfinity != 0 || _negativeInfinity != 0 ? null : Big(_positive) - Big(_negative);
+
+    private static BigInteger Big(ulong[] limbs)
+    {
+        var bytes = new byte[(Limbs * 8) + 1]; // a zero top byte: non-negative
+        for (var i = 0; i < Limbs; i++)
+        {
+            BitConverter.TryWriteBytes(bytes.AsSpan(i * 8, 8), limbs[i]);
+        }
+
+        return new BigInteger(bytes);
+    }
+
+    /// <summary>
+    /// <paramref name="numerator"/> / <paramref name="denominator"/> · 2^<paramref name="exponent"/>, for a numerator
+    /// of at least 0 and a positive denominator, rounded once to the nearest double, ties to even (a subnormal at
+    /// its own unit; past the largest double, infinity).
+    /// </summary>
+    public static double RatioToDouble(BigInteger numerator, BigInteger denominator, int exponent)
+    {
+        if (numerator.IsZero)
+        {
+            return 0.0;
+        }
+
+        // A quotient of at least 55 bits, its remainder kept as a sticky bit.
+        var shift = (int)(55 - (numerator.GetBitLength() - denominator.GetBitLength()));
+        var quotient = shift >= 0
+            ? BigInteger.DivRem(numerator << shift, denominator, out var remainder)
+            : BigInteger.DivRem(numerator, denominator << -shift, out remainder);
+        var unitOfQuotient = exponent - shift;
+        var leading = (int)quotient.GetBitLength() - 1 + unitOfQuotient;
+        if (leading > 1023)
+        {
+            return double.PositiveInfinity;
+        }
+
+        // The double's unit for this value: 52 bits below the leading one, but not below the smallest subnormal.
+        var unit = Math.Max(leading - 52, -1074);
+        var drop = unit - unitOfQuotient;
+        var significand = quotient >> drop;
+        var rest = quotient - (significand << drop);
+        var half = BigInteger.One << (drop - 1);
+        if (rest > half || (rest == half && (!remainder.IsZero || !significand.IsEven)))
+        {
+            significand += 1;
+        }
+
+        return Math.ScaleB((double)significand, unit);
+    }
+
     /// <summary>The sum, rounded to the nearest double, ties to even.</summary>
     public double Result()
     {

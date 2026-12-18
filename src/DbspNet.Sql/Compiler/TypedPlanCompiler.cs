@@ -1639,6 +1639,9 @@ public static partial class TypedPlanCompiler
         // The no-PARTITION-BY case is a single global window; leave it structural.
         if (plan.PartitionKeys.Count == 0) return null;
 
+        // An exact DOUBLE sum is the structural aggregators' alone.
+        if (ctx.Options.ExactDoubleSums && plan.Aggregates.Any(PlanToCircuit.SumsDoubles)) return null;
+
         var inner = TryCompileNode(plan.Input, ctx);
         if (inner is null) return null;
         var rowType = inner.RowType;
@@ -1917,6 +1920,9 @@ public static partial class TypedPlanCompiler
     /// </summary>
     private static TypedNode? CompileAggregate(AggregatePlan plan, CompileContext ctx)
     {
+        // An exact DOUBLE sum is the structural aggregators' alone.
+        if (ctx.Options.ExactDoubleSums && plan.Aggregates.Any(PlanToCircuit.SumsDoubles)) return null;
+
         // Bare-column group keys take the fast path: typed field reads, and the
         // exchange-elision check below needs their column indices. Any other
         // scalar key expression (CAST(ts AS DATE), a + b, …) takes the general

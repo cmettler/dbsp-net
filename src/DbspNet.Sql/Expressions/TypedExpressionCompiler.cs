@@ -821,7 +821,25 @@ public static class TypedExpressionCompiler
 
         if (srcClr == typeof(bool) && dstClr == typeof(Utf8String))
         {
-            return PropagateUnary(operand, BuildBoolToUtf8);
+            return PropagateUnary(operand, op => Expression.Call(SqlCasts.BoolToText(cast.DuckDbText), op));
+        }
+
+        if (srcClr == typeof(bool) && IsNumericNonDecimal(dstClr))
+        {
+            // CAST(boolean AS a number): 1 or 0.
+            return PropagateUnary(operand, op => SqlCasts.ConvertNumeric(
+                Expression.Condition(op, Expression.Constant(1), Expression.Constant(0)), dstClr));
+        }
+
+        if (IsNumericNonDecimal(srcClr) && dstClr == typeof(Utf8String) && cast.DuckDbText
+            && SqlCasts.DuckDbFloatText(srcClr) is { } duckDbText)
+        {
+            return PropagateUnary(operand, op => Expression.Call(duckDbText, op));
+        }
+
+        if (srcClr == typeof(Utf8String) && dstClr == typeof(bool))
+        {
+            return PropagateUnary(operand, op => Expression.Call(typeof(SqlCasts).GetMethod(nameof(SqlCasts.ParseBoolUtf8))!, op));
         }
 
         if (IsNumericNonDecimal(srcClr) && dstClr == typeof(Utf8String))

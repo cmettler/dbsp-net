@@ -614,25 +614,74 @@ public static class ExpressionCompiler
         cast.Operand.Type == cast.Type && cast.NarrowIntegerBits == 0 ? operand : BuildCastValue(cast, operand);
 
     /// <summary>
-    /// A STRUCT cast to a STRUCT with the same field names (the resolver allows no other): each field cast
-    /// to its new type, as a scalar cast over a one-column row; a NULL struct stays NULL.
+    /// A STRUCT cast to a STRUCT, its fields mapped as DuckDB maps them (<see cref="SqlStructType.CastMapping"/>:
+    /// by name, or by position to or from a TUPLE): each field of the new struct the old one's field cast to its
+    /// type, as a scalar cast over a one-column row, or NULL where the old one has none; a NULL struct stays NULL.
     /// </summary>
     private static Expression BuildStructCast(ResolvedCast cast, Expression operand)
     {
         var from = (SqlStructType)cast.Operand.Type;
         var to = (SqlStructType)cast.Type;
+        var sources = from.CastMapping(to, out var error)
+            ?? throw new InvalidOperationException($"unsupported CAST from {from.Display} to {to.Display}: {error}");
         var fields = new Func<IReadOnlyList<object?>, object?>?[to.Fields.Count];
         for (var i = 0; i < fields.Length; i++)
         {
-            var source = from.Fields[i].Type;
+            if (sources[i] < 0)
+            {
+                continue;
+            }
+
+            var source = from.Fields[sources[i]].Type;
             var target = to.Fields[i].Type;
             fields[i] = source.WithNullable(true) == target.WithNullable(true)
                 ? null
-                : CompileScalar(new ResolvedCast(new ResolvedColumn(0, source), target, cast.Safe));
+                : CompileScalar(Inner(cast, new ResolvedColumn(0, source), target));
         }
 
         return Expression.Call(
-            typeof(StructValues).GetMethod(nameof(StructValues.Cast))!, operand, Expression.Constant(fields));
+            typeof(StructValues).GetMethod(nameof(StructValues.Cast))!,
+            operand, Expression.Constant(sources), Expression.Constant(fields));
+    }
+
+    /// <summary>The cast of a part of a value <paramref name="outer"/> casts (a field, an element), built when
+    /// <paramref name="outer"/> is compiled: as safe as it, and stamped with its dialect's rules, which the
+    /// resolver took from the dialect in force then (now another may be).</summary>
+    private static ResolvedCast Inner(ResolvedCast outer, ResolvedExpression operand, SqlType target) =>
+        new(operand, target, outer.Safe)
+        {
+            NumericEpochMillis = outer.NumericEpochMillis,
+            StrictIntegerText = outer.StrictIntegerText,
+            DuckDbText = outer.DuckDbText,
+        };
+
+    /// <summary>
+    /// A VARCHAR cast to a LIST or a STRUCT, read as DuckDB reads one (<see cref="NestedText"/>): each element's
+    /// or field's text cast from VARCHAR to its type, as the cast is, so a TRY_CAST makes only the element or
+    /// field it fails on NULL, as in DuckDB (<c>TRY_CAST('[1, x]' AS INT[])</c> is <c>[1, NULL]</c>).
+    /// </summary>
+    private static Expression BuildTextToNestedCast(ResolvedCast cast, Expression operand)
+    {
+        var text = new SqlVarcharType(null, true);
+        if (cast.Type is SqlListType list)
+        {
+            var element = CompileScalar(Inner(cast, new ResolvedColumn(0, text), list.Element.WithNullable(true)));
+            return Expression.Call(
+                typeof(NestedText).GetMethod(nameof(NestedText.ToList))!,
+                operand, Expression.Constant(element), Expression.Constant(cast.Type.WithNullable(false).Display));
+        }
+
+        var to = (SqlStructType)cast.Type;
+        var fields = to.Fields
+            .Select(f => CompileScalar(Inner(cast, new ResolvedColumn(0, text), f.Type)))
+            .ToArray();
+        return Expression.Call(
+            typeof(NestedText).GetMethod(nameof(NestedText.ToStruct))!,
+            operand,
+            Expression.Constant(to.Fields.Select(f => f.Name).ToArray()),
+            Expression.Constant(to.IsTuple),
+            Expression.Constant(fields),
+            Expression.Constant(cast.Type.WithNullable(false).Display));
     }
 
     /// <summary>A LIST cast to a LIST (the resolver allows no other): each element cast to the new element
@@ -641,7 +690,7 @@ public static class ExpressionCompiler
     {
         var from = ((SqlListType)cast.Operand.Type).Element;
         var to = ((SqlListType)cast.Type).Element;
-        var element = CompileScalar(new ResolvedCast(new ResolvedColumn(0, from), to, cast.Safe));
+        var element = CompileScalar(Inner(cast, new ResolvedColumn(0, from), to));
         return Expression.Call(
             typeof(ListValues).GetMethod(nameof(ListValues.Cast))!, operand, Expression.Constant(element));
     }
@@ -660,6 +709,11 @@ public static class ExpressionCompiler
         if (cast.Operand.Type is SqlNullType)
         {
             return NullObject;
+        }
+
+        if (cast.Type is SqlStructType or SqlListType && cast.Operand.Type is SqlVarcharType)
+        {
+            return BuildTextToNestedCast(cast, operand);
         }
 
         if (cast.Type is SqlStructType || cast.Operand.Type is SqlStructType)
@@ -710,7 +764,20 @@ public static class ExpressionCompiler
         {
             var unboxed = Expression.Convert(operand, typeof(bool));
             converted = Expression.Convert(
-                Expression.Call(typeof(SqlCasts).GetMethod(nameof(SqlCasts.BoolToUtf8))!, unboxed), typeof(object));
+                Expression.Call(SqlCasts.BoolToText(cast.DuckDbText), unboxed), typeof(object));
+        }
+        else if (srcClr == typeof(bool) && IsNumeric(dstClr))
+        {
+            // CAST(boolean AS a number): 1 or 0, as DuckDB and PostgreSQL's integers give them.
+            var unboxed = Expression.Convert(operand, typeof(bool));
+            var oneOrZero = Expression.Condition(unboxed, Expression.Constant(1), Expression.Constant(0));
+            converted = Expression.Convert(SqlCasts.ConvertNumeric(oneOrZero, dstClr), typeof(object));
+        }
+        else if (srcClr == typeof(Utf8String) && dstClr == typeof(bool))
+        {
+            var unboxed = Expression.Convert(operand, typeof(Utf8String));
+            converted = Expression.Convert(
+                Expression.Call(typeof(SqlCasts).GetMethod(nameof(SqlCasts.ParseBoolUtf8))!, unboxed), typeof(object));
         }
         else if (IsNumeric(srcClr) && dstClr == typeof(Utf8String))
         {
@@ -718,7 +785,11 @@ public static class ExpressionCompiler
             // Use invariant culture so CAST(1.5 AS VARCHAR) is locale-stable. Formatted straight to
             // UTF-8 where SqlCasts has the overload; through a string otherwise.
             Expression toUtf8;
-            if (typeof(SqlCasts).GetMethod(nameof(SqlCasts.NumericToUtf8), [srcClr]) is { } direct)
+            if (cast.DuckDbText && SqlCasts.DuckDbFloatText(srcClr) is { } duckDb)
+            {
+                toUtf8 = Expression.Call(duckDb, unboxed);
+            }
+            else if (typeof(SqlCasts).GetMethod(nameof(SqlCasts.NumericToUtf8), [srcClr]) is { } direct)
             {
                 toUtf8 = Expression.Call(direct, unboxed);
             }
@@ -852,9 +923,12 @@ public static class ExpressionCompiler
                 Expression.Convert(operand, typeof(Clast.DatabaseDecimal.Values.Decimal128)),
                 Expression.Constant(srcDec.Scale), Expression.Constant(targetType)), typeof(object));
         }
-        else if (srcType is SqlIntegerType or SqlBigintType)
+        else if (srcType is SqlIntegerType or SqlBigintType or SqlBooleanType)
         {
-            var unboxed = Expression.Convert(operand, ClrOf(srcType));
+            // A BOOLEAN is 1 or 0, as in DuckDB.
+            var unboxed = srcType is SqlBooleanType
+                ? Expression.Condition(Expression.Convert(operand, typeof(bool)), Expression.Constant(1), Expression.Constant(0))
+                : (Expression)Expression.Convert(operand, ClrOf(srcType));
             var asInt128 = Expression.Convert(unboxed, typeof(Int128));
             converted = Expression.Convert(Expression.Call(
                 typeof(DecimalRuntime).GetMethod(nameof(DecimalRuntime.RescaleChecked))!,
@@ -1311,9 +1385,59 @@ internal static class SqlCasts
         return Utf8String.FromBytes(buf[..FloatText.Format(v, buf)].ToArray());
     }
 
+    /// <summary>DOUBLE → VARCHAR as DuckDB writes it (<see cref="FloatText.FormatDuckDb(double, Span{byte})"/>).</summary>
+    public static Utf8String DuckDbDoubleToUtf8(double v)
+    {
+        Span<byte> buf = stackalloc byte[FloatText.MaxLength];
+        return Utf8String.FromBytes(buf[..FloatText.FormatDuckDb(v, buf)].ToArray());
+    }
+
+    /// <summary>REAL → VARCHAR as DuckDB writes it.</summary>
+    public static Utf8String DuckDbRealToUtf8(float v)
+    {
+        Span<byte> buf = stackalloc byte[FloatText.MaxLength];
+        return Utf8String.FromBytes(buf[..FloatText.FormatDuckDb(v, buf)].ToArray());
+    }
+
+    /// <summary>The method that writes a value of <paramref name="clr"/> as DuckDB does, for a DOUBLE or a REAL;
+    /// null for any other type, whose text is the same in every dialect.</summary>
+    internal static MethodInfo? DuckDbFloatText(Type clr) =>
+        clr == typeof(double) ? typeof(SqlCasts).GetMethod(nameof(DuckDbDoubleToUtf8))
+        : clr == typeof(float) ? typeof(SqlCasts).GetMethod(nameof(DuckDbRealToUtf8))
+        : null;
+
+    /// <summary>CAST(boolean AS VARCHAR) in the dialect: <c>true</c> and <c>false</c> as DuckDB writes them, or
+    /// <see cref="BoolToUtf8"/>.</summary>
+    internal static MethodInfo BoolToText(bool duckDb) =>
+        typeof(SqlCasts).GetMethod(duckDb ? nameof(DuckDbBoolToUtf8) : nameof(BoolToUtf8))!;
+
+    /// <summary>CAST(boolean AS VARCHAR) as DuckDB writes it: <c>true</c>, <c>false</c>.</summary>
+    public static Utf8String DuckDbBoolToUtf8(bool v) => Utf8String.FromBytes(v ? "true"u8.ToArray() : "false"u8.ToArray());
+
     /// <summary>CAST(boolean AS VARCHAR): <c>TRUE</c> / <c>FALSE</c>, as Calcite and Feldera spell them
     /// (Feldera's <c>cast_to_s_b</c>), not .NET's <c>True</c>.</summary>
     public static Utf8String BoolToUtf8(bool v) => Utf8String.FromBytes(v ? "TRUE"u8.ToArray() : "FALSE"u8.ToArray());
+
+    /// <summary>CAST(varchar AS BOOLEAN), DuckDB's words in any case: <c>true t yes y 1</c> are true,
+    /// <c>false f no n 0</c> false; nothing else, blanks around them included.</summary>
+    public static bool ParseBoolUtf8(Utf8String s)
+    {
+        var b = s.Span;
+        if (IsWord(b, "true"u8) || IsWord(b, "t"u8) || IsWord(b, "yes"u8) || IsWord(b, "y"u8) || IsWord(b, "1"u8))
+        {
+            return true;
+        }
+
+        if (IsWord(b, "false"u8) || IsWord(b, "f"u8) || IsWord(b, "no"u8) || IsWord(b, "n"u8) || IsWord(b, "0"u8))
+        {
+            return false;
+        }
+
+        throw new FormatException($"Could not convert string '{s.ToStringDecoded()}' to BOOL");
+    }
+
+    private static bool IsWord(ReadOnlySpan<byte> text, ReadOnlySpan<byte> word) =>
+        text.Length == word.Length && System.Text.Ascii.EqualsIgnoreCase(text, word);
 
     /// <summary>CAST(varchar AS DATE): the strict <c>yyyy-MM-dd</c> form read from the bytes; anything
     /// else (or an impossible date) goes to <see cref="Date32.Parse"/>, which decides.</summary>

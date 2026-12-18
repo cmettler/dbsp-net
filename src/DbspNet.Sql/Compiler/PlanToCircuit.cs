@@ -3561,7 +3561,7 @@ public static partial class PlanToCircuit
         var aggColumns = new SchemaColumn[plan.Aggregates.Count];
         for (var i = 0; i < plan.Aggregates.Count; i++)
         {
-            aggs[i] = BuildSqlAggregator(plan.Aggregates[i]);
+            aggs[i] = BuildSqlAggregator(plan.Aggregates[i], exactDouble: ctx.Options.ExactDoubleSums);
             aggColumns[i] = new SchemaColumn("$wagg" + i, plan.Aggregates[i].ResultType);
         }
 
@@ -6523,7 +6523,7 @@ public static partial class PlanToCircuit
         var aggs = new SqlAggregator[plan.Aggregates.Count];
         for (var i = 0; i < plan.Aggregates.Count; i++)
         {
-            aggs[i] = BuildSqlAggregator(plan.Aggregates[i]);
+            aggs[i] = BuildSqlAggregator(plan.Aggregates[i], exactDouble: ctx.Options.ExactDoubleSums);
         }
 
         // Build the composite aggregator's output-row schema directly from
@@ -6797,8 +6797,17 @@ public static partial class PlanToCircuit
         _ => throw new InvalidOperationException($"{call.Kind} is not an ordered aggregate"),
     };
 
+    /// <summary>Whether <paramref name="call"/> sums DOUBLE values (SUM, AVG, the moments of STDDEV and
+    /// VARIANCE over a DOUBLE or REAL argument), which <see cref="CompileOptions.ExactDoubleSums"/> makes
+    /// exact; the typed aggregates have no exact sum and leave such an aggregate to the structural ones.</summary>
+    internal static bool SumsDoubles(AggregateCall call) =>
+        call.Kind is AggregateKind.Sum or AggregateKind.Avg or AggregateKind.StddevSamp or AggregateKind.StddevPop
+            or AggregateKind.VarSamp or AggregateKind.VarPop
+        && call.Argument?.Type is SqlDoubleType or SqlRealType;
+
     /// <param name="exactDouble">DOUBLE sums exact (<see cref="ExactDoubleSum"/>): a recursive loop's
-    /// aggregate, which folds a group anew in every outer step and must give the same bits each time.</param>
+    /// aggregate, which folds a group anew in every outer step and must give the same bits each time, and
+    /// every aggregate under <see cref="CompileOptions.ExactDoubleSums"/>.</param>
     private static SqlAggregator BuildSqlAggregator(AggregateCall call, bool exactDouble = false)
     {
         switch (call.Kind)

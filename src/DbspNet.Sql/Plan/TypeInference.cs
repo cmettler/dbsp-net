@@ -34,7 +34,9 @@ internal static class TypeInference
         "INTERVAL" => new SqlIntervalType(
             spec.IntervalQualifier ?? throw new ResolveException("INTERVAL requires a field qualifier"),
             nullable),
-        "STRUCT" => StructFromSpec(spec, nullable),
+        // A ROW(…) type outside a table's columns (which the resolver flattens before it gets here) is a
+        // STRUCT, as in DuckDB: CAST(x AS ROW(a INT)), a field of a STRUCT, an element of a LIST.
+        "STRUCT" or "ROW" => StructFromSpec(spec, nullable),
         "LIST" => new SqlListType(FromSpec(spec.Fields![0].Type, nullable: true), nullable),
         _ => throw new ResolveException($"unsupported type '{spec.Name}'"),
     };
@@ -47,6 +49,12 @@ internal static class TypeInference
             if (fields.Any(g => string.Equals(g.Name, f.Name, StringComparison.OrdinalIgnoreCase)))
             {
                 throw new ResolveException($"duplicate field '{f.Name}' in a STRUCT");
+            }
+
+            if (!f.Nullable)
+            {
+                throw new ResolveException(
+                    $"field '{f.Name}' of a ROW type outside a table's columns is a STRUCT field, which cannot be NOT NULL");
             }
 
             fields.Add(new SqlStructField(f.Name, FromSpec(f.Type, nullable: true)));

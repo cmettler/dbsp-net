@@ -1966,6 +1966,26 @@ public sealed class Parser
         return new FunctionCallExpression("list_value", items, IsStar: false);
     }
 
+    /// <summary>
+    /// <c>ROW(a, b, …)</c>: DuckDB's TUPLE, a struct whose fields have no names, the call
+    /// <see cref="DbspNet.Sql.Expressions.StructValues.TupleName"/> over the values. It casts to a STRUCT
+    /// by position: <c>CAST(ROW(x, y) AS ROW(a INT, b INT))</c>.
+    /// </summary>
+    private Expression ParseRowConstructor()
+    {
+        Advance(); // row
+        Expect(TokenKind.LParen);
+        var values = new List<Expression> { ParseExpression() };
+        while (Peek().Kind == TokenKind.Comma)
+        {
+            Advance();
+            values.Add(ParseExpression());
+        }
+
+        Expect(TokenKind.RParen);
+        return new FunctionCallExpression(DbspNet.Sql.Expressions.StructValues.TupleName, values, IsStar: false);
+    }
+
     private Expression ParseStructLiteral()
     {
         Expect(TokenKind.LBrace);
@@ -2058,6 +2078,8 @@ public sealed class Parser
                 return ParseExistsExpression();
             case TokenKind.LBrace:
                 return ParseStructLiteral();
+            case TokenKind.Row when PeekAt(1).Kind == TokenKind.LParen:
+                return ParseRowConstructor();
             case TokenKind.LBracket:
                 return ParseListLiteral();
             case TokenKind.Identifier when t.Text == "array" && PeekAt(1).Kind == TokenKind.LBracket:
@@ -2571,6 +2593,13 @@ public sealed class Parser
             if (first.Text == "decode")
             {
                 return BuildDecodeExpression(args, first);
+            }
+
+            // MOD(a, b) is DuckDB's other name of a % b: the same function, types, NULLs and errors.
+            if (first.Text == "mod" && args.Count == 2 && orderBy is null && !distinct && !all
+                && !IsContextualKeyword("over") && !IsContextualKeyword("filter"))
+            {
+                return new BinaryExpression(BinaryOperator.Modulo, args[0], args[1]);
             }
 
             // agg(x) FILTER (WHERE p) ≡ agg(CASE WHEN p THEN x END): unmatched
