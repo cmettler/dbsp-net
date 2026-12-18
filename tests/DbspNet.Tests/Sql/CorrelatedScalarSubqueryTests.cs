@@ -90,42 +90,68 @@ public class CorrelatedScalarSubqueryTests
     }
 
     [Fact]
-    public void Resolver_CorrelatedNonAggregate_Rejected()
+    public void CorrelatedNonAggregate_IsOneValuePerOuterRow_OrAnError()
     {
-        var ex = Assert.Throws<ResolveException>(() => Plan(
+        // No aggregate: the subquery's rows for an outer row are its value, at most one of them (a
+        // second is DuckDB's error, docs/input-contract.md row E); none is NULL.
+        var q = Compile(
             [
                 "CREATE TABLE orders (cust INT NOT NULL, region INT NOT NULL)",
                 "CREATE TABLE vips (vid INT NOT NULL, region INT NOT NULL)",
             ],
-            "SELECT cust FROM orders WHERE cust > (SELECT vid FROM vips WHERE vips.region = orders.region)"));
-        Assert.Contains("aggregate", ex.Message);
+            "SELECT cust, (SELECT vid FROM vips WHERE vips.region = orders.region) AS v FROM orders");
+        q.Table("orders").Insert(1, 1);
+        q.Table("orders").Insert(2, 2);
+        q.Table("vips").Insert(10, 1);
+        q.Step();
+        Assert.Equal(1, WeightOf(q.Current, 1, 10));
+        Assert.Equal(1, WeightOf(q.Current, 2, null));
+
+        q.Table("vips").Insert(11, 1);
+        Assert.Throws<InputContractException>(q.Step);
     }
 
     [Fact]
-    public void Resolver_CorrelationInsideAggregate_Rejected()
+    public void CorrelationInsideAggregate_ReadsTheOuterValue()
     {
-        // Correlation refs inside an aggregate argument fall out as
-        // "unknown column" because CollectAggregatesInto doesn't thread the
-        // outerSchema (correlation in aggregates isn't supported in v1
-        // anyway). Either error shape is acceptable as a rejection signal.
-        Assert.Throws<ResolveException>(() => Plan(
+        var q = Compile(
             [
                 "CREATE TABLE orders (cust INT NOT NULL, region INT NOT NULL)",
                 "CREATE TABLE vips (vid INT NOT NULL, region INT NOT NULL, amt INT NOT NULL)",
             ],
-            "SELECT cust FROM orders WHERE cust > (SELECT MAX(amt + orders.region) FROM vips WHERE vips.region = orders.region)"));
+            "SELECT cust, (SELECT MAX(amt + orders.region) FROM vips WHERE vips.region = orders.region) AS m FROM orders");
+        q.Table("orders").Insert(1, 1);
+        q.Table("orders").Insert(2, 2);
+        q.Table("orders").Insert(3, 3);
+        q.Table("vips").Insert(10, 1, 100);
+        q.Table("vips").Insert(11, 2, 200);
+        q.Table("vips").Insert(12, 2, 50);
+        q.Step();
+        Assert.Equal(1, WeightOf(q.Current, 1, 101));
+        Assert.Equal(1, WeightOf(q.Current, 2, 202));
+        Assert.Equal(1, WeightOf(q.Current, 3, null));
     }
 
     [Fact]
-    public void Resolver_NonEquiCorrelation_Rejected()
+    public void NonEquiCorrelation_IsEvaluatedForEachOuterValue()
     {
-        var ex = Assert.Throws<ResolveException>(() => Plan(
+        // MAX over the VIPs of every higher region, an empty set (NULL) for the highest.
+        var q = Compile(
             [
-                "CREATE TABLE orders (cust INT NOT NULL, region INT NOT NULL, amt INT NOT NULL)",
+                "CREATE TABLE orders (cust INT NOT NULL, region INT NOT NULL)",
                 "CREATE TABLE vips (vid INT NOT NULL, region INT NOT NULL, amt INT NOT NULL)",
             ],
-            "SELECT cust FROM orders WHERE amt > (SELECT MAX(amt) FROM vips WHERE vips.region > orders.region)"));
-        Assert.Contains("equi-correlation", ex.Message);
+            "SELECT cust, (SELECT MAX(amt) FROM vips WHERE vips.region > orders.region) AS m, " +
+            "(SELECT COUNT(*) FROM vips WHERE vips.region > orders.region) AS n FROM orders");
+        q.Table("orders").Insert(1, 1);
+        q.Table("orders").Insert(2, 2);
+        q.Table("orders").Insert(3, 3);
+        q.Table("vips").Insert(10, 2, 100);
+        q.Table("vips").Insert(11, 3, 50);
+        q.Step();
+        Assert.Equal(1, WeightOf(q.Current, 1, 100, 2L));
+        Assert.Equal(1, WeightOf(q.Current, 2, 50, 1L));
+        Assert.Equal(1, WeightOf(q.Current, 3, null, 0L));
     }
 
     // ---------- End-to-end ----------
