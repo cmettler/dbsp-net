@@ -426,6 +426,10 @@ public sealed class Resolver
         // key (PostgreSQL accepts the star when every column is grouped).
         stmt = stmt with { Items = ExpandStarsForGrouping(stmt.Items, plan.Schema) };
 
+        // GROUP BY n names the n-th item of the select list, as in PostgreSQL and DuckDB:
+        // read as the constant n it would put every row into one group.
+        stmt = stmt with { GroupBy = GroupByPositions(stmt.GroupBy, stmt.Items) };
+
         var groupKeyExprs = new List<ResolvedExpression>();
         var groupKeyAstItems = new List<(Expression Ast, int OutputIndex)>();
         var groupCols = new List<SchemaColumn>();
@@ -5970,17 +5974,9 @@ public sealed class Resolver
         var operand = ResolveScalarExpression(cast.Operand, schema, subqueryMap, outerSchema, preBound);
         var target = TypeInference.FromSpec(cast.TargetType, nullable: cast.Safe || operand.Type.Nullable);
 
-        // A STRUCT casts to a STRUCT of the same field names, field by field, a LIST to a LIST, element by
-        // element; nothing else casts to or from one.
-        if ((target is SqlStructType || operand.Type is SqlStructType) && operand.Type is not SqlNullType
-            && !(target is SqlStructType ts && operand.Type is SqlStructType os && ts.SameNames(os)))
+        if (NestedCastError(operand.Type, target) is { } reason)
         {
-            throw new ResolveException($"cannot cast {operand.Type.Display} to {target.Display}");
-        }
-
-        if ((target is SqlListType) != (operand.Type is SqlListType) && operand.Type is not SqlNullType)
-        {
-            throw new ResolveException($"cannot cast {operand.Type.Display} to {target.Display}");
+            throw new ResolveException($"cannot cast {operand.Type.Display} to {target.Display}{reason}");
         }
 
         // Constant-fold strict CAST('<literal>' AS INTERVAL q) — the shape the parser
@@ -6005,6 +6001,46 @@ public sealed class Resolver
         {
             NarrowIntegerBits = TypeInference.NarrowIntegerBits(cast.TargetType),
         };
+    }
+
+    /// <summary>
+    /// Why <paramref name="from"/> cannot be cast to <paramref name="to"/> for their nested parts (empty, or
+    /// <c>": reason"</c>), or null when it can: a STRUCT casts to a STRUCT whose fields it maps
+    /// (<see cref="SqlStructType.CastMapping"/>) and whose field types it casts to, a LIST to a LIST of an
+    /// element type its element casts to, a VARCHAR to either (its text read as one); nothing else casts to or
+    /// from one. The other casts are checked when they are compiled.
+    /// </summary>
+    private static string? NestedCastError(SqlType from, SqlType to)
+    {
+        if (from is SqlNullType || (from is SqlVarcharType && to is SqlStructType or SqlListType))
+        {
+            return null;
+        }
+
+        if (from is SqlStructType fs && to is SqlStructType ts)
+        {
+            if (fs.CastMapping(ts, out var error) is not { } sources)
+            {
+                return ": " + error;
+            }
+
+            for (var i = 0; i < sources.Length; i++)
+            {
+                if (sources[i] >= 0 && NestedCastError(fs.Fields[sources[i]].Type, ts.Fields[i].Type) is { } inner)
+                {
+                    return inner;
+                }
+            }
+
+            return null;
+        }
+
+        if (from is SqlListType fl && to is SqlListType tl)
+        {
+            return NestedCastError(fl.Element, tl.Element);
+        }
+
+        return from is SqlStructType or SqlListType || to is SqlStructType or SqlListType ? "" : null;
     }
 
     private static ResolvedExpression ResolveScalarFunction(
@@ -6101,7 +6137,7 @@ public sealed class Resolver
 
         return name switch
         {
-            "count" or "sum" or "min" or "max" or "avg" or "approx_count_distinct"
+            "count" or "sum" or "min" or "max" or "any_value" or "avg" or "approx_count_distinct"
                 or "approx_percentile" or "median" or "percentile_cont" or "percentile_disc"
                 or "stddev" or "stddev_samp" or "stddev_pop"
                 or "variance" or "var_samp" or "var_pop"
@@ -6643,7 +6679,7 @@ public sealed class Resolver
             return call.FunctionName switch
             {
                 "count" => AggregateKind.CountDistinct,
-                "min" => AggregateKind.Min,
+                "any_value" or "min" => AggregateKind.Min,
                 "max" => AggregateKind.Max,
                 "string_agg" or "group_concat" or "listagg" => AggregateKind.StringAgg,
                 "list" or "array_agg" => AggregateKind.ListAgg,
@@ -6657,6 +6693,9 @@ public sealed class Resolver
             "count" => AggregateKind.Count,
             "sum" => AggregateKind.Sum,
             "min" => AggregateKind.Min,
+            // ANY_VALUE: some non-NULL value of the group (DuckDB's first in scan order). Here the
+            // smallest, so it is a function of the group, the same after any sequence of changes.
+            "any_value" => AggregateKind.Min,
             "max" => AggregateKind.Max,
             "avg" => AggregateKind.Avg,
             "approx_count_distinct" => AggregateKind.ApproxCountDistinct,
@@ -6829,6 +6868,7 @@ public sealed class Resolver
                 return x.Safe == y.Safe
                     && x.NarrowIntegerBits == y.NarrowIntegerBits
                     && x.StrictIntegerText == y.StrictIntegerText
+                    && x.DuckDbText == y.DuckDbText
                     && ResolvedExprEqual(x.Operand, y.Operand);
             case (ResolvedFunctionCall x, ResolvedFunctionCall y):
                 return string.Equals(x.FunctionName, y.FunctionName, StringComparison.Ordinal)
@@ -6905,6 +6945,43 @@ public sealed class Resolver
         {
             return false;
         }
+    }
+
+    /// <summary>The keys of a GROUP BY with each integer literal replaced by the expression of the select item it
+    /// numbers, counted after the stars are expanded.</summary>
+    private static IReadOnlyList<Expression> GroupByPositions(IReadOnlyList<Expression> keys, IReadOnlyList<SelectItem> items)
+    {
+        static long? Position(Expression key) => key switch
+        {
+            LiteralExpression { Kind: LiteralKind.Integer, Value: long n } => n,
+            // A negative number is a position too, out of range (as in DuckDB), not a constant key.
+            UnaryExpression { Operator: UnaryOperator.Negate, Operand: LiteralExpression { Kind: LiteralKind.Integer, Value: long n } } => -n,
+            _ => null,
+        };
+
+        if (!keys.Any(k => Position(k) is not null))
+        {
+            return keys;
+        }
+
+        var result = new List<Expression>(keys.Count);
+        foreach (var key in keys)
+        {
+            if (Position(key) is not { } position)
+            {
+                result.Add(key);
+                continue;
+            }
+
+            if (position < 1 || position > items.Count)
+            {
+                throw new ResolveException($"GROUP BY position {position} is out of range (1..{items.Count})");
+            }
+
+            result.Add(((ExpressionSelectItem)items[(int)(position - 1)]).Expression);
+        }
+
+        return result;
     }
 
     /// <summary>A grouped SELECT's items with each star replaced by a reference to every column it names

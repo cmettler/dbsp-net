@@ -351,7 +351,13 @@ internal sealed class ListToTextFunction(string name) : IScalarFunction
         }
 
         ListValues.RequireList(name, args[0]);
-        return new ResolvedFunctionCall(name, [args[0], ListValues.Coerce(args[1], new SqlVarcharType(null, true))], new SqlVarcharType(null, args[0].Type.Nullable));
+
+        // The elements' text is the dialect's (SqlDialect.DuckDb writes DOUBLE and BOOLEAN as DuckDB does): stamped
+        // here, as the element cast is built only when the call is compiled.
+        return new ResolvedFunctionCall(name, [args[0], ListValues.Coerce(args[1], new SqlVarcharType(null, true))], new SqlVarcharType(null, args[0].Type.Nullable))
+        {
+            Dialect = SqlDialectMode.IsDuckDb ? SqlDialect.DuckDb : SqlDialect.Default,
+        };
     }
 
     public Expression BuildStructural(ResolvedFunctionCall fn, Func<ResolvedExpression, Expression> buildArg)
@@ -359,7 +365,10 @@ internal sealed class ListToTextFunction(string name) : IScalarFunction
         var element = ListValues.RequireList(name, fn.Arguments[0]).Element;
         var asText = element is SqlVarcharType or SqlNullType
             ? (Func<IReadOnlyList<object?>, object?>)(row => row[0])
-            : ExpressionCompiler.CompileScalar(new ResolvedCast(new ResolvedColumn(0, element), new SqlVarcharType(null, true)));
+            : ExpressionCompiler.CompileScalar(new ResolvedCast(new ResolvedColumn(0, element), new SqlVarcharType(null, true))
+            {
+                DuckDbText = fn.Dialect == SqlDialect.DuckDb,
+            });
         return Expression.Call(
             typeof(ListValues).GetMethod(nameof(ListValues.ToText))!,
             buildArg(fn.Arguments[0]),

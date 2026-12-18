@@ -1676,3 +1676,273 @@ find    = "|| (LateralUnnest(join.Left) is not null && join.Type == JoinType.Inn
 replace = "|| LateralUnnest(join.Left) is not null)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ConstantRelationTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ConstantRelationsDuckDbTests"
 expect  = "killed"
+
+# DuckDB's meaning for Logica's programs (step 5b2): GROUP BY n is the n-th select item...
+[[mutant]]
+id      = "group-by-position-is-a-constant"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "stmt = stmt with { GroupBy = GroupByPositions(stmt.GroupBy, stmt.Items) };"
+replace = "stmt = stmt with { GroupBy = stmt.GroupBy };"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbSemanticsTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbSemanticsDuckDbTests"
+expect  = "killed"
+
+# ...POWER of a DECIMAL reads its value, not its mantissa...
+[[mutant]]
+id      = "power-of-a-decimal-uncast"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "[MaybeCast(args[0], new SqlDoubleType(args[0].Type.Nullable)), MaybeCast(args[1], new SqlDoubleType(args[1].Type.Nullable))],"
+replace = "args,"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbSemanticsTests"
+expect  = "killed"
+
+# ...MOD is %...
+[[mutant]]
+id      = "mod-divides"
+file    = "src/DbspNet.Sql/Parser/Parser.cs"
+find    = "return new BinaryExpression(BinaryOperator.Modulo, args[0], args[1]);"
+replace = "return new BinaryExpression(BinaryOperator.Divide, args[0], args[1]);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbSemanticsTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbSemanticsDuckDbTests"
+expect  = "killed"
+
+# ...ANY_VALUE is the smallest value...
+[[mutant]]
+id      = "any-value-is-the-largest"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "\"any_value\" => AggregateKind.Min,"
+replace = "\"any_value\" => AggregateKind.Max,"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbSemanticsTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbSemanticsDuckDbTests"
+expect  = "killed"
+
+# ...COT is 1 / TAN...
+[[mutant]]
+id      = "cot-is-tan"
+file    = "src/DbspNet.Sql/Expressions/MathFunctions.cs"
+find    = "public static double Cot(double x) => 1.0 / Math.Tan(x);"
+replace = "public static double Cot(double x) => Math.Tan(x);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbSemanticsTests"
+expect  = "killed"
+
+# ...ATAN2 takes y, then x, on the typed path too...
+[[mutant]]
+id      = "atan2-typed-arguments-swapped"
+file    = "src/DbspNet.Sql/Expressions/MathFunctions.cs"
+find    = "(y, x) => Expression.Call(method, y, x));"
+replace = "(y, x) => Expression.Call(method, x, y));"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbSemanticsTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbSemanticsDuckDbTests"
+expect  = "killed"
+
+# ...PRINTF rounds a double's exact value, ties to even...
+[[mutant]]
+id      = "printf-ties-away-from-zero"
+file    = "src/DbspNet.Sql/Expressions/PrintfFunction.cs"
+find    = "if (twice > denominator || (twice == denominator && !quotient.IsEven))"
+replace = "if (twice >= denominator)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbSemanticsTests"
+expect  = "killed"
+
+# ...and %g drops trailing zeros...
+[[mutant]]
+id      = "printf-general-keeps-zeros"
+file    = "src/DbspNet.Sql/Expressions/PrintfFunction.cs"
+find    = "alt || !s.Contains('.') ? s : s.TrimEnd('0').TrimEnd('.');"
+replace = "s;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbSemanticsTests"
+expect  = "killed"
+
+# ...a TUPLE casts by position...
+[[mutant]]
+id      = "tuple-cast-by-name"
+file    = "src/DbspNet.Sql/TypeSystem/SqlType.cs"
+find    = "if (IsTuple || target.IsTuple)"
+replace = "if (IsTuple && target.IsTuple)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbSemanticsTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbSemanticsDuckDbTests"
+expect  = "killed"
+
+# ...a STRUCT by name...
+[[mutant]]
+id      = "struct-cast-by-position"
+file    = "src/DbspNet.Sql/TypeSystem/SqlType.cs"
+find    = "sources[i] = IndexOf(target.Fields[i].Name);"
+replace = "sources[i] = i < Fields.Count ? i : -1;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbSemanticsTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbSemanticsDuckDbTests"
+expect  = "killed"
+
+# ...a field the old struct lacks is NULL...
+[[mutant]]
+id      = "struct-cast-missing-field-not-null"
+file    = "src/DbspNet.Sql/Expressions/StructFunctions.cs"
+find    = "var cell = sources[i] < 0 ? null : row[sources[i]];"
+replace = "var cell = sources[i] < 0 ? row[0] : row[sources[i]];"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbSemanticsTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbSemanticsDuckDbTests"
+expect  = "killed"
+
+# ...VARCHAR reads DuckDB's words as BOOLEAN...
+[[mutant]]
+id      = "text-to-boolean-without-yes"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "IsWord(b, \"yes\"u8) || IsWord(b, \"y\"u8) || "
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbSemanticsTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbSemanticsDuckDbTests"
+expect  = "killed"
+
+# ...the word null in a list's text is NULL...
+[[mutant]]
+id      = "text-to-list-null-is-text"
+file    = "src/DbspNet.Sql/Expressions/NestedText.cs"
+find    = "end - start == 4 && string.Compare"
+replace = "end - start == 5 && string.Compare"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbSemanticsTests"
+expect  = "killed"
+
+# ...a struct's text names its fields exactly...
+[[mutant]]
+id      = "text-to-struct-names-any-case"
+file    = "src/DbspNet.Sql/Expressions/NestedText.cs"
+find    = "if (string.Equals(names[i], name, StringComparison.Ordinal))"
+replace = "if (string.Equals(names[i], name, StringComparison.OrdinalIgnoreCase))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbSemanticsTests"
+expect  = "killed"
+
+# ...a TRY_CAST of a list's text that fails on an element makes that element NULL, not the list...
+[[mutant]]
+id      = "text-to-list-try-cast-whole-list"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "var element = CompileScalar(Inner(cast, new ResolvedColumn(0, text), list.Element.WithNullable(true)));"
+replace = "var element = CompileScalar(new ResolvedCast(new ResolvedColumn(0, text), list.Element.WithNullable(true)));"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbSemanticsTests"
+expect  = "killed"
+
+# ...a BOOLEAN is 1 or 0...
+[[mutant]]
+id      = "boolean-to-number-inverted"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "var oneOrZero = Expression.Condition(unboxed, Expression.Constant(1), Expression.Constant(0));"
+replace = "var oneOrZero = Expression.Condition(unboxed, Expression.Constant(0), Expression.Constant(1));"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbSemanticsTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbSemanticsDuckDbTests"
+expect  = "killed"
+
+# ...the DuckDB dialect writes an exponent of two digits...
+[[mutant]]
+id      = "duckdb-float-text-exponent-unpadded"
+file    = "src/DbspNet.Sql/Expressions/FloatText.cs"
+find    = "Math.Abs(kk - 1).ToString(\"00\", CultureInfo.InvariantCulture)"
+replace = "Math.Abs(kk - 1).ToString(CultureInfo.InvariantCulture)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbSemanticsTests"
+expect  = "killed"
+
+# ...from below 0.0001...
+[[mutant]]
+id      = "duckdb-float-text-feldera-threshold"
+file    = "src/DbspNet.Sql/Expressions/FloatText.cs"
+find    = "public static int FormatDuckDb(double v, Span<byte> dest) => Format(SqlCasts.CanonicalZero(v), double.IsNaN(v), double.IsInfinity(v), dest, 16, -4, duckDb: true);"
+replace = "public static int FormatDuckDb(double v, Span<byte> dest) => Format(SqlCasts.CanonicalZero(v), double.IsNaN(v), double.IsInfinity(v), dest, 16, -5, duckDb: true);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbSemanticsTests"
+expect  = "killed"
+
+# ...a BOOLEAN in lower case...
+[[mutant]]
+id      = "duckdb-boolean-text-upper"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "public static Utf8String DuckDbBoolToUtf8(bool v) => Utf8String.FromBytes(v ? \"true\"u8.ToArray() : \"false\"u8.ToArray());"
+replace = "public static Utf8String DuckDbBoolToUtf8(bool v) => Utf8String.FromBytes(v ? \"TRUE\"u8.ToArray() : \"false\"u8.ToArray());"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbSemanticsTests"
+expect  = "killed"
+
+# ...and only when the dialect is DuckDB's...
+[[mutant]]
+id      = "duckdb-text-never-stamped"
+file    = "src/DbspNet.Sql/Plan/ResolvedExpression.cs"
+find    = "public bool DuckDbText { get; init; } = SqlDialectMode.IsDuckDb;"
+replace = "public bool DuckDbText { get; init; } = SqlDialectMode.IsFeldera;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbSemanticsTests"
+expect  = "killed"
+
+# ...ExactDoubleSums keeps a DOUBLE sum off the typed path...
+[[mutant]]
+id      = "exact-double-sums-typed"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "&& call.Argument?.Type is SqlDoubleType or SqlRealType;"
+replace = "&& call.Argument?.Type is SqlRealType;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbSemanticsTests"
+expect  = "killed"
+
+# ...and makes the structural GROUP BY's sums exact.
+[[mutant]]
+id      = "exact-double-sums-structural-off"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "            aggs[i] = BuildSqlAggregator(plan.Aggregates[i], exactDouble: ctx.Options.ExactDoubleSums);\n        }"
+replace = "            aggs[i] = BuildSqlAggregator(plan.Aggregates[i]);\n        }"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbSemanticsTests"
+expect  = "killed"
+
+# Found by the inversion review of 5b2: printf's 0 flag wins over '-' for a number...
+[[mutant]]
+id      = "printf-zero-flag-yields-to-left"
+file    = "src/DbspNet.Sql/Expressions/PrintfFunction.cs"
+find    = "spec.Align = Align.Numeric;"
+replace = "spec.Align = spec.Align == Align.Left ? Align.Left : Align.Numeric;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbSemanticsTests"
+expect  = "killed"
+
+# ...%.d separates thousands by points...
+[[mutant]]
+id      = "printf-empty-precision-plain"
+file    = "src/DbspNet.Sql/Expressions/PrintfFunction.cs"
+find    = "if (spec.Type == 'd' && emptyPrecision)"
+replace = "if (spec.Type == 'D' && emptyPrecision)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbSemanticsTests"
+expect  = "killed"
+
+# ...%h narrows to 16 bits...
+[[mutant]]
+id      = "printf-h-not-narrowing"
+file    = "src/DbspNet.Sql/Expressions/PrintfFunction.cs"
+find    = "16 => signed ? (ulong)(long)(short)value : (ushort)value,"
+replace = "16 => (ulong)value,"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbSemanticsTests"
+expect  = "killed"
+
+# ...the DuckDB dialect's text holds for array_to_string's elements...
+[[mutant]]
+id      = "dialect-lost-in-array-to-string"
+file    = "src/DbspNet.Sql/Expressions/ListFunctions.cs"
+find    = "DuckDbText = fn.Dialect == SqlDialect.DuckDb,"
+replace = "DuckDbText = false,"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbSemanticsTests"
+expect  = "killed"
+
+# ...for a struct's fields and a list's elements...
+[[mutant]]
+id      = "dialect-lost-in-part-casts"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "DuckDbText = outer.DuckDbText,"
+replace = "DuckDbText = false,"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbSemanticsTests"
+expect  = "killed"
+
+# ...and for text written into a buffer (concat_ws, md5 of ||)...
+[[mutant]]
+id      = "dialect-lost-in-text-buffer"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "Expression.Constant(cast.DuckDbText));"
+replace = "Expression.Constant(false));"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbSemanticsTests"
+expect  = "killed"
+
+# ...an exact variance comes from the exact moments, not their rounded values...
+[[mutant]]
+id      = "exact-variance-from-rounded-moments"
+file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
+find    = ": FinishExact(s.ExactSum, s.ExactSumSq!, s.NonNullCount);"
+replace = ": Finish(s.ExactSum.Result(), s.ExactSumSq!.Result(), s.NonNullCount);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbSemanticsTests"
+expect  = "killed"
+
+# ...and GROUP BY -1 is a position out of range, not a constant key.
+[[mutant]]
+id      = "group-by-negative-position-is-a-constant"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "UnaryExpression { Operator: UnaryOperator.Negate, Operand: LiteralExpression { Kind: LiteralKind.Integer, Value: long n } } => -n,"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbSemanticsTests"
+expect  = "killed"

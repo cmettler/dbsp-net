@@ -26,6 +26,10 @@ internal static class StructValues
     /// <summary>A field of a struct: <c>(struct, index)</c>, the index a literal.</summary>
     public const string FieldName = "$struct_field";
 
+    /// <summary>The tuple constructor, <c>ROW(x, y)</c>: its arguments are the values of fields without
+    /// names (DuckDB's TUPLE).</summary>
+    public const string TupleName = "$tuple";
+
     public static object Pack(object?[] fields) => new StructuralRow(fields);
 
     /// <summary>The text of a constant string, or null for anything else.</summary>
@@ -40,8 +44,9 @@ internal static class StructValues
 
     public static object? Field(object? value, int index) => (value as StructuralRow)?[index];
 
-    /// <summary>A struct with each field cast (a null cast keeps the field); NULL for NULL.</summary>
-    public static object? Cast(object? value, Func<IReadOnlyList<object?>, object?>?[] fields)
+    /// <summary>A struct cast to another: each field of the new one taken from the field of the old one
+    /// <paramref name="sources"/> names (NULL for <c>-1</c>) and cast (a null cast keeps it); NULL for NULL.</summary>
+    public static object? Cast(object? value, int[] sources, Func<IReadOnlyList<object?>, object?>?[] fields)
     {
         if (value is not StructuralRow row)
         {
@@ -51,7 +56,8 @@ internal static class StructValues
         var cells = new object?[fields.Length];
         for (var i = 0; i < cells.Length; i++)
         {
-            cells[i] = fields[i] is { } cast ? cast([row[i]]) : row[i];
+            var cell = sources[i] < 0 ? null : row[sources[i]];
+            cells[i] = fields[i] is { } cast ? cast([cell]) : cell;
         }
 
         return new StructuralRow(cells);
@@ -106,6 +112,22 @@ internal sealed class StructPackFunction : IScalarFunction
 
         return new ResolvedFunctionCall(Name, values, new SqlStructType(fields, Nullable: false));
     }
+
+    public Expression BuildStructural(ResolvedFunctionCall fn, Func<ResolvedExpression, Expression> buildArg) =>
+        Expression.Call(
+            typeof(StructValues).GetMethod(nameof(StructValues.Pack))!,
+            Expression.NewArrayInit(typeof(object), BuiltinScalarFunctions.CompileArgs(fn, buildArg)));
+
+    public Expression? BuildTyped(ResolvedFunctionCall fn, IReadOnlyList<ResolvedExpression> a, Expression[] t) => null;
+}
+
+/// <summary><c>ROW(x, y)</c>: a TUPLE, a struct of fields without names, never NULL itself.</summary>
+internal sealed class TupleFunction : IScalarFunction
+{
+    public string Name => StructValues.TupleName;
+
+    public ResolvedFunctionCall Resolve(IReadOnlyList<ResolvedExpression> args) =>
+        new(Name, args, new SqlStructType([.. args.Select(a => new SqlStructField("", a.Type.WithNullable(true)))], Nullable: false));
 
     public Expression BuildStructural(ResolvedFunctionCall fn, Func<ResolvedExpression, Expression> buildArg) =>
         Expression.Call(

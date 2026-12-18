@@ -957,7 +957,9 @@ internal sealed class SqlStddevAggregator : SqlAggregator
     private readonly bool _exactDouble;
 
     /// <param name="exactDouble">The moments are exact sums (<see cref="ExactDoubleSum"/>, each
-    /// square as its rounded value and rounding error), as a recursive loop's aggregate takes them.</param>
+    /// square as its rounded value and rounding error), as a recursive loop's aggregate takes them, and the
+    /// variance is computed from them exactly, <c>(n·Σx² − (Σx)²) / (n·d)</c>, rounded once: the two-moment
+    /// formula over rounded moments cancels away every digit of values close together (1e9 + 1, + 2, + 3).</param>
     public SqlStddevAggregator(Func<StructuralRow, object?> argExtract, bool sample, bool sqrt, bool exactDouble = false)
     {
         _argExtract = argExtract;
@@ -1044,7 +1046,29 @@ internal sealed class SqlStddevAggregator : SqlAggregator
 
         return s.ExactSum is null
             ? Finish(s.Sum, s.SumSq, s.NonNullCount)
-            : Finish(s.ExactSum.Result(), s.ExactSumSq!.Result(), s.NonNullCount);
+            : FinishExact(s.ExactSum, s.ExactSumSq!, s.NonNullCount);
+    }
+
+    // The statistic of exact moments, rounded once; with an infinity or a NaN among them, as the rounded form.
+    private object? FinishExact(ExactDoubleSum sum, ExactDoubleSum sumSq, long n)
+    {
+        var denom = n - (_sample ? 1 : 0);
+        if (n == 0 || denom <= 0)
+        {
+            return null;
+        }
+
+        if (sum.Exact() is not { } s1 || sumSq.Exact() is not { } s2)
+        {
+            return Finish(sum.Result(), sumSq.Result(), n);
+        }
+
+        // Σx = s1·2^−1074 and Σx² = s2·2^−1074, so n·Σx² − (Σx)² = (n·s2·2^1074 − s1²)·2^−2148.
+        var numerator = (n * (s2 << 1074)) - (s1 * s1);
+        var variance = numerator.Sign <= 0
+            ? 0.0
+            : ExactDoubleSum.RatioToDouble(numerator, (System.Numerics.BigInteger)n * denom, -2148);
+        return (object)(_sqrt ? Math.Sqrt(variance) : variance);
     }
 
     // Both moments are double accumulators, so this form is order-sensitive unless they are exact.

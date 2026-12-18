@@ -467,6 +467,7 @@ public static class PlanCse
                 return x.Safe == y.Safe
                     && x.NarrowIntegerBits == y.NarrowIntegerBits
                     && x.StrictIntegerText == y.StrictIntegerText
+                    && x.DuckDbText == y.DuckDbText
                     && ExprEqual(x.Operand, y.Operand);
             case (ResolvedFunctionCall x, ResolvedFunctionCall y):
                 return string.Equals(x.FunctionName, y.FunctionName, StringComparison.Ordinal)

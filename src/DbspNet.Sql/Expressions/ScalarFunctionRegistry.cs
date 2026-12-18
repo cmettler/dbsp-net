@@ -153,6 +153,7 @@ internal static class ScalarFunctionRegistry
             new RegexpLikeFunction(),
             new RegexpReplaceFunction(),
             new RegexpSubstrFunction(),
+            new PrintfFunction(),
 
             // Numeric.
             new AbsFunction(),
@@ -168,12 +169,13 @@ internal static class ScalarFunctionRegistry
 
             // STRUCT.
             new StructPackFunction(),
+            new TupleFunction(),
             new StructFieldFunction(),
             new StructExtractFunction("struct_extract"),
         };
 
         var map = new Dictionary<string, IScalarFunction>(StringComparer.Ordinal);
-        foreach (var f in fns.Concat(ListFunctions.All()))
+        foreach (var f in fns.Concat(ListFunctions.All()).Concat(DoubleMathFunction.All()))
         {
             map[f.Name] = f;
         }
@@ -185,6 +187,7 @@ internal static class ScalarFunctionRegistry
         map["date_part"] = map["extract"]; // DATE_PART(field, source) ≡ EXTRACT(field FROM source)
         map["substr"] = map["substring"];
         map["ceiling"] = map["ceil"];
+        map["pow"] = map["power"]; // DuckDB's other name
         return map;
     }
 }

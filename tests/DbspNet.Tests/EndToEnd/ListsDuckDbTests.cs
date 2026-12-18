@@ -181,6 +181,7 @@ public class ListsDuckDbTests
         StructuralRow r => "[" + string.Join(", ", Enumerable.Range(0, r.Count).Select(i => Cell(r[i]))) + "]",
         string s => s,
         IList l => "[" + string.Join(", ", l.Cast<object?>().Select(Cell)) + "]",
+        IDictionary d => "[" + string.Join(", ", d.Values.Cast<object?>().Select(Cell)) + "]", // DuckDB's STRUCT
         _ => v.ToString()!,
     };
 
