@@ -68,7 +68,8 @@ public class StructTests
     [InlineData("SELECT {a: 1, A: 2} FROM t", "duplicate field")]
     [InlineData("SELECT CAST(s AS INT) FROM t", "cannot cast")]
     [InlineData("SELECT CAST(g AS STRUCT(a INT)) FROM t", "cannot cast")]
-    [InlineData("SELECT CAST(s AS STRUCT(x INT, b VARCHAR)) FROM t", "cannot cast")]
+    // DuckDB casts a STRUCT to a STRUCT by field name; one without a name in common is refused.
+    [InlineData("SELECT CAST(s AS STRUCT(x INT, y VARCHAR)) FROM t", "at least one matching member")]
     [InlineData("SELECT s = {a: 1} FROM t", "not comparable")]
     [InlineData("SELECT s = {x: 1, b: 'b'} FROM t", "not comparable")]
     [InlineData("SELECT struct_extract(g, 'a') FROM t", "is not supported")]

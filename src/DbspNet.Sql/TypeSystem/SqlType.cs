@@ -171,13 +171,62 @@ public sealed record SqlStructField(string Name, SqlType Type);
 /// (<see cref="DbspNet.Core.Collections.SqlValueOrder"/>). Every field is nullable, as in DuckDB. Field
 /// names match without regard to case, as DuckDB matches them; two struct types are the same when their
 /// fields are, in order. Unlike a <c>ROW(…)</c> column declaration, which is flattened into leaf columns
-/// (<c>docs/design-nested-types.md</c>), a STRUCT stays one column.
+/// (<c>docs/design-nested-types.md</c>), a STRUCT stays one column; a <c>ROW(…)</c> type anywhere else (a
+/// CAST, a field of a STRUCT) is a STRUCT. A struct whose fields have no names (an empty name each) is
+/// DuckDB's <c>TUPLE</c>, the value of <c>ROW(a, b)</c>: it casts to a struct by position.
 /// </summary>
 public sealed record SqlStructType(IReadOnlyList<SqlStructField> Fields, bool Nullable) : SqlType(Nullable)
 {
     public override Type ClrType => typeof(DbspNet.Core.Collections.StructuralRow);
 
-    public override string Name => "STRUCT(" + string.Join(", ", Fields.Select(f => $"{f.Name} {f.Type.Name}")) + ")";
+    public override string Name => IsTuple
+        ? "TUPLE(" + string.Join(", ", Fields.Select(f => f.Type.Name)) + ")"
+        : "STRUCT(" + string.Join(", ", Fields.Select(f => $"{f.Name} {f.Type.Name}")) + ")";
+
+    /// <summary>Whether the fields have no names: DuckDB's <c>TUPLE</c>, the value of <c>ROW(a, b)</c>.</summary>
+    public bool IsTuple => Fields.Count > 0 && Fields.All(f => f.Name.Length == 0);
+
+    /// <summary>
+    /// Where each field of <paramref name="target"/> is taken from when this struct is cast to it, as DuckDB
+    /// 2.0.1 maps the fields: by position when either is a TUPLE, which must then have as many fields; else by
+    /// name without regard to case, a field the target lacks dropped and a field this struct lacks NULL
+    /// (<c>-1</c>), at least one in common. Null, with <paramref name="error"/>, when they cannot be mapped.
+    /// </summary>
+    public int[]? CastMapping(SqlStructType target, out string? error)
+    {
+        error = null;
+        var sources = new int[target.Fields.Count];
+        if (IsTuple || target.IsTuple)
+        {
+            if (Fields.Count != target.Fields.Count)
+            {
+                error = "Cannot cast STRUCTs of different size";
+                return null;
+            }
+
+            for (var i = 0; i < sources.Length; i++)
+            {
+                sources[i] = i;
+            }
+
+            return sources;
+        }
+
+        var any = false;
+        for (var i = 0; i < sources.Length; i++)
+        {
+            sources[i] = IndexOf(target.Fields[i].Name);
+            any |= sources[i] >= 0;
+        }
+
+        if (!any)
+        {
+            error = "STRUCT to STRUCT cast must have at least one matching member";
+            return null;
+        }
+
+        return sources;
+    }
 
     public override SqlType WithNullable(bool nullable) => new SqlStructType(Fields, nullable);
 

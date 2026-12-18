@@ -37,6 +37,11 @@ namespace DbspNet.Sql.TypeSystem;
 /// with Rust's <c>$1</c> / <c>${name}</c> references, as Feldera's <c>regexp_replace3___</c> does.
 /// The four-argument form, with flags, is PostgreSQL's in both. Decided 2026-12-10; the resolver
 /// stamps it on the call (<c>ResolvedFunctionCall.Dialect</c>).</description></item>
+/// <item><description><b><c>CAST(DOUBLE / REAL / BOOLEAN AS VARCHAR)</c>:</b> the text.
+/// <see cref="Default"/> and <see cref="Feldera"/> write it as Feldera does (ryu: <c>1e-5</c>,
+/// <c>1e300</c>, <c>NaN</c>; <c>TRUE</c>); <see cref="DuckDb"/> as DuckDB does (fmt: <c>1e-05</c>,
+/// <c>1e+300</c>, <c>nan</c>, an exponent from 10^16 and below 0.0001; <c>true</c>). The resolver
+/// stamps it on the cast (<c>ResolvedCast.DuckDbText</c>).</description></item>
 /// </list>
 /// <para>The first two were found by the TPC-DI re-validation against Feldera (issue #6), AVG by
 /// the sqllogictest gate, which runs under <see cref="Feldera"/>, and REGEXP_REPLACE beside the
@@ -54,6 +59,11 @@ public enum SqlDialect
     /// <summary>Feldera's (Calcite/sqllib) behaviour: millisecond epoch casts, toward-zero decimal division,
     /// AVG of an integer in the integer's type, REGEXP_REPLACE of every match.</summary>
     Feldera,
+
+    /// <summary>DuckDB 2.0.1's behaviour, for programs whose results must be DuckDB's (Logicanet's): as
+    /// <see cref="Default"/>, which follows DuckDB already, and a DOUBLE, REAL or BOOLEAN cast to VARCHAR
+    /// written as DuckDB writes it.</summary>
+    DuckDb,
 }
 
 /// <summary>
@@ -76,4 +86,6 @@ internal static class SqlDialectMode
     }
 
     internal static bool IsFeldera => _dialect == SqlDialect.Feldera;
+
+    internal static bool IsDuckDb => _dialect == SqlDialect.DuckDb;
 }

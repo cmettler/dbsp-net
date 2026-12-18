@@ -90,6 +90,13 @@ public sealed record ResolvedCast(ResolvedExpression Operand, SqlType Type, bool
     /// from the dialect in force during resolve, like <see cref="NumericEpochMillis"/>.
     /// </summary>
     public bool StrictIntegerText { get; init; } = SqlDialectMode.IsFeldera;
+
+    /// <summary>
+    /// A DOUBLE-, REAL- or BOOLEAN-to-VARCHAR cast writes the text as DuckDB does (<see cref="SqlDialect.DuckDb"/>:
+    /// <c>FloatText.FormatDuckDb</c>, <c>true</c> and <c>false</c>) rather than as Feldera does. Captured from the
+    /// dialect in force during resolve, like <see cref="NumericEpochMillis"/>.
+    /// </summary>
+    public bool DuckDbText { get; init; } = SqlDialectMode.IsDuckDb;
 }
 
 /// <summary>

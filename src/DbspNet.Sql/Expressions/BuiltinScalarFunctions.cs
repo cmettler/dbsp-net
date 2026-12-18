@@ -234,15 +234,21 @@ internal static class BuiltinScalarFunctions
         RequireArity("power", args, 2);
         RequireNumeric("power", args[0]);
         RequireNumeric("power", args[1]);
+
+        // The operands widen to DOUBLE here, as LN's and LOG's do: a DECIMAL's value is its mantissa
+        // and scale, which a conversion of the CLR value alone would not read.
         return new ResolvedFunctionCall(
-            "power", args, new SqlDoubleType(args[0].Type.Nullable || args[1].Type.Nullable));
+            "power",
+            [MaybeCast(args[0], new SqlDoubleType(args[0].Type.Nullable)), MaybeCast(args[1], new SqlDoubleType(args[1].Type.Nullable))],
+            new SqlDoubleType(args[0].Type.Nullable || args[1].Type.Nullable));
     }
 
     internal static ResolvedFunctionCall ResolveSqrt(IReadOnlyList<ResolvedExpression> args)
     {
         RequireArity("sqrt", args, 1);
         RequireNumeric("sqrt", args[0]);
-        return new ResolvedFunctionCall("sqrt", args, new SqlDoubleType(args[0].Type.Nullable));
+        return new ResolvedFunctionCall(
+            "sqrt", [MaybeCast(args[0], new SqlDoubleType(args[0].Type.Nullable))], new SqlDoubleType(args[0].Type.Nullable));
     }
 
     internal static ResolvedFunctionCall ResolveReplace(IReadOnlyList<ResolvedExpression> args)
@@ -911,7 +917,8 @@ internal static class BuiltinScalarFunctions
 
             case ResolvedCast { Type: SqlVarcharType } cast when FormatsDirectly(cast.Operand.Type):
                 return Expression.Call(buf, BufferAppendCast,
-                    Expression.Convert(buildArg(cast.Operand), typeof(object)), Expression.Constant(cast.Safe));
+                    Expression.Convert(buildArg(cast.Operand), typeof(object)), Expression.Constant(cast.Safe),
+                    Expression.Constant(cast.DuckDbText));
             case ResolvedFunctionCall { FunctionName: "coalesce" } coalesce when coalesce.Arguments.Count > 0:
             {
                 Expression? any = null;

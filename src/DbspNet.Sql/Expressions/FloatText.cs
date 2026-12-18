@@ -12,15 +12,28 @@ namespace DbspNet.Sql.Expressions;
 /// for a REAL, and down to 0.00001 for a DOUBLE and 0.000001 for a REAL (ryu's <c>format64</c> and
 /// <c>format32</c>); past that it switches to an exponent, which has no <c>+</c> sign.
 /// -0.0 is written as 0.0 (<see cref="SqlCasts.CanonicalZero(double)"/>): row equality makes them one value.
+/// Under <see cref="DbspNet.Sql.TypeSystem.SqlDialect.DuckDb"/> the layout is DuckDB's instead (<see cref="FormatDuckDb(double, Span{byte})"/>).
 /// </summary>
 internal static class FloatText
 {
     /// <summary>Enough for any DOUBLE: sign, 17 digits, point, padding zeros to 16 integer digits, "e-324".</summary>
     public const int MaxLength = 32;
 
-    public static int Format(double v, Span<byte> dest) => Format(SqlCasts.CanonicalZero(v), double.IsNaN(v), double.IsInfinity(v), dest, 16, -5);
+    public static int Format(double v, Span<byte> dest) => Format(SqlCasts.CanonicalZero(v), double.IsNaN(v), double.IsInfinity(v), dest, 16, -5, duckDb: false);
 
-    public static int Format(float v, Span<byte> dest) => Format(SqlCasts.CanonicalZero(v), float.IsNaN(v), float.IsInfinity(v), dest, 13, -6);
+    public static int Format(float v, Span<byte> dest) => Format(SqlCasts.CanonicalZero(v), float.IsNaN(v), float.IsInfinity(v), dest, 13, -6, duckDb: false);
+
+    /// <summary>
+    /// A DOUBLE as DuckDB 2.0.1 writes it (<c>duckdb_fmt::format("{}", v)</c>): the same shortest digits, plain
+    /// from 0.0001 to below 10^16 (<c>3.0</c>, <c>0.0001</c>, <c>1000000000000000.0</c>), else with an exponent
+    /// that has a sign and at least two digits (<c>1e-05</c>, <c>1e+16</c>, <c>1.5e-07</c>); <c>nan</c>,
+    /// <c>inf</c>, <c>-inf</c>. Unlike DuckDB, -0.0 is written as 0.0 and a NaN never as -nan: row equality
+    /// makes each one value.
+    /// </summary>
+    public static int FormatDuckDb(double v, Span<byte> dest) => Format(SqlCasts.CanonicalZero(v), double.IsNaN(v), double.IsInfinity(v), dest, 16, -4, duckDb: true);
+
+    /// <summary>A REAL as DuckDB writes it: its shortest digits, laid out as a DOUBLE's.</summary>
+    public static int FormatDuckDb(float v, Span<byte> dest) => Format(SqlCasts.CanonicalZero(v), float.IsNaN(v), float.IsInfinity(v), dest, 16, -4, duckDb: true);
 
     public static string ToText(double v)
     {
@@ -34,12 +47,12 @@ internal static class FloatText
         return System.Text.Encoding.ASCII.GetString(buf[..Format(v, buf)]);
     }
 
-    private static int Format<T>(T canonical, bool nan, bool infinite, Span<byte> dest, int plainDigits, int smallExclusive)
+    private static int Format<T>(T canonical, bool nan, bool infinite, Span<byte> dest, int plainDigits, int smallExclusive, bool duckDb)
         where T : ISpanFormattable, IComparable<T>
     {
         if (nan)
         {
-            return Copy("NaN"u8, dest);
+            return Copy(duckDb ? "nan"u8 : "NaN"u8, dest);
         }
 
         var negative = canonical.CompareTo(default!) < 0;
@@ -150,6 +163,13 @@ internal static class FloatText
         }
 
         dest[pos++] = (byte)'e';
+        if (duckDb)
+        {
+            // fmt's exponent: a sign, then at least two digits.
+            dest[pos++] = (byte)(kk - 1 < 0 ? '-' : '+');
+            return pos + Ascii(Math.Abs(kk - 1).ToString("00", CultureInfo.InvariantCulture), dest[pos..]);
+        }
+
         return pos + Ascii((kk - 1).ToString(CultureInfo.InvariantCulture), dest[pos..]);
     }
 

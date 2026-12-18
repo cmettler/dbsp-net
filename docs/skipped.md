@@ -434,8 +434,10 @@ reflect that shape, not a backlog.
   PG-style `CONCAT` (which skips NULLs), `||` PROPAGATES NULL per the SQL
   standard — it's a distinct internal builtin, not a `CONCAT` desugar.
   Supported on both compiler paths.
-- **[P2]** `ROW(...)` and `ARRAY[...]` constructors. Tied to the
-  deferred ROW/STRUCT and ARRAY types under Type system.
+- `ROW(...)` and `ARRAY[...]` constructors — **implemented** (2026-12): `ARRAY[…]` is a LIST
+  literal (4d); `ROW(a, b)` is DuckDB's TUPLE, a STRUCT whose fields have no names, which casts
+  to a STRUCT by position (5b2). A TUPLE does not unify with a named STRUCT in `=`, `UNION` or
+  a list literal, where DuckDB's does.
 - **[P2]** Exponentiation operator `**` / `^`. `POWER(x, y)` exists.
 - **[P2]** Bitwise operators (`&`, `|`, `^`, `<<`, `>>`, `~`).
 - **[P2]** `OVERLAPS`, `ALL` / `ANY` / `SOME` quantifiers.
@@ -793,9 +795,13 @@ reflect that shape, not a backlog.
   `docs/design-nested-types.md` § STRUCT as a value): one column, equality and order by
   field (a NULL field equal to a NULL field and last, as in DuckDB), `{a: x}`, `struct_pack`,
   `s.a`, `s['a']`, `struct_extract`, `::` casts, Arrow struct columns. Typed path falls back.
+  Since 5b2 a STRUCT casts to a STRUCT as DuckDB 2.0.1 maps the fields (by name in any case,
+  a field the target lacks dropped, one the source lacks NULL, at least one in common), and a
+  VARCHAR casts to a STRUCT or a LIST by DuckDB's nested text (`{a: 1}`, JSON objects too).
 - **ROW** — `ROW(field TYPE, …)` column declarations (nested) and
   multi-level dotted field access (`cm.Customer.ContactInfo.C_PHONE_1.C_CTRY_CODE`)
-  are **[DONE]**, but by FLATTENING at CREATE TABLE — a ROW column expands into
+  are **[DONE]**, but by FLATTENING at CREATE TABLE (a `ROW(…)` type anywhere else — a CAST,
+  a STRUCT's field, a LIST's element — is a STRUCT since 5b2, as in DuckDB) — a ROW column expands into
   dotted-name scalar leaf columns, and there is **no runtime struct value**.
   Consequently a whole-struct reference / `SELECT *` of nested structs is *not*
   supported (resolves to no leaf, errors cleanly), and there is no `ROW(...)`
@@ -976,8 +982,12 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
   the step on NaN), so a view over `SIGN(x)` of a DOUBLE, REAL, BIGINT or DECIMAL
   now has a column of that type. SIGN of a nonzero DECIMAL(p, p) overflows: 1
   does not fit (Feldera's conversion panics there).
-  Missing and commonly needed: other math (`SIN`/`COS`/`TAN`, `MOD`,
-  `TRUNC`). `NOW`/`CURRENT_TIMESTAMP` is **not** a scalar function — it is
+  Since 5b2 (DuckDB's names and meaning): `MOD` (as `%`), `POW`, `SIN`, `COS`, `TAN`, `COT`,
+  `ASIN`, `ACOS`, `ATAN`, `ATAN2`, `DEGREES`, `RADIANS`, `PI`, `PRINTF` (DuckDB's fork of fmt's
+  printf), the aggregate `ANY_VALUE` (the smallest value: a function of the group, where
+  DuckDB's is its first in scan order), `GROUP BY` of a position (it was a constant key, one
+  group, silently), casts VARCHAR to BOOLEAN and BOOLEAN to a number, and `SqlDialect.DuckDb`
+  (a DOUBLE, REAL or BOOLEAN written as text as DuckDB writes it). Missing: `TRUNC`. `NOW`/`CURRENT_TIMESTAMP` is **not** a scalar function — it is
   non-deterministic (breaks the purity the registry and the incremental≡batch
   oracle rest on) and is instead **implemented as advancing temporal filters**
   (the `mz_now()` model): an injected, monotone, persisted logical clock legal
