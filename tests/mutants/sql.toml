@@ -151,10 +151,14 @@ expect  = "killed"
 id      = "sql-avg-double-update-ignores-retraction"
 file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
 find    = '''
-                s.Sum += Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value;
+                    s.Exact.Add(x, w.Value);
+                }
+
                 nonNullCountExact += w.Value;'''
 replace = '''
-                s.Sum += Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value;
+                    s.Exact.Add(x, w.Value);
+                }
+
                 nonNullCountExact += 1;'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
 expect  = "killed"
