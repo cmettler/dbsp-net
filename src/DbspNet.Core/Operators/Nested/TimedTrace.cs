@@ -34,7 +34,8 @@ internal readonly record struct NoValue;
 /// <para>A key's list holds its updates of earlier steps first, then those of the current step in
 /// the order they were made (so by iteration). An ordered trace keeps the first part sorted by
 /// iteration too, so a reader can walk a key's history forward with a cursor
-/// (<see cref="NestedAggregateOp{TIn,TKey,TValue,TAgg,TOut}"/>).</para>
+/// (<see cref="NestedAggregateOp{TIn,TKey,TValue,TAgg,TOut}"/>, <see cref="NestedJoinOp{TKey,TLeft,TRight,TOut}"/>)
+/// and find a bound in it by bisection.</para>
 /// </remarks>
 internal sealed class TimedTrace<TKey, TValue>(bool ordered = false)
     where TKey : notnull
@@ -100,11 +101,54 @@ internal sealed class TimedTrace<TKey, TValue>(bool ordered = false)
             }
             else if (ordered)
             {
-                list.Sort(ByIteration);
+                SortByIteration(list);
             }
         }
 
         _touched.Clear();
+    }
+
+    /// <summary>
+    /// Sort a folded key's updates by iteration. Consolidated in the order they were held, they are
+    /// usually two sorted runs, the earlier steps' and this step's: those are merged in one pass, so a
+    /// key with a long history does not pay a sort for each step that touches it.
+    /// </summary>
+    private static void SortByIteration(List<TimedEntry<TValue>> list)
+    {
+        var split = 1;
+        while (split < list.Count && list[split - 1].Iteration <= list[split].Iteration)
+        {
+            split++;
+        }
+
+        if (split >= list.Count)
+        {
+            return;
+        }
+
+        for (var j = split + 1; j < list.Count; j++)
+        {
+            if (list[j - 1].Iteration > list[j].Iteration)
+            {
+                list.Sort(ByIteration);
+                return;
+            }
+        }
+
+        // Merge [0, split) and [split, Count) from the back, the second run copied out first.
+        var tail = list.GetRange(split, list.Count - split);
+        int i = split - 1, t = tail.Count - 1, to = list.Count - 1;
+        while (t >= 0)
+        {
+            if (i >= 0 && list[i].Iteration > tail[t].Iteration)
+            {
+                list[to--] = list[i--];
+            }
+            else
+            {
+                list[to--] = tail[t--];
+            }
+        }
     }
 
     /// <summary>
