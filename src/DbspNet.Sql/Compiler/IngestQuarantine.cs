@@ -414,6 +414,10 @@ internal static class ErrorRows
             case Decimal128 m:
                 w.WriteRawValue(DecimalText(m.Mantissa, type is SqlDecimalType dt ? dt.Scale : 0), skipInputValidation: true);
                 break;
+            case Int128 h:
+                // A HUGEINT as a JSON number of its digits, as a DECIMAL's.
+                w.WriteRawValue(DecimalText(h, 0), skipInputValidation: true);
+                break;
             case Utf8String u:
                 // Invalid UTF-8 decodes with U+FFFD for each bad sequence.
                 w.WriteStringValue(Encoding.UTF8.GetString(u.Span));

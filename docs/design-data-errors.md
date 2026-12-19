@@ -59,6 +59,8 @@ and direct `PushArrow`/IPC unless the `object?[]` push is named.
 | INT/BIGINT `+ - *`, unary `-`, `MIN/-1` | err (`OverflowException`) | panic (fail) | keep |
 | `ABS(INT_MIN)` | err | panic | keep |
 | `SUM(BIGINT)` | err, **order-dependent**: `{MAX, MAX, −MAX}` in one tick overflows, though the sum is `MAX`; across ticks it doesn't | accumulates in i128, then checks the final cast | Int128 accumulator, check the result: overflow iff the true sum overflows |
+| `SUM` into a HUGEINT (of a HUGEINT; of an INTEGER or BIGINT under `SqlDialect.DuckDb`), `AVG(HUGEINT)` (added 2026-12-19, docs/design-hugeint.md) | — | Feldera has no HUGEINT; DuckDB's running sum raises `Overflow in HUGEINT addition` when a partial sum leaves the range | **built**: Int256 accumulator, check the result: overflow iff the true sum is past the HUGEINT range |
+| HUGEINT `+ - *`, unary `-`, `ABS`, `/ %` by 0, `MIN / -1`, `CAST` out of range (added 2026-12-19) | — | — | **built**: err (`OverflowException` with DuckDB's message; `DivideByZeroException`), as BIGINT's |
 | `CAST` to INT/BIGINT out of range, NaN/Inf→INT | err | error (fail) | keep |
 | `CAST(x AS SMALLINT/TINYINT)` | **⚠ silent**: both are parsed as INTEGER, 100000 passes | error | range-check the CAST (storage stays INTEGER; true 8/16-bit arithmetic stays a type-system gap in docs/skipped.md) |
 | DECIMAL arithmetic / CAST over precision | err | panic | keep |

@@ -33,6 +33,9 @@ public static class ArrowSchemaBridge
         return builder.Build();
     }
 
+    /// <summary>A HUGEINT's Arrow type: DuckDB's, <c>Decimal128(38, 0)</c>.</summary>
+    public static readonly Decimal128Type HugeintArrowType = new(38, 0);
+
     /// <summary>
     /// Map a single SQL column type to its corresponding Arrow data type.
     /// Layout is identical to Arrow in every case: integer widths match,
@@ -46,6 +49,9 @@ public static class ArrowSchemaBridge
         {
             SqlIntegerType => Int32Type.Default,
             SqlBigintType => Int64Type.Default,
+            // As DuckDB exports a HUGEINT: a Decimal128 of scale 0, whose 128 bits hold every value (an export
+            // refuses one past 38 digits, ArrowColumns.CheckExport; a snapshot keeps it).
+            SqlHugeintType => HugeintArrowType,
             SqlRealType => FloatType.Default,
             SqlDoubleType => DoubleType.Default,
             SqlDecimalType d => new Decimal128Type(d.Precision, d.Scale),

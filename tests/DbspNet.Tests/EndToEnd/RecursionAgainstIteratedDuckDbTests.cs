@@ -8,6 +8,7 @@ using DbspNet.Sql.Compiler;
 using DbspNet.Sql.Optimizer;
 using DbspNet.Sql.Parser;
 using DbspNet.Sql.Plan;
+using DbspNet.Sql.TypeSystem;
 using DuckDB.NET.Data;
 
 namespace DbspNet.Tests.EndToEnd;
@@ -39,7 +40,11 @@ public class RecursionAgainstIteratedDuckDbTests
 
     private sealed record Binding(string Name, string Columns, string Body);
 
-    private sealed record Case(string[] Tables, string Sql, Binding[] Bindings, int? Rounds, string Final);
+    private sealed record Case(string[] Tables, string Sql, Binding[] Bindings, int? Rounds, string Final)
+    {
+        /// <summary>The dialect the loop is resolved in.</summary>
+        public SqlDialect Dialect { get; init; }
+    }
 
     /// <summary>The input tables: pairs, single values, and single values with NULLs.</summary>
     private static readonly Dictionary<string, string> TableColumns = new(StringComparer.Ordinal)
@@ -176,6 +181,16 @@ public class RecursionAgainstIteratedDuckDbTests
             B("r", "n INT", "SELECT x FROM starts UNION SELECT q.n FROM (SELECT e.dst AS n FROM r JOIN edges e ON r.n = e.src INTERSECT SELECT l.dst FROM links l) q")),
         ["ordinary-cte-read-twice"] = Mutual(["starts", "edges"], null, "SELECT n FROM r",
             B("r", "n INT", "WITH s AS (SELECT e.dst AS n FROM r JOIN edges e ON r.n = e.src) SELECT x FROM starts UNION SELECT a.n FROM s a JOIN s b ON a.n = b.n")),
+
+        // HUGEINT (docs/design-hugeint.md): counts of walks, each round's multiplied by 2^16, past BIGINT by the fifth
+        // round; and BIGINTs near 2^62 whose SUM is a HUGEINT, as in DuckDB, under its dialect.
+        ["hugeint-walk-counts-past-bigint"] = Mutual(["starts", "edges"], 5, "SELECT n, v FROM s",
+            B("s", "n INT, v HUGEINT", "SELECT x, CAST(1 AS HUGEINT) FROM starts UNION ALL SELECT e.dst, SUM(s.v) * 65536 FROM s JOIN edges e ON s.n = e.src GROUP BY e.dst"))
+            with { Dialect = SqlDialect.DuckDb },
+        ["bigint-sums-into-a-hugeint"] = Mutual(["edges"], 3, "SELECT src, s FROM cnt",
+            B("walk", "src INT, dst INT", "SELECT src, dst FROM edges UNION ALL SELECT w.src, e.dst FROM walk w JOIN edges e ON w.dst = e.src"),
+            B("cnt", "src INT, s HUGEINT", "SELECT src, SUM(CAST(4611686018427387904 AS BIGINT) + dst) FROM walk GROUP BY src"))
+            with { Dialect = SqlDialect.DuckDb },
     };
 
     public static TheoryData<string> CaseNames()
@@ -302,6 +317,15 @@ public class RecursionAgainstIteratedDuckDbTests
 
     private static LogicalPlan Resolve(Case c)
     {
+        if (c.Dialect != SqlDialect.Default)
+        {
+            return SqlProgram.Resolve(
+                    [.. c.Tables.Select(t => $"CREATE TABLE {t} ({TableColumns[t]})"), "CREATE VIEW v AS " + c.Sql],
+                    new HashSet<string>(["v"]),
+                    dialect: c.Dialect)
+                .Views.Single(v => v.ViewName == "v").Query;
+        }
+
         var resolver = new Resolver(new Catalog());
         foreach (var table in c.Tables)
         {

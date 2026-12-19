@@ -2318,3 +2318,361 @@ find    = "return semi.Schema.Count == before.Count ? semi : ProjectColumns(semi
 replace = "return semi;"
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.CorrelatedSubqueriesDuckDbTests"
 expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# HUGEINT (docs/design-hugeint.md): DuckDB's 128-bit integer, its literals, types, arithmetic, casts,
+# text, sums, hashes and Arrow boundary.
+
+# A literal past BIGINT is a HUGEINT under the DuckDB dialect...
+[[mutant]]
+id      = "hugeint-literal-a-decimal"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "LiteralKind.Decimal when lit.IntegerText => IntegerPastBigint((Decimal128)lit.Value!),"
+replace = "LiteralKind.Decimal when lit.IntegerText && !SqlDialectMode.IsDuckDb => IntegerPastBigint((Decimal128)lit.Value!),"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"
+
+# ...and a minus sign belongs to it (-9223372036854775808 is a BIGINT)...
+[[mutant]]
+id      = "hugeint-negated-literal-not-folded"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "return NegatedLiteral(un.Operand, operand) ?? new ResolvedUnary(un.Operator, operand, operand.Type);"
+replace = "return new ResolvedUnary(un.Operator, operand, operand.Type);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"
+
+# ...and SUM of an INTEGER or BIGINT is a HUGEINT there, and only there.
+[[mutant]]
+id      = "hugeint-sum-dialect"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "SqlIntegerType or SqlBigintType when SqlDialectMode.IsDuckDb => new SqlHugeintType(true),"
+replace = "SqlIntegerType or SqlBigintType when !SqlDialectMode.IsFeldera => new SqlHugeintType(true),"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"
+
+# HUGEINT ranks between BIGINT and DECIMAL...
+[[mutant]]
+id      = "hugeint-rank-as-decimal"
+file    = "src/DbspNet.Sql/Plan/TypeInference.cs"
+find    = "SqlHugeintType => 3,"
+replace = "SqlHugeintType => 4,"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"
+
+# ...and counts as DECIMAL(38, 0) in decimal arithmetic.
+[[mutant]]
+id      = "hugeint-decimal-of-19-digits"
+file    = "src/DbspNet.Sql/Plan/TypeInference.cs"
+find    = "SqlHugeintType => Clast.DatabaseDecimal.DecimalType.Numeric(38, 0),"
+replace = "SqlHugeintType => Clast.DatabaseDecimal.DecimalType.Numeric(19, 0),"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"
+
+# Its arithmetic raises on overflow, as Int128's own operators do not...
+[[mutant]]
+id      = "hugeint-add-wraps"
+file    = "src/DbspNet.Sql/Expressions/HugeintRuntime.cs"
+find    = 'return ((a ^ r) & (b ^ r)) < 0 ? throw Overflow("addition", a, "+", b) : r;'
+replace = "return r;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "hugeint-subtract-wraps"
+file    = "src/DbspNet.Sql/Expressions/HugeintRuntime.cs"
+find    = 'return ((a ^ b) & (a ^ r)) < 0 ? throw Overflow("subtraction", a, "-", b) : r;'
+replace = "return r;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "hugeint-multiply-wraps"
+file    = "src/DbspNet.Sql/Expressions/HugeintRuntime.cs"
+find    = "return checked(a * b);"
+replace = "return unchecked(a * b);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "hugeint-negate-wraps"
+file    = "src/DbspNet.Sql/Expressions/HugeintRuntime.cs"
+find    = 'v == Int128.MinValue ? throw new OverflowException("Overflow in negation of numeric value!") : -v;'
+replace = "-v;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"
+
+# ...with DuckDB's messages.
+[[mutant]]
+id      = "hugeint-division-overflow-message"
+file    = "src/DbspNet.Sql/Expressions/HugeintRuntime.cs"
+find    = '? throw new OverflowException($"Overflow in division of {a} / {b}")'
+replace = "? a / b"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"
+
+# A DOUBLE casts half to even, a DECIMAL half away from zero...
+[[mutant]]
+id      = "hugeint-double-rounds-away"
+file    = "src/DbspNet.Sql/Expressions/HugeintRuntime.cs"
+find    = "var r = Math.Round(v, MidpointRounding.ToEven);"
+replace = "var r = Math.Round(v, MidpointRounding.AwayFromZero);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "hugeint-decimal-truncates"
+file    = "src/DbspNet.Sql/Expressions/HugeintRuntime.cs"
+find    = "Clast.DatabaseDecimal.Arithmetic.ScaleHelper.Rescale128(value.Mantissa, scale, 0, Clast.DatabaseDecimal.DecimalRounding.HalfUp);"
+replace = "value.Mantissa / Int128.CreateChecked(Math.Pow(10, scale));"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"
+
+# ...range-checked at 2^127, which a double holds exactly...
+[[mutant]]
+id      = "hugeint-double-range-inclusive"
+file    = "src/DbspNet.Sql/Expressions/HugeintRuntime.cs"
+find    = "return r >= -Limit && r < Limit"
+replace = "return r >= -Limit && r <= Limit"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"
+
+# ...and a HUGEINT narrows to BIGINT range-checked.
+[[mutant]]
+id      = "hugeint-narrow-unchecked"
+file    = "src/DbspNet.Sql/Expressions/HugeintRuntime.cs"
+find    = 'v >= long.MinValue && v <= long.MaxValue ? (long)v : throw OutOfRange(v, "INT64");'
+replace = "(long)v;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"
+
+# A HUGEINT converts to the nearest DOUBLE, ties to even, and to the nearest REAL in one rounding.
+[[mutant]]
+id      = "hugeint-double-ties-away"
+file    = "src/DbspNet.Sql/Expressions/HugeintRuntime.cs"
+find    = "if (rest > half || (rest == half && (kept & 1) == 1))"
+replace = "if (rest >= half)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "hugeint-real-rounds-twice"
+file    = "src/DbspNet.Sql/Expressions/HugeintRuntime.cs"
+find    = "public static float ToSingle(Int128 v) => (float)Nearest(v, 24);"
+replace = "public static float ToSingle(Int128 v) => (float)ToDouble(v);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"
+
+# Text rounds half away from zero, as BIGINT's text does...
+[[mutant]]
+id      = "hugeint-text-truncates"
+file    = "src/DbspNet.Sql/Expressions/HugeintRuntime.cs"
+find    = "if (point < significant.Length && significant[(int)point] >= '5') value++;"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"
+
+# ...and the Feldera dialect reads digits only.
+[[mutant]]
+id      = "hugeint-text-strict-ignored"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "SqlVarcharType => (cast.StrictIntegerText ? nameof(HugeintRuntime.ParseUtf8Strict) : nameof(HugeintRuntime.ParseUtf8), typeof(Utf8String)),"
+replace = "SqlVarcharType => (nameof(HugeintRuntime.ParseUtf8), typeof(Utf8String)),"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"
+
+# A HUGEINT sum is exact in Int256, checked at the result only...
+[[mutant]]
+id      = "hugeint-sum-accumulator-wraps"
+file    = "src/DbspNet.Sql/Expressions/HugeintRuntime.cs"
+find    = "public static Int256 Add(Int256 acc, Int128 v, long w) => acc + ((Int256)v * w);"
+replace = "public static Int256 Add(Int256 acc, Int128 v, long w) => (Int256)(Int128)(acc + ((Int256)v * w));"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "hugeint-sum-result-unchecked"
+file    = "src/DbspNet.Sql/Expressions/HugeintRuntime.cs"
+find    = "return (Int256)narrowed == acc"
+replace = "return true"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"
+
+# ...and AVG of a HUGEINT takes the same exact sum.
+[[mutant]]
+id      = "hugeint-avg-as-a-double-sum"
+file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
+find    = "_hugeint = argumentType is SqlHugeintType;"
+replace = "_hugeint = false;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "hugeint-stddev-convert"
+file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
+find    = "var x = HugeintRuntime.NumericToDouble(v);"
+replace = "var x = Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"
+
+# A HUGEINT key's partition hash reads both halves...
+[[mutant]]
+id      = "hugeint-partition-hash-low-half"
+file    = "src/DbspNet.Sql/Compiler/StablePartitionHash.cs"
+find    = ": StableHash.Combine(StableHash.Of((long)value), StableHash.Of((long)(value >> 64)));"
+replace = ": StableHash.Of((long)value);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"
+
+# ...and so does APPROX_COUNT_DISTINCT's seed, multiplied (a rotation seeds MIN and MAX alike).
+[[mutant]]
+id      = "hugeint-hll-seed-rotated"
+file    = "src/DbspNet.Sql/Compiler/HllSupport.cs"
+find    = "private static ulong Int128Seed(Int128 value) => (ulong)value ^ ((ulong)(value >> 64) * 0x9E3779B97F4A7C15UL);"
+replace = "private static ulong Int128Seed(Int128 value) => (ulong)value ^ RotateLeft((ulong)(value >> 64), 32);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"
+
+# printf formats a HUGEINT in 128 bits.
+[[mutant]]
+id      = "hugeint-printf-64-bits"
+file    = "src/DbspNet.Sql/Expressions/PrintfFunction.cs"
+find    = "Int128 n => FormatInteger(n, length, 128, spec),"
+replace = "Int128 n => FormatInteger(n, length, 64, spec),"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"
+
+# An export refuses a HUGEINT past 38 digits, as DuckDB's Decimal128(38, 0)...
+[[mutant]]
+id      = "hugeint-arrow-export-unchecked"
+file    = "src/DbspNet.Arrow/ArrowExtensions.cs"
+find    = "ArrowColumns.CheckExport(schema[c].Type, rows, c);"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Arrow.HugeintArrowTests"
+expect  = "killed"
+
+# ...and an input reads a decimal of scale 0 only.
+[[mutant]]
+id      = "hugeint-arrow-input-any-scale"
+file    = "src/DbspNet.Arrow/ArrowColumns.cs"
+find    = "if (type is SqlHugeintType && array.Data.DataType is Decimal128Type { Scale: not 0 } or Decimal64Type { Scale: not 0 } or Decimal32Type { Scale: not 0 })"
+replace = "if (type is SqlHugeintType && array.Data.DataType is Decimal128Type { Scale: < 0 })"
+tests   = "FullyQualifiedName~DbspNet.Tests.Arrow.HugeintArrowTests"
+expect  = "killed"
+
+# HUGEINT, after the inversion review: folded negations, quotients and remainders with a DECIMAL, printf's
+# length modifiers, intervals, list slices and windows.
+
+# Minus signs fold into a literal however many there are (-(-9223372036854775808) is a HUGEINT)...
+[[mutant]]
+id      = "hugeint-negation-folds-once"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "if (ast is not (LiteralExpression { AfterPlus: false } or UnaryExpression { Operator: UnaryOperator.Negate }))"
+replace = "if (ast is not LiteralExpression { AfterPlus: false })"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"
+
+# ...and a plus sign between them stops the folding.
+[[mutant]]
+id      = "hugeint-plus-sign-dropped"
+file    = "src/DbspNet.Sql/Parser/Parser.cs"
+find    = "return operand is LiteralExpression literal ? literal with { AfterPlus = true } : operand;"
+replace = "return operand;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"
+
+# A HUGEINT divided by a DECIMAL is a DOUBLE...
+[[mutant]]
+id      = "hugeint-decimal-quotient-a-decimal"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "if (op is not (BinaryOperator.Divide or BinaryOperator.Modulo)"
+replace = "if (op is not BinaryOperator.Modulo"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"
+
+# ...its remainder by a DECIMAL of scale 0 a DECIMAL(38, 0), by any other a DOUBLE...
+[[mutant]]
+id      = "hugeint-decimal-remainder-any-scale"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "return op == BinaryOperator.Modulo && scale == 0"
+replace = "return op == BinaryOperator.Modulo && scale >= 0"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"
+
+# ...exact in Int128, 39 digits included (the decimal kernel holds an operand to 38)...
+[[mutant]]
+id      = "hugeint-decimal-remainder-through-the-kernel"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "if (op == BinOp.Modulo && resultType is SqlDecimalType && (leftType is SqlHugeintType || rightType is SqlHugeintType))"
+replace = "if (op == BinOp.Divide && resultType is SqlDecimalType && (leftType is SqlHugeintType || rightType is SqlHugeintType))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"
+
+# ...and MIN % -1 is 0 there, as in DuckDB.
+[[mutant]]
+id      = "hugeint-decimal-remainder-min-by-minus-one"
+file    = "src/DbspNet.Sql/Expressions/HugeintRuntime.cs"
+find    = "b == 0 ? throw new DivideByZeroException() : new(b == -1 ? 0 : a % b);"
+replace = "b == 0 ? throw new DivideByZeroException() : new(a % b);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"
+
+# printf's ll, j, z and t narrow a signed type to 64 bits, an unsigned one not...
+[[mutant]]
+id      = "hugeint-printf-long-long-narrows-unsigned"
+file    = "src/DbspNet.Sql/Expressions/PrintfFunction.cs"
+find    = "IntLength.LongLong when signed => 64,"
+replace = "IntLength.LongLong => 64,"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "hugeint-printf-long-long-ignored"
+file    = "src/DbspNet.Sql/Expressions/PrintfFunction.cs"
+find    = "IntLength.LongLong when signed => 64,"
+replace = "IntLength.LongLong when !signed => 64,"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"
+
+# ...and L converts nothing: an unsigned type keeps a negative value's sign.
+[[mutant]]
+id      = "hugeint-printf-L-converts"
+file    = "src/DbspNet.Sql/Expressions/PrintfFunction.cs"
+find    = "var withSign = signed || length == IntLength.Unconverted;"
+replace = "var withSign = signed;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"
+
+# A HUGEINT scales an interval...
+[[mutant]]
+id      = "hugeint-interval-scale-refused"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "t is SqlIntegerType or SqlBigintType or SqlHugeintType or SqlRealType or SqlDoubleType;"
+replace = "t is SqlIntegerType or SqlBigintType or SqlRealType or SqlDoubleType;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"
+
+# ...a list slice takes a HUGEINT bound, cast to BIGINT...
+[[mutant]]
+id      = "hugeint-slice-bound-uncast"
+file    = "src/DbspNet.Sql/Expressions/ListFunctions.cs"
+find    = "return new ResolvedCast(e, new SqlBigintType(e.Type.Nullable));"
+replace = "return e;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"
+
+# ...and a window may be ordered by one, its frame in BIGINT, range-checked.
+[[mutant]]
+id      = "hugeint-window-key-refused"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "if (orderKey.Expression.Type is not (SqlIntegerType or SqlBigintType or SqlHugeintType"
+replace = "if (orderKey.Expression.Type is not (SqlIntegerType or SqlBigintType"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "hugeint-window-key-wraps"
+file    = "src/DbspNet.Sql/Compiler/MonotoneKey.cs"
+find    = "? h >= long.MinValue && h <= long.MaxValue"
+replace = "? true"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"

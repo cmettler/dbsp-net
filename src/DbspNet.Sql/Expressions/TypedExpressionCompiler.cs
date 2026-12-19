@@ -113,6 +113,13 @@ public static class TypedExpressionCompiler
 
     private static Expression Build(ResolvedExpression expr, ParameterExpression row, Type rowType)
     {
+        // HUGEINT is the structural path's alone (docs/design-hugeint.md): an expression of that type, and so any
+        // expression over one, falls back.
+        if (expr.Type is SqlHugeintType)
+        {
+            throw Unsupported();
+        }
+
         return expr switch
         {
             ResolvedLiteral lit => BuildLiteral(lit),

@@ -70,6 +70,12 @@ internal static class StablePartitionHash
 
     public static int Of(long value) => StableHash.Of(value);
 
+    /// <summary>Hash a HUGEINT by both halves; one that fits a long hashes as the long does.</summary>
+    public static int Of(Int128 value) =>
+        value >= long.MinValue && value <= long.MaxValue
+            ? StableHash.Of((long)value)
+            : StableHash.Combine(StableHash.Of((long)value), StableHash.Of((long)(value >> 64)));
+
     public static int Of(bool value) => StableHash.Of(value ? 1 : 0);
 
     /// <summary>
@@ -129,6 +135,7 @@ internal static class StablePartitionHash
         {
             SqlIntegerType => Of((int)value),
             SqlBigintType => Of((long)value),
+            SqlHugeintType => Of((Int128)value),
             SqlBooleanType => Of((bool)value),
             SqlRealType => Of((float)value),
             SqlDoubleType => Of((double)value),
