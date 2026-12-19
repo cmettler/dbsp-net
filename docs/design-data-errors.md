@@ -79,7 +79,7 @@ and direct `PushArrow`/IPC unless the `object?[]` push is named.
 | `MAKE_DATE`-style construction | no such function | NULL on bad fields | n/a |
 | `JSON_EXTRACT_STRING` on malformed JSON | **⚠ crash** (`JsonReaderException`) | `PARSE_JSON` errors, `TRY_PARSE_JSON` NULL | `FormatException`; JSON type/`PARSE_JSON` stay out of scope |
 | `REGEXP_*` with a bad pattern from a column | **⚠ crash** (`RegexParseException`) | error | `FormatException` naming the pattern |
-| An `AND` guard: `WHERE z<>0 AND i/z>0` | err (no short-circuit guarantee) | Calcite: same, no guarantee | keep (SQL leaves the order undefined); document `CASE`/`DIV_NULL` as the guards |
+| An `AND` guard: `WHERE z<>0 AND i/z>0` | err (no short-circuit guarantee) | Calcite: same, no guarantee | keep (SQL leaves the order undefined); document `CASE`/`DIV_NULL` as the guards. **Changed 2026-12-19** (docs/design-lambdas.md, "Guards"): the paths disagreed (the typed compiler short-circuited a non-nullable `AND`, the structural one never did, and a merged filter put the outer predicate first). Now `AND` and `OR` read the right operand only where the left does not decide, on every path, and merged filters keep the inner predicate first, so a guard works as in DuckDB |
 
 ### At ingest
 

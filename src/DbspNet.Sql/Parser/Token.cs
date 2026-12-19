@@ -55,6 +55,9 @@ public enum TokenKind
     // Operators
     Plus, Minus, Slash, Percent, BarBar,
     Eq, NotEq, Less, LessEq, Greater, GreaterEq,
+
+    // DuckDB's deprecated lambda arrow, x -> x + 1: lexed only to be refused with DuckDB's message.
+    Arrow,
 }
 
 /// <summary>

@@ -35,6 +35,24 @@ public sealed record ResolvedColumn(int Index, SqlType Type) : ResolvedExpressio
 public sealed record ResolvedCorrelationRef(int OuterIndex, SqlType Type)
     : ResolvedExpression(Type);
 
+/// <summary>
+/// DuckDB's lambda (docs/design-lambdas.md), as an argument of a lambda function (<c>list_transform</c>,
+/// <c>list_filter</c>, <c>list_reduce</c>, <c>invoke</c>, a list comprehension), never a value of its own: its
+/// parameters' types and its <see cref="Body"/>, whose <see cref="ResolvedExpression.Type"/> is its own. The body reads
+/// the row's columns as any expression does (<see cref="ResolvedColumn"/>, <see cref="ResolvedCorrelationRef"/>), so
+/// whatever renumbers, collects or substitutes the columns of an expression does so inside it too; it reads its
+/// parameters and those of the lambdas around it as <see cref="ResolvedLambdaParameter"/>s, which are never columns.
+/// </summary>
+public sealed record ResolvedLambda(IReadOnlyList<SqlType> Parameters, ResolvedExpression Body, SqlType Type)
+    : ResolvedExpression(Type);
+
+/// <summary>
+/// A lambda's parameter in its body: <see cref="Depth"/> counts the lambdas between the reference and the one that
+/// binds it (0 for the innermost around the reference), <see cref="Index"/> is the parameter's position in that
+/// lambda. The numbering is relative, so a lambda means the same wherever an expression holding it is moved.
+/// </summary>
+public sealed record ResolvedLambdaParameter(int Depth, int Index, SqlType Type) : ResolvedExpression(Type);
+
 public sealed record ResolvedBinary(
     BinaryOperator Operator,
     ResolvedExpression Left,

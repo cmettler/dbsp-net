@@ -476,6 +476,9 @@ public static class PlanCse
             case (ResolvedInList x, ResolvedInList y):
                 return x.IsNegated == y.IsNegated
                     && ExprEqual(x.Probe, y.Probe) && ExprListEqual(x.Values, y.Values);
+            case (ResolvedLambda x, ResolvedLambda y):
+                // A parameter is numbered from the lambdas around it, so equal bodies mean the same wherever they stand.
+                return x.Parameters.SequenceEqual(y.Parameters) && ExprEqual(x.Body, y.Body);
             case (ResolvedCaseWhen x, ResolvedCaseWhen y):
                 if (x.Whens.Count != y.Whens.Count)
                 {

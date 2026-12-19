@@ -88,6 +88,9 @@ internal static class ScalarFunctionRegistry
 
     public static bool IsKnown(string name) => ByName.ContainsKey(name);
 
+    /// <summary>The function <paramref name="name"/> names if it takes a lambda (docs/design-lambdas.md), else null.</summary>
+    public static ILambdaFunction? Lambda(string name) => ByName.TryGetValue(name, out var f) ? f as ILambdaFunction : null;
+
     public static ResolvedFunctionCall Resolve(string name, IReadOnlyList<ResolvedExpression> args) =>
         ByName.TryGetValue(name, out var f)
             ? f.Resolve(args)
@@ -175,7 +178,7 @@ internal static class ScalarFunctionRegistry
         };
 
         var map = new Dictionary<string, IScalarFunction>(StringComparer.Ordinal);
-        foreach (var f in fns.Concat(ListFunctions.All()).Concat(DoubleMathFunction.All()))
+        foreach (var f in fns.Concat(ListFunctions.All()).Concat(LambdaFunctions.All()).Concat(DoubleMathFunction.All()))
         {
             map[f.Name] = f;
         }
