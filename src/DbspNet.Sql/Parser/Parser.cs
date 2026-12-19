@@ -19,6 +19,10 @@ public sealed class Parser
     private readonly IReadOnlyList<Token> _tokens;
     private int _pos;
 
+    /// <summary>The parameters of each lambda whose body is being parsed, the innermost last: a name of one of them
+    /// is a <see cref="LambdaParameterReference"/> (see <see cref="LambdaExpression"/>).</summary>
+    private readonly List<IReadOnlyList<string>> _lambdaScopes = [];
+
     public Parser(IReadOnlyList<Token> tokens)
     {
         ArgumentNullException.ThrowIfNull(tokens);
@@ -865,6 +869,8 @@ public sealed class Parser
                 return c with { Operand = SubstituteNamedWindows(c.Operand, windows) };
             case FunctionCallExpression f:
                 return f with { Arguments = f.Arguments.Select(a => SubstituteNamedWindows(a, windows)).ToList() };
+            case LambdaExpression l:
+                return l with { Body = SubstituteNamedWindows(l.Body, windows) };
             case InListExpression il:
                 return il with
                 {
@@ -1663,6 +1669,7 @@ public sealed class Parser
         var next = Peek().Kind;
         if (next == TokenKind.Select || next == TokenKind.With)
         {
+            RefuseSubqueryInLambda(Peek());
             var sq = ParseQuery();
             Expect(TokenKind.RParen);
             _ = inPos;
@@ -1942,6 +1949,8 @@ public sealed class Parser
                     expr = new FunctionCallExpression(
                         "struct_extract", [expr, new LiteralExpression(LiteralKind.String, field)], IsStar: false);
                     break;
+                case TokenKind.Arrow:
+                    throw Error(Peek(), DeprecatedArrow);
                 default:
                     return expr;
             }
@@ -1955,14 +1964,20 @@ public sealed class Parser
     /// </summary>
     internal const string StructPackName = DbspNet.Sql.Expressions.StructValues.PackName;
 
-    /// <summary>A list literal <c>[a, b, c]</c>: DuckDB's <c>list_value(a, b, c)</c>.</summary>
+    /// <summary>A list literal <c>[a, b, c]</c>: DuckDB's <c>list_value(a, b, c)</c>; or a list comprehension.</summary>
     private Expression ParseListLiteral()
     {
         Expect(TokenKind.LBracket);
         var items = new List<Expression>();
         if (Peek().Kind != TokenKind.RBracket)
         {
+            var start = _pos;
             items.Add(ParseExpression());
+            if (IsContextualKeyword("for"))
+            {
+                return ParseListComprehension(start);
+            }
+
             while (Peek().Kind == TokenKind.Comma)
             {
                 Advance();
@@ -1973,6 +1988,41 @@ public sealed class Parser
         Expect(TokenKind.RBracket);
         return new FunctionCallExpression("list_value", items, IsStar: false);
     }
+
+    /// <summary>
+    /// DuckDB's list comprehension, <c>[element FOR x[, i] IN list [IF condition]]</c>, at <c>FOR</c>, its element
+    /// parsed once from <paramref name="elementStart"/> without its names in scope: the call
+    /// <c>$list_comprehension(list, lambda x[, i]: element[, lambda x[, i]: condition])</c>. The list is read where
+    /// the comprehension stands; the element and the condition are lambdas, so the element is parsed again with the
+    /// names in scope. As in DuckDB, an element is computed only where its condition holds, and <c>i</c> is its index in
+    /// the list it comes from.
+    /// </summary>
+    private Expression ParseListComprehension(int elementStart)
+    {
+        Advance(); // for
+        var parameters = ParseLambdaParameters();
+        Expect(TokenKind.In);
+        var list = ParseExpression();
+        var condition = IsContextualKeyword("if")
+            ? ParseInLambdaScope(parameters, () =>
+            {
+                Advance(); // if
+                return ParseExpression();
+            })
+            : null;
+        Expect(TokenKind.RBracket);
+        var end = _pos;
+        _pos = elementStart;
+        var element = ParseInLambdaScope(parameters, ParseExpression);
+        _pos = end;
+        Expression[] args = condition is null
+            ? [list, new LambdaExpression(parameters, element)]
+            : [list, new LambdaExpression(parameters, element), new LambdaExpression(parameters, condition)];
+        return new FunctionCallExpression(ListComprehensionName, args, IsStar: false);
+    }
+
+    /// <summary>The call a list comprehension is; <c>$</c> starts no identifier, so no other spelling reaches it.</summary>
+    internal const string ListComprehensionName = DbspNet.Sql.Expressions.LambdaFunctions.ComprehensionName;
 
     /// <summary>
     /// <c>ROW(a, b, …)</c>: DuckDB's TUPLE, a struct whose fields have no names, the call
@@ -2052,11 +2102,13 @@ public sealed class Parser
                 Advance();
                 return new LiteralExpression(LiteralKind.Null, null);
             case TokenKind.LParen:
+                RefuseArrowLambda();
                 Advance();
                 // Parenthesised SELECT (or WITH … SELECT) is a scalar
                 // subquery; anything else is a grouped expression.
                 if (Peek().Kind is TokenKind.Select or TokenKind.With)
                 {
+                    RefuseSubqueryInLambda(Peek());
                     var subqueryAst = ParseQuery();
                     Expect(TokenKind.RParen);
                     return new SubqueryExpression(subqueryAst);
@@ -2094,10 +2146,118 @@ public sealed class Parser
             case TokenKind.Identifier when t.Text == "array" && PeekAt(1).Kind == TokenKind.LBracket:
                 Advance(); // ARRAY[…], the standard's spelling
                 return ParseListLiteral();
+
+            // `lambda` before a name starts a lambda: DuckDB reserves the word there.
+            case TokenKind.Identifier when IsContextualKeyword("lambda") && PeekAt(1).Kind == TokenKind.Identifier:
+                return ParseLambda();
             case TokenKind.Identifier:
                 return ParseIdentifierExpression();
             default:
                 throw Error(t, $"expected expression, got {Describe(t)}");
+        }
+    }
+
+    /// <summary>
+    /// <c>lambda x, i: body</c>, DuckDB's lambda (<see cref="LambdaExpression"/>). The body is a whole expression,
+    /// parsed with the parameters in scope; DuckDB refuses a subquery or an <c>UNNEST</c> in it, and so does this.
+    /// </summary>
+    private LambdaExpression ParseLambda()
+    {
+        Advance(); // lambda
+        var parameters = ParseLambdaParameters();
+        Expect(TokenKind.Colon);
+        return new LambdaExpression(parameters, ParseInLambdaScope(parameters, ParseExpression));
+    }
+
+    /// <summary>One or more names, separated by commas, each once: a lambda's or a list comprehension's
+    /// parameters.</summary>
+    private List<string> ParseLambdaParameters()
+    {
+        var parameters = new List<string>();
+        do
+        {
+            if (parameters.Count > 0)
+            {
+                Advance(); // ,
+            }
+
+            var name = Peek();
+            var text = ExpectIdentifier("a lambda parameter's name");
+            if (parameters.Contains(text, StringComparer.OrdinalIgnoreCase))
+            {
+                throw Error(name, $"the lambda parameter '{text}' is named twice");
+            }
+
+            parameters.Add(text);
+        }
+        while (Peek().Kind == TokenKind.Comma);
+        return parameters;
+    }
+
+    /// <summary><paramref name="parse"/> with <paramref name="parameters"/> in scope.</summary>
+    private T ParseInLambdaScope<T>(IReadOnlyList<string> parameters, Func<T> parse)
+    {
+        _lambdaScopes.Add(parameters);
+        try
+        {
+            return parse();
+        }
+        finally
+        {
+            _lambdaScopes.RemoveAt(_lambdaScopes.Count - 1);
+        }
+    }
+
+    /// <summary>The parameter named <paramref name="name"/> of the innermost lambda around the parser that has one
+    /// (DuckDB's names ignore case), or null.</summary>
+    private string? LambdaParameter(string name)
+    {
+        for (var i = _lambdaScopes.Count - 1; i >= 0; i--)
+        {
+            foreach (var p in _lambdaScopes[i])
+            {
+                if (string.Equals(p, name, StringComparison.OrdinalIgnoreCase))
+                {
+                    return p;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private void RefuseSubqueryInLambda(Token at)
+    {
+        if (_lambdaScopes.Count > 0)
+        {
+            throw Error(at, "subqueries in lambda expressions are not supported");
+        }
+    }
+
+    /// <summary>DuckDB's message for its deprecated lambda arrow.</summary>
+    internal const string DeprecatedArrow =
+        "Deprecated lambda arrow (->) detected. Please transition to the new lambda syntax, i.e.., lambda x, i: x + i, " +
+        "before DuckDB's next release.";
+
+    /// <summary>At <c>(</c>: refuses <c>(x, y) -&gt; …</c>, the arrow lambda of several parameters, with DuckDB's message
+    /// (<c>x -&gt; …</c> meets the arrow in <see cref="ParsePostfix"/>).</summary>
+    private void RefuseArrowLambda()
+    {
+        var k = 1;
+        while (PeekAt(k).Kind == TokenKind.Identifier)
+        {
+            k++;
+            if (PeekAt(k).Kind != TokenKind.Comma)
+            {
+                break;
+            }
+
+            k++;
+        }
+
+        if (k > 1 && PeekAt(k).Kind == TokenKind.RParen && PeekAt(k + 1).Kind == TokenKind.Arrow)
+        {
+            throw Error(PeekAt(k + 1), DeprecatedArrow);
         }
     }
 
@@ -2112,6 +2272,7 @@ public sealed class Parser
     /// </summary>
     private Expression ParseExistsExpression()
     {
+        RefuseSubqueryInLambda(Peek());
         Expect(TokenKind.Exists);
         Expect(TokenKind.LParen);
         if (Peek().Kind is not TokenKind.Select and not TokenKind.With)
@@ -2388,6 +2549,17 @@ public sealed class Parser
         //   ident . ident               -> ColumnReference(ident, ident)
         //   ident ( ... )               -> FunctionCallExpression
         //   ident ( * )                 -> FunctionCallExpression (COUNT(*))
+
+        // A lambda's parameter, by its bare name (see LambdaExpression for the dotted one).
+        if (Peek().Kind is not (TokenKind.Dot or TokenKind.LParen) && LambdaParameter(first.Text) is { } parameter)
+        {
+            return new LambdaParameterReference(parameter);
+        }
+
+        if (first.Text == "unnest" && Peek().Kind == TokenKind.LParen && _lambdaScopes.Count > 0)
+        {
+            throw Error(first, "UNNEST in lambda expressions is not supported");
+        }
 
         // NOW() / CURRENT_TIMESTAMP / CURRENT_DATE / CURRENT_TIME — the advancing
         // logical clock. A dedicated NowExpression node, never a function call:

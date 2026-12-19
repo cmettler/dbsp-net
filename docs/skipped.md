@@ -823,7 +823,9 @@ reflect that shape, not a backlog.
 - LIST (DuckDB's `T[]`; Feldera's ARRAY) — **implemented** (2026-12,
   `docs/design-nested-types.md` § LIST as a value): literals, `[i]`, slices, the list functions
   with DuckDB's names and Feldera's aliases, casts, comparisons, list aggregates, `UNNEST`,
-  Arrow list columns. Typed path falls back; no lambdas (`list_transform`, `list_filter`).
+  Arrow list columns. Typed path falls back. Lambdas (`list_transform`, `list_filter`,
+  `list_reduce`, `invoke`, list comprehensions) **implemented** (2026-12-19, decided with the user;
+  `docs/design-lambdas.md`).
 - **[P2]** MAP. Feldera supports it.
 - **[P2]** BINARY, VARBINARY, UUID.
 - **[P3]** VARIANT (dynamic / JSON). Feldera supports it but restricts it

@@ -479,7 +479,14 @@ public sealed class Lexer
 
                 return new Token(TokenKind.Colon, ":", start);
             case '+': return new Token(TokenKind.Plus, "+", start);
-            case '-': return new Token(TokenKind.Minus, "-", start);
+            case '-':
+                if (_pos < _source.Length && _source[_pos] == '>')
+                {
+                    _pos++;
+                    return new Token(TokenKind.Arrow, "->", start);
+                }
+
+                return new Token(TokenKind.Minus, "-", start);
             case '/': return new Token(TokenKind.Slash, "/", start);
             case '%': return new Token(TokenKind.Percent, "%", start);
             case '|':
