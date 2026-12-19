@@ -94,11 +94,23 @@ changes and keep nothing.
 
 **Join** (`NestedJoinOp`; Feldera `operator/dynamic/join.rs:651-750`, `:1710-1811`). The join is bilinear, so its
 change at time `s` is the sum over every pair of a left update at `s₁` and a right update at `s₂` with
-`s₁ ⊔ s₂ = s`. Each pair is formed once, when the later of its updates arrives: at iteration `i` the left change
-meets the right's whole trace (the right change included), and the right change meets the left's trace before the
-left change. A pair with a trace update at iteration `j` belongs to `(t, max(i, j))`: when `j > i` its row waits
-in a map of rows computed ahead until the loop gets there. Rows computed ahead for one iteration add up (Feldera's
-commit 7c164303d fixed them replacing each other). State: both timed traces.
+`s₁ ⊔ s₂ = s`. At iteration `i` of step `t` those are, per key: (1) the left change with every right update at or
+before `(t, i)`, the right change included; (2) the right change with every left update before the left change;
+(3) the left's updates of this step before `i` with the right's updates of earlier steps at exactly `i`; (4) the
+same the other way round. A cursor per key and side walks the key's history through the step, as the aggregate's
+does: the earlier steps' updates up to the iteration, found by bisection at the first read (the traces keep them
+sorted by iteration), and this step's. A part that has retracted a row is summed by value from its second read on
+and read as its sum while the sum holds at most half as many values as the part has updates; a part that only grows
+(a closure's rows, each added once) is read as it is. So a change meets the other side as it stands: a row
+replaced in every iteration (a counter, a loop's control row, an aggregate's output read back) costs a join its
+current value, not every update of the step before it, which made such a loop quadratic in its iterations.
+Pairs 3 and 4 lie ahead of the change that forms them. While a side's changes in the step only add rows, each meets
+the other side's updates of earlier steps ahead at once and its rows wait in a map of rows computed ahead until the
+loop gets there; rows computed ahead for one iteration add up (Feldera's commit 7c164303d fixed them replacing each
+other). From the first iteration at which a side's change retracts a row, its updates from then on are summed
+instead and the key is scheduled at the next iteration at which the other side has an update of an earlier step
+(keys of interest, as distinct and the aggregate do): there the sum meets those updates, once for all the changes
+before it. State: both timed traces; the cursors, the schedule and the rows computed ahead live for one step.
 
 **Distinct** (`NestedDistinctOp`; Feldera `operator/dynamic/distinct.rs:787-939`). With `f(s) = [W(s) > 0]` and
 `W(s)` the row's weight summed over its updates at or before `s`, the change at `(t, i)` is the four-corner
@@ -160,7 +172,9 @@ that freezes the variables once the stop holds (they no longer change), and the 
   without change.
 - Work per iteration: the changes, plus the rows and groups scheduled at it, each paying a pass over its history
   (every iteration at which it changed); an aggregate's group pays its size once per step and then its changes. A
-  join pays, per change, every update of the matching key on the other side.
+  join pays, per change, the other side of its key as it stands: its updates as they are, or, once that side has
+  retracted a row, its values; and the other side's updates of earlier steps ahead, at once while the change's side
+  only adds rows, else summed where they lie.
 - Memory: each join keeps both sides, distinct its input, aggregate its input and output, each update with its
   iteration: the inner changes of the latest run, consolidated across steps. An import read by a join is held
   again in the join's trace (as in Feldera: the parent's trace is not shared).
@@ -216,6 +230,29 @@ The nested circuit is ahead on every measure, so `SemiNaiveFixpointOperator`, th
 `NestedScopeBuilder` and import traces, and Core's `Fixpoint` and `SemiNaiveFixpoint` are removed. Through SQL the
 linear closure costs about what it costs in Core (1.0 s against 0.64 s to load at n = 1,000); the non-linear one
 costs about seventeen times as much (107 s against 6.3 s), which is not examined yet (§ Next).
+
+A row replaced in every iteration and read by a join is the shape of Logica's loops: a counter `C() Max= C() + 1 :-
+C() < n; C() Max= C()`, an aggregate read back by the next round, a loop's control row. Through the Core API, the
+counter joined with itself (`AJoinInTheLoop_MeetsTheOtherSideAsItStands_NotEveryUpdateOfTheStep`, the same shape at
+n = 400), Release, one machine; the seed then moved from 0 to 1, which changes every iteration's row:
+
+| counter to n | join reads every update of the step | join reads the other side as it stands |
+|---|---|---|
+| 1,000: load | 293 ms, 4,004,001 pairs | 64 ms, 4,001 pairs |
+| 1,000: seed moved | 651 ms, 21,016,003 pairs | 41 ms, 25,998 pairs |
+| 2,000: load | 176 ms, 16,008,001 pairs | 21 ms, 8,001 pairs |
+| 2,000: seed moved | 2,327 ms, 84,032,003 pairs | 39 ms, 51,998 pairs |
+| 4,000: load | 646 ms, 64,016,001 pairs | 34 ms, 16,001 pairs |
+| 4,000: seed moved | 9,288 ms, 336,064,003 pairs | 83 ms, 103,998 pairs |
+
+The closures of the first table, run alternately with the two joins three times each, are the same within the
+machine's noise (linear n = 1,000: load 418–577 ms against 486–554 ms, delete + restore 350–467 ms against
+362–387 ms; non-linear n = 500: load 748–973 ms against 879–937 ms, extend 7.8–9.1 ms against 7.4–9.7 ms, delete
++ restore 1,538–1,786 ms against 1,515–1,686 ms): their parts only grow, so they are read as they are, and their
+rows ahead are computed at once as before. A first version that summed every part and scheduled every side cost
+them up to four times as much (the non-linear closure's extend 29 ms against 7 ms): a dictionary reads slower than a
+list, a sum of distinct rows saves nothing, and a key scheduled at every iteration of its history pays its lookups
+each time.
 
 ## Snapshots
 
@@ -331,7 +368,7 @@ RECURSION LIMIT`).
 | | Feldera | here |
 |---|---|---|
 | changes in two dimensions, `δ₀`, exports summed per step | yes | yes |
-| join: pairs at their upper bound, rows computed ahead added up | `JoinTrace` | `NestedJoinOp` |
+| join: pairs at their upper bound, rows computed ahead added up | `JoinTrace` | `NestedJoinOp`; a cursor per key through the step, sums once a side retracts, keys of interest for a summed side |
 | distinct: four corners, keys of interest | `DistinctIncremental` | `NestedDistinctOp` |
 | aggregate: recompute, retract via an output trace | `AggregateIncremental` + `upsert` (per key and time, from the group) | `NestedAggregateOp` (per key, a cursor through the step) |
 | antijoin, semijoin | composed | composed |
@@ -352,8 +389,10 @@ RECURSION LIMIT`).
   deletes: linear and non-linear closure, mutual recursion, shortest paths with MIN on cycles, totals read back by
   the recursion (SUM), reachability that avoids blocked nodes (antijoin of an input), win-move for four rounds
   (antijoin of the recursion), walk counts over a DAG (multisets), five rounds of sums on cycles, a counter for six
-  rounds; the limit, rounds up to the limit, a step without change, and building errors; an aggregate's rows folded
-  in a step of a deep chain (about n, not n²/2).
+  rounds, a running maximum read through a join with itself and a non-linear counter (rows that come and go on both
+  sides of one join); the limit, rounds up to the limit, a step without change, and building errors; an aggregate's
+  rows folded in a step of a deep chain (about n, not n²/2); a counter's join with itself to n, its pairs about 4n,
+  not 4n², also after the seed moves.
 - `ExactDoubleSumTests`: the exact sum against the exact value written out and rounded by `double.Parse`, on random
   terms and weights, subnormals, the largest double and overflow; the same bits in any order with transient terms
   added and retracted; ties to even; infinities and NaN counted and cancelled; products split exactly.

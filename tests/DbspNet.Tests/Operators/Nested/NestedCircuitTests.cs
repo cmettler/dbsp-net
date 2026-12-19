@@ -244,6 +244,65 @@ public class NestedCircuitTests
                 new NestedLoopOptions { Rounds = 6 }),
             (_, seeds) => Rounds(Empty<int>(), 6, x => Bag(seeds.Select(p => p.Item1 * 10).Concat(Keys(x).Select(n => n + 1)).Distinct())));
 
+    // ---- a running maximum read through a join with itself: one row replaced in every round ----
+
+    /// <summary>
+    /// Logica's counter, <c>C() Max= C() + 1 :- C() &lt; 12; C() Max= C()</c> over seeds, for six
+    /// rounds: the join of the variable with itself meets a row that is retracted and replaced in
+    /// every iteration, and a change of the seeds retracts rows of every iteration of the step before.
+    /// </summary>
+    [Fact]
+    public void ARunningMaximumReadThroughAJoinWithItself_EqualsFromScratchEachStep() =>
+        Check<int>(
+            (b, seeds, _) => b.Nested(
+                s =>
+                {
+                    var x = s.Variable<int>();
+                    var below = s.Filter(s.Join(x.Stream, x.Stream, static _ => 0, static _ => 0, static (v, _) => v), static v => v < 12);
+                    var candidates = s.Plus(
+                        s.Plus(s.Map(s.Import(seeds), static p => p.Item1 + p.Item2), s.Map(below, static v => v + 1)), x.Stream);
+                    var max = s.Aggregate(candidates, static _ => 0, static v => v, MinMaxAggregator<int>.Max(), static (_, m) => m);
+                    x.Define(max);
+                    return s.Export(max);
+                },
+                new NestedLoopOptions { Rounds = 6 }),
+            (seeds, _) => Rounds(Empty<int>(), 6, x =>
+            {
+                var values = seeds.Select(p => p.Item1 + p.Item2)
+                    .Concat(Keys(x).Where(v => v < 12).Select(v => v + 1))
+                    .Concat(Keys(x))
+                    .ToList();
+                return values.Count == 0 ? Empty<int>() : Set([values.Max()]);
+            }));
+
+    // ---- a pair of a join's sides whose own changes cancel: x = distinct(seeds ∪ (x ⋈ x) + 1) ----
+
+    /// <summary>
+    /// The non-linear counter, its variable read on both sides of one join, for five rounds: each side
+    /// meets the other's updates of earlier steps at later iterations, from rows that come and go.
+    /// </summary>
+    [Fact]
+    public void ANonLinearCounter_EqualsFromScratchEachStep() =>
+        Check<int>(
+            (b, seeds, _) => b.Nested(
+                s =>
+                {
+                    var x = s.Variable<int>();
+                    var pairs = s.Join(x.Stream, x.Stream, static v => v % 3, static v => (v + 1) % 3, static (l, r) => l + r);
+                    var definition = s.Distinct(s.Plus(
+                        s.Map(s.Import(seeds), static p => p.Item1 - p.Item2),
+                        s.Filter(s.Map(pairs, static v => v + 1), static v => v is > -20 and < 20)));
+                    x.Define(definition);
+                    return s.Export(definition);
+                },
+                new NestedLoopOptions { Rounds = 5 }),
+            (seeds, _) => Rounds(Empty<int>(), 5, x =>
+            {
+                var keys = Keys(x).ToList();
+                var joined = from l in keys from r in keys where l % 3 == (r + 1) % 3 select l + r + 1;
+                return Set(seeds.Select(p => p.Item1 - p.Item2).Concat(joined.Where(v => v is > -20 and < 20)));
+            }));
+
     // ---- the cost of an aggregate in the loop ----
 
     /// <summary>A COUNT that counts the rows it is given, through Compute and Update alike.</summary>
@@ -320,6 +379,56 @@ public class NestedCircuitTests
             new Dictionary<long, long> { [n + 1] = -1, [(n / 2) + 1] = 1 },
             output.Current.ToDictionary(kv => kv.Key, kv => kv.Value.Value));
         Assert.InRange(count.RowsFolded, 1, 3 * n);
+    }
+
+    // ---- the cost of a join in the loop ----
+
+    /// <summary>
+    /// Logica's counter to n, <c>C() Max= C() + 1 :- C() &lt; n; C() Max= C()</c>: its state is one row,
+    /// retracted and replaced in every iteration, and joined with itself. A change meets the other
+    /// side as it stands, a row or two, not every update the step made before it: about 4n pairs
+    /// over n iterations, where reading every update was quadratic (4n², 640,000 pairs for n = 400).
+    /// Moving the seed changes every iteration's row; each change then meets the earlier step's
+    /// updates once in all, not once per iteration before them.
+    /// </summary>
+    [Fact]
+    public void AJoinInTheLoop_MeetsTheOtherSideAsItStands_NotEveryUpdateOfTheStep()
+    {
+        const int n = 400;
+        long pairs = 0;
+        InputHandle<ZSet<int, Z64>>? seeds = null;
+        OutputHandle<ZSet<int, Z64>>? output = null;
+        var circuit = RootCircuit.Build(b =>
+        {
+            var (handle, stream) = b.ZSetInput<int, Z64>();
+            seeds = handle;
+            output = b.Output(b.Nested(s =>
+            {
+                var x = s.Variable<int>();
+                var below = s.Filter(s.Join(x.Stream, x.Stream, static _ => 0, static _ => 0, (v, _) => { pairs++; return v; }), static v => v < n);
+                var candidates = s.Plus(s.Plus(s.Import(stream), s.Map(below, static v => v + 1)), x.Stream);
+                var counter = s.Aggregate(candidates, static _ => 0, static v => v, MinMaxAggregator<int>.Max(), static (_, m) => m);
+                x.Define(counter);
+                return s.Export(counter);
+            }));
+        });
+
+        seeds!.Push(ZSet.Singleton(0, Z64.One));
+        circuit.Step();
+        Assert.Equal(new Dictionary<int, long> { [n] = 1 }, output!.Current.ToDictionary(kv => kv.Key, kv => kv.Value.Value));
+        Assert.InRange(pairs, 1, 5 * n);
+
+        pairs = 0;
+        seeds.Push(ZSet.FromEntries([(0, new Z64(-1)), (1, Z64.One)]));
+        circuit.Step();
+        Assert.Empty(output.Current);
+        Assert.InRange(pairs, 1, 40 * n);
+
+        pairs = 0;
+        seeds.Push(ZSet.FromEntries([(1, new Z64(-1)), (n + 5, Z64.One)]));
+        circuit.Step();
+        Assert.Equal(new Dictionary<int, long> { [n] = -1, [n + 5] = 1 }, output.Current.ToDictionary(kv => kv.Key, kv => kv.Value.Value));
+        Assert.InRange(pairs, 1, 40 * n);
     }
 
     // ---- termination, rounds and the limit ----
