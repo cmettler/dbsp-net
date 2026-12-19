@@ -2676,3 +2676,479 @@ find    = "? h >= long.MinValue && h <= long.MaxValue"
 replace = "? true"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
 expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Lambdas (docs/design-lambdas.md): the parser's scopes, the resolver's barriers and dotted fields, every walker
+# of a body's columns, the comparisons, the compiler's closures, and the functions' rules.
+
+# A lambda's parameter, by its bare name, is the parameter, never a column of the same name...
+[[mutant]]
+id      = "lambda-parser-binds-a-column"
+file    = "src/DbspNet.Sql/Parser/Parser.cs"
+find    = 'return new LambdaParameterReference(parameter);'
+replace = 'return new ColumnReference(null, parameter);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# ...the deprecated arrow is refused with DuckDB's message...
+[[mutant]]
+id      = "lambda-parser-arrow-unrefused"
+file    = "src/DbspNet.Sql/Parser/Parser.cs"
+find    = 'throw Error(Peek(), DeprecatedArrow);'
+replace = 'return expr;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# ...and so is a subquery in a body...
+[[mutant]]
+id      = "lambda-parser-subquery-in-a-body"
+file    = "src/DbspNet.Sql/Parser/Parser.cs"
+find    = 'if (_lambdaScopes.Count > 0)'
+replace = 'if (_lambdaScopes.Count > 1000)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# ...and a comprehension's element is parsed again with its names in scope.
+[[mutant]]
+id      = "lambda-comprehension-element-unbound"
+file    = "src/DbspNet.Sql/Parser/Parser.cs"
+find    = 'var element = ParseInLambdaScope(parameters, ParseExpression);'
+replace = 'var element = ParseExpression();'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# A parameter is numbered from the innermost lambda around it...
+[[mutant]]
+id      = "lambda-scope-depth-uncounted"
+file    = "src/DbspNet.Sql/Plan/LambdaScope.cs"
+find    = 'depth++;'
+replace = 'depth += 0;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# ...and an aggregate's or a window's argument reads none: the barrier refuses it.
+[[mutant]]
+id      = "lambda-scope-barrier-ignored"
+file    = "src/DbspNet.Sql/Plan/LambdaScope.cs"
+find    = 'barrier ??= frame.Barrier;'
+replace = '_ = frame.Barrier;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# The aggregate's refusal is DuckDB's message.
+[[mutant]]
+id      = "lambda-aggregate-barrier-a-window-one"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'using (LambdaScope.Barrier(LambdaScope.AggregateBarrier))'
+replace = 'using (LambdaScope.Barrier(LambdaScope.WindowBarrier))'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# A dotted name is a column first (a column named as the parameter included), a parameter's field only where no column answers...
+[[mutant]]
+id      = "lambda-field-parameter-before-a-column"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '|| (cr.Qualifier is not null && schema.TryResolve(null, cr.Qualifier) >= 0);'
+replace = '|| false;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# ...over a row...
+[[mutant]]
+id      = "lambda-field-unread-in-a-row"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'if (!NamesAColumn(cr, schema) && LambdaScope.TryField(cr) is { } parameterField)'
+replace = 'if (NamesAColumn(cr, schema) && LambdaScope.TryField(cr) is { } parameterField)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# ...and after GROUP BY.
+[[mutant]]
+id      = "lambda-field-unread-after-group-by"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'ColumnReference cr when !NamesAColumn(cr, preSchema) && LambdaScope.TryField(cr) is { } field => field,'
+replace = 'ColumnReference cr when NamesAColumn(cr, preSchema) && LambdaScope.TryField(cr) is { } field => field,'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# A window function in a body is the query's...
+[[mutant]]
+id      = "lambda-window-in-a-body-uncollected"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'CollectWindowFunctions(l.Body, into);'
+replace = '_ = l;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# ...and so is an aggregate, which makes the query an aggregating one.
+[[mutant]]
+id      = "lambda-aggregate-in-a-body-unseen"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'LambdaExpression l => HasAggregate(l.Body),'
+replace = 'LambdaExpression => false,'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# A lambda is matched to a GROUP BY key by its text.
+[[mutant]]
+id      = "lambda-group-key-unmatched"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'x.Parameters.SequenceEqual(y.Parameters, StringComparer.OrdinalIgnoreCase) && AstEqual(x.Body, y.Body),'
+replace = 'false,'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# Two aggregates are one only where their lambdas' bodies are equal...
+[[mutant]]
+id      = "lambda-aggregates-merged-by-parameters"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'return x.Parameters.SequenceEqual(y.Parameters) && ResolvedExprEqual(x.Body, y.Body);'
+replace = 'return x.Parameters.SequenceEqual(y.Parameters);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# ...and two subplans are shared only then...
+[[mutant]]
+id      = "lambda-cse-merges-by-parameters"
+file    = "src/DbspNet.Sql/Optimizer/PlanCse.cs"
+find    = 'return x.Parameters.SequenceEqual(y.Parameters) && ExprEqual(x.Body, y.Body);'
+replace = 'return x.Parameters.SequenceEqual(y.Parameters);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# ...but then they are.
+[[mutant]]
+id      = "lambda-cse-never-shares"
+file    = "src/DbspNet.Sql/Optimizer/PlanCse.cs"
+find    = 'return x.Parameters.SequenceEqual(y.Parameters) && ExprEqual(x.Body, y.Body);'
+replace = 'return false;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# The columns a body reads are the expression's (column liveness, pruning, join sides)...
+[[mutant]]
+id      = "lambda-body-columns-uncollected"
+file    = "src/DbspNet.Sql/Optimizer/ExpressionRewriter.cs"
+find    = 'VisitColumns(l.Body, visit, inLambda: true);'
+replace = '_ = l;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# ...read once per element, so counted twice (no composed projection recomputes a column per element)...
+[[mutant]]
+id      = "lambda-body-columns-counted-once"
+file    = "src/DbspNet.Sql/Optimizer/ExpressionRewriter.cs"
+find    = '(inLambda ? 2 : 1)'
+replace = '1'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# ...and its outer columns are the expression's (decorrelation).
+[[mutant]]
+id      = "lambda-body-correlations-uncollected"
+file    = "src/DbspNet.Sql/Optimizer/ExpressionRewriter.cs"
+find    = 'Walk(l.Body, acc);'
+replace = '_ = l;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# A body's columns are shifted (a filter pushed into a join's side)...
+[[mutant]]
+id      = "lambda-shift-passes-a-body"
+file    = "src/DbspNet.Sql/Optimizer/ExpressionRewriter.cs"
+find    = 'ResolvedLambda l => l with { Body = ShiftColumnIndices(l.Body, delta) },'
+replace = 'ResolvedLambda l => l,'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# ...remapped (a narrowing projection)...
+[[mutant]]
+id      = "lambda-remap-passes-a-body"
+file    = "src/DbspNet.Sql/Optimizer/ExpressionRewriter.cs"
+find    = 'ResolvedLambda l => l with { Body = RemapColumnIndices(l.Body, remap) },'
+replace = 'ResolvedLambda l => l,'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# ...substituted (a filter pushed below a projection, projections composed)...
+[[mutant]]
+id      = "lambda-substitute-passes-a-body"
+file    = "src/DbspNet.Sql/Optimizer/ExpressionRewriter.cs"
+find    = 'ResolvedLambda l => l with { Body = SubstituteViaProjection(l.Body, projection) },'
+replace = 'ResolvedLambda l => l,'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# ...and rewritten (the decorrelator).
+[[mutant]]
+id      = "lambda-rewrite-passes-a-body"
+file    = "src/DbspNet.Sql/Optimizer/ExpressionRewriter.cs"
+find    = 'ResolvedLambda l => l with { Body = Map(l.Body) },'
+replace = 'ResolvedLambda l => l,'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# A nested body reads the parameters of the lambdas around it.
+[[mutant]]
+id      = "lambda-compiler-outer-parameter-unreached"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = 'for (var d = 0; d < depth; d++)'
+replace = 'for (var d = 0; d < depth - depth; d++)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# A filter keeps an element only where its condition is true, not NULL...
+[[mutant]]
+id      = "lambda-filter-keeps-null"
+file    = "src/DbspNet.Sql/Expressions/LambdaFunctions.cs"
+find    = 'if (keep is null || keep(l[k], index) is true)'
+replace = 'if (keep is null || keep(l[k], index) is not false)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# ...its condition cast to BOOLEAN.
+[[mutant]]
+id      = "lambda-filter-condition-uncast"
+file    = "src/DbspNet.Sql/Expressions/LambdaFunctions.cs"
+find    = 'lambda.Body.Type is SqlBooleanType or SqlNullType'
+replace = 'lambda.Body.Type.Nullable || !lambda.Body.Type.Nullable'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# An index is 1-based...
+[[mutant]]
+id      = "lambda-transform-index-from-zero"
+file    = "src/DbspNet.Sql/Expressions/LambdaFunctions.cs"
+find    = 'items[k] = f(l[k], withIndex ? (long)k + 1 : null);'
+replace = 'items[k] = f(l[k], withIndex ? (long)k : null);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# ...a comprehension's the element's in the list it reads...
+[[mutant]]
+id      = "lambda-comprehension-index-after-the-filter"
+file    = "src/DbspNet.Sql/Expressions/LambdaFunctions.cs"
+find    = 'var index = withIndex ? (object)((long)k + 1) : null;'
+replace = 'var index = withIndex ? (object)((long)items.Count + 1) : null;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# ...and list_reduce's the next element's.
+[[mutant]]
+id      = "lambda-reduce-index-from-zero"
+file    = "src/DbspNet.Sql/Expressions/LambdaFunctions.cs"
+find    = 'accumulator = f(accumulator, l[k], withIndex ? (long)k + 1 : null);'
+replace = 'accumulator = f(accumulator, l[k], withIndex ? (long)k : null);'
+count   = 2
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# An empty list reduced without an initial value is DuckDB's error...
+[[mutant]]
+id      = "lambda-reduce-empty-unrefused"
+file    = "src/DbspNet.Sql/Expressions/LambdaFunctions.cs"
+find    = 'if (l.Count == 0)'
+replace = 'if (l.Count < 0)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# ...and the first element is cast to the accumulator's type.
+[[mutant]]
+id      = "lambda-reduce-first-uncast"
+file    = "src/DbspNet.Sql/Expressions/LambdaFunctions.cs"
+find    = 'var accumulator = first is null ? l[0] : first(l[0]);'
+replace = 'var accumulator = first is null ? l[0] : l[0];'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# The accumulator is the larger of the starting type and the lambda's...
+[[mutant]]
+id      = "lambda-reduce-accumulator-the-start"
+file    = "src/DbspNet.Sql/Expressions/LambdaFunctions.cs"
+find    = 'var accumulator = Max(start, lambda.Type);'
+replace = 'var accumulator = start;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# ...the lambda bound again with it where it is not the element's...
+[[mutant]]
+id      = "lambda-reduce-unrebound"
+file    = "src/DbspNet.Sql/Expressions/LambdaFunctions.cs"
+find    = 'if (initial is not null || !Same(accumulator, type.Element))'
+replace = 'if (initial is not null)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# ...its body cast to it where a DECIMAL is involved...
+[[mutant]]
+id      = "lambda-reduce-decimal-uncast"
+file    = "src/DbspNet.Sql/Expressions/LambdaFunctions.cs"
+find    = '                    lambda = Cast(lambda, accumulator);'
+replace = '                    _ = accumulator;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# ...an INTEGER with a DECIMAL as 10 digits...
+[[mutant]]
+id      = "lambda-reduce-integer-digits"
+file    = "src/DbspNet.Sql/Expressions/LambdaFunctions.cs"
+find    = 'SqlIntegerType => (10, 0),'
+replace = 'SqlIntegerType => (9, 0),'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# ...and the larger scale.
+[[mutant]]
+id      = "lambda-reduce-decimal-scale"
+file    = "src/DbspNet.Sql/Expressions/LambdaFunctions.cs"
+find    = 'var scale = Math.Max(@as, bs);'
+replace = 'var scale = @as;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# invoke takes a value for each parameter, DuckDB's message otherwise.
+[[mutant]]
+id      = "lambda-invoke-arity-unchecked"
+file    = "src/DbspNet.Sql/Expressions/LambdaFunctions.cs"
+find    = 'if (count != values.Count)'
+replace = 'if (count < 0)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# Lambdas, after the review of 2026-12-19: dotted names in correlated subqueries, BOOLEAN accumulators, conditions
+# and casts to BOOLEAN, untyped NULL lists, and guards (AND / OR and merged filters).
+
+# In a correlated subquery's lambda, a STRUCT parameter's field comes before the enclosing query's columns...
+[[mutant]]
+id      = "lambda-field-after-enclosing-columns"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'if (!NamesAColumn(cr, schema) && LambdaScope.TryField(cr) is { } parameterField)'
+replace = 'if (outer is null && !NamesAColumn(cr, schema) && LambdaScope.TryField(cr) is { } parameterField)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# ...a parameter that is no STRUCT passes the name on to the enclosing queries...
+[[mutant]]
+id      = "lambda-field-nonstruct-parameter-kept"
+file    = "src/DbspNet.Sql/Plan/LambdaScope.cs"
+find    = '|| (parameter.Type is not SqlStructType && !strict))'
+replace = '|| (parameter.Type is SqlNullType && !strict))'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# ...and is DuckDB's error where nothing answers to it.
+[[mutant]]
+id      = "lambda-field-nonstruct-error-lost"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '_ = LambdaScope.TryField(cr, strict: true);'
+replace = '_ = cr;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# A BOOLEAN widens to an integer accumulator, as the starting type...
+[[mutant]]
+id      = "lambda-reduce-boolean-start-unwidened"
+file    = "src/DbspNet.Sql/Expressions/LambdaFunctions.cs"
+find    = 'if (a is SqlBooleanType && b is SqlIntegerType or SqlBigintType or SqlHugeintType)'
+replace = 'if (a is SqlNullType && b is SqlIntegerType or SqlBigintType or SqlHugeintType)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# ...and as the lambda's.
+[[mutant]]
+id      = "lambda-reduce-boolean-result-unwidened"
+file    = "src/DbspNet.Sql/Expressions/LambdaFunctions.cs"
+find    = 'if (b is SqlBooleanType && a is SqlIntegerType or SqlBigintType or SqlHugeintType)'
+replace = 'if (b is SqlNullType && a is SqlIntegerType or SqlBigintType or SqlHugeintType)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# A condition of a type that casts to no BOOLEAN is refused when resolved...
+[[mutant]]
+id      = "lambda-condition-castability-unchecked"
+file    = "src/DbspNet.Sql/Expressions/LambdaFunctions.cs"
+find    = ': TypeInference.CastsToBoolean(lambda.Body.Type)'
+replace = ': TypeInference.CastsToBoolean(new SqlBooleanType(true))'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# ...as an explicit CAST is...
+[[mutant]]
+id      = "cast-to-boolean-unchecked-at-resolve"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'if (target is SqlBooleanType && !TypeInference.CastsToBoolean(operand.Type))'
+replace = 'if (target is SqlBooleanType && !TypeInference.CastsToBoolean(target))'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# ...which TRY_CAST makes a NULL.
+[[mutant]]
+id      = "try-cast-to-boolean-refused"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'return cast.Safe'
+replace = 'return !cast.Safe'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# A DECIMAL is true where it is not zero.
+[[mutant]]
+id      = "decimal-to-boolean-zero-true"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = 'Expression.NotEqual(Expression.PropertyOrField(unboxed, nameof(Clast.DatabaseDecimal.Values.Decimal128.Mantissa)), Expression.Constant(Int128.Zero)),'
+replace = 'Expression.Equal(Expression.PropertyOrField(unboxed, nameof(Clast.DatabaseDecimal.Values.Decimal128.Mantissa)), Expression.Constant(Int128.Zero)),'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# An untyped NULL list makes the call an untyped NULL.
+[[mutant]]
+id      = "lambda-null-list-typed-as-a-list"
+file    = "src/DbspNet.Sql/Expressions/LambdaFunctions.cs"
+find    = 'list.Type is SqlNullType ? SqlNullType.Instance : type;'
+replace = 'type;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# A list argument that is no list is DuckDB's error.
+[[mutant]]
+id      = "lambda-non-list-accepted"
+file    = "src/DbspNet.Sql/Expressions/LambdaFunctions.cs"
+find    = '_ => throw new ResolveException("Invalid LIST argument during lambda function binding!"),'
+replace = '_ => (list, new SqlListType(list.Type, true)),'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# AND reads its right operand only where its left is not FALSE...
+[[mutant]]
+id      = "and-reads-the-right-past-a-false-left"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = 'return ShortCircuit3VL(AndMethod, l, r, decides: false);'
+replace = 'return Call3VL(AndMethod, l, r);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# ...OR only where its left is not TRUE...
+[[mutant]]
+id      = "or-reads-the-right-past-a-true-left"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = 'return ShortCircuit3VL(OrMethod, l, r, decides: true);'
+replace = 'return Call3VL(OrMethod, l, r);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# ...on the typed path too, where an operand is nullable...
+[[mutant]]
+id      = "typed-and-or-read-the-right-past-the-deciding-left"
+file    = "src/DbspNet.Sql/Expressions/TypedExpressionCompiler.cs"
+find    = 'Expression.Condition(Expression.Equal(left, decides), decides, Expression.Call(method, left, lift(r))));'
+replace = 'Expression.Call(method, left, lift(r)));'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"
+
+# ...and a merged filter keeps the inner predicate first, so a guard below still guards.
+[[mutant]]
+id      = "merged-filter-outer-first"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = 'ExpressionRewriter.AndAll(new[] { inner.Predicate, filter.Predicate })));'
+replace = 'ExpressionRewriter.AndAll(new[] { filter.Predicate, inner.Predicate })));'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
+expect  = "killed"

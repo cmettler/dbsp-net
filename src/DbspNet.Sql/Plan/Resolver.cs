@@ -995,7 +995,8 @@ public sealed partial class Resolver
 
     private static bool ExpressionReferencesName(Expression expr, string name) => expr switch
     {
-        LiteralExpression or ColumnReference or NowExpression => false,
+        LiteralExpression or ColumnReference or NowExpression or LambdaParameterReference => false,
+        LambdaExpression l => ExpressionReferencesName(l.Body, name),
         BinaryExpression b => ExpressionReferencesName(b.Left, name) || ExpressionReferencesName(b.Right, name),
         UnaryExpression u => ExpressionReferencesName(u.Operand, name),
         IsNullExpression isn => ExpressionReferencesName(isn.Operand, name),
@@ -1547,6 +1548,7 @@ public sealed partial class Resolver
         IsNullExpression isn => ExprReferencesRank(isn.Operand, rankAlias, dtAlias),
         CastExpression cast => ExprReferencesRank(cast.Operand, rankAlias, dtAlias),
         FunctionCallExpression fn => fn.Arguments.Any(a => ExprReferencesRank(a, rankAlias, dtAlias)),
+        LambdaExpression l => ExprReferencesRank(l.Body, rankAlias, dtAlias),
         InListExpression il => ExprReferencesRank(il.Probe, rankAlias, dtAlias) || il.Values.Any(v => ExprReferencesRank(v, rankAlias, dtAlias)),
         CaseExpression ce => ce.Whens.Any(w => ExprReferencesRank(w.Condition, rankAlias, dtAlias) || ExprReferencesRank(w.Result, rankAlias, dtAlias))
             || (ce.ElseResult is not null && ExprReferencesRank(ce.ElseResult, rankAlias, dtAlias)),
@@ -1761,9 +1763,15 @@ public sealed partial class Resolver
         var preBound = new Dictionary<Expression, ResolvedExpression>(ReferenceEqualityComparer.Instance);
         var synth = 0;
         LogicalPlan windowPlan = basePlan;
-        foreach (var group in groups)
+
+        // A window function in a lambda's body belongs to the query (docs/design-lambdas.md): it is computed for each
+        // row, where no lambda's parameter has a value.
+        using (LambdaScope.Barrier(LambdaScope.WindowBarrier))
         {
-            windowPlan = BuildWindowGroup(group, windowPlan, baseSchema, preBound, ref synth);
+            foreach (var group in groups)
+            {
+                windowPlan = BuildWindowGroup(group, windowPlan, baseSchema, preBound, ref synth);
+            }
         }
 
         // Map the user's select list over the widened rows: non-window items
@@ -2198,6 +2206,7 @@ public sealed partial class Resolver
         IsNullExpression isn => MentionsWindowFunction(isn.Operand),
         CastExpression c => MentionsWindowFunction(c.Operand),
         FunctionCallExpression f => f.Arguments.Any(MentionsWindowFunction),
+        LambdaExpression l => MentionsWindowFunction(l.Body),
         InListExpression il => MentionsWindowFunction(il.Probe) || il.Values.Any(MentionsWindowFunction),
         CaseExpression ce =>
             ce.Whens.Any(w => MentionsWindowFunction(w.Condition) || MentionsWindowFunction(w.Result))
@@ -2239,6 +2248,9 @@ public sealed partial class Resolver
                     CollectWindowFunctions(a, into);
                 }
 
+                break;
+            case LambdaExpression l:
+                CollectWindowFunctions(l.Body, into);
                 break;
             case InListExpression il:
                 CollectWindowFunctions(il.Probe, into);
@@ -5526,6 +5538,10 @@ public sealed partial class Resolver
                 }
 
                 break;
+            case LambdaExpression l:
+                // An aggregate in a lambda's body is the query's (its arguments read no parameter: LambdaScope).
+                CollectAggregatesInto(l.Body, preSchema, groupKeys, aggregates, aggIndex, outer, rowSubqueries);
+                break;
             case BinaryExpression b:
                 CollectAggregatesInto(b.Left, preSchema, groupKeys, aggregates, aggIndex, outer, rowSubqueries);
                 CollectAggregatesInto(b.Right, preSchema, groupKeys, aggregates, aggIndex, outer, rowSubqueries);
@@ -5586,6 +5602,8 @@ public sealed partial class Resolver
         {
             LiteralExpression lit => ResolveLiteral(lit),
             ColumnReference cr => ResolveColumn(cr, schema, outer),
+            LambdaParameterReference p => LambdaScope.Resolve(p.Name),
+            LambdaExpression => throw new ResolveException(InvalidLambda),
             UnaryExpression un => ResolveUnary(un, schema, subqueryMap, outer, preBound),
             BinaryExpression bin => ResolveBinary(bin, schema, subqueryMap, outer, preBound),
             IsNullExpression isn => ResolveIsNull(isn, schema, subqueryMap, outer, preBound),
@@ -5859,6 +5877,14 @@ public sealed partial class Resolver
             return field;
         }
 
+        // In a lambda's body, a field of the STRUCT parameter the qualifier names: after the query's own columns and
+        // before an enclosing query's, as DuckDB reads it (docs/design-lambdas.md). A column of the query's own named as
+        // the qualifier still wins, and fails below if it has no such field.
+        if (!NamesAColumn(cr, schema) && LambdaScope.TryField(cr) is { } parameterField)
+        {
+            return parameterField;
+        }
+
         if (outer is not null)
         {
             foreach (var (start, level) in outer.Levels())
@@ -5887,11 +5913,36 @@ public sealed partial class Resolver
             }
         }
 
+        // A parameter that is no STRUCT, named by a dotted name nothing else answers to: DuckDB's error.
+        if (!NamesAColumn(cr, schema))
+        {
+            _ = LambdaScope.TryField(cr, strict: true);
+        }
+
         // Re-call the throwing form on the local schema so the error message
         // matches what callers see today (column-not-found pointing at the
         // local scope, not the outer scope).
         schema.Resolve(cr.Qualifier, cr.Name);
         throw new InvalidOperationException("unreachable");
+    }
+
+    /// <summary>
+    /// Whether <paramref name="cr"/> names a column of <paramref name="schema"/>: as written, as a STRUCT column and
+    /// its fields, or by its qualifier alone (a column named as a lambda's parameter hides the parameter's fields, as in
+    /// DuckDB). An ambiguous name names one.
+    /// </summary>
+    private static bool NamesAColumn(ColumnReference cr, Schema schema)
+    {
+        try
+        {
+            return schema.TryResolve(cr.Qualifier, cr.Name) >= 0
+                || TryStructField(cr, schema, i => new ResolvedColumn(i, schema[i].Type)) is not null
+                || (cr.Qualifier is not null && schema.TryResolve(null, cr.Qualifier) >= 0);
+        }
+        catch (ResolveException)
+        {
+            return true;
+        }
     }
 
     /// <summary>
@@ -6294,6 +6345,15 @@ public sealed partial class Resolver
             throw new ResolveException($"cannot cast {operand.Type.Display} to {target.Display}{reason}");
         }
 
+        // A temporal value or an interval casts to no BOOLEAN: DuckDB's error, here rather than when compiled, and
+        // under TRY_CAST a NULL, as DuckDB gives it.
+        if (target is SqlBooleanType && !TypeInference.CastsToBoolean(operand.Type))
+        {
+            return cast.Safe
+                ? new ResolvedLiteral(LiteralKind.Null, null, target.WithNullable(true))
+                : throw new ResolveException(TypeInference.NoCastToBoolean(operand.Type));
+        }
+
         // Constant-fold strict CAST('<literal>' AS INTERVAL q) — the shape the parser
         // emits for an INTERVAL literal — into a typed interval value so it is
         // parsed once at compile time rather than per row.
@@ -6365,6 +6425,11 @@ public sealed partial class Resolver
         OuterScope? outer = null,
         IReadOnlyDictionary<Expression, ResolvedExpression>? preBound = null)
     {
+        if (ScalarFunctionRegistry.Lambda(fn.FunctionName) is { } lambdaFunction)
+        {
+            return ResolveLambdaCall(fn, lambdaFunction, e => ResolveScalarExpression(e, schema, subqueryMap, outer, preBound));
+        }
+
         if (!ScalarFunctionRegistry.IsKnown(fn.FunctionName) && fn.FunctionName != DivNullName)
         {
             throw new ResolveException($"unknown function '{fn.FunctionName}'");
@@ -6377,6 +6442,62 @@ public sealed partial class Resolver
         }
 
         return ResolveScalarCall(fn, args);
+    }
+
+    /// <summary>DuckDB's message for a lambda that is no argument of a function that takes one.</summary>
+    private const string InvalidLambda = "invalid lambda expression";
+
+    /// <summary>
+    /// A call of a function that takes a lambda (docs/design-lambdas.md), in any context: its other arguments resolved
+    /// with <paramref name="resolve"/>, then each lambda bound by the function, which gives its parameters their types
+    /// (<see cref="LambdaArguments"/>). A lambda's body is resolved with <paramref name="resolve"/> too, its parameters
+    /// in scope (<see cref="LambdaScope"/>), so it reads what the call reads: the row's columns and an enclosing
+    /// query's, or after GROUP BY the group's keys and aggregates.
+    /// </summary>
+    private static ResolvedExpression ResolveLambdaCall(
+        FunctionCallExpression fn, ILambdaFunction function, Func<Expression, ResolvedExpression> resolve)
+    {
+        if (fn.IsStar || fn.Distinct || fn.All || fn.OrderBy is not null)
+        {
+            throw new ResolveException($"{fn.FunctionName.ToUpperInvariant()} takes no *, DISTINCT, ALL or ORDER BY");
+        }
+
+        var values = new ResolvedExpression?[fn.Arguments.Count];
+        var parameterCounts = new int[fn.Arguments.Count];
+        for (var i = 0; i < fn.Arguments.Count; i++)
+        {
+            if (fn.Arguments[i] is LambdaExpression lambda)
+            {
+                parameterCounts[i] = lambda.Parameters.Count;
+            }
+            else
+            {
+                parameterCounts[i] = -1;
+                values[i] = resolve(fn.Arguments[i]);
+            }
+        }
+
+        return function.Resolve(new LambdaArguments(
+            fn.FunctionName,
+            values,
+            parameterCounts,
+            (i, types) => BindLambda((LambdaExpression)fn.Arguments[i], types, resolve)));
+    }
+
+    /// <summary><paramref name="lambda"/> with its parameters typed <paramref name="types"/>, its body resolved
+    /// with <paramref name="resolve"/> and them in scope.</summary>
+    private static ResolvedLambda BindLambda(LambdaExpression lambda, IReadOnlyList<SqlType> types, Func<Expression, ResolvedExpression> resolve)
+    {
+        if (types.Count != lambda.Parameters.Count)
+        {
+            throw new InvalidOperationException("internal: a lambda's parameters and the types bound to them differ in number");
+        }
+
+        using (LambdaScope.Enter(lambda.Parameters, types))
+        {
+            var body = resolve(lambda.Body);
+            return new ResolvedLambda(types, body, body.Type);
+        }
     }
 
     /// <summary>A scalar function call over its resolved arguments, in any context (a row, or a group's
@@ -6479,6 +6600,7 @@ public sealed partial class Resolver
     {
         FunctionCallExpression fn when IsAggregateName(fn.FunctionName, fn.IsStar) => true,
         FunctionCallExpression fn => AnyHasAggregate(fn.Arguments),
+        LambdaExpression l => HasAggregate(l.Body),
         BinaryExpression bin => HasAggregate(bin.Left) || HasAggregate(bin.Right),
         UnaryExpression un => HasAggregate(un.Operand),
         IsNullExpression isn => HasAggregate(isn.Operand),
@@ -6586,6 +6708,20 @@ public sealed partial class Resolver
         Schema schema,
         OuterScope? outer,
         IReadOnlyDictionary<SubqueryExpression, SubqueryBinding>? rowSubqueries = null)
+    {
+        // An aggregate in a lambda's body belongs to the query: its arguments are read for each row, where no lambda's
+        // parameter has a value (DuckDB refuses one there).
+        using (LambdaScope.Barrier(LambdaScope.AggregateBarrier))
+        {
+            return ResolveAggregateCallOverRows(call, schema, outer, rowSubqueries);
+        }
+    }
+
+    private static AggregateCall ResolveAggregateCallOverRows(
+        FunctionCallExpression call,
+        Schema schema,
+        OuterScope? outer,
+        IReadOnlyDictionary<SubqueryExpression, SubqueryBinding>? rowSubqueries)
     {
         var kind = ToAggregateKind(call);
         var name = call.FunctionName.ToUpperInvariant();
@@ -6895,9 +7031,16 @@ public sealed partial class Resolver
                 e, preSchema, groupKeys, aggregates, aggIndex, aggStartColumn, subqueryMap, postSchema, preBound, outer, rowSubqueries)),
             InListExpression il => ResolveInList(il, e => ResolvePostAggregateExpression(
                 e, preSchema, groupKeys, aggregates, aggIndex, aggStartColumn, subqueryMap, postSchema, preBound, outer, rowSubqueries)),
+            // A lambda's parameter: in a lambda's body, one value for each element (docs/design-lambdas.md).
+            LambdaParameterReference p => LambdaScope.Resolve(p.Name),
+            LambdaExpression => throw new ResolveException(InvalidLambda),
+
             // A column of an enclosing query is one value for the whole group, like a constant.
             ColumnReference cr when outer is not null && ResolveColumn(cr, preSchema, outer) is var value
                 && ExpressionRewriter.CollectColumnIndices(value).Count == 0 => value,
+
+            // A lambda parameter's field, where no column answers to the dotted name.
+            ColumnReference cr when !NamesAColumn(cr, preSchema) && LambdaScope.TryField(cr) is { } field => field,
             ColumnReference cr => throw new ResolveException(
                 $"column '{(cr.Qualifier is null ? cr.Name : cr.Qualifier + "." + cr.Name)}' must appear in GROUP BY or in an aggregate"),
             _ => throw new ResolveException($"unsupported expression in aggregate query: {expr.GetType().Name}"),
@@ -7022,6 +7165,12 @@ public sealed partial class Resolver
         OuterScope? outer = null,
         IReadOnlyDictionary<SubqueryExpression, SubqueryBinding>? rowSubqueries = null)
     {
+        if (ScalarFunctionRegistry.Lambda(fn.FunctionName) is { } lambdaFunction)
+        {
+            return ResolveLambdaCall(fn, lambdaFunction, e => ResolvePostAggregateExpression(
+                e, pre, gk, aggs, idx, start, subMap, postSchema, preBound, outer, rowSubqueries));
+        }
+
         var args = new List<ResolvedExpression>(fn.Arguments.Count);
         foreach (var a in fn.Arguments)
         {
@@ -7249,6 +7398,8 @@ public sealed partial class Resolver
                 return x.IsNegated == y.IsNegated
                     && ResolvedExprEqual(x.Probe, y.Probe)
                     && ResolvedListEqual(x.Values, y.Values);
+            case (ResolvedLambda x, ResolvedLambda y):
+                return x.Parameters.SequenceEqual(y.Parameters) && ResolvedExprEqual(x.Body, y.Body);
             case (ResolvedCaseWhen x, ResolvedCaseWhen y):
                 if (x.Whens.Count != y.Whens.Count)
                 {
@@ -7421,6 +7572,11 @@ public sealed partial class Resolver
             (FunctionCallExpression x, FunctionCallExpression y) =>
                 string.Equals(x.FunctionName, y.FunctionName, StringComparison.Ordinal)
                 && x.IsStar == y.IsStar && x.Distinct == y.Distinct && AstListEqual(x.Arguments, y.Arguments),
+
+            // Lambdas by their parameters' names, as DuckDB matches a GROUP BY key (lambda x: x + 1 is not lambda y: y + 1).
+            (LambdaExpression x, LambdaExpression y) =>
+                x.Parameters.SequenceEqual(y.Parameters, StringComparer.OrdinalIgnoreCase) && AstEqual(x.Body, y.Body),
+            (LambdaParameterReference x, LambdaParameterReference y) => string.Equals(x.Name, y.Name, StringComparison.OrdinalIgnoreCase),
             (InListExpression x, InListExpression y) =>
                 x.IsNegated == y.IsNegated && AstEqual(x.Probe, y.Probe) && AstListEqual(x.Values, y.Values),
             (CaseExpression x, CaseExpression y) =>

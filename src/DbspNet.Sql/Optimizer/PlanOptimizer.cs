@@ -244,10 +244,12 @@ public static class PlanOptimizer
         switch (filter.Input)
         {
             case FilterPlan inner:
-                // Filter(Filter(x, p2), p1) → Filter(x, p1 AND p2).
+                // Filter(Filter(x, p2), p1) → Filter(x, p2 AND p1): the inner predicate first, so a guard below
+                // (len(l) > 0) still keeps an expression above that would raise (list_reduce(l, …)) from rows it
+                // removes, as AND evaluates its right operand only where its left is not FALSE.
                 return OptimizeNode(new FilterPlan(
                     inner.Input,
-                    ExpressionRewriter.AndAll(new[] { filter.Predicate, inner.Predicate })));
+                    ExpressionRewriter.AndAll(new[] { inner.Predicate, filter.Predicate })));
 
             case ProjectPlan proj:
                 // Push past a projection via expression substitution. We can

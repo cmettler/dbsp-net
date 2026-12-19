@@ -467,11 +467,19 @@ public static class TypedExpressionCompiler
             return op == BinOp.And ? Expression.AndAlso(l, r) : Expression.OrElse(l, r);
         }
 
-        // At least one nullable bool → three-valued logic via runtime helper.
+        // At least one nullable bool → three-valued logic via runtime helper, the right operand evaluated only where the
+        // left does not decide the result (FALSE for AND, TRUE for OR), as AndAlso / OrElse above and the structural
+        // compiler do.
         var lift = (Expression e) => IsNullable(e.Type) ? e : LiftToNullable(e);
         var method = typeof(ThreeValuedLogic).GetMethod(
             op == BinOp.And ? nameof(ThreeValuedLogic.And) : nameof(ThreeValuedLogic.Or))!;
-        return Expression.Call(method, lift(l), lift(r));
+        var left = Expression.Variable(typeof(bool?), "left");
+        var decides = Expression.Constant(op == BinOp.Or, typeof(bool?));
+        return Expression.Block(
+            typeof(bool?),
+            [left],
+            Expression.Assign(left, lift(l)),
+            Expression.Condition(Expression.Equal(left, decides), decides, Expression.Call(method, left, lift(r))));
     }
 
     private static Expression BuildNumericArith(BinOp op, Expression l, Expression r, Type arithClr)

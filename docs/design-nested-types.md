@@ -24,8 +24,12 @@ DuckDB's `LIST`, written `T[]` (Feldera's ARRAY), is one column holding one sequ
   `list_append`, `list_prepend`, `list_sort`/`array_sort`/`sort_array` (NULLs last by default),
   `list_reverse_sort`, `list_distinct` (no NULLs, first occurrence order), `list_reverse`,
   `array_to_string`/`array_join` (an empty list `''`, all NULLs NULL), `flatten`, `range`,
-  `list_has_any`/`arrays_overlap`, `list_min`/`list_max`. No lambdas (`list_transform`,
-  `list_filter`, `list_reduce`), so none of their functions.
+  `list_has_any`/`arrays_overlap`, `list_min`/`list_max`.
+- **Lambdas** (decided with the user 2026-12-19, lifting the first decision of no lambdas;
+  `docs/design-lambdas.md`): `list_transform`, `list_filter`, `list_reduce` and `invoke` under
+  DuckDB's names, and the list comprehension `[e FOR x IN l IF c]`, with DuckDB 2.0.1's types,
+  NULL rules and refusals. A lambda's body reads the row's columns and the parameters of the
+  lambdas around it.
 - **Aggregates.** `LIST(x [ORDER BY …])` / `ARRAY_AGG` keep NULLs, as DuckDB does, `DISTINCT`
   once each; `ARG_MIN(a, v, n)` / `ARG_MAX` give the list of the first n. Without an order they
   order by value (DuckDB takes the order it reads). `FILTER` is refused for `LIST`, which keeps

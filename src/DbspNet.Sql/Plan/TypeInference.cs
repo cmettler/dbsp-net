@@ -81,6 +81,17 @@ internal static class TypeInference
     public static bool IsBoolean(SqlType t) => t is SqlBooleanType;
 
     /// <summary>
+    /// Whether a value of <paramref name="t"/> casts to BOOLEAN, as DuckDB casts one: a BOOLEAN, a number (nonzero is
+    /// true), text (its words), or an untyped NULL. A temporal value, an interval, a LIST or a STRUCT does not.
+    /// </summary>
+    public static bool CastsToBoolean(SqlType t) =>
+        t is SqlBooleanType or SqlNullType or SqlVarcharType || IsNumeric(t);
+
+    /// <summary>DuckDB's message for a value of <paramref name="t"/> cast to BOOLEAN where <see cref="CastsToBoolean"/>
+    /// says it does not.</summary>
+    public static string NoCastToBoolean(SqlType t) => $"Unimplemented type for cast ({t.Name} -> BOOLEAN)";
+
+    /// <summary>
     /// True for date/time/timestamp types. Temporal types are comparable and
     /// equatable only with their own kind — DATE with DATE, TIME with TIME,
     /// TIMESTAMP with TIMESTAMP. No implicit promotion across temporal kinds.

@@ -55,7 +55,7 @@ public static class ExpressionCompiler
     {
         ArgumentNullException.ThrowIfNull(expr);
         var row = Expression.Parameter(typeof(IReadOnlyList<object?>), "row");
-        var body = Build(expr, row);
+        var body = Build(expr, new Scope(row));
         return Expression.Lambda<Func<IReadOnlyList<object?>, object?>>(body, row);
     }
 
@@ -120,36 +120,86 @@ public static class ExpressionCompiler
     internal static Expression Once(Expression operand, Func<Expression, Expression> body) =>
         Once([operand], o => body(o[0]));
 
-    private static Expression Build(ResolvedExpression expr, ParameterExpression row) => expr switch
+    private static Expression Build(ResolvedExpression expr, Scope scope) => expr switch
     {
         ResolvedLiteral lit => BuildLiteral(lit),
-        ResolvedColumn col => BuildColumn(col, row),
-        ResolvedUnary un => BuildUnary(un, row),
-        ResolvedBinary bin => BuildBinary(bin, row),
-        ResolvedIsNull isn => BuildIsNull(isn, row),
-        ResolvedCast cast => BuildCast(cast, row),
-        ResolvedFunctionCall fn => BuildFunction(fn, row),
-        ResolvedInList il => BuildInList(il, row),
-        ResolvedCaseWhen ce => BuildCaseWhen(ce, row),
+        ResolvedColumn col => BuildColumn(col, scope),
+        ResolvedUnary un => BuildUnary(un, scope),
+        ResolvedBinary bin => BuildBinary(bin, scope),
+        ResolvedIsNull isn => BuildIsNull(isn, scope),
+        ResolvedCast cast => BuildCast(cast, scope),
+        ResolvedFunctionCall fn => BuildFunction(fn, scope),
+        ResolvedInList il => BuildInList(il, scope),
+        ResolvedCaseWhen ce => BuildCaseWhen(ce, scope),
+        ResolvedLambda lambda => BuildLambdaValue(lambda, scope),
+        ResolvedLambdaParameter p => scope.Parameter(p.Depth, p.Index),
         ResolvedCorrelationRef => throw new InvalidOperationException(
             "internal: ResolvedCorrelationRef reached ExpressionCompiler — " +
             "decorrelator should have rewritten every correlation reference"),
         _ => throw new InvalidOperationException($"unsupported expression: {expr.GetType().Name}"),
     };
 
+    /// <summary>
+    /// What an expression is built against: the row, and the parameters of each lambda around it
+    /// (docs/design-lambdas.md), the innermost first. A lambda's body is built in a scope of its own parameters
+    /// whose outer scope is the lambda's, so it reads the row and every parameter around it as a closure does.
+    /// </summary>
+    private sealed class Scope(ParameterExpression row, ParameterExpression[]? parameters = null, Scope? outer = null)
+    {
+        private readonly ParameterExpression[]? _parameters = parameters;
+        private readonly Scope? _outer = outer;
+
+        public ParameterExpression Row => row;
+
+        public Scope Enter(ParameterExpression[] lambdaParameters) => new(row, lambdaParameters, this);
+
+        /// <summary>The parameter <paramref name="index"/> of the lambda <paramref name="depth"/> levels out.</summary>
+        public ParameterExpression Parameter(int depth, int index)
+        {
+            var scope = this;
+            for (var d = 0; d < depth; d++)
+            {
+                scope = scope._outer ?? throw new InvalidOperationException("internal: a lambda parameter outside its lambda");
+            }
+
+            return scope._parameters?[index] ?? throw new InvalidOperationException("internal: a lambda parameter outside its lambda");
+        }
+    }
+
+    /// <summary>
+    /// A lambda as a delegate over its boxed parameters, <c>Func&lt;object?, …, object?&gt;</c>: an argument for
+    /// the lambda function that takes it (<see cref="LambdaFunctions"/>), which calls it for each element.
+    /// </summary>
+    private static Expression BuildLambdaValue(ResolvedLambda lambda, Scope scope)
+    {
+        var parameters = new ParameterExpression[lambda.Parameters.Count];
+        for (var i = 0; i < parameters.Length; i++)
+        {
+            parameters[i] = Expression.Parameter(typeof(object), "p" + i.ToString(CultureInfo.InvariantCulture));
+        }
+
+        var body = Build(lambda.Body, scope.Enter(parameters));
+        if (body.Type != typeof(object))
+        {
+            body = Expression.Convert(body, typeof(object));
+        }
+
+        return Expression.Lambda(Expression.GetFuncType([.. parameters.Select(_ => typeof(object)), typeof(object)]), body, parameters);
+    }
+
     private static readonly MethodInfo InListEvaluateMethod =
         typeof(InListRuntime).GetMethod(nameof(InListRuntime.Evaluate))!;
 
-    private static Expression BuildInList(ResolvedInList il, ParameterExpression row)
+    private static Expression BuildInList(ResolvedInList il, Scope scope)
     {
         // Each value is evaluated up front and packed into an object?[].
         // The runtime helper does the search iteratively, so the C# stack
         // and the Linq.Expression tree both stay shallow regardless of N.
-        var probeExpr = Build(il.Probe, row);
+        var probeExpr = Build(il.Probe, scope);
         var valueExprs = new Expression[il.Values.Count];
         for (var i = 0; i < il.Values.Count; i++)
         {
-            valueExprs[i] = Build(il.Values[i], row);
+            valueExprs[i] = Build(il.Values[i], scope);
         }
 
         var valuesArr = Expression.NewArrayInit(typeof(object), valueExprs);
@@ -163,7 +213,7 @@ public static class ExpressionCompiler
     private static readonly MethodInfo CaseConditionIsTrueMethod =
         typeof(CaseRuntime).GetMethod(nameof(CaseRuntime.ConditionIsTrue))!;
 
-    private static Expression BuildCaseWhen(ResolvedCaseWhen ce, ParameterExpression row)
+    private static Expression BuildCaseWhen(ResolvedCaseWhen ce, Scope scope)
     {
         // Right-to-left fold into a nested conditional. Lazy by construction:
         // a non-taken arm's result subexpression sits in the false branch and
@@ -171,12 +221,12 @@ public static class ExpressionCompiler
         // TRUE (NULL / FALSE fall through — SQL three-valued semantics). Each
         // result has already been cast to the common type by the resolver, so
         // every branch of the conditional is typeof(object).
-        Expression result = ce.ElseResult is null ? NullObject : Build(ce.ElseResult, row);
+        Expression result = ce.ElseResult is null ? NullObject : Build(ce.ElseResult, scope);
         for (var i = ce.Whens.Count - 1; i >= 0; i--)
         {
-            var cond = Build(ce.Whens[i].Condition, row);
+            var cond = Build(ce.Whens[i].Condition, scope);
             var taken = Expression.Call(CaseConditionIsTrueMethod, cond);
-            var branch = Build(ce.Whens[i].Result, row);
+            var branch = Build(ce.Whens[i].Result, scope);
             result = Expression.Condition(taken, branch, result);
         }
 
@@ -193,15 +243,15 @@ public static class ExpressionCompiler
         return Expression.Constant(lit.Value, typeof(object));
     }
 
-    private static Expression BuildColumn(ResolvedColumn col, ParameterExpression row)
+    private static Expression BuildColumn(ResolvedColumn col, Scope scope)
     {
         // row[col.Index] through the IReadOnlyList<object?> indexer.
-        return Expression.Call(row, RowIndexer, Expression.Constant(col.Index));
+        return Expression.Call(scope.Row, RowIndexer, Expression.Constant(col.Index));
     }
 
-    private static Expression BuildIsNull(ResolvedIsNull isn, ParameterExpression row)
+    private static Expression BuildIsNull(ResolvedIsNull isn, Scope scope)
     {
-        var inner = Build(isn.Operand, row);
+        var inner = Build(isn.Operand, scope);
         Expression test = Expression.Equal(inner, NullObject);
         if (isn.Negated)
         {
@@ -211,8 +261,8 @@ public static class ExpressionCompiler
         return Expression.Convert(test, typeof(object));
     }
 
-    private static Expression BuildUnary(ResolvedUnary un, ParameterExpression row) =>
-        Once(Build(un.Operand, row), operand => BuildUnaryOver(un, operand));
+    private static Expression BuildUnary(ResolvedUnary un, Scope scope) =>
+        Once(Build(un.Operand, scope), operand => BuildUnaryOver(un, operand));
 
     private static Expression BuildUnaryOver(ResolvedUnary un, Expression operand)
     {
@@ -236,10 +286,10 @@ public static class ExpressionCompiler
         return Expression.Condition(isNull, NullObject, Expression.Convert(neg, typeof(object)));
     }
 
-    private static Expression BuildBinary(ResolvedBinary bin, ParameterExpression row)
+    private static Expression BuildBinary(ResolvedBinary bin, Scope scope)
     {
-        var l = Build(bin.Left, row);
-        var r = Build(bin.Right, row);
+        var l = Build(bin.Left, scope);
+        var r = Build(bin.Right, scope);
         if (bin.NullOnArithmeticError)
         {
             // DIV_NULL: the operands are evaluated (Once) outside the handler.
@@ -258,9 +308,9 @@ public static class ExpressionCompiler
         switch (bin.Operator)
         {
             case BinOp.And:
-                return Call3VL(AndMethod, l, r);
+                return ShortCircuit3VL(AndMethod, l, r, decides: false);
             case BinOp.Or:
-                return Call3VL(OrMethod, l, r);
+                return ShortCircuit3VL(OrMethod, l, r, decides: true);
             case BinOp.Add:
             case BinOp.Subtract:
             case BinOp.Multiply:
@@ -296,6 +346,17 @@ public static class ExpressionCompiler
         divisor.Type == typeof(double) || divisor.Type == typeof(float)
             ? Expression.Call(typeof(SqlCasts).GetMethod(nameof(SqlCasts.CanonicalZero), new[] { divisor.Type })!, divisor)
             : divisor;
+
+    /// <summary>
+    /// AND (<paramref name="decides"/> FALSE) or OR (TRUE) in three-valued logic, the right operand evaluated only where
+    /// the left does not decide the result, as DuckDB evaluates it: a guard on the left keeps an error on the right from
+    /// being raised (<c>len(l) &gt; 0 AND list_reduce(l, …) &gt; 0</c>). The typed compiler does the same.
+    /// </summary>
+    private static Expression ShortCircuit3VL(MethodInfo method, Expression l, Expression r, bool decides) =>
+        Once(Expression.TypeAs(l, typeof(bool?)), left => Expression.Condition(
+            Expression.Equal(left, Expression.Constant(decides, typeof(bool?))),
+            Expression.Constant(decides, typeof(object)),
+            Expression.Convert(Expression.Call(method, left, Expression.TypeAs(r, typeof(bool?))), typeof(object))));
 
     private static Expression Call3VL(MethodInfo method, Expression l, Expression r)
     {
@@ -637,9 +698,9 @@ public static class ExpressionCompiler
             Expression.Convert(compute, typeof(object)));
     }
 
-    private static Expression BuildCast(ResolvedCast cast, ParameterExpression row)
+    private static Expression BuildCast(ResolvedCast cast, Scope scope)
     {
-        var operand = Build(cast.Operand, row);
+        var operand = Build(cast.Operand, scope);
         if (!cast.Safe) return Once(operand, o => BuildCastValue(cast, o));
 
         // Evaluate the operand once, outside the conversion's error handler.
@@ -994,9 +1055,9 @@ public static class ExpressionCompiler
             Expression.Equal(operand, NullObject), NullObject, Expression.Convert(converted, typeof(object)));
     }
 
-    private static Expression BuildFunction(ResolvedFunctionCall fn, ParameterExpression row)
+    private static Expression BuildFunction(ResolvedFunctionCall fn, Scope scope)
     {
-        return ScalarFunctionRegistry.BuildStructural(fn, arg => Build(arg, row));
+        return ScalarFunctionRegistry.BuildStructural(fn, arg => Build(arg, scope));
     }
 
     /// <summary>
@@ -1127,6 +1188,13 @@ public static class ExpressionCompiler
                 unboxed,
                 Expression.Constant(src.Scale));
             converted = Expression.Convert(cast, typeof(object));
+        }
+        else if (dstType is SqlBooleanType)
+        {
+            // As DuckDB: a nonzero value is true.
+            converted = Expression.Convert(
+                Expression.NotEqual(Expression.PropertyOrField(unboxed, nameof(Clast.DatabaseDecimal.Values.Decimal128.Mantissa)), Expression.Constant(Int128.Zero)),
+                typeof(object));
         }
         else
         {

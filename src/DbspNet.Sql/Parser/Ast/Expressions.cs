@@ -41,6 +41,20 @@ public sealed record LiteralExpression(LiteralKind Kind, object? Value) : Expres
 
 public sealed record ColumnReference(string? Qualifier, string Name) : Expression;
 
+/// <summary>
+/// DuckDB's lambda, <c>lambda x, i: body</c> (docs/design-lambdas.md): an argument of a function that takes one
+/// (<c>list_transform</c>, <c>list_filter</c>, <c>list_reduce</c>, <c>invoke</c>, a list comprehension), never a value
+/// of its own. The parser binds the names: in <see cref="Body"/> each unqualified name of a parameter, of this lambda
+/// or of one around it, is a <see cref="LambdaParameterReference"/>, never a <see cref="ColumnReference"/> (a parameter
+/// hides a column, an inner parameter an outer one, as in DuckDB). A dotted name stays a column reference: DuckDB
+/// reads it as a column first, and as a parameter's field only where no column answers to it.
+/// </summary>
+public sealed record LambdaExpression(IReadOnlyList<string> Parameters, Expression Body) : Expression;
+
+/// <summary>A lambda's parameter read in its body, or in the body of a lambda inside it; see
+/// <see cref="LambdaExpression"/>.</summary>
+public sealed record LambdaParameterReference(string Name) : Expression;
+
 /// <summary>Which spelling of the advancing logical clock the user wrote.</summary>
 public enum NowFunction
 {
