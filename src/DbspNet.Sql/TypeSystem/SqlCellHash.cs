@@ -31,6 +31,8 @@ public static class SqlCellHash
 
     public static ulong Of(Decimal128 value) => StructuralRowHash.Cell(value);
 
+    public static ulong Of(Int128 value) => StructuralRowHash.Cell(value);
+
     public static ulong Of(Date32 value) => (ulong)(uint)value.GetHashCode();
 
     public static ulong Of(Time64 value) => (ulong)(uint)value.GetHashCode();
@@ -43,6 +45,9 @@ public static class SqlCellHash
         value.HasValue ? Of(value.Value) : StructuralRowHash.NullSeed;
 
     public static ulong Of(Decimal128? value) =>
+        value.HasValue ? Of(value.Value) : StructuralRowHash.NullSeed;
+
+    public static ulong Of(Int128? value) =>
         value.HasValue ? Of(value.Value) : StructuralRowHash.NullSeed;
 
     public static ulong Of(Date32? value) =>

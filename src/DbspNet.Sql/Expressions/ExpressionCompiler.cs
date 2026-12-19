@@ -227,10 +227,12 @@ public static class ExpressionCompiler
         var clr = ClrOf(un.Type);
         var isNull = Expression.Equal(operand, NullObject);
         var unboxed = Expression.Convert(operand, clr);
-        // Decimal128 has no unary minus operator: negate through the runtime helper.
+        // Decimal128 has no unary minus operator, and Int128's wraps: negate through the runtime helpers.
         var neg = clr == typeof(Clast.DatabaseDecimal.Values.Decimal128)
             ? (Expression)Expression.Call(typeof(DecimalRuntime).GetMethod(nameof(DecimalRuntime.Negate))!, unboxed)
-            : Expression.NegateChecked(unboxed);
+            : clr == typeof(Int128)
+                ? Expression.Call(typeof(HugeintRuntime).GetMethod(nameof(HugeintRuntime.Negate))!, unboxed)
+                : Expression.NegateChecked(unboxed);
         return Expression.Condition(isNull, NullObject, Expression.Convert(neg, typeof(object)));
     }
 
@@ -312,12 +314,42 @@ public static class ExpressionCompiler
             Expression.Equal(r, NullObject));
 
         Expression compute;
-        if (resultType is SqlDecimalType decResult)
+        if (op == BinOp.Modulo && resultType is SqlDecimalType && (leftType is SqlHugeintType || rightType is SqlHugeintType))
+        {
+            // A HUGEINT and a DECIMAL of scale 0 (Resolver.HugeintWithDecimal): exact in Int128, as DuckDB's, where
+            // the decimal kernel would hold the HUGEINT to 38 digits.
+            Expression IntegerOf(Expression e, SqlType t) => t is SqlHugeintType
+                ? Expression.Convert(e, typeof(Int128))
+                : Expression.PropertyOrField(Expression.Convert(e, typeof(Clast.DatabaseDecimal.Values.Decimal128)), nameof(Clast.DatabaseDecimal.Values.Decimal128.Mantissa));
+            compute = Expression.Call(
+                typeof(HugeintRuntime).GetMethod(nameof(HugeintRuntime.RemainderAsDecimal))!,
+                IntegerOf(l, leftType),
+                IntegerOf(r, rightType));
+        }
+        else if (resultType is SqlDecimalType decResult)
         {
             // Decimal arithmetic dispatches to a kernel with operand and
             // result DecimalType baked in as constants. The kernel handles
             // cross-scale rescaling internally via ScaleHelper.
             compute = EmitDecimalBinaryOp(op, l, leftType, r, rightType, decResult, decimalDivisionTowardZero);
+        }
+        else if (resultType is SqlHugeintType)
+        {
+            // Int128's own operators wrap: HugeintRuntime raises DuckDB's overflow errors. Both operands have
+            // been cast to HUGEINT by the resolver.
+            var name = op switch
+            {
+                BinOp.Add => nameof(HugeintRuntime.Add),
+                BinOp.Subtract => nameof(HugeintRuntime.Subtract),
+                BinOp.Multiply => nameof(HugeintRuntime.Multiply),
+                BinOp.Divide => nameof(HugeintRuntime.Divide),
+                BinOp.Modulo => nameof(HugeintRuntime.Modulo),
+                _ => throw new InvalidOperationException(),
+            };
+            compute = Expression.Call(
+                typeof(HugeintRuntime).GetMethod(name)!,
+                Expression.Convert(l, typeof(Int128)),
+                Expression.Convert(r, typeof(Int128)));
         }
         else
         {
@@ -366,8 +398,9 @@ public static class ExpressionCompiler
 
         Expression Temporal(Expression e, SqlType t) => Expression.Convert(e, ClrOf(t));
         Expression Iv(Expression e) => Expression.Convert(e, typeof(Interval));
-        Expression ToDouble(Expression e, SqlType t) =>
-            Expression.Convert(Expression.Convert(e, ClrOf(t)), typeof(double));
+        Expression ToDouble(Expression e, SqlType t) => t is SqlHugeintType
+            ? Expression.Call(typeof(HugeintRuntime).GetMethod(nameof(HugeintRuntime.ToDouble))!, Expression.Convert(e, typeof(Int128)))
+            : Expression.Convert(Expression.Convert(e, ClrOf(t)), typeof(double));
 
         switch (op)
         {
@@ -452,6 +485,16 @@ public static class ExpressionCompiler
             var unboxed = Expression.Convert(boxedValue, typeof(long));
             var promote = Expression.Call(
                 typeof(DecimalRuntime).GetMethod(nameof(DecimalRuntime.FromInt64))!,
+                unboxed);
+            return (promote, Clast.DatabaseDecimal.DecimalType.Numeric(38, 0));
+        }
+
+        if (srcType is SqlHugeintType)
+        {
+            // Its mantissa as is: the kernel's result type check raises past 38 digits.
+            var unboxed = Expression.Convert(boxedValue, typeof(Int128));
+            var promote = Expression.Call(
+                typeof(HugeintRuntime).GetMethod(nameof(HugeintRuntime.ToDecimal))!,
                 unboxed);
             return (promote, Clast.DatabaseDecimal.DecimalType.Numeric(38, 0));
         }
@@ -741,6 +784,11 @@ public static class ExpressionCompiler
             return BuildCastFromDecimal(operand, sourceDec, cast.Type, dstClr);
         }
 
+        if (cast.Type is SqlHugeintType || cast.Operand.Type is SqlHugeintType)
+        {
+            return BuildHugeintCast(cast, operand);
+        }
+
         if (srcClr == dstClr)
         {
             return operand;
@@ -898,6 +946,54 @@ public static class ExpressionCompiler
         return Expression.Condition(isNull, NullObject, converted);
     }
 
+    /// <summary>
+    /// A cast to or from HUGEINT other than with a DECIMAL (<see cref="BuildCastToDecimal"/>,
+    /// <see cref="BuildCastFromDecimal"/>), through <see cref="HugeintRuntime"/>: to an INTEGER or BIGINT
+    /// range-checked; from a DOUBLE or REAL rounded half to even and range-checked; to and from BOOLEAN as an
+    /// integer's; to text its digits; from text as BIGINT's text is read in the dialect
+    /// (<see cref="ResolvedCast.StrictIntegerText"/>). Any other pair is refused, as for BIGINT.
+    /// </summary>
+    private static Expression BuildHugeintCast(ResolvedCast cast, Expression operand)
+    {
+        var from = cast.Operand.Type;
+        var to = cast.Type;
+        if (from is SqlHugeintType && to is SqlHugeintType)
+        {
+            return operand;
+        }
+
+        (string Method, Type Input)? conversion = to is SqlHugeintType
+            ? from switch
+            {
+                SqlIntegerType => (nameof(HugeintRuntime.FromInt32), typeof(int)),
+                SqlBigintType => (nameof(HugeintRuntime.FromInt64), typeof(long)),
+                SqlDoubleType => (nameof(HugeintRuntime.FromDouble), typeof(double)),
+                SqlRealType => (nameof(HugeintRuntime.FromSingle), typeof(float)),
+                SqlBooleanType => (nameof(HugeintRuntime.FromBoolean), typeof(bool)),
+                SqlVarcharType => (cast.StrictIntegerText ? nameof(HugeintRuntime.ParseUtf8Strict) : nameof(HugeintRuntime.ParseUtf8), typeof(Utf8String)),
+                _ => null,
+            }
+            : to switch
+            {
+                SqlIntegerType => (nameof(HugeintRuntime.ToInt32), typeof(Int128)),
+                SqlBigintType => (nameof(HugeintRuntime.ToInt64), typeof(Int128)),
+                SqlDoubleType => (nameof(HugeintRuntime.ToDouble), typeof(Int128)),
+                SqlRealType => (nameof(HugeintRuntime.ToSingle), typeof(Int128)),
+                SqlBooleanType => (nameof(HugeintRuntime.ToBoolean), typeof(Int128)),
+                SqlVarcharType => (nameof(HugeintRuntime.ToUtf8), typeof(Int128)),
+                _ => null,
+            };
+        if (conversion is not { } c)
+        {
+            throw new InvalidOperationException($"unsupported CAST from {from.Display} to {to.Display}");
+        }
+
+        var converted = Expression.Call(
+            typeof(HugeintRuntime).GetMethod(c.Method, [c.Input])!, Expression.Convert(operand, c.Input));
+        return Expression.Condition(
+            Expression.Equal(operand, NullObject), NullObject, Expression.Convert(converted, typeof(object)));
+    }
+
     private static Expression BuildFunction(ResolvedFunctionCall fn, ParameterExpression row)
     {
         return ScalarFunctionRegistry.BuildStructural(fn, arg => Build(arg, row));
@@ -934,6 +1030,16 @@ public static class ExpressionCompiler
                 typeof(DecimalRuntime).GetMethod(nameof(DecimalRuntime.RescaleChecked))!,
                 Expression.New(typeof(Clast.DatabaseDecimal.Values.Decimal128).GetConstructor([typeof(Int128)])!, asInt128),
                 Expression.Constant(0), Expression.Constant(targetType)), typeof(object));
+        }
+        else if (srcType is SqlHugeintType)
+        {
+            // Its digits at scale 0, rescaled to the target's scale; past the precision an overflow.
+            var asDecimal = Expression.Call(
+                typeof(HugeintRuntime).GetMethod(nameof(HugeintRuntime.ToDecimal))!,
+                Expression.Convert(operand, typeof(Int128)));
+            converted = Expression.Convert(Expression.Call(
+                typeof(DecimalRuntime).GetMethod(nameof(DecimalRuntime.RescaleChecked))!,
+                asDecimal, Expression.Constant(0), Expression.Constant(targetType)), typeof(object));
         }
         else if (srcType is SqlDoubleType or SqlRealType)
         {
@@ -1004,6 +1110,15 @@ public static class ExpressionCompiler
                 : toDouble;
             converted = Expression.Convert(cast, typeof(object));
         }
+        else if (dstType is SqlHugeintType)
+        {
+            // Rounded half away from zero, as to BIGINT; every DECIMAL(38, s) fits.
+            var cast = Expression.Call(
+                typeof(HugeintRuntime).GetMethod(nameof(HugeintRuntime.FromDecimal))!,
+                unboxed,
+                Expression.Constant(src.Scale));
+            converted = Expression.Convert(cast, typeof(object));
+        }
         else if (dstClr == typeof(int) || dstClr == typeof(long))
         {
             var cast = Expression.Call(
@@ -1028,6 +1143,7 @@ public static class ExpressionCompiler
     {
         SqlIntegerType => typeof(int),
         SqlBigintType => typeof(long),
+        SqlHugeintType => typeof(Int128),
         SqlRealType => typeof(float),
         SqlDoubleType => typeof(double),
         SqlDecimalType => typeof(Clast.DatabaseDecimal.Values.Decimal128),
@@ -1508,6 +1624,9 @@ internal static class SqlCasts
 
     /// <summary><c>SIGN</c> of a BIGINT, in its own type.</summary>
     public static long Sign(long v) => Math.Sign(v);
+
+    /// <summary>SIGN of a HUGEINT, in its type (as BIGINT's is in BIGINT; DuckDB's is a TINYINT).</summary>
+    public static Int128 Sign(Int128 v) => Int128.Sign(v);
 
     public static string NumericToString(decimal v) => v.ToString(CultureInfo.InvariantCulture);
 }

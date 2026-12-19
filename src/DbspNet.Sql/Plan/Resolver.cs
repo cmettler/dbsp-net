@@ -1912,11 +1912,14 @@ public sealed partial class Resolver
                 }
 
                 orderKey = orderKeys[0];
-                if (orderKey.Expression.Type is not (SqlIntegerType or SqlBigintType
+
+                // A HUGEINT key (a SUM of integers under SqlDialect.DuckDb) orders by its value; the frame's RANGE
+                // arithmetic runs in BIGINT, so a key value past BIGINT is a data error (MonotoneKey.WindowOrderValue).
+                if (orderKey.Expression.Type is not (SqlIntegerType or SqlBigintType or SqlHugeintType
                     or SqlDateType or SqlTimeType or SqlTimestampType))
                 {
                     throw new ResolveException(
-                        "an ordered window aggregate requires an integer (INT/BIGINT) or temporal " +
+                        "an ordered window aggregate requires an integer (INT/BIGINT/HUGEINT) or temporal " +
                         "(DATE/TIME/TIMESTAMP) ORDER BY key in v1");
                 }
 
@@ -2048,17 +2051,18 @@ public sealed partial class Resolver
 
             case SqlIntegerType:
             case SqlBigintType:
+            case SqlHugeintType:
                 return lit.Value switch
                 {
                     long n => NonNegativeOffset(n),
                     int ni => NonNegativeOffset(ni),
                     _ => throw new ResolveException(
-                        "a RANGE frame offset over an integer ORDER BY key must be an integer constant"),
+                        "a RANGE frame offset over an integer ORDER BY key must be an integer constant within BIGINT"),
                 };
 
             default:
                 throw new ResolveException(
-                    "a bounded RANGE frame requires an integer (INT/BIGINT) or temporal (DATE/TIME/TIMESTAMP) " +
+                    "a bounded RANGE frame requires an integer (INT/BIGINT/HUGEINT) or temporal (DATE/TIME/TIMESTAMP) " +
                     "ORDER BY key");
         }
     }
@@ -4495,6 +4499,7 @@ public sealed partial class Resolver
     {
         SqlIntegerType => 10, // 2,147,483,647
         SqlBigintType => 19, // 9,223,372,036,854,775,807
+        SqlHugeintType => 39, // 170,141,183,460,469,231,731,687,303,715,884,105,727
         SqlDecimalType d => d.Precision - d.Scale,
         _ => null,
     };
@@ -5759,6 +5764,7 @@ public sealed partial class Resolver
         // unboxes by CLR type at runtime, so the stored value's CLR type must
         // match the resolved SQL type.
         LiteralKind.Integer => NarrowIntegerLiteral((long)lit.Value!),
+        LiteralKind.Decimal when lit.IntegerText => IntegerPastBigint((Decimal128)lit.Value!),
         LiteralKind.Decimal => new ResolvedLiteral(lit.Kind, lit.Value,
             new SqlDecimalType(38, lit.DecimalScale, false)),
         LiteralKind.Float => new ResolvedLiteral(lit.Kind, lit.Value, new SqlDoubleType(false)),
@@ -5771,6 +5777,60 @@ public sealed partial class Resolver
         LiteralKind.Null => new ResolvedLiteral(lit.Kind, null, SqlNullType.Instance),
         _ => throw new ResolveException($"unknown literal kind {lit.Kind}"),
     };
+
+    /// <summary>
+    /// An integer literal past BIGINT: a HUGEINT under <see cref="SqlDialect.DuckDb"/>, as in DuckDB 2.0.1 (decided
+    /// with the user on 2026-12-19); in the other dialects a DECIMAL(38, 0), as before, which holds 38 digits.
+    /// </summary>
+    private static ResolvedLiteral IntegerPastBigint(Decimal128 value)
+    {
+        if (SqlDialectMode.IsDuckDb)
+        {
+            return new ResolvedLiteral(LiteralKind.Integer, value.Mantissa, new SqlHugeintType(false));
+        }
+
+        if (!IngestValidation.FitsPrecision(value.Mantissa, 38))
+        {
+            throw new ResolveException($"integer literal {value.Mantissa} does not fit DECIMAL(38, 0) (it is a HUGEINT under the DuckDB dialect)");
+        }
+
+        return new ResolvedLiteral(LiteralKind.Decimal, value, new SqlDecimalType(38, 0, false));
+    }
+
+    /// <summary>
+    /// Minus signs before an integer literal, as DuckDB reads them: part of the literal, in any number and with
+    /// parentheses between them, the literal typed by its signed value. Only values past the INTEGER range change
+    /// type that way, and only under <see cref="SqlDialect.DuckDb"/>, where a literal past BIGINT is a HUGEINT:
+    /// <c>-9223372036854775808</c> is a BIGINT, <c>-(-9223372036854775808)</c> and
+    /// <c>-9223372036854775809</c> HUGEINTs. A plus sign between them stops the folding, as in DuckDB
+    /// (<see cref="LiteralExpression.AfterPlus"/>). Null when <paramref name="ast"/> negated is not such a literal
+    /// of a type that changes: the negation stays a negation.
+    /// </summary>
+    private static ResolvedExpression? NegatedLiteral(Expression ast, ResolvedExpression operand)
+    {
+        if (ast is not (LiteralExpression { AfterPlus: false } or UnaryExpression { Operator: UnaryOperator.Negate }))
+        {
+            return null;
+        }
+
+        Int128 value;
+        switch (operand)
+        {
+            case ResolvedLiteral { Type: SqlHugeintType, Value: Int128 h }:
+                value = h;
+                break;
+            case ResolvedLiteral { Type: SqlBigintType, Value: long.MinValue }:
+                value = long.MinValue;
+                break;
+            default:
+                return null;
+        }
+
+        var negated = -value;
+        return negated >= long.MinValue && negated <= long.MaxValue
+            ? new ResolvedLiteral(LiteralKind.Integer, (long)negated, new SqlBigintType(false))
+            : new ResolvedLiteral(LiteralKind.Integer, negated, new SqlHugeintType(false));
+    }
 
     private static ResolvedLiteral NarrowIntegerLiteral(long v)
     {
@@ -5892,7 +5952,7 @@ public sealed partial class Resolver
             throw new ResolveException("unary - requires a numeric operand");
         }
 
-        return new ResolvedUnary(un.Operator, operand, operand.Type);
+        return NegatedLiteral(un.Operand, operand) ?? new ResolvedUnary(un.Operator, operand, operand.Type);
     }
 
     private static ResolvedExpression ResolveBinary(
@@ -5988,6 +6048,15 @@ public sealed partial class Resolver
             return ResolveTemporalArithmetic(op, left, right);
         }
 
+        if (HugeintWithDecimal(op, left.Type, right.Type) is { } typed)
+        {
+            // A DOUBLE takes both operands as DOUBLEs; the exact remainder takes them as they are, as a HUGEINT past
+            // 38 digits would not cast to its DECIMAL(38, 0).
+            return typed is SqlDoubleType
+                ? new ResolvedBinary(op, MaybeCast(left, typed), MaybeCast(right, typed), typed)
+                : new ResolvedBinary(op, left, right, typed);
+        }
+
         // If neither side is decimal, and both are numeric, the existing
         // common-type promotion lattice produces an INT/BIGINT/REAL/DOUBLE
         // result that the compiler handles directly.
@@ -6024,6 +6093,27 @@ public sealed partial class Resolver
         }
 
         return BuildDecimalArithmetic(op, left, right);
+    }
+
+    /// <summary>
+    /// The type of <c>/</c> and <c>%</c> of a HUGEINT and a DECIMAL, as DuckDB 2.0.1 types them (docs/design-hugeint.md):
+    /// a quotient is a DOUBLE; a remainder a DECIMAL(38, 0) when the decimal's scale is 0, else a DOUBLE, since
+    /// DuckDB's remainder of a DECIMAL(38, 0) and a DECIMAL(p, s) would need 38 + s digits. Null for any other
+    /// operator or pair: <c>+</c>, <c>-</c> and <c>*</c> take the decimal rules, which give DuckDB's DECIMAL(38, s).
+    /// </summary>
+    private static SqlType? HugeintWithDecimal(BinaryOperator op, SqlType left, SqlType right)
+    {
+        if (op is not (BinaryOperator.Divide or BinaryOperator.Modulo)
+            || (left, right) is not ((SqlHugeintType, SqlDecimalType) or (SqlDecimalType, SqlHugeintType)))
+        {
+            return null;
+        }
+
+        var nullable = left.Nullable || right.Nullable;
+        var scale = left is SqlDecimalType l ? l.Scale : ((SqlDecimalType)right).Scale;
+        return op == BinaryOperator.Modulo && scale == 0
+            ? new SqlDecimalType(38, 0, nullable)
+            : new SqlDoubleType(nullable);
     }
 
     /// <summary>
@@ -6145,9 +6235,10 @@ public sealed partial class Resolver
             $"operator {op} is not defined for operands {lt.Display} and {rt.Display}");
     }
 
-    /// <summary>INT/BIGINT/REAL/DOUBLE may scale an interval (DECIMAL not yet).</summary>
+    /// <summary>INT/BIGINT/HUGEINT/REAL/DOUBLE may scale an interval (DECIMAL not yet), as DuckDB lets a HUGEINT (a SUM
+    /// of integers under its dialect) scale one.</summary>
     private static bool IsScalableNumeric(SqlType t) =>
-        t is SqlIntegerType or SqlBigintType or SqlRealType or SqlDoubleType;
+        t is SqlIntegerType or SqlBigintType or SqlHugeintType or SqlRealType or SqlDoubleType;
 
     private static bool SameTemporalKind(SqlType a, SqlType b) =>
         (a is SqlDateType && b is SqlDateType)
@@ -6839,7 +6930,7 @@ public sealed partial class Resolver
             throw new ResolveException("unary - requires a numeric operand");
         }
 
-        return new ResolvedUnary(un.Operator, op, op.Type);
+        return NegatedLiteral(un.Operand, op) ?? new ResolvedUnary(un.Operator, op, op.Type);
     }
 
     private static ResolvedExpression BuildBinaryPost(
@@ -7094,11 +7185,15 @@ public sealed partial class Resolver
         // SQL semantics: SUM promotes small integers to a wider result. Keep
         // it conservative — INT→BIGINT, BIGINT→BIGINT, DECIMAL→DECIMAL,
         // REAL→DOUBLE, DOUBLE→DOUBLE. SUM of empty set is NULL, so result is
-        // always nullable.
+        // always nullable. Under SqlDialect.DuckDb an INTEGER or BIGINT sums into a
+        // HUGEINT, as in DuckDB 2.0.1 (decided with the user on 2026-12-19); a HUGEINT
+        // sums into a HUGEINT in every dialect.
         return t switch
         {
+            SqlIntegerType or SqlBigintType when SqlDialectMode.IsDuckDb => new SqlHugeintType(true),
             SqlIntegerType => new SqlBigintType(true),
             SqlBigintType => new SqlBigintType(true),
+            SqlHugeintType => new SqlHugeintType(true),
             SqlDecimalType d => new SqlDecimalType(d.Precision, d.Scale, true),
             SqlRealType => new SqlDoubleType(true),
             SqlDoubleType => new SqlDoubleType(true),

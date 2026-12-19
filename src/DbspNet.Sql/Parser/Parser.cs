@@ -297,6 +297,10 @@ public sealed class Parser
                 // still be named float.
                 Advance();
                 return new SqlTypeSpec("DOUBLE PRECISION");
+            case TokenKind.Identifier when t.Text is "hugeint" or "int128":
+                // DuckDB's 128-bit integer; contextual words, as FLOAT is.
+                Advance();
+                return new SqlTypeSpec("HUGEINT");
             case TokenKind.Row:
                 return ParseRowTypeSpec();
             case TokenKind.Identifier when t.Text == "struct" && PeekAt(1).Kind == TokenKind.LParen:
@@ -1881,7 +1885,11 @@ public sealed class Parser
         if (Peek().Kind == TokenKind.Plus)
         {
             Advance();
-            return ParseUnary();
+
+            // A plus sign changes no value, but DuckDB keeps it as an operator: a minus sign before it does not
+            // fold into the literal after it (-(+9223372036854775808) is a HUGEINT negation).
+            var operand = ParseUnary();
+            return operand is LiteralExpression literal ? literal with { AfterPlus = true } : operand;
         }
 
         return ParsePostfix(ParsePrimary());
@@ -2026,6 +2034,7 @@ public sealed class Parser
                     new Clast.DatabaseDecimal.Values.Decimal128(t.DecimalMantissa))
                 {
                     DecimalScale = t.DecimalScale,
+                    IntegerText = t.IntegerText,
                 };
             case TokenKind.FloatLiteral:
                 Advance();

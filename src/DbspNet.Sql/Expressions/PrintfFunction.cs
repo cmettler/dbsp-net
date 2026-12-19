@@ -41,6 +41,8 @@ internal sealed class PrintfFunction : IScalarFunction
             cast.Add(a.Type switch
             {
                 SqlIntegerType or SqlBigintType => BuiltinScalarFunctions.MaybeCast(a, new SqlBigintType(a.Type.Nullable)),
+                // An integer of 128 bits, as fmt formats DuckDB's HUGEINT.
+                SqlHugeintType => a,
                 SqlDecimalType or SqlRealType or SqlDoubleType => BuiltinScalarFunctions.MaybeCast(a, new SqlDoubleType(a.Type.Nullable)),
                 SqlVarcharType or SqlBooleanType => a,
                 SqlNullType or SqlDateType or SqlTimeType or SqlTimestampType or SqlIntervalType =>
@@ -61,8 +63,8 @@ internal sealed class PrintfFunction : IScalarFunction
 }
 
 /// <summary>
-/// DuckDB's printf over the values <see cref="PrintfFunction"/> passes (a <see cref="long"/>, a <see cref="double"/>,
-/// a <see cref="Utf8String"/> or a <see cref="bool"/>), its parser ported as it is and its formatting as measured on
+/// DuckDB's printf over the values <see cref="PrintfFunction"/> passes (a <see cref="long"/>, an <see cref="Int128"/>
+/// (a HUGEINT, an integer of 128 bits), a <see cref="double"/>, a <see cref="Utf8String"/> or a <see cref="bool"/>), its parser ported as it is and its formatting as measured on
 /// DuckDB 2.0.1. A specification is <c>%[n$][flags][width][.precision][length]type</c>:
 /// <list type="bullet">
 /// <item><description>flags <c>-</c> (left), <c>+</c> and space (the sign; the last one counts), <c>#</c>, <c>0</c>
@@ -72,9 +74,13 @@ internal sealed class PrintfFunction : IScalarFunction
 /// precision) separates thousands by points. Width and precision may be <c>*</c> (the next argument; a negative
 /// width aligns left, a negative precision is 0). Arguments are taken in order or by <c>n$</c>, not both.</description></item>
 /// <item><description>length <c>hh</c> and <c>h</c> narrow an integer to 8 and 16 bits (signed for <c>d i</c>,
-/// else unsigned); <c>l ll j z t L</c> change nothing.</description></item>
+/// else unsigned); <c>l ll j z t</c> narrow a signed type (<c>d i</c>) to 64 bits and leave an unsigned one the
+/// integer's own width, as fmt's <c>long long</c> conversion does in DuckDB (DbspNet reads <c>l</c> as a 64-bit
+/// <c>long</c>, as DuckDB on Linux and macOS does; on Windows DuckDB's is 32 bits); <c>L</c> converts nothing, so
+/// an unsigned type writes a negative integer with its sign (<c>%Lx</c> of -1 is <c>-1</c>). They change only a
+/// HUGEINT, but <c>L</c>, which changes a negative BIGINT too.</description></item>
 /// <item><description>an integer (a boolean is 1 or 0 for any type but <c>s</c>): <c>d i n</c> decimal, <c>u</c>
-/// and <c>x X o b B</c> of its unsigned 64-bit value (<c>#</c> adds <c>0x 0X 0 0b 0B</c>, not to 0), <c>c</c> the
+/// and <c>x X o b B</c> of its unsigned value in its width (64 bits for a BIGINT, 128 for a HUGEINT) (<c>#</c> adds <c>0x 0X 0 0b 0B</c>, not to 0), <c>c</c> the
 /// character of its low byte (below 128 here; right-aligned, as DuckDB's). A precision is a least number of
 /// digits; a sign applies in every radix.</description></item>
 /// <item><description>a double: <c>f F e E g G</c> rounded once from its binary value, ties to even (<c>#</c> keeps
@@ -213,14 +219,14 @@ internal static class Printf
             }
 
             var value = index < 0 ? args.Next() : args.Numbered(index);
-            if (spec.Alt && value is long or bool && Integer(value, 'd') == 0)
+            if (spec.Alt && value is long or Int128 or bool && Integer(value, 'd') == 0)
             {
                 spec.Alt = false;
             }
 
             if (spec.Fill == '0')
             {
-                if (value is long or double or bool)
+                if (value is long or Int128 or double or bool)
                 {
                     spec.Align = Align.Numeric;
                 }
@@ -230,25 +236,31 @@ internal static class Printf
                 }
             }
 
-            // The length: hh and h narrow an integer, the others change nothing.
-            var narrow = 64;
+            // The length: hh and h narrow an integer, l ll j z t make it a long long, L converts nothing.
+            var length = IntLength.None;
             if (i < format.Length)
             {
                 var next = i + 1 < format.Length ? format[i + 1] : '\0';
                 switch (format[i])
                 {
                     case 'h' when next == 'h':
-                        narrow = 8;
+                        length = IntLength.Char;
                         i += 2;
                         break;
                     case 'h':
-                        narrow = 16;
+                        length = IntLength.Short;
                         i++;
                         break;
                     case 'l' when next == 'l':
+                        length = IntLength.LongLong;
                         i += 2;
                         break;
-                    case 'l' or 'j' or 'z' or 't' or 'L':
+                    case 'l' or 'j' or 'z' or 't':
+                        length = IntLength.LongLong;
+                        i++;
+                        break;
+                    case 'L':
+                        length = IntLength.Unconverted;
                         i++;
                         break;
                 }
@@ -272,7 +284,8 @@ internal static class Printf
 
             sb.Append(value switch
             {
-                long n => FormatInteger(n, narrow, spec),
+                long n => FormatInteger(n, length, 64, spec),
+                Int128 n => FormatInteger(n, length, 128, spec),
                 double d => FormatDouble(d, spec),
                 _ => FormatText(value, spec),
             });
@@ -375,7 +388,7 @@ internal static class Printf
 
     private static string Kind(object value) => value switch
     {
-        long => "int",
+        long or Int128 => "int",
         double => "float",
         bool => "bool",
         _ => "string",
@@ -387,6 +400,7 @@ internal static class Printf
     private static long Integer(object value, char type) => value switch
     {
         long l => l,
+        Int128 h => (long)Int128.Clamp(h, long.MinValue, long.MaxValue),
         bool b => b ? 1 : 0,
         _ when type == '*' => throw new FormatException("width is not integer"),
         _ => throw TypeError(type, value),
@@ -394,22 +408,54 @@ internal static class Printf
 
     // ---- integers ----
 
-    private static string FormatInteger(long value, int narrow, Spec spec)
+    /// <summary>A length modifier's conversion of an integer, as fmt's printf makes it in DuckDB.</summary>
+    private enum IntLength
+    {
+        /// <summary>None: the integer in its own width.</summary>
+        None,
+
+        /// <summary><c>hh</c>: 8 bits.</summary>
+        Char,
+
+        /// <summary><c>h</c>: 16 bits.</summary>
+        Short,
+
+        /// <summary><c>l ll j z t</c>: a signed type 64 bits, an unsigned one the integer's own width.</summary>
+        LongLong,
+
+        /// <summary><c>L</c>: no conversion; an unsigned type writes a negative value with its sign.</summary>
+        Unconverted,
+    }
+
+    /// <param name="length">The length modifier's conversion.</param>
+    /// <param name="width">The integer's own width: 64 (a BIGINT) or 128 (a HUGEINT), which fixes its two's
+    /// complement for an unsigned type.</param>
+    private static string FormatInteger(Int128 value, IntLength length, int width, Spec spec)
     {
         var type = spec.Type;
         var signed = type is 'd' or 'i';
-        var bits = narrow switch
+        var bits = length switch
         {
-            8 => signed ? (ulong)(long)(sbyte)value : (byte)value,
-            16 => signed ? (ulong)(long)(short)value : (ushort)value,
-            _ => (ulong)value,
+            IntLength.Char => 8,
+            IntLength.Short => 16,
+            IntLength.LongLong when signed => 64,
+            _ => width,
         };
-        var negative = signed && (long)bits < 0;
-        var magnitude = negative ? (ulong)(-(Int128)(long)bits) : bits;
+        var (signedValue, unsignedBits) = bits switch
+        {
+            8 => ((Int128)(sbyte)value, (UInt128)(byte)value),
+            16 => ((Int128)(short)value, (UInt128)(ushort)value),
+            64 => ((Int128)(long)value, (UInt128)(ulong)(long)value),
+            _ => (value, (UInt128)value),
+        };
+        var withSign = signed || length == IntLength.Unconverted;
+        var negative = withSign && signedValue < 0;
+        // -MIN wraps to MIN, whose bits are its magnitude, 2^127.
+        var magnitude = !withSign ? unsignedBits : negative ? (UInt128)(-signedValue) : (UInt128)signedValue;
 
         if (type == 'c')
         {
-            var code = (byte)bits;
+            var code = (byte)unsignedBits;
             if (code >= 128)
             {
                 throw new FormatException($"printf's %c writes a character code below 128, not {code}");
@@ -438,11 +484,11 @@ internal static class Printf
                     prefix += spec.Alt ? "0" + type : "";
                     break;
                 case 'b' or 'B':
-                    digits = Convert.ToString(unchecked((long)magnitude), 2);
+                    digits = magnitude.ToString("b", CultureInfo.InvariantCulture);
                     prefix += spec.Alt ? "0" + type : "";
                     break;
                 case 'o':
-                    digits = Convert.ToString(unchecked((long)magnitude), 8);
+                    digits = Octal(magnitude);
                     if (spec.Alt && spec.Precision <= digits.Length && magnitude != 0)
                     {
                         prefix += "0";
@@ -455,6 +501,22 @@ internal static class Printf
         }
 
         return Number(prefix, digits, spec);
+    }
+
+    private static string Octal(UInt128 value)
+    {
+        if (value == 0)
+        {
+            return "0";
+        }
+
+        var digits = new StringBuilder(43);
+        for (; value != 0; value >>= 3)
+        {
+            digits.Insert(0, (char)('0' + (int)(value & 7)));
+        }
+
+        return digits.ToString();
     }
 
     /// <summary>fmt's <c>write_int</c>: under the 0 flag zeros between the prefix and the digits up to the width;

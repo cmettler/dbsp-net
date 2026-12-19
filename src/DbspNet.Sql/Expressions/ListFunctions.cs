@@ -238,6 +238,21 @@ internal static class ListValues
         }
     }
 
+    /// <summary>
+    /// A slice's bound: an integer, or a HUGEINT cast to BIGINT, range-checked, as DuckDB casts one (a HUGEINT is a
+    /// SUM of integers under its dialect); DuckDB takes no HUGEINT as a list index.
+    /// </summary>
+    public static ResolvedExpression SliceBound(string name, ResolvedExpression e)
+    {
+        if (e.Type is SqlHugeintType)
+        {
+            return new ResolvedCast(e, new SqlBigintType(e.Type.Nullable));
+        }
+
+        RequireInteger(name, e);
+        return e;
+    }
+
     /// <summary><paramref name="e"/> as <paramref name="target"/>: itself, a typed NULL, or a cast.</summary>
     public static ResolvedExpression Coerce(ResolvedExpression e, SqlType target)
     {
@@ -525,9 +540,9 @@ internal static class ListFunctions
         }
 
         var list = ListValues.RequireList(name, args[0]);
-        ListValues.RequireInteger(name, args[1]);
-        ListValues.RequireInteger(name, args[2]);
-        return new ResolvedFunctionCall(name, args, list.WithNullable(ListValues.AnyNullable(args)));
+        var begin = ListValues.SliceBound(name, args[1]);
+        var end = ListValues.SliceBound(name, args[2]);
+        return new ResolvedFunctionCall(name, [args[0], begin, end], list.WithNullable(ListValues.AnyNullable(args)));
     }
 
     /// <summary>A list and a value of its element type: both cast to the type they share.</summary>

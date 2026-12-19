@@ -280,6 +280,12 @@ internal sealed class SqlSumAggregator : SqlAggregator
         public long DistinctNonNullRows;
     }
 
+    private sealed class SumStateHugeint
+    {
+        public Int256 Sum; // HugeintSum: exact, checked only at the result
+        public long DistinctNonNullRows;
+    }
+
     private sealed class SumStateDouble
     {
         public double Sum;
@@ -326,6 +332,31 @@ internal sealed class SqlSumAggregator : SqlAggregator
                     n = checked((long)(n + nExact));
 
                     return SumPresence.Present(_summedWeight, any, n) ? BigintSum.Result(sum) : null;
+                }
+
+            case SqlHugeintType:
+                {
+                    // An INTEGER, BIGINT (SqlDialect.DuckDb) or HUGEINT argument, summed exactly in Int256.
+                    Int256 sum = Int256.Zero;
+                    var any = false;
+                    long n = 0;
+                    Int128 nExact = 0; // #49: summed exactly, narrowed once
+                    foreach (var (row, w) in rows)
+                    {
+                        var v = _argExtract(row);
+                        if (v is null)
+                        {
+                            continue;
+                        }
+
+                        sum = HugeintSum.Add(sum, HugeintRuntime.IntegerToInt128(v), w.Value);
+                        any = true;
+                        nExact += w.Value;
+                    }
+
+                    n = checked((long)(n + nExact));
+
+                    return SumPresence.Present(_summedWeight, any, n) ? HugeintSum.Result(sum) : null;
                 }
 
             case SqlDoubleType:
@@ -423,6 +454,28 @@ internal sealed class SqlSumAggregator : SqlAggregator
                     return SumPresence.Present(_summedWeight, s.DistinctNonNullRows) ? (object)BigintSum.Result(s.Sum) : null;
                 }
 
+            case SqlHugeintType:
+                {
+                    var s = state as SumStateHugeint ?? new SumStateHugeint();
+                    Int128 summed = 0; // #49: the summed presence, exact over the delta
+                    foreach (var (row, w) in delta)
+                    {
+                        var v = _argExtract(row);
+                        if (v is null)
+                        {
+                            continue;
+                        }
+
+                        s.Sum = HugeintSum.Add(s.Sum, HugeintRuntime.IntegerToInt128(v), w.Value);
+                        SumPresence.Track(_summedWeight, ref s.DistinctNonNullRows, ref summed, row, w.Value, after);
+                    }
+
+                    SumPresence.Settle(ref s.DistinctNonNullRows, summed);
+
+                    state = s;
+                    return SumPresence.Present(_summedWeight, s.DistinctNonNullRows) ? (object)HugeintSum.Result(s.Sum) : null;
+                }
+
             case SqlDoubleType:
                 {
                     var s = state as SumStateDouble ?? new SumStateDouble { Exact = _exactDouble ? new ExactDoubleSum() : null };
@@ -489,7 +542,7 @@ internal sealed class SqlSumAggregator : SqlAggregator
         return DecimalRuntime.NarrowSumToDecimal(sum, t.Precision, t.Scale);
     }
 
-    // Only the DOUBLE accumulator is order-sensitive. The BIGINT and DECIMAL forms
+    // Only the DOUBLE accumulator is order-sensitive. The BIGINT, HUGEINT and DECIMAL forms
     // accumulate in exact integer arithmetic (Int128 / Int256), so folding the restored
     // group reproduces them bit-for-bit and there is nothing to persist; so does the exact
     // DOUBLE sum.
@@ -684,6 +737,7 @@ internal sealed class SqlAvgAggregator : SqlAggregator
     private readonly SqlType _resultType;
 
     private readonly bool _exactInteger;
+    private readonly bool _hugeint;
     private readonly bool _exactDouble;
 
     /// <param name="argumentType">The argument's type. An integer argument is summed exactly
@@ -698,6 +752,7 @@ internal sealed class SqlAvgAggregator : SqlAggregator
         _resultType = resultType;
         _exactInteger = resultType is SqlIntegerType or SqlBigintType
             || argumentType is SqlIntegerType or SqlBigintType;
+        _hugeint = argumentType is SqlHugeintType;
         _exactDouble = exactDouble;
     }
 
@@ -712,6 +767,13 @@ internal sealed class SqlAvgAggregator : SqlAggregator
     {
         // Int128 so Σ(value × weight) over BIGINT cannot wrap: the mean narrows back.
         public Int128 Sum;
+        public long NonNullCount;
+    }
+
+    private sealed class AvgStateHugeint
+    {
+        // As SUM's (HugeintSum): exact in Int256, its HUGEINT range checked once, at the result.
+        public Int256 Sum;
         public long NonNullCount;
     }
 
@@ -745,8 +807,32 @@ internal sealed class SqlAvgAggregator : SqlAggregator
         return _resultType is SqlIntegerType ? (object)checked((int)mean) : checked((long)mean);
     }
 
+    /// <summary>AVG of a HUGEINT: a DOUBLE, the exact sum (which must be a HUGEINT, as DuckDB's sum must) divided
+    /// once by the count, as DuckDB divides it.</summary>
+    private static object? FinishHugeint(Int256 sum, long count) =>
+        count == 0 ? null : HugeintRuntime.ToDouble(HugeintSum.Result(sum)) / count;
+
     public override object? Compute(IMultiset<StructuralRow, Z64> rows)
     {
+        if (_hugeint)
+        {
+            Int256 sum = Int256.Zero;
+            Int128 countExact = 0; // #49: summed exactly, narrowed once
+            foreach (var (row, w) in rows)
+            {
+                var v = _argExtract(row);
+                if (v is null)
+                {
+                    continue;
+                }
+
+                sum = HugeintSum.Add(sum, (Int128)v, w.Value);
+                countExact += w.Value;
+            }
+
+            return FinishHugeint(sum, checked((long)countExact));
+        }
+
         if (IsInteger)
         {
             Int128 sum = 0;
@@ -834,6 +920,28 @@ internal sealed class SqlAvgAggregator : SqlAggregator
         ZSet<StructuralRow, Z64> delta,
         IMultiset<StructuralRow, Z64> after)
     {
+        if (_hugeint)
+        {
+            var s = state as AvgStateHugeint ?? new AvgStateHugeint();
+            Int128 nonNullCountExact = 0; // #49: summed exactly, narrowed once
+            foreach (var (row, w) in delta)
+            {
+                var v = _argExtract(row);
+                if (v is null)
+                {
+                    continue;
+                }
+
+                s.Sum = HugeintSum.Add(s.Sum, (Int128)v, w.Value);
+                nonNullCountExact += w.Value;
+            }
+
+            s.NonNullCount = checked((long)(s.NonNullCount + nonNullCountExact));
+
+            state = s;
+            return FinishHugeint(s.Sum, s.NonNullCount);
+        }
+
         if (IsInteger)
         {
             var s = state as AvgStateInteger ?? new AvgStateInteger();
@@ -913,7 +1021,7 @@ internal sealed class SqlAvgAggregator : SqlAggregator
 
     // As with SUM: the DECIMAL and integer forms accumulate exactly, so only the
     // DOUBLE accumulator can drift when re-derived by folding.
-    public override bool CanPersistState => _resultType is SqlDoubleType && !_exactInteger && !_exactDouble;
+    public override bool CanPersistState => _resultType is SqlDoubleType && !_exactInteger && !_hugeint && !_exactDouble;
 
     public override void WriteState(IBufferWriter<byte> writer, object? state)
     {
@@ -1027,7 +1135,7 @@ internal sealed class SqlStddevAggregator : SqlAggregator
                 continue;
             }
 
-            var x = Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture);
+            var x = HugeintRuntime.NumericToDouble(v);
             if (s.ExactSum is null)
             {
                 s.Sum += x * w.Value;

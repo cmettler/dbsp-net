@@ -147,6 +147,7 @@ public static class StructuralRowHash
         double d => Cell(d),
         string s => Cell(s),
         Decimal128 m => Cell(m),
+        Int128 h => Cell(h),
         _ => Opaque(value),
     };
 
@@ -161,6 +162,14 @@ public static class StructuralRowHash
     public static ulong Cell(Decimal128 value) => value.StableHash64();
 
     public static ulong Cell(long value) => (ulong)value;
+
+    /// <summary>A HUGEINT by both halves: the low half, and the high half less the low half's sign extension,
+    /// multiplied, so that a value that fits a long (whose high half is that extension) seeds as the long does,
+    /// and no simple pattern of the bits (a value and its complement) seeds alike. Content-based, unlike
+    /// <see cref="Int128.GetHashCode"/>, which is seeded per process (it combines the halves through
+    /// <see cref="HashCode"/>).</summary>
+    public static ulong Cell(Int128 value) =>
+        (ulong)value ^ (((ulong)(value >> 64) - (ulong)((long)value >> 63)) * Prime);
 
     /// <summary>
     /// Deliberately the same as <see cref="Opaque"/> of the boxed form, so <c>int</c> need not sit

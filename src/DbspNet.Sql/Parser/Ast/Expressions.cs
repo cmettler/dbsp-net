@@ -25,6 +25,18 @@ public sealed record LiteralExpression(LiteralKind Kind, object? Value) : Expres
     /// <c>DECIMAL(38, scale)</c> without re-parsing the source.
     /// </summary>
     public byte DecimalScale { get; init; }
+
+    /// <summary>
+    /// A <see cref="LiteralKind.Decimal"/> literal written as an integer past the range of a long: under
+    /// <c>SqlDialect.DuckDb</c> a HUGEINT, as in DuckDB; in the other dialects a <c>DECIMAL(38, 0)</c>.
+    /// </summary>
+    public bool IntegerText { get; init; }
+
+    /// <summary>
+    /// Written after a unary plus, which DuckDB keeps as an operator: a minus sign before it negates the literal's
+    /// value rather than folding into the literal (the resolver's folding of a negated integer literal).
+    /// </summary>
+    public bool AfterPlus { get; init; }
 }
 
 public sealed record ColumnReference(string? Qualifier, string Name) : Expression;

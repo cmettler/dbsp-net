@@ -22,6 +22,7 @@ internal static class TypeInference
         // (ResolvedCast.NarrowIntegerBits).
         "SMALLINT" or "TINYINT" => new SqlIntegerType(nullable),
         "BIGINT" => new SqlBigintType(nullable),
+        "HUGEINT" => new SqlHugeintType(nullable),
         "REAL" => new SqlRealType(nullable),
         "DOUBLE PRECISION" => new SqlDoubleType(nullable),
         "DECIMAL" => new SqlDecimalType(spec.Parameter1 ?? 38, spec.Parameter2 ?? 0, nullable),
@@ -73,7 +74,7 @@ internal static class TypeInference
     };
 
     public static bool IsNumeric(SqlType t) =>
-        t is SqlIntegerType or SqlBigintType or SqlRealType or SqlDoubleType or SqlDecimalType;
+        t is SqlIntegerType or SqlBigintType or SqlHugeintType or SqlRealType or SqlDoubleType or SqlDecimalType;
 
     public static bool IsString(SqlType t) => t is SqlVarcharType;
 
@@ -115,9 +116,10 @@ internal static class TypeInference
         {
             1 => new SqlIntegerType(nullable),
             2 => new SqlBigintType(nullable),
-            3 => CombineDecimal(a, b, nullable),
-            4 => new SqlRealType(nullable),
-            5 => new SqlDoubleType(nullable),
+            3 => new SqlHugeintType(nullable),
+            4 => CombineDecimal(a, b, nullable),
+            5 => new SqlRealType(nullable),
+            6 => new SqlDoubleType(nullable),
             _ => throw new InvalidOperationException(),
         };
     }
@@ -240,13 +242,16 @@ internal static class TypeInference
         throw new ResolveException($"types {a.Display} and {b.Display} are not comparable");
     }
 
+    // HUGEINT ranks above BIGINT and below DECIMAL, as in DuckDB: HUGEINT with a DECIMAL(p, s) is a
+    // DECIMAL(38, s) (CombineDecimal reads an integer as 38 digits), with REAL a REAL.
     private static int NumericRank(SqlType t) => t switch
     {
         SqlIntegerType => 1,
         SqlBigintType => 2,
-        SqlDecimalType => 3,
-        SqlRealType => 4,
-        SqlDoubleType => 5,
+        SqlHugeintType => 3,
+        SqlDecimalType => 4,
+        SqlRealType => 5,
+        SqlDoubleType => 6,
         _ => 0,
     };
 
@@ -267,9 +272,9 @@ internal static class TypeInference
     /// grows scale by the sum of operand scales, division extends scale to
     /// preserve fractional precision, all clamped to 38 with scale-borrowing.
     ///
-    /// <para>Both operands must be at numeric rank ≤ 3 (INT / BIGINT / DECIMAL).
+    /// <para>Both operands must be at numeric rank ≤ 4 (INT / BIGINT / HUGEINT / DECIMAL).
     /// Non-decimal numeric operands are promoted to a DECIMAL of matching
-    /// precision (INT → DECIMAL(10, 0), BIGINT → DECIMAL(19, 0)).</para>
+    /// precision (INT → DECIMAL(10, 0), BIGINT → DECIMAL(19, 0), HUGEINT → DECIMAL(38, 0)).</para>
     /// </summary>
     public static SqlDecimalType DecimalArithmeticType(
         BinaryOperator op, SqlType a, SqlType b)
@@ -304,6 +309,9 @@ internal static class TypeInference
         SqlDecimalType d => Clast.DatabaseDecimal.DecimalType.Numeric(d.Precision, d.Scale),
         SqlIntegerType => Clast.DatabaseDecimal.DecimalType.Numeric(10, 0),
         SqlBigintType => Clast.DatabaseDecimal.DecimalType.Numeric(19, 0),
+        // 39 digits do not fit a DECIMAL: a HUGEINT counts as DECIMAL(38, 0), as in DuckDB, and a value
+        // past 38 digits raises when it is made a decimal.
+        SqlHugeintType => Clast.DatabaseDecimal.DecimalType.Numeric(38, 0),
         _ => throw new InvalidOperationException(
             $"non-decimal type {t.Display} reached decimal arithmetic path"),
     };

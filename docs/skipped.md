@@ -786,6 +786,12 @@ reflect that shape, not a backlog.
   check. The remaining hard upper bound is ~10^38 at the result column
   itself (Decimal128 capacity); supporting Decimal256-typed result
   columns is a future SQL-frontend extension.
+- **HUGEINT** (DuckDB's 128-bit integer, `INT128`) — **implemented** (2026-12-19, decided with the user;
+  `docs/design-hugeint.md`): `System.Int128`, between BIGINT and DECIMAL in the numeric lattice;
+  arithmetic, casts and text with DuckDB's rounding and errors; under `SqlDialect.DuckDb` an integer
+  literal past BIGINT and `SUM` of an INTEGER or BIGINT are HUGEINTs; an exact Int256 sum; Arrow
+  `Decimal128(38, 0)`. Typed path falls back; no block encoding (a trace with one stays managed). Not
+  built: DuckDB's `UHUGEINT` and `BIGNUM`.
 - **[P2]** Unsigned integer variants (`UINT8`, `UINT16`, etc.). Feldera
   supports them.
 - `TINYINT` / `SMALLINT` — **parsed**, widened to `INTEGER` (lossy, like

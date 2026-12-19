@@ -973,6 +973,13 @@ internal static class BuiltinScalarFunctions
                 unboxed => Expression.Call(method, unboxed));
         }
 
+        if (argType is SqlHugeintType)
+        {
+            // Int128.Abs's error is .NET's: DuckDB's names the value.
+            return NullPropagatingUnary(arg, typeof(Int128),
+                unboxed => Expression.Call(typeof(HugeintRuntime).GetMethod(nameof(HugeintRuntime.Abs))!, unboxed));
+        }
+
         var clr = ClrOf(argType);
         var mathMethod = typeof(Math).GetMethod(nameof(Math.Abs), new[] { clr })
             ?? throw new InvalidOperationException($"no Math.Abs({clr.Name}) overload");
@@ -982,7 +989,7 @@ internal static class BuiltinScalarFunctions
     internal static Expression BuildFloorCeil(Expression arg, SqlType argType, bool floor)
     {
         // Integer types: no-op (FLOOR(5) = 5, CEIL(5) = 5).
-        if (argType is SqlIntegerType or SqlBigintType)
+        if (argType is SqlIntegerType or SqlBigintType or SqlHugeintType)
         {
             return arg;
         }
@@ -1010,7 +1017,7 @@ internal static class BuiltinScalarFunctions
     private static Expression BuildRoundOver(Expression[] args, IReadOnlyList<ResolvedExpression> argTypes)
     {
         var argType = argTypes[0].Type;
-        if (argType is SqlIntegerType or SqlBigintType)
+        if (argType is SqlIntegerType or SqlBigintType or SqlHugeintType)
         {
             return args[0];
         }
@@ -1239,6 +1246,7 @@ internal static class BuiltinScalarFunctions
     {
         SqlIntegerType => typeof(int),
         SqlBigintType => typeof(long),
+        SqlHugeintType => typeof(Int128),
         SqlRealType => typeof(float),
         SqlDoubleType => typeof(double),
         SqlDecimalType => typeof(Clast.DatabaseDecimal.Values.Decimal128),

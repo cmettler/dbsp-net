@@ -64,6 +64,7 @@ internal static class HllHashing
         {
             long l => (ulong)l,
             int i => (ulong)(long)i,
+            Int128 h => Int128Seed(h),
             short s => (ulong)(long)s,
             byte b => b,
             bool flag => flag ? 1UL : 0UL,
@@ -101,6 +102,10 @@ internal static class HllHashing
         var high = (ulong)(mantissa >> 64);
         return low ^ RotateLeft(high, 32);
     }
+
+    // A HUGEINT by both halves, the high one multiplied: a rotation alone seeds a value and its complement alike
+    // (the least and the greatest HUGEINT among them).
+    private static ulong Int128Seed(Int128 value) => (ulong)value ^ ((ulong)(value >> 64) * 0x9E3779B97F4A7C15UL);
 
     private static ulong IntervalSeed(Interval value) =>
         (ulong)value.Micros ^ RotateLeft((ulong)(long)value.Months, 32);

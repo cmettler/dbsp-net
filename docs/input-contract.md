@@ -16,7 +16,7 @@ and what was built follow it.
 | D | VARCHAR is valid UTF-8 (Arrow) | **quarantine** | the row is an `error_view` row (`reject`: the push throws); `DBSPNET_INGEST_VALIDATE=off` passes bytes through |
 | E | a scalar subquery returns at most one row | **reject** | the step throws |
 | F | Arrow TIMESTAMP/TIME are in µs | **validate** | other units are rescaled; an overflow is rejected |
-| G | Arrow DECIMAL matches the declared type | **reject** / **quarantine** | another scale is a batch error and throws; a value beyond the precision is a row error, an `error_view` row (`reject`: throws) |
+| G | Arrow DECIMAL matches the declared type | **reject** / **quarantine** | another scale is a batch error and throws; a value beyond the precision is a row error, an `error_view` row (`reject`: throws). A HUGEINT column reads a decimal of scale 0, all 128 bits of it (docs/design-hugeint.md); another scale is a batch error |
 | H | Arrow change weights are well-formed | **reject** / **quarantine** | a non-string `_change_type` or a non-Int64 `__weight` column is a batch error and throws; an unknown or NULL `_change_type`, or a NULL `__weight`, is a row error, an `error_view` row whose weight is `null` (`reject`: throws) |
 | I | weights don't overflow | unchanged | `Z64` is `checked`; the step throws |
 | J | rows arrive within LATENESS | as Feldera | dropped, counted (`/stats` `lateRows`), and an `error_view` row (`late_row: Late row`) |

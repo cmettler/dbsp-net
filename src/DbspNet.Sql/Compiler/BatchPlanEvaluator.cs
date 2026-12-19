@@ -659,7 +659,7 @@ internal static class BatchPlanEvaluator
             var key = new StructuralRow(kvs);
             var orderValue = orderFn?.Invoke(row);
             var isNull = orderFn is not null && orderValue is null;
-            var value = orderValue is { } v ? MonotoneKey.Extract(v) : 0L;
+            var value = orderValue is { } v ? MonotoneKey.WindowOrderValue(v) : 0L;
             if (!parts.TryGetValue(key, out var lst))
             {
                 lst = new List<(StructuralRow, long, long, bool)>();

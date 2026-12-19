@@ -974,3 +974,33 @@ find    = "            return Instance.Compare(ra, rb);"
 replace = "            return ((IComparable)a).CompareTo(b);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.StructTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.StructsDuckDbTests"
 expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# HUGEINT (docs/design-hugeint.md): an Int128 cell's row hash is its content's, by both halves.
+
+# Int128.GetHashCode is seeded per process: a HUGEINT cell is named in the boxed hash...
+[[mutant]]
+id      = "hugeint-row-hash-opaque"
+file    = "src/DbspNet.Core/Collections/StructuralRowHash.cs"
+find    = "        Int128 h => Cell(h),"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"
+
+# ...and seeded by both halves, the high one multiplied (a value and its complement apart).
+[[mutant]]
+id      = "hugeint-row-hash-xor-halves"
+file    = "src/DbspNet.Core/Collections/StructuralRowHash.cs"
+find    = "(ulong)value ^ (((ulong)(value >> 64) - (ulong)((long)value >> 63)) * Prime);"
+replace = "(ulong)value ^ (ulong)(value >> 64);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"
+
+# ...the high half less the low half's sign extension, so a value that fits a long seeds as the long does.
+[[mutant]]
+id      = "hugeint-row-hash-no-sign-extension"
+file    = "src/DbspNet.Core/Collections/StructuralRowHash.cs"
+find    = "(ulong)value ^ (((ulong)(value >> 64) - (ulong)((long)value >> 63)) * Prime);"
+replace = "(ulong)value ^ ((ulong)(value >> 64) * Prime);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"
