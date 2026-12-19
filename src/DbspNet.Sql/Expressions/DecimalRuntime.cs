@@ -117,15 +117,59 @@ internal static class DecimalRuntime
 
     /// <summary>
     /// Convert a <see cref="Decimal128"/> to <see cref="double"/> at
-    /// <paramref name="scale"/> — <c>CAST(DECIMAL(p, s) AS DOUBLE/REAL)</c>.
-    /// Divides the mantissa by <c>10^s</c> so the fractional digits are
-    /// preserved: <c>CAST(60.7834 AS DOUBLE)</c> yields <c>60.7834</c>, not
-    /// the integer part. Only the double's ~15–16 significant digits survive
-    /// (a 38-digit decimal never fit), the same lossy contract as
-    /// Spark / DuckDB / Feldera and the inverse of <see cref="FromDouble"/>.
+    /// <paramref name="scale"/> — <c>CAST(DECIMAL(p, s) AS DOUBLE)</c>: the double
+    /// nearest the decimal's exact value, ties to even, rounded once, as DuckDB 2.0.1
+    /// converts it (<c>TryCastDecimalToFloatingPoint</c>: an exact division where the
+    /// mantissa and <c>10^s</c> are exact doubles, else fast_float's decimal
+    /// conversion). <c>CAST(60.7834 AS DOUBLE)</c> is <c>60.7834</c>; a mantissa past
+    /// 2^53 is not rounded to a double first and then divided, which rounds twice
+    /// (<c>53916259696419.7995</c> is <c>53916259696419.8</c>, not <c>…805</c>).
     /// </summary>
-    public static double ToDouble(Decimal128 value, int scale) =>
-        (double)value.Mantissa / Math.Pow(10, scale);
+    public static double ToDouble(Decimal128 value, int scale)
+    {
+        var m = value.Mantissa;
+        if (scale == 0)
+        {
+            return HugeintRuntime.ToDouble(m);
+        }
+
+        // Both exact doubles (|m| <= 2^53, 10^s <= 10^22): one division, one rounding.
+        if (scale <= 22 && m >= -(1L << 53) && m <= 1L << 53)
+        {
+            return (long)m / PowersOfTen[scale];
+        }
+
+        // Correctly rounded (IEEE 754 parsing since .NET Core 3.0).
+        return double.Parse(Scientific(m, scale), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    /// <summary><c>CAST(DECIMAL(p, s) AS REAL)</c>: the REAL nearest the decimal's exact value, rounded once (not
+    /// through a DOUBLE, which would round twice), as DuckDB's.</summary>
+    public static float ToSingle(Decimal128 value, int scale)
+    {
+        var m = value.Mantissa;
+        if (scale == 0)
+        {
+            return HugeintRuntime.ToSingle(m);
+        }
+
+        // Both exact floats (|m| <= 2^24, 10^s <= 10^10): one division, one rounding.
+        if (scale <= 10 && m >= -(1 << 24) && m <= 1 << 24)
+        {
+            return (int)m / (float)PowersOfTen[scale];
+        }
+
+        return float.Parse(Scientific(m, scale), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    private static string Scientific(Int128 mantissa, int scale) =>
+        mantissa.ToString(System.Globalization.CultureInfo.InvariantCulture) + "E-" + scale.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+    /// <summary>10^0 … 10^22, each an exact double.</summary>
+    private static readonly double[] PowersOfTen =
+    [
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+    ];
 
     /// <summary>DECIMAL → VARCHAR formatted straight to UTF-8 bytes; no intermediate string.</summary>
     public static Utf8String ToUtf8(Decimal128 value, DecimalType type)

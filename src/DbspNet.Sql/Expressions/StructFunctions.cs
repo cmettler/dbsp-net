@@ -169,14 +169,41 @@ internal sealed class StructExtractFunction(string name) : IScalarFunction
             throw new ResolveException($"{name.ToUpperInvariant()} takes a value and a field name");
         }
 
-        if (args[0].Type is not SqlStructType)
+        if (args[0].Type is not SqlStructType type)
         {
             throw new ResolveException($"{name.ToUpperInvariant()} of a {args[0].Type.Display} is not supported");
         }
 
-        return StructValues.Text(args[1]) is { } field
-            ? StructValues.Access(args[0], field)
-            : throw new ResolveException($"{name.ToUpperInvariant()} needs the field's name as a constant string");
+        // A TUPLE's field by its 1-based position (a list_zip's element, say), as DuckDB reads one; a named STRUCT's
+        // only by its name.
+        if (args[1] is ResolvedLiteral { Kind: LiteralKind.Integer, Value: { } position })
+        {
+            if (!type.IsTuple)
+            {
+                throw new ResolveException("struct_extract with an integer key can only be used on unnamed structs, use a string key instead");
+            }
+
+            var i = Convert.ToInt64(position, System.Globalization.CultureInfo.InvariantCulture);
+            if (i < 1 || i > type.Fields.Count)
+            {
+                throw new ResolveException($"Key index {i} for struct_extract out of range - expected an index between 1 and {type.Fields.Count}");
+            }
+
+            return new ResolvedFunctionCall(
+                StructValues.FieldName,
+                [args[0], new ResolvedLiteral(LiteralKind.Integer, i - 1, new SqlBigintType(false))],
+                type.Fields[(int)(i - 1)].Type.WithNullable(true));
+        }
+
+        if (StructValues.Text(args[1]) is not { } field)
+        {
+            throw new ResolveException($"{name.ToUpperInvariant()} needs the field's name as a constant string");
+        }
+
+        // A TUPLE's fields have no names to match ('' would name the first one).
+        return type.IsTuple
+            ? throw new ResolveException("struct_extract with a string key cannot be used on an unnamed struct, use a numeric index instead")
+            : StructValues.Access(args[0], field);
     }
 
     public Expression BuildStructural(ResolvedFunctionCall fn, Func<ResolvedExpression, Expression> buildArg) =>

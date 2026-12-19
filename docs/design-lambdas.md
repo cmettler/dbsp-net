@@ -175,9 +175,9 @@ raised. The same holds without lambdas (`k <> 2 AND 10 % (k - 2) = 0`).
   aggregate in a body whose argument has a lambda of its own is computed; DuckDB fails with an internal error.
 - Where DuckDB reads `list_reduce`'s accumulator with a type other than the one its body was bound with (step 4
   above), DbspNet's value is the one the settled types give.
-- The empty `list_reduce` raises an `ArgumentException`, as `range`'s zero step does; neither is among the
-  recognized data errors (`ArithmeticException`, `FormatException`; `docs/design-data-errors.md`), so a join
-  residual does not defer it.
+- The empty `list_reduce` raises an `ArgumentException`, as DuckDB's other Invalid Input errors do in DbspNet
+  (`docs/design-list-functions.md`); it is not among the recognized data errors (`ArithmeticException`,
+  `FormatException`; `docs/design-data-errors.md`), so a join residual does not defer it.
 - A parameter named by a word DbspNet reserves must be quoted (DuckDB takes `lambda key: key`).
 - A parameter or an initial value that is an untyped NULL is refused by the functions that require a type
   (`list_reduce(['a', 'b'], lambda a, b: concat(a, b), NULL)` is "CONCAT requires a VARCHAR argument", where DuckDB

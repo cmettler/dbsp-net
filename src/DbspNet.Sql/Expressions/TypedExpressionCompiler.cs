@@ -874,7 +874,7 @@ public static class TypedExpressionCompiler
 
         if (IsTemporal(srcClr) && dstClr == typeof(Utf8String))
         {
-            return PropagateUnary(operand, op => BuildTemporalToUtf8(op, srcClr));
+            return PropagateUnary(operand, op => SqlCasts.TemporalToUtf8(op, srcClr, cast.DuckDbText));
         }
 
         // INTERVAL ↔ string. An `INTERVAL '…' <qualifier>` literal lowers to
@@ -892,7 +892,7 @@ public static class TypedExpressionCompiler
 
         if (srcClr == typeof(Interval) && dstClr == typeof(Utf8String))
         {
-            return PropagateUnary(operand, op => BuildTemporalToUtf8(op, typeof(Interval)));
+            return PropagateUnary(operand, op => SqlCasts.TemporalToUtf8(op, typeof(Interval), cast.DuckDbText));
         }
 
         if (srcClr == typeof(Timestamp) && dstClr == typeof(Date32))
@@ -966,15 +966,6 @@ public static class TypedExpressionCompiler
         return Expression.Call(method, asString);
     }
 
-    private static Expression BuildTemporalToUtf8(Expression operand, Type srcClr)
-    {
-        var toStr = Expression.Call(operand,
-            srcClr.GetMethod(nameof(object.ToString), Type.EmptyTypes)!);
-        return Expression.Call(
-            typeof(Utf8String).GetMethod(nameof(Utf8String.Of), [typeof(string)])!,
-            toStr);
-    }
-
     private static bool IsTemporal(Type t) =>
         t == typeof(Date32) || t == typeof(Time64) || t == typeof(Timestamp);
 
@@ -1033,15 +1024,12 @@ public static class TypedExpressionCompiler
 
         if (dstClr == typeof(float) || dstClr == typeof(double))
         {
-            // Float targets keep the fractional part (mantissa / 10^scale);
-            // rescaling to scale 0 would drop it. See DecimalRuntime.ToDouble.
-            var toDouble = Expression.Call(
-                typeof(DecimalRuntime).GetMethod(nameof(DecimalRuntime.ToDouble))!,
+            // Float targets keep the fractional part, rounded once; rescaling to scale 0 would drop it.
+            // See DecimalRuntime.ToDouble and ToSingle.
+            return Expression.Call(
+                typeof(DecimalRuntime).GetMethod(dstClr == typeof(float) ? nameof(DecimalRuntime.ToSingle) : nameof(DecimalRuntime.ToDouble))!,
                 operand,
                 Expression.Constant(src.Scale));
-            return dstClr == typeof(float)
-                ? Expression.Convert(toDouble, typeof(float))
-                : toDouble;
         }
 
         return Expression.Call(
