@@ -1568,7 +1568,7 @@ public static partial class PlanToCircuit
     /// </summary>
     private static bool IsHashableType(SqlType type) => type switch
     {
-        SqlIntegerType or SqlBigintType or SqlBooleanType or SqlRealType or SqlDoubleType
+        SqlIntegerType or SqlBigintType or SqlHugeintType or SqlBooleanType or SqlRealType or SqlDoubleType
             or SqlDecimalType or SqlVarcharType or SqlDateType or SqlTimeType
             or SqlTimestampType or SqlIntervalType => true,
         _ => false,
@@ -3540,7 +3540,7 @@ public static partial class PlanToCircuit
             // or temporal type. A NULL key sits at the end of the value space it
             // sorts to (NullOrderValue).
             var nullValue = NullOrderValue(sk);
-            orderValueOf = row => scalar(row) is { } v ? MonotoneKey.Extract(v) : nullValue;
+            orderValueOf = row => scalar(row) is { } v ? MonotoneKey.WindowOrderValue(v) : nullValue;
 
             // A real BIGINT or TIMESTAMP can hold that end value too: the operator tells them apart.
             if (sk.Expression.Type.Nullable)

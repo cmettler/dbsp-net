@@ -91,6 +91,7 @@ internal static class DdSketchSupport
         float f => f,
         long l => l,
         int i => i,
+        Int128 h => (double)h,
         short s => s,
         byte b => b,
         // Decimal128 carries the raw integer mantissa; the column's scale fixes

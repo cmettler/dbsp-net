@@ -197,6 +197,7 @@ public static class ArrowExtensions
         var arrays = new IArrowArray[schema.Count];
         for (var c = 0; c < schema.Count; c++)
         {
+            ArrowColumns.CheckExport(schema[c].Type, rows, c);
             arrays[c] = ArrowColumns.Build(schema[c].Type, rows, c);
         }
 
@@ -209,6 +210,7 @@ public static class ArrowExtensions
         var arrays = new IArrowArray[schema.Count];
         for (var c = 0; c < schema.Count; c++)
         {
+            ArrowColumns.CheckExport(schema[c].Type, perColumn[c]);
             arrays[c] = ArrowColumns.Build(schema[c].Type, perColumn[c]);
         }
 

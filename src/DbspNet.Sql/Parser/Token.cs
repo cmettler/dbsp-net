@@ -81,5 +81,9 @@ public sealed record Token(
     public Int128 DecimalMantissa { get; init; }
     public byte DecimalScale { get; init; }
     public double FloatValue { get; init; }
+
+    /// <summary>A <see cref="TokenKind.DecimalLiteral"/> written as an integer, past the range of a
+    /// long (<see cref="DecimalMantissa"/> holds it, scale 0).</summary>
+    public bool IntegerText { get; init; }
     public bool QuotedIdentifier { get; init; }
 }

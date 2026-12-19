@@ -42,6 +42,14 @@ namespace DbspNet.Sql.TypeSystem;
 /// <c>1e300</c>, <c>NaN</c>; <c>TRUE</c>); <see cref="DuckDb"/> as DuckDB does (fmt: <c>1e-05</c>,
 /// <c>1e+300</c>, <c>nan</c>, an exponent from 10^16 and below 0.0001; <c>true</c>). The resolver
 /// stamps it on the cast (<c>ResolvedCast.DuckDbText</c>).</description></item>
+/// <item><description><b>Integers past BIGINT:</b> the type of an integer literal past BIGINT and of
+/// <c>SUM</c> of an INTEGER or BIGINT. <see cref="DuckDb"/> makes both a HUGEINT
+/// (<see cref="SqlHugeintType"/>), as DuckDB 2.0.1 does: <c>9223372036854775808</c> up to 2^127 − 1 is a
+/// HUGEINT literal (<c>-9223372036854775808</c> a BIGINT), and the sum of two BIGINT maxima is
+/// 18446744073709551614. <see cref="Default"/> and <see cref="Feldera"/> keep such a literal a
+/// DECIMAL(38, 0) and the sum a BIGINT, which raises past 2^63. A HUGEINT sums into a HUGEINT in every
+/// dialect. Decided with the user on 2026-12-19 (docs/design-hugeint.md); the resolver reads the dialect
+/// where it types the literal and the SUM.</description></item>
 /// </list>
 /// <para>The first two were found by the TPC-DI re-validation against Feldera (issue #6), AVG by
 /// the sqllogictest gate, which runs under <see cref="Feldera"/>, and REGEXP_REPLACE beside the
@@ -61,8 +69,8 @@ public enum SqlDialect
     Feldera,
 
     /// <summary>DuckDB 2.0.1's behaviour, for programs whose results must be DuckDB's (Logicanet's): as
-    /// <see cref="Default"/>, which follows DuckDB already, and a DOUBLE, REAL or BOOLEAN cast to VARCHAR
-    /// written as DuckDB writes it.</summary>
+    /// <see cref="Default"/>, which follows DuckDB already, a DOUBLE, REAL or BOOLEAN cast to VARCHAR
+    /// written as DuckDB writes it, and an integer literal past BIGINT and SUM of an integer a HUGEINT.</summary>
     DuckDb,
 }
 

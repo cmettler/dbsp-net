@@ -389,12 +389,18 @@ public sealed class Lexer
             return new Token(TokenKind.IntegerLiteral, text, start) { IntegerValue = lv };
         }
 
-        // Integer out of long range: parse as Int128 with scale 0.
-        var (bigMantissa, bigScale) = ParseDecimalLiteral(text, start);
+        // Integer out of long range: an Int128 mantissa of scale 0, marked as integer text, so the
+        // resolver types it as the dialect does (a HUGEINT under SqlDialect.DuckDb, else a DECIMAL).
+        if (!Int128.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var big))
+        {
+            throw new LexException($"integer literal {text} is past the HUGEINT range", start);
+        }
+
         return new Token(TokenKind.DecimalLiteral, text, start)
         {
-            DecimalMantissa = bigMantissa,
-            DecimalScale = bigScale,
+            DecimalMantissa = big,
+            DecimalScale = 0,
+            IntegerText = true,
         };
     }
 

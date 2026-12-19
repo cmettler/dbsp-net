@@ -61,6 +61,23 @@ public sealed record SqlBigintType(bool Nullable) : SqlType(Nullable)
     public override SqlType WithNullable(bool nullable) => new SqlBigintType(nullable);
 }
 
+/// <summary>
+/// DuckDB's <c>HUGEINT</c> (also <c>INT128</c>): a signed 128-bit integer, held as <see cref="Int128"/>. It
+/// ranks between BIGINT and DECIMAL in the numeric lattice: with INTEGER, BIGINT or HUGEINT it gives HUGEINT,
+/// with a DECIMAL(p, s) a DECIMAL(38, s), with REAL a REAL and with DOUBLE a DOUBLE. Its arithmetic raises on
+/// overflow, as BIGINT's does. Under <see cref="SqlDialect.DuckDb"/> an integer literal past BIGINT is a
+/// HUGEINT and <c>SUM</c> of an INTEGER or BIGINT is one, as in DuckDB 2.0.1 (decided with the user on
+/// 2026-12-19); see <c>docs/design-hugeint.md</c>.
+/// </summary>
+public sealed record SqlHugeintType(bool Nullable) : SqlType(Nullable)
+{
+    public override Type ClrType => typeof(Int128);
+
+    public override string Name => "HUGEINT";
+
+    public override SqlType WithNullable(bool nullable) => new SqlHugeintType(nullable);
+}
+
 public sealed record SqlRealType(bool Nullable) : SqlType(Nullable)
 {
     public override Type ClrType => typeof(float);

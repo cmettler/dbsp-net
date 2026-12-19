@@ -127,6 +127,8 @@ internal static class ArrowColumns
             // INTEGER binds against any narrow signed int (FromArrowType widens Int8/Int16/Int32).
             SqlIntegerType => array is Int32Array or Int16Array or Int8Array,
             SqlBigintType => array is Int64Array,
+            // A HUGEINT reads a decimal of scale 0 (DuckDB writes Decimal128(38, 0)), its mantissa the value.
+            SqlHugeintType => array is Decimal128Array or Decimal64Array or Decimal32Array,
             SqlRealType => array is FloatArray,
             SqlDoubleType => array is DoubleArray,
             SqlBooleanType => array is BooleanArray,
@@ -167,6 +169,12 @@ internal static class ArrowColumns
                     return fieldError;
                 }
             }
+        }
+
+        if (type is SqlHugeintType && array.Data.DataType is Decimal128Type { Scale: not 0 } or Decimal64Type { Scale: not 0 } or Decimal32Type { Scale: not 0 })
+        {
+            return (IngestErrorCode.DecimalScale,
+                $"the Arrow column is {Describe(array.Data.DataType)}; a HUGEINT reads a decimal of scale 0");
         }
 
         // The mantissa is read as-is, so its scale must be the declared one: a different scale would
@@ -226,6 +234,14 @@ internal static class ArrowColumns
                 $"INTEGER source column is {array.GetType().Name}; ShapeError admits only Int8/Int16/Int32Array"),
         },
         SqlBigintType => ExtractInt64((Int64Array)array, from, rowCount),
+        SqlHugeintType => array switch
+        {
+            Decimal128Array d128 => ExtractHugeint(d128, 16, from, rowCount),
+            Decimal64Array d64 => ExtractHugeint(d64, 8, from, rowCount),
+            Decimal32Array d32 => ExtractHugeint(d32, 4, from, rowCount),
+            _ => throw new InvalidOperationException(
+                $"HUGEINT source column is {array.GetType().Name}; ShapeError admits only Decimal32/64/128Array"),
+        },
         SqlRealType => ExtractFloat((FloatArray)array, from, rowCount),
         SqlDoubleType => ExtractDouble((DoubleArray)array, from, rowCount),
         SqlBooleanType => ExtractBool((BooleanArray)array, from, rowCount),
@@ -681,6 +697,34 @@ internal static class ArrowColumns
         return result;
     }
 
+    /// <summary>A HUGEINT column from a decimal of scale 0: each value its mantissa, all 128 bits of it.</summary>
+    private static object?[] ExtractHugeint(
+        Apache.Arrow.Arrays.FixedSizeBinaryArray a, int byteWidth, int from, int n)
+    {
+        var result = new object?[n];
+        if (n == 0)
+        {
+            return result;
+        }
+
+        var mantissas = ArrayPool<Decimal128>.Shared.Rent(n);
+        try
+        {
+            var source = a.ValueBuffer.Span.Slice((a.Offset + from) * byteWidth, n * byteWidth);
+            DecimalBinary.ReadDecimal128(source, byteWidth, DecimalByteOrder.LittleEndian, mantissas.AsSpan(0, n));
+            for (var i = 0; i < n; i++)
+            {
+                result[i] = a.IsNull(from + i) ? null : mantissas[i].Mantissa;
+            }
+        }
+        finally
+        {
+            ArrayPool<Decimal128>.Shared.Return(mantissas);
+        }
+
+        return result;
+    }
+
     /// <summary>
     /// The row checks of the input contract (docs/input-contract.md) on one decoded column block, each a
     /// row error (<see cref="IngestErrors.Row"/>) naming its row's position in the batch: VARCHAR bytes
@@ -810,6 +854,7 @@ internal static class ArrowColumns
     {
         SqlIntegerType => BuildInt32(values),
         SqlBigintType => BuildInt64(values),
+        SqlHugeintType => BuildHugeint(values),
         SqlRealType => BuildFloat(values),
         SqlDoubleType => BuildDouble(values),
         SqlBooleanType => BuildBool(values),
@@ -1098,6 +1143,97 @@ internal static class ArrowColumns
         }
 
         return b.Build();
+    }
+
+    /// <summary>A HUGEINT column as <see cref="ArrowSchemaBridge.HugeintArrowType"/>: each value's 128 bits as the
+    /// decimal's mantissa, unchecked, so a snapshot or a log keeps every value (an export checks,
+    /// <see cref="CheckExport"/>).</summary>
+    private static IArrowArray BuildHugeint<TCells>(TCells vs)
+        where TCells : struct, ICells
+    {
+        var b = new Decimal128Array.Builder(ArrowSchemaBridge.HugeintArrowType);
+        b.Reserve(vs.Count);
+        for (var i = 0; i < vs.Count; i++)
+        {
+            if (vs[i] is null)
+            {
+                b.AppendNull();
+            }
+            else
+            {
+                var value = (Int128)vs[i]!;
+                b.Append(MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref value, 1)));
+            }
+        }
+
+        return b.Build();
+    }
+
+    /// <summary>
+    /// The check an export makes of a column it writes for a reader outside the engine: a HUGEINT, which it writes
+    /// as DuckDB does, as an Arrow <c>Decimal128(38, 0)</c>, must have at most 38 digits; a value past them is an
+    /// <see cref="OverflowException"/>, as in DuckDB. A HUGEINT inside a STRUCT or a LIST is checked too. Other
+    /// types need no check.
+    /// </summary>
+    internal static void CheckExport(SqlType type, IReadOnlyList<object> rows, int column)
+    {
+        if (!HasHugeint(type))
+        {
+            return;
+        }
+
+        foreach (var row in rows)
+        {
+            CheckExportValue(type, ((DbspNet.Core.Collections.StructuralRow)row)[column]);
+        }
+    }
+
+    /// <inheritdoc cref="CheckExport(SqlType, IReadOnlyList{object}, int)"/>
+    internal static void CheckExport(SqlType type, object?[] values)
+    {
+        if (!HasHugeint(type))
+        {
+            return;
+        }
+
+        foreach (var value in values)
+        {
+            CheckExportValue(type, value);
+        }
+    }
+
+    private static bool HasHugeint(SqlType type) => type switch
+    {
+        SqlHugeintType => true,
+        SqlListType l => HasHugeint(l.Element),
+        SqlStructType s => s.Fields.Any(f => HasHugeint(f.Type)),
+        _ => false,
+    };
+
+    private static void CheckExportValue(SqlType type, object? value)
+    {
+        switch (type, value)
+        {
+            case (_, null):
+                return;
+            case (SqlHugeintType, Int128 h) when !IngestValidation.FitsPrecision(h, 38):
+                throw new OverflowException(
+                    $"HUGEINT value {h} does not fit the Arrow decimal128(38, 0) it is exported as");
+            case (SqlListType l, DbspNet.Core.Collections.StructuralRow list):
+                for (var i = 0; i < list.Count; i++)
+                {
+                    CheckExportValue(l.Element, list[i]);
+                }
+
+                return;
+            case (SqlStructType s, DbspNet.Core.Collections.StructuralRow fields):
+                for (var i = 0; i < s.Fields.Count; i++)
+                {
+                    CheckExportValue(s.Fields[i].Type, fields[i]);
+                }
+
+                return;
+        }
     }
 
     /// <summary>Where a builder reads its column's cells from; a struct, so each builder is
