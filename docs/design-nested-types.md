@@ -25,6 +25,13 @@ DuckDB's `LIST`, written `T[]` (Feldera's ARRAY), is one column holding one sequ
   `list_reverse_sort`, `list_distinct` (no NULLs, first occurrence order), `list_reverse`,
   `array_to_string`/`array_join` (an empty list `''`, all NULLs NULL), `flatten`, `range`,
   `list_has_any`/`arrays_overlap`, `list_min`/`list_max`.
+- **List aggregates and structural functions** (decided with the user 2026-12-19;
+  `docs/design-list-functions.md`): `list_aggregate` and its macros (`list_sum`, `list_avg`,
+  `list_median`, `list_mode`, `list_string_agg`, the moments, …), the aggregates DbspNet has
+  computed as its aggregates compute them; `list_zip` (TUPLEs, read by position), `list_select`,
+  `list_where`, `list_grade_up`, `list_resize`, `list_intersect`, `list_unique`, `list_has_all`,
+  `array_has`, `array_pop_back`, `array_pop_front`, `array_value`, `repeat`, and
+  `generate_series` and `range` as lists (BIGINTs, or TIMESTAMPs by an INTERVAL).
 - **Lambdas** (decided with the user 2026-12-19, lifting the first decision of no lambdas;
   `docs/design-lambdas.md`): `list_transform`, `list_filter`, `list_reduce` and `invoke` under
   DuckDB's names, and the list comprehension `[e FOR x IN l IF c]`, with DuckDB 2.0.1's types,
@@ -43,7 +50,8 @@ DuckDB's `LIST`, written `T[]` (Feldera's ARRAY), is one column holding one sequ
 - **Tests.** `ListTests` (the type, every function with DuckDB's results, refusals, aggregates),
   `UnnestTests`, `ListsDuckDbTests` (fourteen queries against DuckDB 2.0.1 after every step of
   random histories on four compile paths), `ListSnapshotTests`, and list loops in
-  `RecursionAgainstIteratedDuckDbTests`.
+  `RecursionAgainstIteratedDuckDbTests`; the list aggregates and structural functions in
+  `ListFunctionTests` and `ListFunctionsDuckDbTests`.
 
 ## STRUCT as a value
 

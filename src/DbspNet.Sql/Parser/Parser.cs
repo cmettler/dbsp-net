@@ -1317,7 +1317,22 @@ public sealed class Parser
             return new UnnestTableReference(list, unnestAlias, column);
         }
 
+        // LATERAL before a subquery in FROM: DbspNet reads a row in FROM only through UNNEST.
+        if (IsContextualKeyword("lateral") && PeekAt(1).Kind is TokenKind.LParen or TokenKind.Identifier)
+        {
+            throw Error(Peek(), "LATERAL is not supported in FROM: DbspNet has no lateral subqueries " +
+                "(UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns)");
+        }
+
         var name = ExpectIdentifier("table name");
+
+        // A table function (DuckDB's generate_series(…), range(…), read_csv(…) in FROM): DbspNet has none.
+        if (Peek().Kind == TokenKind.LParen)
+        {
+            throw Error(Peek(), $"the table function '{name}' is not supported in FROM: DbspNet has no table functions " +
+                $"(UNNEST({name}(…)) reads the elements of a list function of that name)");
+        }
+
         string? alias = null;
         if (Peek().Kind == TokenKind.As)
         {

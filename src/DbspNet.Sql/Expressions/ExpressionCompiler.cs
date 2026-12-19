@@ -944,12 +944,7 @@ public static class ExpressionCompiler
         else if (IsTemporal(srcClr) && dstClr == typeof(Utf8String))
         {
             var unboxed = Expression.Convert(operand, srcClr);
-            var toStr = Expression.Call(unboxed,
-                srcClr.GetMethod(nameof(object.ToString), Type.EmptyTypes)!);
-            var toUtf8 = Expression.Call(
-                typeof(Utf8String).GetMethod(nameof(Utf8String.Of), [typeof(string)])!,
-                toStr);
-            converted = Expression.Convert(toUtf8, typeof(object));
+            converted = Expression.Convert(SqlCasts.TemporalToUtf8(unboxed, srcClr, cast.DuckDbText), typeof(object));
         }
         else if (srcClr == typeof(Utf8String) && cast.Type is SqlIntervalType targetInterval)
         {
@@ -965,12 +960,7 @@ public static class ExpressionCompiler
         else if (srcClr == typeof(Interval) && dstClr == typeof(Utf8String))
         {
             var unboxed = Expression.Convert(operand, typeof(Interval));
-            var toStr = Expression.Call(unboxed,
-                typeof(Interval).GetMethod(nameof(object.ToString), Type.EmptyTypes)!);
-            var toUtf8 = Expression.Call(
-                typeof(Utf8String).GetMethod(nameof(Utf8String.Of), [typeof(string)])!,
-                toStr);
-            converted = Expression.Convert(toUtf8, typeof(object));
+            converted = Expression.Convert(SqlCasts.TemporalToUtf8(unboxed, typeof(Interval), cast.DuckDbText), typeof(object));
         }
         else if (srcClr == typeof(Timestamp) && dstClr == typeof(Date32))
         {
@@ -1159,16 +1149,13 @@ public static class ExpressionCompiler
         }
         else if (dstClr == typeof(float) || dstClr == typeof(double))
         {
-            // Float targets keep the fractional part: divide the mantissa by
-            // 10^scale (DecimalRuntime.ToDouble). Rescaling to scale 0 here
-            // would drop the fraction and make CAST(60.78 AS DOUBLE) = 61.
-            var toDouble = Expression.Call(
-                typeof(DecimalRuntime).GetMethod(nameof(DecimalRuntime.ToDouble))!,
+            // Float targets keep the fractional part: the value nearest the decimal's, rounded once
+            // (DecimalRuntime.ToDouble, ToSingle). Rescaling to scale 0 here would drop the fraction and
+            // make CAST(60.78 AS DOUBLE) = 61; a REAL made through a DOUBLE would round twice.
+            var cast = Expression.Call(
+                typeof(DecimalRuntime).GetMethod(dstClr == typeof(float) ? nameof(DecimalRuntime.ToSingle) : nameof(DecimalRuntime.ToDouble))!,
                 unboxed,
                 Expression.Constant(src.Scale));
-            var cast = dstClr == typeof(float)
-                ? (Expression)Expression.Convert(toDouble, typeof(float))
-                : toDouble;
             converted = Expression.Convert(cast, typeof(object));
         }
         else if (dstType is SqlHugeintType)
@@ -1581,6 +1568,78 @@ internal static class SqlCasts
     {
         Span<byte> buf = stackalloc byte[FloatText.MaxLength];
         return Utf8String.FromBytes(buf[..FloatText.FormatDuckDb(v, buf)].ToArray());
+    }
+
+    /// <summary>
+    /// CAST(x AS VARCHAR) of a DATE, TIME, TIMESTAMP or INTERVAL (<paramref name="operand"/>, of
+    /// <paramref name="clr"/>): the value's own text, or under <see cref="SqlDialect.DuckDb"/> DuckDB's for a TIME and
+    /// an INTERVAL (<see cref="DuckDbTimeText"/>, <see cref="DuckDbIntervalText"/>). A DATE's and a TIMESTAMP's text
+    /// is DuckDB's in every dialect.
+    /// </summary>
+    internal static Expression TemporalToUtf8(Expression operand, Type clr, bool duckDb)
+    {
+        if (duckDb && (clr == typeof(Time64) || clr == typeof(Interval)))
+        {
+            return Expression.Call(
+                typeof(SqlCasts).GetMethod(clr == typeof(Time64) ? nameof(DuckDbTimeToUtf8) : nameof(DuckDbIntervalToUtf8))!,
+                operand);
+        }
+
+        return Expression.Call(
+            typeof(Utf8String).GetMethod(nameof(Utf8String.Of), [typeof(string)])!,
+            Expression.Call(operand, clr.GetMethod(nameof(object.ToString), Type.EmptyTypes)!));
+    }
+
+    /// <summary>TIME → VARCHAR as DuckDB writes it.</summary>
+    public static Utf8String DuckDbTimeToUtf8(Time64 v) => Utf8String.Of(DuckDbTimeText(v.Microseconds));
+
+    /// <summary>INTERVAL → VARCHAR as DuckDB writes it.</summary>
+    public static Utf8String DuckDbIntervalToUtf8(Interval v) => Utf8String.Of(DuckDbIntervalText(v));
+
+    /// <summary>A time of day as DuckDB writes it (<c>TimeToStringCast</c>): <c>HH:MM:SS</c>, then the microseconds
+    /// without their trailing zeros where there are any (<c>10:00:00</c>, <c>01:30:00.5</c>).</summary>
+    public static string DuckDbTimeText(long micros) =>
+        string.Create(CultureInfo.InvariantCulture, $"{micros / Interval.MicrosPerHour:00}:{micros / Interval.MicrosPerMinute % 60:00}:{micros / Interval.MicrosPerSecond % 60:00}")
+        + Fraction(micros % Interval.MicrosPerSecond);
+
+    private static string Fraction(long micros) =>
+        micros == 0 ? "" : "." + micros.ToString("000000", CultureInfo.InvariantCulture).TrimEnd('0');
+
+    /// <summary>
+    /// An INTERVAL as DuckDB writes it (<c>IntervalToStringCast::Format</c>): years and months, days, then the time as
+    /// <c>HH:MM:SS[.ffffff]</c> with its own sign (<c>1 year 2 months</c>, <c>1 day 01:00:00</c>, <c>-1 day -01:00:00</c>,
+    /// <c>00:01:30</c>; <c>00:00:00</c> for none). DuckDB keeps days apart from microseconds; a DbspNet day-time
+    /// interval is microseconds only, so its whole days are written as days (<c>INTERVAL '25' HOUR</c> is
+    /// <c>1 day 01:00:00</c> here, <c>25:00:00</c> in DuckDB).
+    /// </summary>
+    public static string DuckDbIntervalText(Interval v)
+    {
+        var parts = new List<string>(4);
+        if (v.Months != 0)
+        {
+            Unit(parts, v.Months / 12, "year");
+            Unit(parts, v.Months % 12, "month");
+        }
+
+        Unit(parts, v.Micros / Interval.MicrosPerDay, "day");
+        var micros = v.Micros % Interval.MicrosPerDay;
+        if (micros != 0)
+        {
+            var sign = micros < 0 ? "-" : "";
+            var m = Math.Abs(micros);
+            parts.Add(sign + string.Create(CultureInfo.InvariantCulture, $"{m / Interval.MicrosPerHour:00}:{m / Interval.MicrosPerMinute % 60:00}:{m / Interval.MicrosPerSecond % 60:00}")
+                + Fraction(m % Interval.MicrosPerSecond));
+        }
+
+        return parts.Count == 0 ? "00:00:00" : string.Join(" ", parts);
+
+        static void Unit(List<string> parts, long value, string name)
+        {
+            if (value != 0)
+            {
+                parts.Add(string.Create(CultureInfo.InvariantCulture, $"{value} {name}") + (value is 1 or -1 ? "" : "s"));
+            }
+        }
     }
 
     /// <summary>The method that writes a value of <paramref name="clr"/> as DuckDB does, for a DOUBLE or a REAL;

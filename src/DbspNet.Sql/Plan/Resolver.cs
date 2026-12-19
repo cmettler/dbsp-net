@@ -1960,7 +1960,7 @@ public sealed partial class Resolver
                             $"{w.FunctionName.ToUpperInvariant()} OVER takes exactly one argument");
                     }
 
-                    arg = ResolveScalarExpression(w.Arguments[0], baseSchema);
+                    arg = MomentArgument(kind, ResolveScalarExpression(w.Arguments[0], baseSchema));
                 }
 
                 var resultType = ComputeAggregateResultType(kind, arg?.Type);
@@ -6797,6 +6797,7 @@ public sealed partial class Resolver
             default:
                 {
                     var (arg, fraction, discrete) = ResolveAggregateArgs(call, kind, schema, outer, rowSubqueries);
+                    arg = MomentArgument(kind, arg);
                     return new AggregateCall(kind, arg, ComputeAggregateResultType(kind, arg?.Type), fraction, discrete);
                 }
         }
@@ -6948,7 +6949,7 @@ public sealed partial class Resolver
         return lit.Kind switch
         {
             LiteralKind.Integer or LiteralKind.Float => Convert.ToDouble(lit.Value, System.Globalization.CultureInfo.InvariantCulture),
-            LiteralKind.Decimal => (double)((Decimal128)lit.Value).Mantissa / Math.Pow(10, lit.DecimalScale),
+            LiteralKind.Decimal => DecimalRuntime.ToDouble((Decimal128)lit.Value, lit.DecimalScale),
             _ => throw new ResolveException($"{functionName} fraction must be a numeric constant in [0, 1]"),
         };
     }
@@ -7231,7 +7232,17 @@ public sealed partial class Resolver
         };
     }
 
-    private static SqlType ComputeAggregateResultType(AggregateKind kind, SqlType? argType)
+    /// <summary>A variance's or standard deviation's DECIMAL argument as a DOUBLE, as DuckDB casts it: the moments read
+    /// DOUBLEs, which a DECIMAL's mantissa is not without its scale.</summary>
+    private static ResolvedExpression? MomentArgument(AggregateKind kind, ResolvedExpression? arg) =>
+        kind is AggregateKind.VarSamp or AggregateKind.VarPop or AggregateKind.StddevSamp or AggregateKind.StddevPop
+            && arg?.Type is SqlDecimalType
+            ? new ResolvedCast(arg, new SqlDoubleType(arg.Type.Nullable))
+            : arg;
+
+    /// <summary>The type of an aggregate of <paramref name="kind"/> over values of <paramref name="argType"/>; the
+    /// list aggregates (<c>list_sum</c>, <c>list_avg</c>, …) type theirs with it too.</summary>
+    internal static SqlType ComputeAggregateResultType(AggregateKind kind, SqlType? argType)
     {
         switch (kind)
         {

@@ -32,8 +32,14 @@ internal static class FloatText
     /// </summary>
     public static int FormatDuckDb(double v, Span<byte> dest) => Format(SqlCasts.CanonicalZero(v), double.IsNaN(v), double.IsInfinity(v), dest, 16, -4, duckDb: true);
 
-    /// <summary>A REAL as DuckDB writes it: its shortest digits, laid out as a DOUBLE's.</summary>
-    public static int FormatDuckDb(float v, Span<byte> dest) => Format(SqlCasts.CanonicalZero(v), float.IsNaN(v), float.IsInfinity(v), dest, 16, -4, duckDb: true);
+    /// <summary>A REAL as DuckDB writes it: fmt 6.1.2's digits for it (<see cref="RealDigits"/>: the shortest, but
+    /// the DOUBLE's where fmt's Grisu cannot decide, <c>395609.125</c>), laid out as a DOUBLE's.</summary>
+    public static int FormatDuckDb(float v, Span<byte> dest)
+    {
+        var canonical = SqlCasts.CanonicalZero(v);
+        var finite = float.IsFinite(v) && canonical != 0;
+        return Format(canonical, float.IsNaN(v), float.IsInfinity(v), dest, 16, -4, duckDb: true, finite ? RealDigits.Text(canonical) : null);
+    }
 
     public static string ToText(double v)
     {
@@ -47,7 +53,7 @@ internal static class FloatText
         return System.Text.Encoding.ASCII.GetString(buf[..Format(v, buf)]);
     }
 
-    private static int Format<T>(T canonical, bool nan, bool infinite, Span<byte> dest, int plainDigits, int smallExclusive, bool duckDb)
+    private static int Format<T>(T canonical, bool nan, bool infinite, Span<byte> dest, int plainDigits, int smallExclusive, bool duckDb, string? digitsText = null)
         where T : ISpanFormattable, IComparable<T>
     {
         if (nan)
@@ -64,7 +70,13 @@ internal static class FloatText
         // .NET's default (round-trip) format already gives the shortest digits that read back as the
         // same value, as ryu does; only the layout differs (1E+300, 1E-07, 123456789).
         Span<char> text = stackalloc char[40];
-        if (!canonical.TryFormat(text, out var n, "R", CultureInfo.InvariantCulture))
+        int n;
+        if (digitsText is not null)
+        {
+            digitsText.AsSpan().CopyTo(text);
+            n = digitsText.Length;
+        }
+        else if (!canonical.TryFormat(text, out n, "R", CultureInfo.InvariantCulture))
         {
             throw new InvalidOperationException("float text overflowed its buffer");
         }
