@@ -825,7 +825,11 @@ reflect that shape, not a backlog.
   with DuckDB's names and Feldera's aliases, casts, comparisons, list aggregates, `UNNEST`,
   Arrow list columns. Typed path falls back. Lambdas (`list_transform`, `list_filter`,
   `list_reduce`, `invoke`, list comprehensions) **implemented** (2026-12-19, decided with the user;
-  `docs/design-lambdas.md`).
+  `docs/design-lambdas.md`). DuckDB's list aggregates (`list_aggregate` and its macros) and
+  structural list functions (`list_zip` … `generate_series`) **implemented** (2026-12-19, decided
+  with the user; `docs/design-list-functions.md`); not built: `list_histogram` (a MAP), the
+  vector functions (`list_cosine_similarity`, …), `array_to_json`, and table functions in FROM
+  (`generate_series(…)`, `range(…)`; `UNNEST(list)` is built), which the parser refuses with a message.
 - **[P2]** MAP. Feldera supports it.
 - **[P2]** BINARY, VARBINARY, UUID.
 - **[P3]** VARIANT (dynamic / JSON). Feldera supports it but restricts it
@@ -1000,7 +1004,10 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
   printf), the aggregate `ANY_VALUE` (the smallest value: a function of the group, where
   DuckDB's is its first in scan order), `GROUP BY` of a position (it was a constant key, one
   group, silently), casts VARCHAR to BOOLEAN and BOOLEAN to a number, and `SqlDialect.DuckDb`
-  (a DOUBLE, REAL or BOOLEAN written as text as DuckDB writes it). Missing: `TRUNC`. `NOW`/`CURRENT_TIMESTAMP` is **not** a scalar function — it is
+  (a DOUBLE, REAL or BOOLEAN written as text as DuckDB writes it; since 2026-12-19 a TIME and an
+  INTERVAL too, and a REAL with fmt 6.1.2's digits, `docs/design-list-functions.md`). Since 2026-12-19
+  a DECIMAL cast to DOUBLE or REAL is rounded once, as DuckDB's, and `STDDEV`/`VARIANCE` of a DECIMAL
+  read it as a DOUBLE. Missing: `TRUNC`. `NOW`/`CURRENT_TIMESTAMP` is **not** a scalar function — it is
   non-deterministic (breaks the purity the registry and the incremental≡batch
   oracle rest on) and is instead **implemented as advancing temporal filters**
   (the `mz_now()` model): an injected, monotone, persisted logical clock legal

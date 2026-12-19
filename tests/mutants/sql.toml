@@ -3152,3 +3152,602 @@ find    = 'ExpressionRewriter.AndAll(new[] { inner.Predicate, filter.Predicate }
 replace = 'ExpressionRewriter.AndAll(new[] { filter.Predicate, inner.Predicate })));'
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
 expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# List aggregates and structural list functions (docs/design-list-functions.md): DbspNet's aggregates over a list,
+# DuckDB's folds in DuckDB's arithmetic, the shapes, orders and NULL rules of the structural functions.
+
+# A list's DOUBLE sum is exact, as DbspNet's SUM under ExactDoubleSums...
+[[mutant]]
+id      = "listfn-sum-running"
+file    = "src/DbspNet.Sql/Expressions/ListAggregateFunctions.cs"
+find    = 'row => row[0], r, exactDouble: true))),'
+replace = 'row => row[0], r, exactDouble: false))),'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+# ...a BOOLEAN sums the true ones...
+[[mutant]]
+id      = "listfn-sum-boolean-counts-all"
+file    = "src/DbspNet.Sql/Expressions/ListAggregateFunctions.cs"
+find    = 'row[0] is bool b ? (b ? 1 : 0) : null'
+replace = 'row[0] is bool b ? 1 : null'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+# ...and the variance is computed from exact moments.
+[[mutant]]
+id      = "listfn-moments-not-exact"
+file    = "src/DbspNet.Sql/Expressions/ListAggregateFunctions.cs"
+find    = 'toDouble(x) : null, sample, sqrt, exactDouble: true);'
+replace = 'toDouble(x) : null, sample, sqrt, exactDouble: false);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+# The aggregate's name is read in any case...
+[[mutant]]
+id      = "listfn-name-case"
+file    = "src/DbspNet.Sql/Expressions/ListAggregateFunctions.cs"
+find    = 'var key = name.ToLowerInvariant();'
+replace = 'var key = name;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+# ...each spelling of one aggregate is one expression...
+[[mutant]]
+id      = "listfn-alias-not-canonical"
+file    = "src/DbspNet.Sql/Expressions/ListAggregateFunctions.cs"
+find    = 'map[n] = made;'
+replace = 'map[n] = make(n);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+# ...a name DuckDB does not know is its error, one DbspNet does not fold with DbspNet's...
+[[mutant]]
+id      = "listfn-unknown-as-unsupported"
+file    = "src/DbspNet.Sql/Expressions/ListAggregateFunctions.cs"
+find    = ': DuckDbAggregates.Contains(key)'
+replace = ': !DuckDbAggregates.Contains(key)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+# ...and an untyped NULL list gives an untyped NULL whatever the name.
+[[mutant]]
+id      = "listfn-untyped-null-list-refused"
+file    = "src/DbspNet.Sql/Expressions/ListAggregateFunctions.cs"
+find    = 'if (list.Type is SqlNullType)'
+replace = 'if (list.Type is SqlNullType && !list.Type.Nullable)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+# count counts the non-NULL elements; first takes the first element, NULL or not.
+[[mutant]]
+id      = "listfn-count-counts-nulls"
+file    = "src/DbspNet.Sql/Expressions/ListAggregateFunctions.cs"
+find    = '_ => list => (long)NonNull(list).Count()'
+replace = '_ => list => (long)list.Count'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "listfn-first-skips-nulls"
+file    = "src/DbspNet.Sql/Expressions/ListAggregateFunctions.cs"
+find    = '_ => list => list.Count == 0 ? null : list[0])),'
+replace = '_ => list => NonNull(list).FirstOrDefault())),'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+# The BOOLEAN and bit folds.
+[[mutant]]
+id      = "listfn-bool-and-as-or"
+file    = "src/DbspNet.Sql/Expressions/ListAggregateFunctions.cs"
+find    = '(a, x) => (a ?? true) && (bool)x)'
+replace = '(a, x) => (a ?? true) || (bool)x)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "listfn-bit-xor-as-or"
+file    = "src/DbspNet.Sql/Expressions/ListAggregateFunctions.cs"
+find    = '([ "bit_xor" ], n => Bits(n, (a, b) => a ^ b)),'
+replace = '([ "bit_xor" ], n => Bits(n, (a, b) => a | b)),'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+# string_agg's NULL separator is the default comma.
+[[mutant]]
+id      = "listfn-string-agg-null-separator-empty"
+file    = "src/DbspNet.Sql/Expressions/ListAggregateFunctions.cs"
+find    = 'StructValues.Text(extras[0]) ?? "," : ",";'
+replace = 'StructValues.Text(extras[0]) ?? "" : ",";'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+# The mode's tie goes to the value that occurs first.
+[[mutant]]
+id      = "listfn-mode-tie-to-the-last"
+file    = "src/DbspNet.Sql/Expressions/ListAggregateFunctions.cs"
+find    = 'if (best is null || c.Count > best.Value.Count)'
+replace = 'if (best is null || c.Count >= best.Value.Count)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "listfn-entropy-in-nats"
+file    = "src/DbspNet.Sql/Expressions/ListAggregateFunctions.cs"
+find    = 'entropy += count / n * Math.Log2(n / count);'
+replace = 'entropy += count / n * Math.Log(n / count);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+# DuckDB's online moments: the kurtosis needs four values, its fourth moment's update is DuckDB's...
+[[mutant]]
+id      = "listfn-kurtosis-of-three"
+file    = "src/DbspNet.Sql/Expressions/ListAggregateFunctions.cs"
+find    = 'if (count <= 1 || (biasCorrected && count <= 3) || m2 <= 0)'
+replace = 'if (count <= 1 || m2 <= 0)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "listfn-kurtosis-fourth-moment"
+file    = "src/DbspNet.Sql/Expressions/ListAggregateFunctions.cs"
+find    = '+ 6 * deltaN2 * m2 - 4 * deltaN * m3;'
+replace = '+ 5 * deltaN2 * m2 - 4 * deltaN * m3;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+# ...the skewness is bias-corrected, the standard error divides by the root of n.
+[[mutant]]
+id      = "listfn-skewness-uncorrected"
+file    = "src/DbspNet.Sql/Expressions/ListAggregateFunctions.cs"
+find    = 'var target = Math.Sqrt(nd * (nd - 1)) / (nd - 2) * g1;'
+replace = 'var target = g1;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "listfn-sem-as-stddev"
+file    = "src/DbspNet.Sql/Expressions/ListAggregateFunctions.cs"
+find    = 'Math.Sqrt(dsquared / count) / Math.Sqrt(count);'
+replace = 'Math.Sqrt(dsquared / count);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+# The median: the two middle positions...
+[[mutant]]
+id      = "listfn-median-middle"
+file    = "src/DbspNet.Sql/Expressions/ListAggregateFunctions.cs"
+find    = 'var rn = (n - 1) * 0.5;'
+replace = 'var rn = n * 0.5;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+# ...the lower one where the type does not interpolate...
+[[mutant]]
+id      = "listfn-median-discrete-upper"
+file    = "src/DbspNet.Sql/Expressions/ListAggregateFunctions.cs"
+find    = 'values[((values.Count + 1) / 2) - 1]'
+replace = 'values[values.Count / 2]'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+# ...a DECIMAL in its storage width: to 18 digits through a DOUBLE, truncated...
+[[mutant]]
+id      = "listfn-median-narrow-decimal-in-128-bits"
+file    = "src/DbspNet.Sql/Expressions/ListAggregateFunctions.cs"
+find    = 'return new Decimal128((long)(low + ((double)(long)hi - low) * d));'
+replace = 'return new Decimal128(lo + (Int128)Math.Truncate(HugeintRuntime.ToDouble(hi - lo) * d));'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+# ...past them the offset truncated...
+[[mutant]]
+id      = "listfn-median-wide-decimal-rounded"
+file    = "src/DbspNet.Sql/Expressions/ListAggregateFunctions.cs"
+find    = 'return new Decimal128(checked(lo + (Int128)Math.Truncate(delta * d)));'
+replace = 'return new Decimal128(checked(lo + (Int128)Math.Round(delta * d, MidpointRounding.AwayFromZero)));'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+# ...a time's offset rounded half away from zero...
+[[mutant]]
+id      = "listfn-median-time-rounded-to-even"
+file    = "src/DbspNet.Sql/Expressions/ListAggregateFunctions.cs"
+find    = 'private static long RoundHalfAway(double x) => (long)Math.Round(x, MidpointRounding.AwayFromZero);'
+replace = 'private static long RoundHalfAway(double x) => (long)Math.Round(x);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+# ...and the median absolute deviation measures distances.
+[[mutant]]
+id      = "listfn-mad-signed-deviation"
+file    = "src/DbspNet.Sql/Expressions/ListAggregateFunctions.cs"
+find    = 'return Mad(toDouble, Doubles, (x, med) => Math.Abs(x - med), SqlValueOrder.Compare, (lo, d, hi) => Doubles(lo, d, hi));'
+replace = 'return Mad(toDouble, Doubles, (x, med) => x - med, SqlValueOrder.Compare, (lo, d, hi) => Doubles(lo, d, hi));'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+# list_zip: to the longest list, to the shortest under a true flag.
+[[mutant]]
+id      = "listfn-zip-ignores-truncate"
+file    = "src/DbspNet.Sql/Expressions/ListStructureFunctions.cs"
+find    = 'var truncate = args[^1] is true;'
+replace = 'var truncate = false;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "listfn-zip-to-the-shortest"
+file    = "src/DbspNet.Sql/Expressions/ListStructureFunctions.cs"
+find    = 'length = truncate ? Math.Min(length, count) : Math.Max(length, count);'
+replace = 'length = Math.Min(length, count);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+# list_select: a negative index is NULL, not from the end; a NULL index is DuckDB's error.
+[[mutant]]
+id      = "listfn-select-from-the-end"
+file    = "src/DbspNet.Sql/Expressions/ListStructureFunctions.cs"
+find    = 'items[k] = i >= 1 && i <= v.Count ? v[(int)(i - 1)] : null;'
+replace = 'items[k] = i >= 1 && i <= v.Count ? v[(int)(i - 1)] : i < 0 && -i <= v.Count ? v[(int)(v.Count + i)] : null;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "listfn-select-null-index-is-zero"
+file    = "src/DbspNet.Sql/Expressions/ListStructureFunctions.cs"
+find    = 'Convert.ToInt64(index, System.Globalization.CultureInfo.InvariantCulture) : throw NullSelector();'
+replace = 'Convert.ToInt64(index, System.Globalization.CultureInfo.InvariantCulture) : 0L;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+# list_where: a true past the list's end gives NULL.
+[[mutant]]
+id      = "listfn-where-past-the-end-dropped"
+file    = "src/DbspNet.Sql/Expressions/ListStructureFunctions.cs"
+find    = 'items.Add(k < v.Count ? v[k] : null);'
+replace = 'if (k < v.Count) { items.Add(v[k]); }'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+# list_grade_up: stable, NULLs where asked.
+[[mutant]]
+id      = "listfn-grade-up-unstable"
+file    = "src/DbspNet.Sql/Expressions/ListStructureFunctions.cs"
+find    = 'return c != 0 ? c : a.CompareTo(b);'
+replace = 'return c != 0 ? c : b.CompareTo(a);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "listfn-grade-up-nulls-always-last"
+file    = "src/DbspNet.Sql/Expressions/ListStructureFunctions.cs"
+find    = '(x is null ? 1 : -1) * (nullsFirst ? -1 : 1)'
+replace = '(x is null ? 1 : -1)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+# list_resize: a NULL size empties the list, a negative one is DuckDB's range error.
+[[mutant]]
+id      = "listfn-resize-null-size"
+file    = "src/DbspNet.Sql/Expressions/ListStructureFunctions.cs"
+find    = 'if (size is null)'
+replace = 'size ??= 1L; if (size is null)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "listfn-resize-negative"
+file    = "src/DbspNet.Sql/Expressions/ListStructureFunctions.cs"
+find    = 'if (n < 0)'
+replace = 'if (n < -1)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+# list_intersect walks the longer list, or the second of two as long.
+[[mutant]]
+id      = "listfn-intersect-walks-the-first"
+file    = "src/DbspNet.Sql/Expressions/ListStructureFunctions.cs"
+find    = 'var (hashed, walked) = l.Count <= r.Count ? (l, r) : (r, l);'
+replace = 'var (hashed, walked) = l.Count < r.Count ? (l, r) : (r, l);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+# list_has_all skips the NULLs it looks for.
+[[mutant]]
+id      = "listfn-has-all-seeks-nulls"
+file    = "src/DbspNet.Sql/Expressions/ListStructureFunctions.cs"
+find    = 'if (s[i] is { } x && !set.Contains(new StructuralRow([x])))'
+replace = 'if (!set.Contains(new StructuralRow([s[i]])))'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "listfn-pop-back-keeps-the-last"
+file    = "src/DbspNet.Sql/Expressions/ListStructureFunctions.cs"
+find    = 'Of(Items(l).Take(Math.Max(0, l.Count - 1)))'
+replace = 'Of(Items(l).Take(l.Count))'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "listfn-repeat-first-element"
+file    = "src/DbspNet.Sql/Expressions/ListStructureFunctions.cs"
+find    = 'items[k] = l[k % l.Count];'
+replace = 'items[k] = l[0];'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+# generate_series reaches its stop, range does not; a zero step is empty.
+[[mutant]]
+id      = "listfn-series-range-inclusive"
+file    = "src/DbspNet.Sql/Expressions/ListStructureFunctions.cs"
+find    = '(distance % increment == 0 ? (inclusive ? 1 : 0) : 1)'
+replace = '(distance % increment == 0 ? 1 : 1)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "listfn-series-zero-step"
+file    = "src/DbspNet.Sql/Expressions/ListStructureFunctions.cs"
+find    = 'if (s == 0 || (a > b && s > 0) || (a < b && s < 0))'
+replace = 'if ((a > b && s > 0) || (a < b && s < 0))'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "listfn-timestamp-series-exclusive"
+file    = "src/DbspNet.Sql/Expressions/ListStructureFunctions.cs"
+find    = '? inclusive ? t.Microseconds <= b.Microseconds : t.Microseconds < b.Microseconds'
+replace = '? t.Microseconds < b.Microseconds'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+# A TUPLE's field by position; a named STRUCT's only by name.
+[[mutant]]
+id      = "listfn-position-of-a-named-struct"
+file    = "src/DbspNet.Sql/Expressions/StructFunctions.cs"
+find    = 'if (!type.IsTuple)'
+replace = 'if (!type.IsTuple && type.Fields.Count > 99)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+# list_contains of an empty list is false, a NULL value included.
+[[mutant]]
+id      = "listfn-contains-empty-null"
+file    = "src/DbspNet.Sql/Expressions/ListFunctions.cs"
+find    = 'return l.Count == 0 ? false : value is null ? null :'
+replace = 'return value is null ? null :'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+# array_to_string's NULL separator is string_agg's comma.
+[[mutant]]
+id      = "listfn-to-text-null-separator-empty"
+file    = "src/DbspNet.Sql/Expressions/ListFunctions.cs"
+find    = '?.ToString() ?? ",", parts));'
+replace = '?.ToString() ?? string.Empty, parts));'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+# A DECIMAL(38) median of values further apart than the 128-bit range interpolates as DOUBLEs.
+[[mutant]]
+id      = "listfn-median-wide-decimal-wraps"
+file    = "src/DbspNet.Sql/Expressions/ListAggregateFunctions.cs"
+find    = 'if (difference > (Int256)Int128.MaxValue)'
+replace = 'if (difference > (Int256)Int128.MaxValue && d > 1)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+# A HUGEINT or DECIMAL list sums from the left: a partial sum past the range is DuckDB's overflow...
+[[mutant]]
+id      = "listfn-sum-not-running"
+file    = "src/DbspNet.Sql/Expressions/ListAggregateFunctions.cs"
+find    = 'RunningSum(list);'
+replace = '_ = list;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+# ...below the range too.
+[[mutant]]
+id      = "listfn-sum-running-only-upward"
+file    = "src/DbspNet.Sql/Expressions/ListAggregateFunctions.cs"
+find    = 'if ((v > 0 && next < sum) || (v < 0 && next > sum))'
+replace = 'if (v > 0 && next < sum)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+# A DECIMAL read as a DOUBLE is rounded once...
+[[mutant]]
+id      = "decimal-to-double-rounded-twice"
+file    = "src/DbspNet.Sql/Expressions/DecimalRuntime.cs"
+find    = 'return double.Parse(Scientific(m, scale), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture);'
+replace = 'return (double)m / Math.Pow(10, scale);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.CastsToFloatAndTextDuckDbTests"
+expect  = "killed"
+
+# ...and a REAL not made through a DOUBLE.
+[[mutant]]
+id      = "decimal-to-real-through-a-double"
+file    = "src/DbspNet.Sql/Expressions/DecimalRuntime.cs"
+find    = 'return float.Parse(Scientific(m, scale), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture);'
+replace = 'return (float)ToDouble(value, scale);'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.CastsToFloatAndTextDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "decimal-to-real-cast-through-a-double"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = 'typeof(DecimalRuntime).GetMethod(dstClr == typeof(float) ? nameof(DecimalRuntime.ToSingle) : nameof(DecimalRuntime.ToDouble))!,'
+replace = 'typeof(DecimalRuntime).GetMethod(nameof(DecimalRuntime.ToDouble))!,'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.CastsToFloatAndTextDuckDbTests"
+expect  = "killed"
+
+# The moments of a DECIMAL argument read it as a DOUBLE.
+[[mutant]]
+id      = "moments-of-a-decimal-uncast"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '&& arg?.Type is SqlDecimalType'
+replace = '&& arg?.Type is SqlDecimalType { Precision: > 99 }'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests"
+expect  = "killed"
+
+# A TIMESTAMP series by months stops where the next value would leave the range.
+[[mutant]]
+id      = "listfn-month-series-past-9999"
+file    = "src/DbspNet.Sql/Expressions/TemporalArithmetic.cs"
+find    = 'if (month < 12 || month > (9999 * 12) + 11)'
+replace = 'if (month < 12 || month > (9999 * 12) + 12)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+# A series of microseconds is counted before it is made.
+[[mutant]]
+id      = "listfn-timestamp-series-unbounded"
+file    = "src/DbspNet.Sql/Expressions/ListStructureFunctions.cs"
+find    = 'if (total > uint.MaxValue)'
+replace = 'if (total > ulong.MaxValue)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+# repeat: a string past DbspNet's largest is DuckDB's error, a count below 1 nothing.
+[[mutant]]
+id      = "listfn-repeat-text-limit"
+file    = "src/DbspNet.Sql/Expressions/ListStructureFunctions.cs"
+find    = 'var total = (Int128)n * bytes.Length;'
+replace = 'var total = (Int128)n * bytes.Length / 4;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "listfn-repeat-list-negative-count"
+file    = "src/DbspNet.Sql/Expressions/ListStructureFunctions.cs"
+find    = 'var n = c <= 0 || l.Count == 0 ? 0 : c;'
+replace = 'var n = l.Count == 0 ? 0 : c;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+# list_resize reads its size as DuckDB casts it to UBIGINT: a DOUBLE half to even...
+[[mutant]]
+id      = "listfn-resize-double-half-away"
+file    = "src/DbspNet.Sql/Expressions/ListStructureFunctions.cs"
+find    = 'var rounded = Math.Round(x, MidpointRounding.ToEven);'
+replace = 'var rounded = Math.Round(x, MidpointRounding.AwayFromZero);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+# ...a negative one refused with its DOUBLE value...
+[[mutant]]
+id      = "listfn-resize-negative-double"
+file    = "src/DbspNet.Sql/Expressions/ListStructureFunctions.cs"
+find    = 'if (!(rounded >= 0 && rounded < 18446744073709551616.0))'
+replace = 'if (!(rounded >= -1 && rounded < 18446744073709551616.0))'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+# ...a BOOLEAN as 1 or 0...
+[[mutant]]
+id      = "listfn-resize-boolean-one"
+file    = "src/DbspNet.Sql/Expressions/ListStructureFunctions.cs"
+find    = 'n = b ? 1 : 0;'
+replace = 'n = 1;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+# ...and a DECIMAL's error is DuckDB's for a decimal.
+[[mutant]]
+id      = "listfn-resize-decimal-named-int64"
+file    = "src/DbspNet.Sql/Expressions/ListStructureFunctions.cs"
+find    = 'new SqlBigintType(args[1].Type.Nullable)), "DECIMAL"),'
+replace = 'new SqlBigintType(args[1].Type.Nullable)), "INT64"),'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
+expect  = "killed"
+
+# A string key on a TUPLE is refused.
+[[mutant]]
+id      = "tuple-string-key-reads-the-first-field"
+file    = "src/DbspNet.Sql/Expressions/StructFunctions.cs"
+find    = 'return type.IsTuple'
+replace = 'return type.IsTuple && type.Fields.Count > 99'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests"
+expect  = "killed"
+
+# LATERAL in FROM has its own message.
+[[mutant]]
+id      = "parser-lateral-as-a-table-function"
+file    = "src/DbspNet.Sql/Parser/Parser.cs"
+find    = 'if (IsContextualKeyword("lateral") && PeekAt(1).Kind is TokenKind.LParen or TokenKind.Identifier)'
+replace = 'if (IsContextualKeyword("lateral_") && PeekAt(1).Kind is TokenKind.LParen or TokenKind.Identifier)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests"
+expect  = "killed"
+
+# DuckDB's text: a TIME without its trailing zeros...
+[[mutant]]
+id      = "duckdb-time-text-default"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = 'if (duckDb && (clr == typeof(Time64) || clr == typeof(Interval)))'
+replace = 'if (duckDb && clr == typeof(Interval))'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.CastsToFloatAndTextDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "duckdb-time-text-zeros"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "CultureInfo.InvariantCulture).TrimEnd('0');"
+replace = "CultureInfo.InvariantCulture);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.CastsToFloatAndTextDuckDbTests"
+expect  = "killed"
+
+# ...in the concatenation buffer too...
+[[mutant]]
+id      = "duckdb-time-text-buffer"
+file    = "src/DbspNet.Sql/Expressions/Utf8TextBuffer.cs"
+find    = 'case Time64 time when duckDbText:'
+replace = 'case Time64 time when duckDbText && time.Microseconds < 0:'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests"
+expect  = "killed"
+
+# ...an INTERVAL's days as days, with the time's own sign...
+[[mutant]]
+id      = "duckdb-interval-text-no-days"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = 'Unit(parts, v.Micros / Interval.MicrosPerDay, "day");'
+replace = 'Unit(parts, 0, "day");'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.CastsToFloatAndTextDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "duckdb-interval-text-unsigned-time"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = 'var sign = micros < 0 ? "-" : "";'
+replace = 'var sign = "";'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.CastsToFloatAndTextDuckDbTests"
+expect  = "killed"
+
+# ...and a REAL with fmt's digits: the DOUBLE's where Grisu cannot decide...
+[[mutant]]
+id      = "duckdb-real-text-fallback-shortest"
+file    = "src/DbspNet.Sql/Expressions/RealDigits.cs"
+find    = 'return sign + ((double)magnitude).ToString("R", CultureInfo.InvariantCulture);'
+replace = 'return sign + magnitude.ToString("R", CultureInfo.InvariantCulture);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.CastsToFloatAndTextDuckDbTests"
+expect  = "killed"
+
+# ...Grisu's weeding as fmt's...
+[[mutant]]
+id      = "duckdb-real-text-weed-always-done"
+file    = "src/DbspNet.Sql/Expressions/RealDigits.cs"
+find    = 'return 2 * unit <= remainder && remainder <= error - (4 * unit);'
+replace = 'return 2 * unit <= remainder;'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.CastsToFloatAndTextDuckDbTests"
+expect  = "killed"
+
+# ...and used for the cast.
+[[mutant]]
+id      = "duckdb-real-text-shortest-float"
+file    = "src/DbspNet.Sql/Expressions/FloatText.cs"
+find    = 'finite ? RealDigits.Text(canonical) : null'
+replace = 'null'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.CastsToFloatAndTextDuckDbTests"
+expect  = "killed"

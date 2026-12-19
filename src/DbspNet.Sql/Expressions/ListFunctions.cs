@@ -19,7 +19,7 @@ namespace DbspNet.Sql.Expressions;
 /// arguments (an element cast to the list's element type where they differ) and runs on boxed values
 /// (<see cref="ListValues"/>); the typed path has none of them, so a query with one compiles structurally.
 /// </summary>
-internal static class ListValues
+internal static partial class ListValues
 {
     public static object Pack(object?[] items) => new StructuralRow(items);
 
@@ -70,7 +70,8 @@ internal static class ListValues
             return null;
         }
 
-        return value is null ? null : Items(l).Any(x => x is not null && SqlValueOrder.Compare(x, value) == 0);
+        // DuckDB's rule: an empty list holds nothing, a NULL included; any other list's answer for NULL is NULL.
+        return l.Count == 0 ? false : value is null ? null : Items(l).Any(x => x is not null && SqlValueOrder.Compare(x, value) == 0);
     }
 
     /// <summary>The first 1-based position of <paramref name="value"/> (a NULL matches a NULL element), or NULL.</summary>
@@ -142,7 +143,8 @@ internal static class ListValues
     public static object? Flatten(object? list) =>
         list is StructuralRow l ? Of(Items(l).OfType<StructuralRow>().SelectMany(Items)) : null;
 
-    /// <summary>The non-NULL elements as text joined by <paramref name="separator"/> (NULL reads as empty).
+    /// <summary>The non-NULL elements as text joined by <paramref name="separator"/> (a NULL one is <c>,</c>, as
+    /// DuckDB's macro hands it to string_agg).
     /// As DuckDB's (a string_agg of the elements): an empty list gives the empty string, a list of NULLs only
     /// gives NULL.</summary>
     public static object? ToText(object? list, object? separator, Func<IReadOnlyList<object?>, object?> asText)
@@ -158,33 +160,7 @@ internal static class ListValues
             return null;
         }
 
-        return Utf8String.Of(string.Join((separator as Utf8String?)?.ToString() ?? string.Empty, parts));
-    }
-
-    /// <summary>range(start, stop, step): BIGINTs from <paramref name="start"/> toward <paramref name="stop"/>, not
-    /// reaching it; empty when the step points away. NULL for a NULL bound.</summary>
-    public static object? Range(object? start, object? stop, object? step)
-    {
-        if (start is null || stop is null || step is null)
-        {
-            return null;
-        }
-
-        var a = Convert.ToInt64(start, System.Globalization.CultureInfo.InvariantCulture);
-        var b = Convert.ToInt64(stop, System.Globalization.CultureInfo.InvariantCulture);
-        var s = Convert.ToInt64(step, System.Globalization.CultureInfo.InvariantCulture);
-        if (s == 0)
-        {
-            throw new ArgumentException("range's step cannot be 0");
-        }
-
-        var items = new List<object?>();
-        for (var x = a; s > 0 ? x < b : x > b; x += s)
-        {
-            items.Add(x);
-        }
-
-        return Of(items);
+        return Utf8String.Of(string.Join((separator as Utf8String?)?.ToString() ?? ",", parts));
     }
 
     public static object? HasAny(object? left, object? right)
@@ -365,7 +341,10 @@ internal sealed class ListToTextFunction(string name) : IScalarFunction
             throw new ResolveException($"{name.ToUpperInvariant()} takes a list and a separator");
         }
 
-        ListValues.RequireList(name, args[0]);
+        if (ListValues.RequireList(name, args[0]).Element is SqlListType or SqlStructType)
+        {
+            throw new ResolveException($"{name.ToUpperInvariant()} of {args[0].Type.Name}: DbspNet casts no LIST or STRUCT to VARCHAR");
+        }
 
         // The elements' text is the dialect's (SqlDialect.DuckDb writes DOUBLE and BOOLEAN as DuckDB does): stamped
         // here, as the element cast is built only when the call is compiled.
@@ -443,7 +422,7 @@ internal sealed class LengthDispatchFunction(string name) : IScalarFunction
 }
 
 /// <summary>The LIST functions' registry entries and their resolution.</summary>
-internal static class ListFunctions
+internal static partial class ListFunctions
 {
     public const string ElementName = "$list_element";
     public const string LengthName = "$list_length";
@@ -464,7 +443,7 @@ internal static class ListFunctions
         yield return new ListFunction(LengthName, (n, a) => throw new InvalidOperationException(n), nameof(ListValues.Length));
         yield return new LengthDispatchFunction("len");
         yield return new LengthDispatchFunction("array_length");
-        foreach (var n in new[] { "list_contains", "array_contains", "list_has" })
+        foreach (var n in new[] { "list_contains", "array_contains", "list_has", "array_has" })
         {
             yield return new ListFunction(n, Contains, nameof(ListValues.Contains));
         }
@@ -509,20 +488,14 @@ internal static class ListFunctions
         yield return new ListToTextFunction("array_to_string");
         yield return new ListToTextFunction("array_join");
         yield return new ListToTextFunction("list_to_string");
-        yield return new ListFunction("range", Range, nameof(ListValues.Range));
         foreach (var n in new[] { "list_has_any", "array_has_any", "arrays_overlap" })
         {
             yield return new ListFunction(n, HasAny, nameof(ListValues.HasAny));
         }
 
-        foreach (var n in new[] { "list_min", "array_min" })
+        foreach (var f in Structural())
         {
-            yield return new ListFunction(n, ElementOf, nameof(ListValues.Min));
-        }
-
-        foreach (var n in new[] { "list_max", "array_max" })
-        {
-            yield return new ListFunction(n, ElementOf, nameof(ListValues.Max));
+            yield return f;
         }
     }
 
@@ -615,40 +588,12 @@ internal static class ListFunctions
         return new ResolvedFunctionCall(name, args, inner.WithNullable(args[0].Type.Nullable));
     }
 
-    private static ResolvedFunctionCall Range(string name, IReadOnlyList<ResolvedExpression> args)
-    {
-        if (args.Count is < 1 or > 3)
-        {
-            throw new ResolveException("RANGE takes a stop, or a start, a stop and an optional step");
-        }
-
-        foreach (var a in args)
-        {
-            ListValues.RequireInteger(name, a);
-        }
-
-        var bigint = new SqlBigintType(true);
-        ResolvedExpression[] full = args.Count switch
-        {
-            1 => [new ResolvedLiteral(LiteralKind.Integer, 0L, new SqlBigintType(false)), args[0], new ResolvedLiteral(LiteralKind.Integer, 1L, new SqlBigintType(false))],
-            2 => [args[0], args[1], new ResolvedLiteral(LiteralKind.Integer, 1L, new SqlBigintType(false))],
-            _ => args.ToArray(),
-        };
-        return new ResolvedFunctionCall(name, [.. full.Select(a => ListValues.Coerce(a, bigint))], new SqlListType(bigint, ListValues.AnyNullable(args)));
-    }
-
     private static ResolvedFunctionCall HasAny(string name, IReadOnlyList<ResolvedExpression> args)
     {
         Arity(name, args, 2);
         var element = ListValues.CommonElement(args.Select(a => ListValues.RequireList(name, a).Element));
         return new ResolvedFunctionCall(
             name, [.. args.Select(a => ListValues.Coerce(a, new SqlListType(element, a.Type.Nullable)))], new SqlBooleanType(true));
-    }
-
-    private static ResolvedFunctionCall ElementOf(string name, IReadOnlyList<ResolvedExpression> args)
-    {
-        Arity(name, args, 1);
-        return new ResolvedFunctionCall(name, args, ListValues.RequireList(name, args[0]).Element.WithNullable(true));
     }
 
     private static void Arity(string name, IReadOnlyList<ResolvedExpression> args, int n)

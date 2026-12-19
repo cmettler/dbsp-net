@@ -178,7 +178,7 @@ internal static class ScalarFunctionRegistry
         };
 
         var map = new Dictionary<string, IScalarFunction>(StringComparer.Ordinal);
-        foreach (var f in fns.Concat(ListFunctions.All()).Concat(LambdaFunctions.All()).Concat(DoubleMathFunction.All()))
+        foreach (var f in fns.Concat(ListFunctions.All()).Concat(ListAggregates.All()).Concat(LambdaFunctions.All()).Concat(DoubleMathFunction.All()))
         {
             map[f.Name] = f;
         }

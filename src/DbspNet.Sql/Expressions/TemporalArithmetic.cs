@@ -74,6 +74,34 @@ internal static class TemporalArithmetic
 
     public static Timestamp SubFromTimestamp(Timestamp t, Interval iv) => AddToTimestamp(t, Negate(iv));
 
+    /// <summary><paramref name="t"/> plus <paramref name="iv"/> (months first, then microseconds), or false where it
+    /// would leave the TIMESTAMP range (0001-01-01 to 9999-12-31).</summary>
+    public static bool TryAddToTimestamp(Timestamp t, Interval iv, out Timestamp result)
+    {
+        var dt = t.ToDateTime();
+        if (iv.Months != 0)
+        {
+            var month = ((long)dt.Year * 12) + dt.Month - 1 + iv.Months;
+            if (month < 12 || month > (9999 * 12) + 11)
+            {
+                result = t;
+                return false;
+            }
+
+            dt = dt.AddMonths(iv.Months);
+        }
+
+        var ticks = (Int128)dt.Ticks + ((Int128)iv.Micros * 10);
+        if (ticks < DateTime.MinValue.Ticks || ticks > DateTime.MaxValue.Ticks)
+        {
+            result = t;
+            return false;
+        }
+
+        result = Timestamp.FromDateTime(new DateTime((long)ticks));
+        return true;
+    }
+
     public static Time64 AddToTime(Time64 t, Interval iv)
     {
         // Year-month intervals on TIME are rejected at resolve time; only the

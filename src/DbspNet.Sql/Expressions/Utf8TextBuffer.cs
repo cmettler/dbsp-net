@@ -151,6 +151,10 @@ internal sealed class Utf8TextBuffer
                     }
 
                     return true;
+                case Time64 time when duckDbText:
+                    // As CAST writes it under SqlDialect.DuckDb (SqlCasts.DuckDbTimeText).
+                    Write(System.Text.Encoding.ASCII.GetBytes(SqlCasts.DuckDbTimeText(time.Microseconds)));
+                    return true;
                 case Time64 time:
                     Format(time.ToTimeOnly(), "HH:mm:ss.ffffff");
                     return true;

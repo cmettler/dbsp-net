@@ -96,7 +96,7 @@ internal static class DdSketchSupport
         byte b => b,
         // Decimal128 carries the raw integer mantissa; the column's scale fixes
         // the decimal point. (double)Int128 is exact for the magnitudes we see.
-        Decimal128 dec => (double)dec.Mantissa / Math.Pow(10, decimalScale),
+        Decimal128 dec => DbspNet.Sql.Expressions.DecimalRuntime.ToDouble(dec, decimalScale),
         _ => throw new NotSupportedException(
             $"APPROX_PERCENTILE cannot handle a value of type {value.GetType()}"),
     };
