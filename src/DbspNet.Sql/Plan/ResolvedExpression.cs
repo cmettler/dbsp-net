@@ -86,6 +86,14 @@ public sealed record ResolvedBinary(
     /// node must use <c>with</c> to keep it.
     /// </summary>
     public string? DuckDbDivision { get; init; }
+
+    /// <summary>
+    /// A comparison the parser made of <c>[NOT] BETWEEN</c> (<c>BinaryExpression.Between</c>). DuckDB keeps a BETWEEN
+    /// whole, and its <c>NotNullExpressionAnalyzer</c> takes no BETWEEN as a proof that its operand is not NULL, so the
+    /// resolver's mirror of it (<c>Resolver.MarkDuckDbAverages</c>) skips the comparison. Read only there, during
+    /// resolve; a rewriter may drop it.
+    /// </summary>
+    public bool DuckDbBetween { get; init; }
 }
 
 public sealed record ResolvedUnary(

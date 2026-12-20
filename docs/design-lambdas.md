@@ -166,9 +166,11 @@ raised. The same holds without lambdas (`k <> 2 AND 10 % (k - 2) = 0`).
 
 ## Differences from DuckDB
 
-- DbspNet's DECIMAL arithmetic follows SQL Server's precision rules and types a decimal literal `DECIMAL(38, s)`,
-  so a lambda that computes in DECIMALs can have another precision than DuckDB's (`list_reduce([1, 2], lambda a,
-  b: a + b, 0.5)` is a `DECIMAL(38,1)` here, a `DECIMAL(12,1)` in DuckDB); the values agree where they fit.
+- DbspNet types a decimal literal `DECIMAL(38, s)` (`docs/design-hugeint.md`), and a lambda's parameter keeps the
+  type of the value passed to it, so a lambda that computes in DECIMALs can have another precision than DuckDB's
+  (`list_reduce([1, 2], lambda a, b: a + b, 0.5)` is a `DECIMAL(38,1)` here, a `DECIMAL(12,1)` in DuckDB); the values
+  agree where they fit. Outside `SqlDialect.DuckDb` DECIMAL arithmetic follows SQL Server's precision rules, which cut
+  the scale past 38 digits.
 - TINYINT and SMALLINT are INTEGERs in DbspNet: `list_reduce([100::TINYINT, 100::TINYINT], lambda a, b: a + b)` is
   200, where DuckDB overflows INT8.
 - Division in a body is DuckDB's under `SqlDialect.DuckDb` since 2026-12-20 (`SqlDialect`'s remarks):

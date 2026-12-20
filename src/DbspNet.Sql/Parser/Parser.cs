@@ -1673,18 +1673,19 @@ public sealed class Parser
         Expect(TokenKind.And);
         var hi = ParseIsNull();
 
+        // The comparisons are marked: DuckDB keeps a BETWEEN whole, which its NOT NULL proof does not read.
         if (!isNegated)
         {
             return new BinaryExpression(
                 BinaryOperator.And,
-                new BinaryExpression(BinaryOperator.GreaterEqual, probe, lo),
-                new BinaryExpression(BinaryOperator.LessEqual, probe, hi));
+                new BinaryExpression(BinaryOperator.GreaterEqual, probe, lo) { Between = true },
+                new BinaryExpression(BinaryOperator.LessEqual, probe, hi) { Between = true });
         }
 
         return new BinaryExpression(
             BinaryOperator.Or,
-            new BinaryExpression(BinaryOperator.Less, probe, lo),
-            new BinaryExpression(BinaryOperator.Greater, probe, hi));
+            new BinaryExpression(BinaryOperator.Less, probe, lo) { Between = true },
+            new BinaryExpression(BinaryOperator.Greater, probe, hi) { Between = true });
     }
 
     private Expression ParseInRhs(Expression probe, bool isNegated, SourcePosition inPos)
@@ -2809,7 +2810,7 @@ public sealed class Parser
             if (first.Text == "mod" && args.Count == 2 && orderBy is null && !distinct && !all
                 && !IsContextualKeyword("over") && !IsContextualKeyword("filter"))
             {
-                return new BinaryExpression(BinaryOperator.Modulo, args[0], args[1]);
+                return new BinaryExpression(BinaryOperator.Modulo, args[0], args[1]) { WrittenAsMod = true };
             }
 
             // agg(x) FILTER (WHERE p) ≡ agg(CASE WHEN p THEN x END): unmatched

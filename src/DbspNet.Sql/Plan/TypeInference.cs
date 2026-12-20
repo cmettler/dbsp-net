@@ -291,6 +291,8 @@ internal static class TypeInference
     /// <para>Both operands must be at numeric rank ≤ 4 (INT / BIGINT / HUGEINT / DECIMAL).
     /// Non-decimal numeric operands are promoted to a DECIMAL of matching
     /// precision (INT → DECIMAL(10, 0), BIGINT → DECIMAL(19, 0), HUGEINT → DECIMAL(38, 0)).</para>
+    /// <para>Under <see cref="SqlDialect.DuckDb"/>, <c>+</c>, <c>-</c> and <c>*</c> are DuckDB 2.0.1's
+    /// (<see cref="DuckDbDecimalArithmetic"/>): the scale is kept and only the width is capped.</para>
     /// </summary>
     public static SqlDecimalType DecimalArithmeticType(
         BinaryOperator op, SqlType a, SqlType b)
@@ -298,6 +300,11 @@ internal static class TypeInference
         var nullable = a.Nullable || b.Nullable;
         var ad = ToDecimalForArithmetic(a);
         var bd = ToDecimalForArithmetic(b);
+        if (SqlDialectMode.IsDuckDb && op is BinaryOperator.Add or BinaryOperator.Subtract or BinaryOperator.Multiply)
+        {
+            var (width, scale) = DuckDbDecimalArithmetic(op, (ad.Precision, ad.Scale), (bd.Precision, bd.Scale));
+            return new SqlDecimalType(width, scale, nullable);
+        }
 
         var result = op switch
         {
@@ -311,6 +318,43 @@ internal static class TypeInference
         };
 
         return new SqlDecimalType(result.Precision, result.Scale, nullable);
+    }
+
+    /// <summary>
+    /// The width and scale of DuckDB 2.0.1's <c>+</c>, <c>-</c> and <c>*</c> of two DECIMALs (<c>arithmetic.cpp</c>:
+    /// <c>DecimalArithmeticResultType</c> and <c>DecimalMultiplyResultType</c>), an integer counting as its width
+    /// (<see cref="ToDecimalForArithmetic"/>). A sum or difference has the larger scale and one digit more than the
+    /// larger scale plus the most digits before the point (or the widest operand); a product the sum of the scales and
+    /// the sum of the widths, cut to 18 where both operands fit 18 digits and the scale is below 18. Past 38 the width
+    /// is 38 and a value that does not fit raises when it is computed; the scale is never cut (SQL Server's rule, the
+    /// other dialects', keeps 6 digits of it). A product's scale past 38 is DuckDB's error.
+    /// </summary>
+    internal static (int Width, int Scale) DuckDbDecimalArithmetic(
+        BinaryOperator op, (int Width, int Scale) left, (int Width, int Scale) right)
+    {
+        if (op == BinaryOperator.Multiply)
+        {
+            var productScale = left.Scale + right.Scale;
+            if (productScale > 38)
+            {
+                throw new ResolveException(
+                    $"Needed scale {productScale} to accurately represent the multiplication result, but this is out of range of "
+                    + "the DECIMAL type. Max scale is 38; could not perform an accurate multiplication. Either add a cast to "
+                    + "DOUBLE, or add an explicit cast to a decimal with a lower scale.");
+            }
+
+            var productWidth = left.Width + right.Width;
+            if (productWidth > 18 && Math.Max(left.Width, right.Width) <= 18 && productScale < 18)
+            {
+                productWidth = 18;
+            }
+
+            return (Math.Min(productWidth, 38), productScale);
+        }
+
+        var scale = Math.Max(left.Scale, right.Scale);
+        var width = Math.Max(scale + Math.Max(left.Width - left.Scale, right.Width - right.Scale), Math.Max(left.Width, right.Width)) + 1;
+        return (Math.Min(width, 38), scale);
     }
 
     /// <summary>

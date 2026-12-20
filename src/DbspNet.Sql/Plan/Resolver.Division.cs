@@ -68,11 +68,25 @@ public sealed partial class Resolver
             return Both(BinaryOperator.Modulo, floating, raises: false);
         }
 
-        // DECIMALs, or a DECIMAL and an integer.
-        var width = DuckDbRemainderWidth(left, source.Left, right, source.Right, out var scale);
+        // DECIMALs, or a DECIMAL and an integer. With an untyped NULL DuckDB folds the call to a NULL of no type (its
+        // DECIMAL remainder has no return type before its operands have one), the other operand not evaluated.
+        if (left.Type is SqlNullType || right.Type is SqlNullType)
+        {
+            return new ResolvedLiteral(LiteralKind.Null, null, SqlNullType.Instance);
+        }
+
+        var width = DuckDbRemainderWidth(left, source.Left, right, source.Right, out var scale, out var duckDbs);
         if (width > 38)
         {
-            return Both(BinaryOperator.Modulo, new SqlDoubleType(nullable), raises: true);
+            if (duckDbs)
+            {
+                return Both(BinaryOperator.Modulo, new SqlDoubleType(nullable), raises: true);
+            }
+
+            // Past 38 only by DbspNet's widths, which can be wider than DuckDB's (a decimal literal is a DECIMAL(38, s)
+            // here, and so is much computed from one): DuckDB's remainder may be exact, so it stays exact, in 38 digits,
+            // which hold it (it is no larger than either operand).
+            width = 38;
         }
 
         // The operands keep their types: the decimal kernels rescale them, and a HUGEINT's remainder with a DECIMAL of
@@ -89,28 +103,167 @@ public sealed partial class Resolver
 
     /// <summary>
     /// The width of DuckDB's remainder of DECIMALs (<c>DecimalArithmeticResultType</c> for a modulo): the larger of
-    /// the largest scale plus the most digits before the point and the widest operand. An integer counts as
-    /// <c>DECIMAL(10, 0)</c>, a BIGINT as <c>DECIMAL(19, 0)</c> and a HUGEINT as <c>DECIMAL(38, 0)</c>, a decimal
-    /// literal as <c>DECIMAL(digits, scale)</c>, its digits as written, as DuckDB types it (DbspNet types it
-    /// <c>DECIMAL(38, s)</c> elsewhere). An untyped NULL counts as the other operand.
+    /// the largest scale plus the most digits before the point and the widest operand, each operand read as DuckDB
+    /// types it (<see cref="DuckDbDecimalOf"/>). <paramref name="duckDbs"/> says whether both operands' widths are
+    /// DuckDB's, so that a width past 38 is DuckDB's fallback to DOUBLE too.
     /// </summary>
     private static int DuckDbRemainderWidth(
-        ResolvedExpression left, Expression leftAst, ResolvedExpression right, Expression rightAst, out int scale)
+        ResolvedExpression left, Expression leftAst, ResolvedExpression right, Expression rightAst, out int scale, out bool duckDbs)
     {
-        var (lw, ls) = DuckDbDecimalOf(left, leftAst) ?? DuckDbDecimalOf(right, rightAst)!.Value;
-        var (rw, rs) = DuckDbDecimalOf(right, rightAst) ?? (lw, ls);
-        scale = Math.Max(ls, rs);
-        return Math.Max(scale + Math.Max(lw - ls, rw - rs), Math.Max(lw, rw));
+        var l = DuckDbDecimalOf(left, leftAst)!.Value;
+        var r = DuckDbDecimalOf(right, rightAst)!.Value;
+        scale = Math.Max(l.Scale, r.Scale);
+        duckDbs = l.DuckDbs && r.DuckDbs;
+        return Math.Max(scale + Math.Max(l.Width - l.Scale, r.Width - r.Scale), Math.Max(l.Width, r.Width));
     }
 
-    /// <summary>An operand's width and scale as DuckDB's decimal arithmetic reads them; null for an untyped NULL.</summary>
-    private static (int Width, int Scale)? DuckDbDecimalOf(ResolvedExpression operand, Expression ast) => operand.Type switch
+    /// <summary>A DECIMAL width and scale, and whether they are DuckDB's (<see cref="DuckDbDecimalOf"/>).</summary>
+    private readonly record struct DuckDbDecimal(int Width, int Scale, bool DuckDbs);
+
+    /// <summary>
+    /// An operand's DECIMAL width and scale as DuckDB 2.0.1 types it in decimal arithmetic; null for an untyped NULL.
+    /// DbspNet types a decimal literal <c>DECIMAL(38, s)</c>, and so what it computes from one wider than DuckDB does;
+    /// this follows DuckDB's rules through the expression as written: a decimal literal is a <c>DECIMAL(digits, scale)</c>,
+    /// its digits as written; <c>+</c>, <c>-</c> and <c>*</c> of DECIMALs are DuckDB's
+    /// (<see cref="TypeInference.DuckDbDecimalArithmetic"/>) and <c>%</c> its remainder; <c>COALESCE</c> and <c>CASE</c>
+    /// take DuckDB's common type of their values; a cast its type (a SMALLINT 5 digits, a TINYINT 3); an integer counts
+    /// as 10 digits, a BIGINT as 19, a HUGEINT as 38. Anything else is DbspNet's type, DuckDB's
+    /// (<see cref="DuckDbDecimal.DuckDbs"/>) unless a decimal literal is inside it. A SMALLINT or TINYINT column is an
+    /// INTEGER here and counts as 10 digits where DuckDB counts 5 or 3.
+    /// </summary>
+    private static DuckDbDecimal? DuckDbDecimalOf(ResolvedExpression operand, Expression ast)
     {
-        SqlDecimalType d => DecimalLiteralOf(ast) is { } literal ? (Math.Max(literal.DecimalDigits, literal.DecimalScale), d.Scale) : (d.Precision, d.Scale),
-        SqlIntegerType => (10, 0),
-        SqlBigintType => (19, 0),
-        SqlHugeintType => (38, 0),
-        _ => null,
+        // A cast the resolver put in (to a CASE's or COALESCE's common type) is not DuckDB's.
+        while (ast is not CastExpression && operand is ResolvedCast { Safe: false } added)
+        {
+            operand = added.Operand;
+        }
+
+        if (operand.Type is SqlNullType)
+        {
+            return null;
+        }
+
+        if (operand.Type is SqlDecimalType literalType && DecimalLiteralOf(ast) is { } literal)
+        {
+            return new DuckDbDecimal(Math.Max(literal.DecimalDigits, literal.DecimalScale), literalType.Scale, true);
+        }
+
+        switch (ast, operand)
+        {
+            case (UnaryExpression { Operator: UnaryOperator.Negate } negate, ResolvedUnary { Operator: UnaryOperator.Negate } resolved)
+                when operand.Type is SqlDecimalType:
+                return DuckDbDecimalOf(resolved.Operand, negate.Operand);
+            case (BinaryExpression { Operator: BinaryOperator.Add or BinaryOperator.Subtract or BinaryOperator.Multiply } b, ResolvedBinary rb)
+                when operand.Type is SqlDecimalType && DuckDbDecimalOf(rb.Left, b.Left) is { } l && DuckDbDecimalOf(rb.Right, b.Right) is { } r:
+                var scale = b.Operator == BinaryOperator.Multiply ? l.Scale + r.Scale : 0;
+                if (scale > 38)
+                {
+                    break;
+                }
+
+                var (width, s) = TypeInference.DuckDbDecimalArithmetic(b.Operator, (l.Width, l.Scale), (r.Width, r.Scale));
+                return new DuckDbDecimal(width, s, l.DuckDbs && r.DuckDbs);
+            case (BinaryExpression { Operator: BinaryOperator.Modulo } b, ResolvedBinary rb)
+                when operand.Type is SqlDecimalType && DuckDbDecimalOf(rb.Left, b.Left) is { } l && DuckDbDecimalOf(rb.Right, b.Right) is { } r:
+                var remainderScale = Math.Max(l.Scale, r.Scale);
+                var remainderWidth = Math.Max(remainderScale + Math.Max(l.Width - l.Scale, r.Width - r.Scale), Math.Max(l.Width, r.Width));
+                return remainderWidth > 38
+                    ? new DuckDbDecimal(38, remainderScale, false)
+                    : new DuckDbDecimal(remainderWidth, remainderScale, l.DuckDbs && r.DuckDbs);
+            case (FunctionCallExpression { FunctionName: "coalesce" } call, ResolvedFunctionCall { FunctionName: "coalesce" } resolved)
+                when operand.Type is SqlDecimalType && call.Arguments.Count == resolved.Arguments.Count:
+                return DuckDbCommonDecimal(resolved.Arguments.Zip(call.Arguments));
+            case (CaseExpression c, ResolvedCaseWhen resolved)
+                when operand.Type is SqlDecimalType && c.Whens.Count == resolved.Whens.Count
+                    && (c.ElseResult is null) == (resolved.ElseResult is null):
+                return DuckDbCommonDecimal(resolved.Whens.Select(w => w.Result).Zip(c.Whens.Select(w => w.Result))
+                    .Concat(c.ElseResult is null ? [] : [(resolved.ElseResult!, c.ElseResult)]));
+            case (CastExpression, ResolvedCast { NarrowIntegerBits: 16 }):
+                return new DuckDbDecimal(5, 0, true);
+            case (CastExpression, ResolvedCast { NarrowIntegerBits: 8 }):
+                return new DuckDbDecimal(3, 0, true);
+        }
+
+        return operand.Type switch
+        {
+            SqlDecimalType d => new DuckDbDecimal(d.Precision, d.Scale, ast is CastExpression || !HoldsDecimalLiteral(ast)),
+            SqlIntegerType => new DuckDbDecimal(10, 0, true),
+            SqlBigintType => new DuckDbDecimal(19, 0, true),
+            SqlHugeintType => new DuckDbDecimal(38, 0, true),
+            _ => null,
+        };
+    }
+
+    /// <summary>
+    /// DuckDB's common type of DECIMAL and integer values (a <c>COALESCE</c>'s, a <c>CASE</c>'s): the most digits before
+    /// the point and the largest scale, past 38 digits the scale cut (<c>CombineEqualDecimal</c>), an integer widening a
+    /// DECIMAL only before the point (<c>DecimalSizeCheck</c>). Untyped NULLs are skipped.
+    /// </summary>
+    private static DuckDbDecimal? DuckDbCommonDecimal(IEnumerable<(ResolvedExpression Resolved, Expression Ast)> values)
+    {
+        DuckDbDecimal? common = null;
+        var commonIsDecimal = false;
+        foreach (var (resolved, ast) in values)
+        {
+            if (DuckDbDecimalOf(resolved, ast) is not { } value)
+            {
+                continue;
+            }
+
+            var isDecimal = StripAddedCasts(resolved, ast).Type is SqlDecimalType;
+            if (common is not { } c)
+            {
+                common = value;
+                commonIsDecimal = isDecimal;
+                continue;
+            }
+
+            var digits = Math.Max(c.Width - c.Scale, value.Width - value.Scale);
+            var duckDbs = c.DuckDbs && value.DuckDbs;
+            if (commonIsDecimal && isDecimal)
+            {
+                var scale = Math.Max(c.Scale, value.Scale);
+                common = digits + scale > 38 ? new DuckDbDecimal(38, 38 - digits, duckDbs) : new DuckDbDecimal(digits + scale, scale, duckDbs);
+            }
+            else
+            {
+                // An integer with a DECIMAL keeps the DECIMAL's scale; two integers are the wider integer.
+                var scale = commonIsDecimal ? c.Scale : isDecimal ? value.Scale : 0;
+                common = new DuckDbDecimal(Math.Min(digits + scale, 38), scale, duckDbs);
+                commonIsDecimal |= isDecimal;
+            }
+        }
+
+        return common;
+    }
+
+    private static ResolvedExpression StripAddedCasts(ResolvedExpression operand, Expression ast)
+    {
+        while (ast is not CastExpression && operand is ResolvedCast { Safe: false } added)
+        {
+            operand = added.Operand;
+        }
+
+        return operand;
+    }
+
+    /// <summary>Whether <paramref name="ast"/> holds a decimal literal, which DbspNet types wider than DuckDB; true for
+    /// anything it cannot look into (a subquery).</summary>
+    private static bool HoldsDecimalLiteral(Expression ast) => ast switch
+    {
+        LiteralExpression { Kind: LiteralKind.Decimal, IntegerText: false } => true,
+        LiteralExpression or ColumnReference or LambdaParameterReference or NowExpression => false,
+        UnaryExpression u => HoldsDecimalLiteral(u.Operand),
+        BinaryExpression b => HoldsDecimalLiteral(b.Left) || HoldsDecimalLiteral(b.Right),
+        IsNullExpression n => HoldsDecimalLiteral(n.Operand),
+        CastExpression c => HoldsDecimalLiteral(c.Operand),
+        FunctionCallExpression f => f.Arguments.Any(HoldsDecimalLiteral),
+        CaseExpression c => (c.ElseResult is not null && HoldsDecimalLiteral(c.ElseResult))
+            || c.Whens.Any(w => HoldsDecimalLiteral(w.Condition) || HoldsDecimalLiteral(w.Result)),
+        InListExpression i => HoldsDecimalLiteral(i.Probe) || i.Values.Any(HoldsDecimalLiteral),
+        LambdaExpression l => HoldsDecimalLiteral(l.Body),
+        _ => true,
     };
 
     /// <summary>A decimal literal, negated or not, as written.</summary>
@@ -133,21 +286,23 @@ public sealed partial class Resolver
             SqlIntegerType => true,
             SqlBigintType => Storage(result.Precision) != 64 || result.Scale != 0,
             SqlHugeintType => result.Scale != 0,
-            SqlDecimalType => DuckDbDecimalOf(operand, ast) is var (w, s) && (s != result.Scale || Storage(w) != Storage(result.Precision)),
+            SqlDecimalType => DuckDbDecimalOf(operand, ast) is { } d && (d.Scale != result.Scale || Storage(d.Width) != Storage(result.Precision)),
             _ => false,
         };
     }
 
     /// <summary>
     /// The text of <paramref name="source"/> as DuckDB's division-by-zero error prints its bound expression:
-    /// <c>(l // r)</c>, an operand DuckDB casts as <c>CAST(x AS DOUBLE)</c> (<paramref name="leftCast"/>,
+    /// <c>(l // r)</c>, <c>mod(l, r)</c> where it was written so, an operand DuckDB casts as <c>CAST(x AS DOUBLE)</c> (<paramref name="leftCast"/>,
     /// <paramref name="rightCast"/>: the type it is cast to, or null), a constant folded into its value of that type
     /// (<c>7.5 // 0</c> is <c>(7.5 // 0.0)</c>), a column by its name, a function as <c>name(args)</c>. Close to DuckDB's,
     /// not always equal: DuckDB folds every constant expression and prints its binder's view of the rest.
     /// </summary>
     private static string DuckDbDivisionText(
         BinaryExpression source, ResolvedExpression left, SqlType? leftCast, ResolvedExpression right, SqlType? rightCast) =>
-        $"({DuckDbOperandText(source.Left, left, leftCast)} {OperatorText(source.Operator)} {DuckDbOperandText(source.Right, right, rightCast)})";
+        source.WrittenAsMod
+            ? $"mod({DuckDbOperandText(source.Left, left, leftCast)}, {DuckDbOperandText(source.Right, right, rightCast)})"
+            : $"({DuckDbOperandText(source.Left, left, leftCast)} {OperatorText(source.Operator)} {DuckDbOperandText(source.Right, right, rightCast)})";
 
     private static string DuckDbOperandText(Expression ast, ResolvedExpression operand, SqlType? cast)
     {
@@ -283,6 +438,7 @@ public sealed partial class Resolver
         LiteralExpression => "NULL",
         UnaryExpression { Operator: UnaryOperator.Negate } u => $"-({DuckDbText(u.Operand)})",
         UnaryExpression u => $"(NOT {DuckDbText(u.Operand)})",
+        BinaryExpression { WrittenAsMod: true } b => $"mod({DuckDbText(b.Left)}, {DuckDbText(b.Right)})",
         BinaryExpression b => $"({DuckDbText(b.Left)} {OperatorText(b.Operator)} {DuckDbText(b.Right)})",
         CastExpression c => $"{(c.Safe ? "TRY_CAST" : "CAST")}({DuckDbText(c.Operand)} AS {DuckDbTypeName(c.TargetType)})",
         FunctionCallExpression { IsStar: true } => "count_star()",

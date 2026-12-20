@@ -94,6 +94,16 @@ public class DivisionDuckDbTests
         { "a-double-quotient", "SELECT g, f // r FROM t", true },
         { "a-wide-remainder", "SELECT g, h % d FROM t", true },
 
+        // Decimal literals inside expressions, read as DuckDB types them (DbspNet's own type of a literal is a
+        // DECIMAL(38, s)): remainders, a product and a sum keeping DuckDB's scale. The results are cast to wide types,
+        // which leaves their values, and stay within the 28 digits DuckDB.NET reads; the products' operands are past 18
+        // digits, where DuckDB does not cut a product to 18 digits.
+        { "decimal-literals", "SELECT g, CAST((d + 0.5) % 0.0001 AS DECIMAL(38,4)), CAST(COALESCE(d, 0.25) % 0.001 AS DECIMAL(38,3)), " +
+            "CAST(CASE WHEN g > 0 THEN e ELSE 0.5 END % 0.00001 AS DECIMAL(38,5)), CAST((0.5 - e) % 0.0003 AS DECIMAL(38,4)), " +
+            "e % 0.000000000000000000000000000003, CAST(CAST(d AS DECIMAL(20,2)) * 3.141592653589793 AS DECIMAL(38,17)), CAST(CAST(e AS DECIMAL(19,4)) * 3.14159 AS DECIMAL(38,9)), " +
+            "CAST(b * 0.1234567 AS DECIMAL(38,7)), CAST(i * 0.1234567 AS DECIMAL(38,7)), CAST(d + 0.0000001 AS DECIMAL(38,7)), " +
+            "CAST(e - 0.12345678901 AS DECIMAL(38,11)), CAST(e + 0.000000005 AS DECIMAL(38,9)) FROM t", false },
+
         // On the typed path.
         { "typed-quotients", "SELECT g, i / j, b / c, d / e, f / i, i / d, w / e, i / 3 FROM u", false },
         { "typed-integer-quotients-and-remainders", "SELECT g, i // NZ(j), b // NZ(c), d // NZ(e), f // NZ(i), i % NZ(j), b % NZ(c), d % NZ(e), " +

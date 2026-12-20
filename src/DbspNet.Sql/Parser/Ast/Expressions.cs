@@ -131,7 +131,17 @@ public enum BinaryOperator
 public sealed record BinaryExpression(
     BinaryOperator Operator,
     Expression Left,
-    Expression Right) : Expression;
+    Expression Right) : Expression
+{
+    /// <summary><c>MOD(a, b)</c>, which the parser reads as <c>a % b</c>: DuckDB's error by zero prints it
+    /// <c>mod(a, b)</c>. Not part of <c>Resolver.AstEqual</c>, so a GROUP BY key matches either spelling.</summary>
+    public bool WrittenAsMod { get; init; }
+
+    /// <summary>A comparison the parser made of <c>[NOT] BETWEEN</c> (<c>p &gt;= lo AND p &lt;= hi</c>, or
+    /// <c>p &lt; lo OR p &gt; hi</c>). DuckDB keeps a BETWEEN whole, and its proof that a value is not NULL takes none
+    /// (<c>Resolver.MarkDuckDbAverages</c>); the resolver carries it to <c>ResolvedBinary.DuckDbBetween</c>.</summary>
+    public bool Between { get; init; }
+}
 
 public enum UnaryOperator
 {
