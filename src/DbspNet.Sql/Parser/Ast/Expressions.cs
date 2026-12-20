@@ -27,6 +27,13 @@ public sealed record LiteralExpression(LiteralKind Kind, object? Value) : Expres
     public byte DecimalScale { get; init; }
 
     /// <summary>
+    /// Source-text digits of a <see cref="LiteralKind.Decimal"/> literal, leading and trailing zeros included
+    /// ("0.50" → 3, ".5" → 1): DuckDB 2.0.1 types the literal <c>DECIMAL(digits, scale)</c>, which its remainder's
+    /// type reads (<c>SqlDialect.DuckDb</c>). 0 for non-decimal kinds.
+    /// </summary>
+    public byte DecimalDigits { get; init; }
+
+    /// <summary>
     /// A <see cref="LiteralKind.Decimal"/> literal written as an integer past the range of a long: under
     /// <c>SqlDialect.DuckDb</c> a HUGEINT, as in DuckDB; in the other dialects a <c>DECIMAL(38, 0)</c>.
     /// </summary>
@@ -114,6 +121,11 @@ public enum BinaryOperator
     GreaterEqual,
     And,
     Or,
+
+    /// <summary>DuckDB's <c>//</c> (<c>SqlDialect.DuckDb</c> only): the quotient of two integers in their type, truncated
+    /// toward zero; of other numbers the quotient as <c>/</c> gives it, but a zero divisor raises. The resolver lowers it
+    /// to <see cref="Divide"/>, so no resolved expression holds it.</summary>
+    IntegerDivide,
 }
 
 public sealed record BinaryExpression(

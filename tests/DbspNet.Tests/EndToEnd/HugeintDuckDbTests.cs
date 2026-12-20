@@ -21,8 +21,7 @@ namespace DbspNet.Tests.EndToEnd;
 /// type: INTEGER near ±2^31, BIGINT near ±2^63 (whose SUM is a HUGEINT), HUGEINT near ±2^127. A step whose result
 /// DuckDB refuses (a SUM past the HUGEINT range) must be refused by every path too, which ends the history; the
 /// sums that can pass the range sum values of one sign, so DuckDB's running sum raises exactly when the total is past
-/// it, as DbspNet's exact sum does. Where DuckDB spells a query differently (its <c>//</c> for an integer
-/// quotient, which DbspNet's <c>/</c> of integers is), its side gives the spelling.
+/// it, as DbspNet's exact sum does. Where DuckDB spells a query differently, its side gives the spelling.
 /// </summary>
 public class HugeintDuckDbTests
 {
@@ -57,8 +56,7 @@ public class HugeintDuckDbTests
         { "sums-of-each-width", "SELECT g, SUM(i), SUM(b), SUM(h) FILTER (WHERE h >= 0), SUM(h) FILTER (WHERE h < 0), COUNT(h) FROM t GROUP BY g", null },
         { "global-sums", "SELECT SUM(b), SUM(i), SUM(b) FILTER (WHERE b > 0), MIN(h), MAX(h) FROM t", null },
         { "averages-and-extremes", "SELECT g, AVG(i), AVG(b), AVG(h) FILTER (WHERE h >= 0), MIN(h), MAX(h), MIN(b), MAX(i), COUNT(DISTINCT h) FROM t GROUP BY g", null },
-        { "arithmetic", "SELECT g, h, h % 1000000007, h / 1000, CAST(b AS HUGEINT) + 1, CAST(b AS HUGEINT) * 3, -CAST(b AS HUGEINT), i + h % 1000, (h % 1000) * 2.5, CAST(b AS HUGEINT) + i FROM t",
-            "SELECT g, h, h % 1000000007, h // 1000, CAST(b AS HUGEINT) + 1, CAST(b AS HUGEINT) * 3, -CAST(b AS HUGEINT), i + h % 1000, (h % 1000) * 2.5, CAST(b AS HUGEINT) + i FROM t" },
+        { "arithmetic", "SELECT g, h, h % 1000000007, h // 1000, h / 1000, CAST(b AS HUGEINT) + 1, CAST(b AS HUGEINT) * 3, -CAST(b AS HUGEINT), i + h % 1000, (h % 1000) * 2.5, CAST(b AS HUGEINT) + i FROM t", null },
         { "comparisons-and-common-types", "SELECT g, h > b, h = CAST(b AS HUGEINT), greatest(h, b), least(h, i), coalesce(h, b, i), CASE WHEN h > 0 THEN h ELSE b END, h + CAST(0.5 AS DOUBLE), h IN (1, -1, 7), h IN (b, i) FROM t", null },
         { "casts-and-text", "SELECT g, CAST(h AS VARCHAR), CAST(h AS DOUBLE), CAST(h AS REAL), TRY_CAST(h AS BIGINT), TRY_CAST(h AS INT), CAST(CAST(h AS VARCHAR) AS HUGEINT), " +
             "TRY_CAST(CAST(h AS DOUBLE) AS HUGEINT), CAST(b AS HUGEINT), CAST(i AS HUGEINT), CAST(h AS BOOLEAN), CAST(TRY_CAST(h AS DECIMAL(38,0)) AS VARCHAR), " +

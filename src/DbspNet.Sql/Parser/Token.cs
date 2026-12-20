@@ -53,7 +53,7 @@ public enum TokenKind
     LBrace, RBrace, LBracket, RBracket, Colon, ColonEquals, DoubleColon,
 
     // Operators
-    Plus, Minus, Slash, Percent, BarBar,
+    Plus, Minus, Slash, SlashSlash, Percent, BarBar,
     Eq, NotEq, Less, LessEq, Greater, GreaterEq,
 
     // DuckDB's deprecated lambda arrow, x -> x + 1: lexed only to be refused with DuckDB's message.

@@ -229,6 +229,10 @@ which reads the list function's elements as rows. `LATERAL` before a subquery in
 - **Errors.** DuckDB's Invalid Input errors raise an `ArgumentException`, its out-of-range errors an
   `OverflowException` (a data error, `docs/design-data-errors.md`), with DuckDB's messages. A `list_resize` past .NET's
   largest array is an `OverflowException` naming the size (DuckDB: `Cannot resize vector to 512.0 GiB`).
+- **Division** in a lambda over a list, and so in the values a list function folds, is DuckDB's under
+  `SqlDialect.DuckDb` since 2026-12-20 (`SqlDialect`'s remarks): `list_sum(list_transform(l, lambda x: x / 4))` sums
+  DOUBLEs, `//` is the integer quotient, `%` of DECIMALs has DuckDB's width. In the other dialects `/` of two
+  integers is their quotient (DuckDB's `//`), as everywhere there.
 - **Grouping by another spelling.** A GROUP BY key matches a select item by its text, so `SELECT list_aggregate(l,
   'count') … GROUP BY list_count(l)` is refused, as DuckDB refuses it.
 

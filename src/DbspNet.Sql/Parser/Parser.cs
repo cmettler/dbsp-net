@@ -1881,6 +1881,10 @@ public sealed class Parser
             {
                 op = BinaryOperator.Divide;
             }
+            else if (t.Kind == TokenKind.SlashSlash)
+            {
+                op = BinaryOperator.IntegerDivide;
+            }
             else if (t.Kind == TokenKind.Percent)
             {
                 op = BinaryOperator.Modulo;
@@ -2099,6 +2103,7 @@ public sealed class Parser
                     new Clast.DatabaseDecimal.Values.Decimal128(t.DecimalMantissa))
                 {
                     DecimalScale = t.DecimalScale,
+                    DecimalDigits = (byte)t.Text.Count(char.IsAsciiDigit),
                     IntegerText = t.IntegerText,
                 };
             case TokenKind.FloatLiteral:

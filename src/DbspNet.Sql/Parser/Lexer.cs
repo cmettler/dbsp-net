@@ -487,7 +487,15 @@ public sealed class Lexer
                 }
 
                 return new Token(TokenKind.Minus, "-", start);
-            case '/': return new Token(TokenKind.Slash, "/", start);
+            case '/':
+                if (_pos < _source.Length && _source[_pos] == '/')
+                {
+                    // DuckDB's integer division (SqlDialect.DuckDb; the resolver refuses it in the other dialects).
+                    _pos++;
+                    return new Token(TokenKind.SlashSlash, "//", start);
+                }
+
+                return new Token(TokenKind.Slash, "/", start);
             case '%': return new Token(TokenKind.Percent, "%", start);
             case '|':
                 if (_pos < _source.Length && _source[_pos] == '|')
