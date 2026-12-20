@@ -49,6 +49,23 @@ internal static class StablePartitionHash
     /// </summary>
     internal static int Fingerprint { get; } = ComputeFingerprint();
 
+    /// <summary>
+    /// The hashes of nested values (<see cref="OfNested"/>) combined: a list of a NULL, an INTEGER, a BIGINT and a
+    /// HUGEINT, a struct of a string, a NaN and a list, and the empty list. A program with a LIST or STRUCT column
+    /// anywhere records <see cref="FingerprintFor"/> of it, so a snapshot of one is refused if the nested hash
+    /// changes; every other program records <see cref="Fingerprint"/> as before (2026-12-20), so their snapshots,
+    /// all written before nested values could be sharded, still restore.
+    /// </summary>
+    internal static int NestedFingerprint { get; } = StableHash.Combine(
+        OfNested(new StructuralRow([null, 1, 2L, (Int128)3 << 70])),
+        OfNested(new StructuralRow([Utf8String.Of("a"), BitConverter.Int64BitsToDouble(0x7FF8_0000_0000_0001), new StructuralRow([-0.0])])),
+        OfNested(new StructuralRow([])));
+
+    /// <summary>The partition fingerprint a parallel circuit records: <see cref="Fingerprint"/>, combined with
+    /// <see cref="NestedFingerprint"/> when <paramref name="nested"/> (it has a LIST or STRUCT column anywhere).</summary>
+    internal static int FingerprintFor(bool nested) =>
+        nested ? StableHash.Combine(Fingerprint, NestedFingerprint) : Fingerprint;
+
     private static int ComputeFingerprint()
     {
         int[] hashes =
@@ -145,10 +162,54 @@ internal static class StablePartitionHash
             SqlTimeType => Of((Time64)value),
             SqlTimestampType => Of((Timestamp)value),
             SqlIntervalType => Of((Interval)value),
+            SqlListType or SqlStructType => OfNested((StructuralRow)value),
             _ => throw new NotSupportedException(
                 $"no stable partition hash for SQL column type {type.GetType().Name}"),
         };
     }
+
+    /// <summary>The seed of a nested value's hash, before its arity: arbitrary, apart from the scalars'.</summary>
+    private const int NestedSeed = 0x4E455354;
+
+    /// <summary>
+    /// Hash a LIST or a STRUCT (a <see cref="StructuralRow"/> of its elements or fields, docs/design-nested-types.md)
+    /// by its content: its arity, then each element in order, recursively (2026-12-20). Consistent with its
+    /// equality, a row's (element by element, NULL equal to NULL): an element hashes by its value, not by which CLR
+    /// type holds it where two can hold one value, so an INTEGER, a BIGINT and a HUGEINT of one value hash alike, a
+    /// REAL as the DOUBLE it widens to, -0.0 as 0.0 and every NaN as one. The element's declared type is not needed,
+    /// so a list of an untyped NULL literal hashes as well.
+    /// </summary>
+    public static int OfNested(StructuralRow value)
+    {
+        var hashes = new int[value.Count + 1];
+        hashes[0] = NestedSeed ^ value.Count;
+        for (var i = 0; i < value.Count; i++)
+        {
+            hashes[i + 1] = OfElement(value[i]);
+        }
+
+        return StableHash.Combine(hashes);
+    }
+
+    private static int OfElement(object? value) => value switch
+    {
+        null => NullHash,
+        int i => Of((long)i),
+        long l => Of(l),
+        Int128 h => Of(h),
+        bool b => Of(b),
+        double d => Of(d),
+        float r => Of(r),
+        Utf8String s => Of(s),
+        string s => Of(Utf8String.Of(s)),
+        Decimal128 m => Of(m),
+        Date32 d => Of(d),
+        Time64 t => Of(t),
+        Timestamp t => Of(t),
+        Interval i => Of(i),
+        StructuralRow r => OfNested(r),
+        _ => throw new NotSupportedException($"no stable partition hash for a nested value of type {value.GetType().Name}"),
+    };
 
     /// <summary>
     /// Stable partition hash of a structural row's key columns:

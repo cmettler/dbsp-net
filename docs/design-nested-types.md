@@ -47,6 +47,11 @@ DuckDB's `LIST`, written `T[]` (Feldera's ARRAY), is one column holding one sequ
   loop too.
 - **Boundaries.** Pushed as a `StructuralRow` of the elements, checked and encoded like a struct;
   Arrow list columns (offsets, child, validity) both ways.
+- **Parallel programs** (2026-12-20). A list or struct has a partition hash by its content
+  (`StablePartitionHash.OfNested`), so a parallel program reads tables with such columns and shards on them
+  (GROUP BY, join keys, DISTINCT); a program with one records a partition fingerprint of its own
+  ([design-structural-parallel.md](design-structural-parallel.md) §11.2). DuckDB's `hash` of a list or struct is
+  DuckDB's bits ([design-hugeint.md](design-hugeint.md), "DuckDB's hash").
 - **Tests.** `ListTests` (the type, every function with DuckDB's results, refusals, aggregates),
   `UnnestTests`, `ListsDuckDbTests` (fourteen queries against DuckDB 2.0.1 after every step of
   random histories on four compile paths), `ListSnapshotTests`, and list loops in

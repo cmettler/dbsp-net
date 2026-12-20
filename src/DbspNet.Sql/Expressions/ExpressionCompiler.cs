@@ -846,10 +846,14 @@ public static class ExpressionCompiler
     private static Expression BuildCastValue(ResolvedCast cast, Expression operand)
     {
         var value = BuildCastValueCore(cast, operand);
-        return cast.NarrowIntegerBits == 0
-            ? value
-            : Expression.Call(typeof(SqlCasts).GetMethod(nameof(SqlCasts.CheckNarrowBoxed))!,
-                value, Expression.Constant(cast.NarrowIntegerBits));
+        return cast.NarrowIntegerBits switch
+        {
+            0 => value,
+            64 => Expression.Call(typeof(SqlCasts).GetMethod(nameof(SqlCasts.CheckUbigintBoxed))!,
+                value, Expression.Constant(SqlCasts.UbigintSource(cast.Operand.Type))),
+            _ => Expression.Call(typeof(SqlCasts).GetMethod(nameof(SqlCasts.CheckNarrowBoxed))!,
+                value, Expression.Constant(cast.NarrowIntegerBits)),
+        };
     }
 
     private static Expression BuildCastValueCore(ResolvedCast cast, Expression operand)
@@ -1383,6 +1387,37 @@ internal static class SqlCasts
     /// passes.</summary>
     public static object? CheckNarrowBoxed(object? value, int bits) =>
         value is int i ? CheckNarrow(i, bits) : value;
+
+    /// <summary>The range check of a CAST to UBIGINT, which is stored as HUGEINT
+    /// (<see cref="ResolvedCast.NarrowIntegerBits"/> 64): 0 to 2^64 - 1, else DuckDB's error for a value of
+    /// <paramref name="source"/> (<see cref="UbigintSource"/>). A DOUBLE's and a VARCHAR's message name the integer
+    /// the value became, where DuckDB's names the value. Structural only, as every HUGEINT expression is.</summary>
+    public static Int128 CheckUbigint(Int128 value, string source) =>
+        value >= 0 && value <= ulong.MaxValue ? value
+        : throw new OverflowException(source switch
+        {
+            "DECIMAL" => $"Failed to cast decimal value {value} to type UINT64",
+            "VARCHAR" => $"Could not convert string '{value}' to UINT64",
+            _ => $"Type {source} with value {value} can't be cast because the value is out of range for the destination type UINT64",
+        });
+
+    /// <summary><see cref="CheckUbigint"/> over a boxed value (the structural compiler); NULL passes.</summary>
+    public static object? CheckUbigintBoxed(object? value, string source) =>
+        value is Int128 h ? CheckUbigint(h, source) : value;
+
+    /// <summary>DuckDB's name of a cast's source type in its error, as <see cref="CheckUbigint"/> writes it.</summary>
+    public static string UbigintSource(SqlType type) => type switch
+    {
+        SqlIntegerType => "INT32",
+        SqlBigintType => "INT64",
+        SqlHugeintType => "INT128",
+        SqlRealType => "FLOAT",
+        SqlDoubleType => "DOUBLE",
+        SqlDecimalType => "DECIMAL",
+        SqlVarcharType => "VARCHAR",
+        SqlBooleanType => "BOOL",
+        _ => type.Name,
+    };
 
     /// <summary>CAST(varchar AS INTEGER) as Feldera reads it (<see cref="ResolvedCast.StrictIntegerText"/>):
     /// ASCII whitespace and control characters around an optionally signed run of decimal digits.

@@ -208,7 +208,8 @@ public static partial class PlanToCircuit
 
                 late.AddRange(replicaLate);
             });
-            circuit.PartitionFingerprint = StablePartitionHash.Fingerprint;
+            circuit.PartitionFingerprint = StablePartitionHash.FingerprintFor(
+                HasNestedColumns([plan], tables.Values.Select(t => t.Schema)));
         }
         finally
         {
@@ -1082,7 +1083,8 @@ public static partial class PlanToCircuit
                     }
                 }
             });
-            circuit.PartitionFingerprint = StablePartitionHash.Fingerprint;
+            circuit.PartitionFingerprint = StablePartitionHash.FingerprintFor(
+                HasNestedColumns(prepared.Select(p => p.Optimized), tables.Select(t => t.Schema)));
         }
         finally
         {
@@ -1250,7 +1252,7 @@ public static partial class PlanToCircuit
     /// filter — is refused so the caller falls back to the serial single circuit.
     /// </summary>
     private static bool CanCompileParallel(LogicalPlan plan) =>
-        CollectParallelBlockers(plan, blockers: null);
+        CollectParallelBlockers(plan, blockers: null, new Dictionary<object, bool>(ReferenceEqualityComparer.Instance));
 
     /// <summary>
     /// Every construct in <paramref name="plan"/> (an optimized view plan) that keeps the
@@ -1261,13 +1263,16 @@ public static partial class PlanToCircuit
     internal static IReadOnlyList<string> ParallelBlockers(LogicalPlan plan)
     {
         var blockers = new List<string>();
-        CollectParallelBlockers(plan, blockers);
+        CollectParallelBlockers(plan, blockers, new Dictionary<object, bool>(ReferenceEqualityComparer.Instance));
         return blockers;
     }
 
     // With blockers == null this short-circuits on the first blocker (CanCompileParallel);
-    // with a list it records each blocker and keeps walking.
-    private static bool CollectParallelBlockers(LogicalPlan plan, List<string>? blockers)
+    // with a list it records each blocker and keeps walking. `seen` holds the verdict of each CTE
+    // and each recursive loop already walked: a CTE read twice is walked once, and a scan in a loop's
+    // body that leads back into the loop stops there (2026-12-20; the walk used to go round the loop
+    // until the stack overflowed).
+    private static bool CollectParallelBlockers(LogicalPlan plan, List<string>? blockers, Dictionary<object, bool> seen)
     {
         bool Block(string why)
         {
@@ -1275,7 +1280,19 @@ public static partial class PlanToCircuit
             return false;
         }
 
-        bool Walk(LogicalPlan child) => CollectParallelBlockers(child, blockers);
+        bool Walk(LogicalPlan child) => CollectParallelBlockers(child, blockers, seen);
+
+        // The verdict of a CTE or loop walked before; one in progress (a cycle back into it) adds nothing.
+        bool Once(object key, Func<bool> walk)
+        {
+            if (seen.TryGetValue(key, out var verdict))
+            {
+                return verdict;
+            }
+
+            seen[key] = true;
+            return seen[key] = walk();
+        }
 
         // A node-level verdict, then (when it passed, or when collecting) its children.
         bool Then(bool ok, params LogicalPlan[] children)
@@ -1325,13 +1342,29 @@ public static partial class PlanToCircuit
                 return Walk(u.Input);
 
             case CteScanPlan c:
-                return Walk(c.Cte.Plan);
+                return Once(c.Cte, () => Walk(c.Cte.Plan));
 
             case FilterPlan f:
                 return Walk(f.Input);
 
             case ProjectPlan p:
                 return Walk(p.Input);
+
+            // Each loop is named once, however many of its bindings are read.
+            case RecursivePlan r:
+                return Once(r.Loop, () =>
+                {
+                    Block("recursive CTE");
+                    if (blockers is not null)
+                    {
+                        foreach (var relation in r.Loop.Relations)
+                        {
+                            Walk(relation.Body);
+                        }
+                    }
+
+                    return false;
+                });
 
             case JoinPlan j:
             {
@@ -1441,7 +1474,6 @@ public static partial class PlanToCircuit
                     ScalarSubqueryJoinPlan => "scalar subquery",
                     CorrelatedScalarSubqueryJoinPlan => "correlated scalar subquery",
                     DifferencePlan => "EXCEPT / set difference",
-                    RecursivePlan => "recursive CTE",
                     _ => plan.GetType().Name,
                 };
                 Block(why);
@@ -1571,8 +1603,36 @@ public static partial class PlanToCircuit
         SqlIntegerType or SqlBigintType or SqlHugeintType or SqlBooleanType or SqlRealType or SqlDoubleType
             or SqlDecimalType or SqlVarcharType or SqlDateType or SqlTimeType
             or SqlTimestampType or SqlIntervalType => true,
+
+        // A LIST or STRUCT by its content (StablePartitionHash.OfNested), when its elements have a hash; an element
+        // of the untyped NULL literal is always NULL.
+        SqlListType l => l.Element is SqlNullType || IsHashableType(l.Element),
+        SqlStructType s => s.Fields.All(f => f.Type is SqlNullType || IsHashableType(f.Type)),
         _ => false,
     };
+
+    /// <summary>Whether a LIST or STRUCT value flows anywhere in <paramref name="plans"/> or
+    /// <paramref name="tables"/>: a partition hash may then be over one, and the circuit records
+    /// <see cref="StablePartitionHash.FingerprintFor"/> of it.</summary>
+    private static bool HasNestedColumns(IEnumerable<LogicalPlan> plans, IEnumerable<Schema> tables)
+    {
+        static bool Nested(Schema schema) => schema.Columns.Any(c => c.Type is SqlListType or SqlStructType);
+
+        var seen = new HashSet<CteRef>();
+        bool Walk(LogicalPlan plan)
+        {
+            if (Nested(plan.Schema) || (plan is CteScanPlan c && seen.Add(c.Cte) && Walk(c.Cte.Plan)))
+            {
+                return true;
+            }
+
+            var found = false;
+            ForEachChild(plan, child => found = found || Walk(child));
+            return found;
+        }
+
+        return tables.Any(Nested) || plans.Any(Walk);
+    }
 
     private sealed class CompileContext
     {

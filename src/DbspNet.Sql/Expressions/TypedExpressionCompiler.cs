@@ -807,11 +807,15 @@ public static class TypedExpressionCompiler
     private static Expression BuildStrictCast(ResolvedCast cast, Expression operand)
     {
         var value = BuildStrictCastCore(cast, operand);
-        return cast.NarrowIntegerBits == 0
-            ? value
-            : PropagateUnary(value, v => Expression.Call(
+        return cast.NarrowIntegerBits switch
+        {
+            0 => value,
+            // UBIGINT is a HUGEINT, which the typed path does not have (Build refuses it first).
+            64 => throw Unsupported(),
+            _ => PropagateUnary(value, v => Expression.Call(
                 typeof(SqlCasts).GetMethod(nameof(SqlCasts.CheckNarrow))!, v,
-                Expression.Constant(cast.NarrowIntegerBits)));
+                Expression.Constant(cast.NarrowIntegerBits))),
+        };
     }
 
     private static Expression BuildStrictCastCore(ResolvedCast cast, Expression operand)

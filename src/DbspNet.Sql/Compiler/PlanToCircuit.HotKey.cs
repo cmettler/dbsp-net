@@ -143,6 +143,7 @@ public static partial class PlanToCircuit
 
         // The hot rows sit where they arrived: no partition claim.
         Interlocked.Increment(ref HotKeySplitMode.Built);
+        HotKeySplitMode.BuiltOnThisThread++;
         HotKeySplitMode.LastHotKey = hot;
         return result;
     }
