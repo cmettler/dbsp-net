@@ -117,11 +117,15 @@ public static partial class TypedPlanCompiler
                 return Linear(typeof(LinearDoubleAggregator<>), typeof(double?), false);
 
             case AggregateKind.Sum when call.ResultType is SqlDecimalType sumType && underlying == typeof(Decimal128):
-                return Linear(typeof(LinearDecimalAggregator<>), typeof(Decimal128?), false, sumType.Precision, sumType.Scale);
+                return Linear(
+                    typeof(LinearDecimalAggregator<>), typeof(Decimal128?), false, DecimalMean.Decimal, sumType.Precision, sumType.Scale,
+                    call.DuckDbDecimalSum);
 
-            case AggregateKind.Avg when call.ResultType is SqlDecimalType avgType:
+            // A DECIMAL argument's mean, a DECIMAL of its type or one of DuckDB's DOUBLEs (SqlDialect.DuckDb), from the
+            // same state; before the DOUBLE cases, which would read the mantissa as a number.
+            case AggregateKind.Avg when call.Argument!.Type is SqlDecimalType argType:
                 return underlying == typeof(Decimal128)
-                    ? Linear(typeof(LinearDecimalAggregator<>), typeof(Decimal128?), true, avgType.Precision, avgType.Scale)
+                    ? Linear(typeof(LinearDecimalAggregator<>), typeof(Decimal128?), true, call.DecimalMean, argType.Precision, argType.Scale, false)
                     : null;
 
             case AggregateKind.Avg when call.ResultType is SqlDoubleType

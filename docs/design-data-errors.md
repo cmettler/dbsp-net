@@ -65,6 +65,7 @@ and direct `PushArrow`/IPC unless the `object?[]` push is named.
 | `CAST(x AS SMALLINT/TINYINT)` | **⚠ silent**: both are parsed as INTEGER, 100000 passes | error | range-check the CAST (storage stays INTEGER; true 8/16-bit arithmetic stays a type-system gap in docs/skipped.md) |
 | DECIMAL arithmetic / CAST over precision | err | panic | keep |
 | `SUM(DECIMAL(38,s))` past 38 digits | **⚠ silent**: 39 digits returned in a DECIMAL(38,0) column (only the Int128 range is checked) | accumulator panics, final cast checked | check the declared precision at the result |
+| `SUM` of a DECIMAL under `SqlDialect.DuckDb` (a `DECIMAL(38, s)`), `AVG` of one (a DOUBLE) (added 2026-12-20, `SqlDialect`'s remarks) | — | DuckDB raises `Overflow in SUM of DECIMAL: the result does not fit in DECIMAL(38)` at a SUM's result and `Overflow in HUGEINT addition` where its running sum leaves the 128-bit range; its `avg` function only the latter, its `SUM(x) / COUNT(x)` (the rewritten `AVG`) both | **built**: Int256 accumulator, the total checked: past the 128-bit range the HUGEINT error, past 38 digits the DECIMAL one (`SUM`, and `AVG` where DuckDB computes it as `SUM / COUNT`); overflow iff the true total is past them, in any order of rows |
 | `CAST(VARCHAR AS DECIMAL)` too large | err, but a `FormatException` "Cannot parse" | error | `OverflowException` naming the type |
 | int, DECIMAL `/ %` by 0 | err (`DivideByZeroException`) | panic | keep; add Feldera's `DIV_NULL(a,b)` (NULL on a zero divisor or overflow) |
 | DOUBLE `/ %` by 0 | ±Inf / NaN | same (IEEE) | keep |

@@ -140,7 +140,10 @@ public sealed record CastExpression(Expression Operand, SqlTypeSpec TargetType, 
 /// modifier (<c>COUNT(DISTINCT x)</c>); the resolver accepts it only on
 /// <c>COUNT</c>, <c>MIN</c>, <c>MAX</c> and <c>STRING_AGG</c>. <see cref="OrderBy"/>
 /// is an ordered aggregate's <c>ORDER BY</c> inside the parentheses
-/// (<c>STRING_AGG(x, ',' ORDER BY y)</c>, DuckDB's spelling); null when absent.
+/// (<c>STRING_AGG(x, ',' ORDER BY y)</c>, DuckDB's spelling); null when absent. <see cref="Filtered"/> is set
+/// for an aggregate written with <c>FILTER (WHERE p)</c>, which the parser folds into its first argument
+/// (<c>agg(CASE WHEN p THEN x END)</c>); DuckDB's optimizer leaves such a call alone, so its <c>AVG</c> of a DECIMAL
+/// is computed another way (<c>AggregateCall.SumOverCount</c>).
 /// </summary>
 public sealed record FunctionCallExpression(
     string FunctionName,
@@ -148,7 +151,8 @@ public sealed record FunctionCallExpression(
     bool IsStar,
     bool Distinct = false,
     bool All = false,
-    IReadOnlyList<SortItem>? OrderBy = null) : Expression;
+    IReadOnlyList<SortItem>? OrderBy = null,
+    bool Filtered = false) : Expression;
 
 /// <summary>The framing mode of a window <see cref="WindowFrame"/>. Only
 /// <see cref="Range"/> is supported by the resolver in v1; <see cref="Rows"/> /

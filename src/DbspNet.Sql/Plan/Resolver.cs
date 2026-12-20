@@ -30,13 +30,30 @@ public sealed partial class Resolver
         _catalog = catalog;
     }
 
-    public PlanStatement Resolve(SqlStatement statement) => statement switch
+    public PlanStatement Resolve(SqlStatement statement)
     {
-        CreateTableStatement ct => ResolveCreateTable(ct),
-        CreateViewStatement cv => ResolveCreateView(cv),
-        SqlQuery q => new SelectPlan(ResolveQuery(q, EmptyCteScope)),
-        _ => throw new ResolveException($"unsupported statement kind: {statement.GetType().Name}"),
-    };
+        var prior = _resolving;
+        _resolving = _catalog;
+        try
+        {
+            return statement switch
+            {
+                CreateTableStatement ct => ResolveCreateTable(ct),
+                CreateViewStatement cv => ResolveCreateView(cv),
+                SqlQuery q => new SelectPlan(ResolveQuery(q, EmptyCteScope)),
+                _ => throw new ResolveException($"unsupported statement kind: {statement.GetType().Name}"),
+            };
+        }
+        finally
+        {
+            _resolving = prior;
+        }
+    }
+
+    /// <summary>The catalog of the statement being resolved on this thread, for the static parts of the resolver that
+    /// look into a view's plan (<see cref="ProvablyNotNull"/>).</summary>
+    [ThreadStatic]
+    private static Catalog? _resolving;
 
     private LogicalPlan ResolveQuery(
         SqlQuery query,
@@ -544,6 +561,14 @@ public sealed partial class Resolver
         }
 
         var groupedSchema = new Schema([.. groupCols, .. aggCols]);
+
+        // In place: the plan holds this list, which the passes below read by index.
+        var marked = MarkDuckDbAverages(aggregates, grouped: groupKeyExprs.Count > 0, plan);
+        for (var i = 0; i < aggregates.Count; i++)
+        {
+            aggregates[i] = marked[i];
+        }
+
         LogicalPlan aggPlan = new AggregatePlan(plan, groupKeyExprs, aggregates, groupedSchema);
 
         // HAVING — non-WHERE boolean pre-pass (EXISTS / IN lift), then
@@ -1964,7 +1989,7 @@ public sealed partial class Resolver
                 }
 
                 var resultType = ComputeAggregateResultType(kind, arg?.Type);
-                aggregates.Add(new AggregateCall(kind, arg, resultType));
+                aggregates.Add(new AggregateCall(kind, arg, resultType, Dialect: SqlDialectMode.Dialect));
 
                 var (name, _) = DeriveProjectionName(w, wi.Alias);
                 resultCols.Add(new SchemaColumn(wi.Alias ?? (name == "$col" ? $"$wagg{synth}" : name), resultType));
@@ -4652,8 +4677,9 @@ public sealed partial class Resolver
             aggOutCols.Add(aggregate.Schema[i]);
         }
 
+        // Grouped by the correlation now, as DuckDB plans the subquery before it optimizes (MarkDuckDbAverages).
         var newAggregate = new AggregatePlan(
-            filteredInput, newGroupKeys, aggregate.Aggregates, new Schema(aggOutCols));
+            filteredInput, newGroupKeys, MarkDuckDbAverages(aggregate.Aggregates, grouped: true, filteredInput), new Schema(aggOutCols));
 
         // Rebuild the outer Project: prepend correlation column refs
         // (now at indices [0, N) of the aggregate's schema), then re-emit
@@ -6653,6 +6679,7 @@ public sealed partial class Resolver
                 || a.Distinct != b.Distinct
                 || !string.Equals(a.Separator, b.Separator, StringComparison.Ordinal)
                 || a.TopN != b.TopN
+                || a.Filtered != b.Filtered
                 || !ResolvedExprEqual(a.Argument, b.Argument)
                 || !ResolvedExprEqual(a.Argument2, b.Argument2)
                 || (a.OrderBy?.Count ?? 0) != (b.OrderBy?.Count ?? 0))
@@ -6798,7 +6825,9 @@ public sealed partial class Resolver
                 {
                     var (arg, fraction, discrete) = ResolveAggregateArgs(call, kind, schema, outer, rowSubqueries);
                     arg = MomentArgument(kind, arg);
-                    return new AggregateCall(kind, arg, ComputeAggregateResultType(kind, arg?.Type), fraction, discrete);
+                    return new AggregateCall(
+                        kind, arg, ComputeAggregateResultType(kind, arg?.Type), fraction, discrete,
+                        Filtered: call.Filtered, Dialect: SqlDialectMode.Dialect);
                 }
         }
     }
@@ -7316,9 +7345,12 @@ public sealed partial class Resolver
 
                 // AVG of an integer is DOUBLE by default (as in DuckDB). SqlDialect.Feldera
                 // types it as the argument, as Calcite does: the mean of the group's integers,
-                // truncated toward zero (SqlAvgAggregator's integer form).
+                // truncated toward zero (SqlAvgAggregator's integer form). AVG of a DECIMAL is the
+                // argument's type, except under SqlDialect.DuckDb, where it is a DOUBLE, as in DuckDB
+                // 2.0.1 (decided with the user on 2026-12-20).
                 return argType switch
                 {
+                    SqlDecimalType when SqlDialectMode.IsDuckDb => new SqlDoubleType(true),
                     SqlDecimalType => argType.WithNullable(true),
                     SqlIntegerType or SqlBigintType when SqlDialectMode.IsFeldera => argType.WithNullable(true),
                     _ => new SqlDoubleType(true),
@@ -7347,19 +7379,158 @@ public sealed partial class Resolver
         // REAL→DOUBLE, DOUBLE→DOUBLE. SUM of empty set is NULL, so result is
         // always nullable. Under SqlDialect.DuckDb an INTEGER or BIGINT sums into a
         // HUGEINT, as in DuckDB 2.0.1 (decided with the user on 2026-12-19); a HUGEINT
-        // sums into a HUGEINT in every dialect.
+        // sums into a HUGEINT in every dialect. Under SqlDialect.DuckDb a DECIMAL(p, s)
+        // sums into a DECIMAL(38, s), as in DuckDB 2.0.1 (decided with the user on
+        // 2026-12-20); the other dialects keep the argument's type, as Feldera does.
         return t switch
         {
             SqlIntegerType or SqlBigintType when SqlDialectMode.IsDuckDb => new SqlHugeintType(true),
             SqlIntegerType => new SqlBigintType(true),
             SqlBigintType => new SqlBigintType(true),
             SqlHugeintType => new SqlHugeintType(true),
+            SqlDecimalType d when SqlDialectMode.IsDuckDb => new SqlDecimalType(38, d.Scale, true),
             SqlDecimalType d => new SqlDecimalType(d.Precision, d.Scale, true),
             SqlRealType => new SqlDoubleType(true),
             SqlDoubleType => new SqlDoubleType(true),
             _ => throw new ResolveException($"SUM not supported on {t.Display}"),
         };
     }
+
+    /// <summary>
+    /// <paramref name="aggregates"/> with each <c>AVG</c> of a DECIMAL typed DOUBLE (<see cref="SqlDialect.DuckDb"/>)
+    /// marked <see cref="AggregateCall.SumOverCount"/> where DuckDB 2.0.1's optimizer rewrites it to
+    /// <c>SUM(x) / COUNT(x)</c> (<c>AvgRewriteRule</c>, <c>aggregate_function_rewriter.cpp</c>), whose DOUBLE has other
+    /// digits than its <c>avg</c> function gives: always without GROUP BY (<paramref name="grouped"/> false); with
+    /// GROUP BY where <c>SUM(x)</c> or <c>COUNT(x)</c> of the same argument is beside it, or, where <c>x</c> is
+    /// provably not NULL (<see cref="ProvablyNotNull"/> over <paramref name="input"/>), a <c>COUNT(*)</c>, or a
+    /// <c>COUNT(y)</c> or <c>AVG(y)</c> whose <c>y</c> is. A call written with <c>FILTER</c> is neither rewritten nor
+    /// counted, as DuckDB's matcher takes none. Called where an aggregate takes its final grouping: as resolved, and
+    /// again where a correlated subquery's aggregate is grouped by the outer values, as DuckDB plans it before it
+    /// optimizes.
+    /// </summary>
+    internal static IReadOnlyList<AggregateCall> MarkDuckDbAverages(
+        IReadOnlyList<AggregateCall> aggregates, bool grouped, LogicalPlan input)
+    {
+        List<AggregateCall>? marked = null;
+        for (var i = 0; i < aggregates.Count; i++)
+        {
+            var call = aggregates[i];
+            if (call is not { Kind: AggregateKind.Avg, ResultType: SqlDoubleType, Argument.Type: SqlDecimalType })
+            {
+                continue;
+            }
+
+            var sumOverCount = !call.Filtered && (!grouped || SharesSumOrCount(aggregates, i, input));
+            if (sumOverCount != call.SumOverCount)
+            {
+                marked ??= [.. aggregates];
+                marked[i] = call with { SumOverCount = sumOverCount };
+            }
+        }
+
+        return marked ?? aggregates;
+    }
+
+    /// <summary>Whether a grouped <c>AVG</c> at <paramref name="index"/> shares its sum or count with another
+    /// aggregate of the list, as <c>AvgRewriteRule.ShouldRewrite</c> decides.</summary>
+    private static bool SharesSumOrCount(IReadOnlyList<AggregateCall> aggregates, int index, LogicalPlan input)
+    {
+        var avg = aggregates[index];
+        var notNull = ProvablyNotNull(input, avg.Argument!);
+        for (var j = 0; j < aggregates.Count; j++)
+        {
+            // A sibling written with FILTER never counts, as in DuckDB: its argument is a CASE, which is neither the
+            // AVG's argument nor provably not NULL.
+            var other = aggregates[j];
+            if (j == index)
+            {
+                continue;
+            }
+
+            if (other.Kind is AggregateKind.Sum or AggregateKind.Count && ResolvedExprEqual(other.Argument, avg.Argument))
+            {
+                return true;
+            }
+
+            if (notNull && (other.Kind == AggregateKind.CountStar
+                || (other.Kind is AggregateKind.Count or AggregateKind.Avg && ProvablyNotNull(input, other.Argument!))))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Whether <paramref name="e"/>, over the rows of <paramref name="plan"/>, is NULL in no row, as DuckDB 2.0.1's
+    /// <c>NotNullExpressionAnalyzer</c> proves it: a constant that is not NULL; a column that a projection passes
+    /// through, that a filter compares (or tests with <c>IS NOT NULL</c>), that comes through a join with keys from a
+    /// side the join keeps, through a view or a CTE (not a recursive one), or that is a table's NOT NULL column.
+    /// Anything else (an expression computed from columns, a column of an aggregate, a union or <c>VALUES</c>) is not
+    /// proved. DuckDB also counts a column its table's statistics show no NULL in, which depends on the data and which
+    /// this does not.
+    /// </summary>
+    internal static bool ProvablyNotNull(LogicalPlan plan, ResolvedExpression e) =>
+        e is ResolvedLiteral literal
+            ? literal.Kind != LiteralKind.Null
+            : ColumnProvablyNotNull(plan, e, new HashSet<object>(ReferenceEqualityComparer.Instance));
+
+    private static bool ColumnProvablyNotNull(LogicalPlan plan, ResolvedExpression e, HashSet<object> seen)
+    {
+        if (e is not ResolvedColumn column)
+        {
+            return false;
+        }
+
+        switch (plan)
+        {
+            case ProjectPlan project:
+                return ColumnProvablyNotNull(project.Input, project.Projections[column.Index].Expression, seen);
+            case FilterPlan filter:
+                return RejectsNull(filter.Predicate, column.Index) || ColumnProvablyNotNull(filter.Input, column, seen);
+            case JoinPlan join when join.EquiKeys.Count > 0:
+                var left = join.Left.Schema.Count;
+                return column.Index < left
+                    ? join.JoinType is JoinType.Inner or JoinType.LeftOuter && ColumnProvablyNotNull(join.Left, column, seen)
+                    : join.JoinType is JoinType.Inner or JoinType.RightOuter
+                        && ColumnProvablyNotNull(join.Right, new ResolvedColumn(column.Index - left, column.Type), seen);
+            case CteScanPlan cte:
+                // Each CTE once on a path: a recursive one reads itself, which DuckDB proves nothing through.
+                return seen.Add(cte.Cte) && ColumnProvablyNotNull(cte.Cte.Plan, column, seen);
+            case ScanPlan scan when _resolving?.TryGetView(scan.TableName, out var view) == true:
+                return seen.Add(view!) && ColumnProvablyNotNull(view!, column, seen);
+            case ScanPlan scan:
+                return !scan.Schema[column.Index].Type.Nullable;
+            default:
+                return false;
+        }
+    }
+
+    /// <summary>Whether <paramref name="predicate"/> holds in no row where column <paramref name="index"/> is NULL, as
+    /// DuckDB's <c>FilterRejectsNull</c> reads it: a comparison with the column as one side, <c>IS NOT NULL</c> of it, an
+    /// AND with such a conjunct, an OR of such disjuncts. A column cast to a constant's type counts as the column, as
+    /// DuckDB's expression rewriter casts the constant instead (<c>ComparisonSimplificationRule</c>) before it
+    /// optimizes aggregates; a constant is an expression that reads no column (<c>-5</c>, <c>0.5</c>).</summary>
+    private static bool RejectsNull(ResolvedExpression predicate, int index) => predicate switch
+    {
+        ResolvedBinary { Operator: BinaryOperator.And } and_ => RejectsNull(and_.Left, index) || RejectsNull(and_.Right, index),
+        ResolvedBinary { Operator: BinaryOperator.Or } or_ => RejectsNull(or_.Left, index) && RejectsNull(or_.Right, index),
+        ResolvedIsNull { Negated: true, Operand: ResolvedColumn c } => c.Index == index,
+        ResolvedBinary { Operator: BinaryOperator.Equal or BinaryOperator.NotEqual or BinaryOperator.Less
+            or BinaryOperator.LessEqual or BinaryOperator.Greater or BinaryOperator.GreaterEqual } comparison =>
+            ComparedColumn(comparison.Left, comparison.Right, index) || ComparedColumn(comparison.Right, comparison.Left, index),
+        _ => false,
+    };
+
+    private static bool ComparedColumn(ResolvedExpression side, ResolvedExpression other, int index) => side switch
+    {
+        ResolvedColumn c => c.Index == index,
+        ResolvedCast { Operand: ResolvedColumn c } => c.Index == index
+            && ExpressionRewriter.CollectColumnIndices(other).Count == 0
+            && ExpressionRewriter.CollectCorrelationIndices(other).Count == 0,
+        _ => false,
+    };
 
     // Structural equality on *resolved* scalar expressions — used to dedup
     // AggregateCalls (see AggregateKey). Like AstEqual below, record auto-equality
@@ -7582,7 +7753,8 @@ public sealed partial class Resolver
                 x.Safe == y.Safe && Equals(x.TargetType, y.TargetType) && AstEqual(x.Operand, y.Operand),
             (FunctionCallExpression x, FunctionCallExpression y) =>
                 string.Equals(x.FunctionName, y.FunctionName, StringComparison.Ordinal)
-                && x.IsStar == y.IsStar && x.Distinct == y.Distinct && AstListEqual(x.Arguments, y.Arguments),
+                && x.IsStar == y.IsStar && x.Distinct == y.Distinct && x.Filtered == y.Filtered
+                && AstListEqual(x.Arguments, y.Arguments),
 
             // Lambdas by their parameters' names, as DuckDB matches a GROUP BY key (lambda x: x + 1 is not lambda y: y + 1).
             (LambdaExpression x, LambdaExpression y) =>

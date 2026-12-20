@@ -248,11 +248,21 @@ public class ListFunctionTests
         { "list_sum([])", "NULL" },
         { "list_sum([9223372036854775807, 9223372036854775807])", "18446744073709551614" },
 
+        // Of a DECIMAL(p, s) a DECIMAL(38, s), past p digits (DuckDB's dialect).
+        { "list_sum([9.9::DECIMAL(2,1), 9.9::DECIMAL(2,1)])", "19.8" },
+
         // avg (and its other name, mean), count.
         { "list_avg(l)", "1.75" },
         { "list_avg(d)", "2.6666666666666665" },
         { "list_aggregate(l, 'mean')", "1.75" },
         { "list_avg([9223372036854775807, 9223372036854775807, 1])", "6.148914691236517E+18" },
+
+        // Of a DECIMAL a DOUBLE (DuckDB's dialect), DuckDB's avg function's: the sum over the count times 10^s.
+        { "list_avg([1.5, 2.5])", "2" },
+        { "list_avg([1.5, 2.0])", "1.75" },
+        { "list_avg([1, 2]::DECIMAL(10,0)[])", "1.5" },
+        { "list_avg([817.74, 20.66, 693.55])", "510.65" },
+        { "list_avg([60000000000000000000000000000000000000::DECIMAL(38,0), 60000000000000000000000000000000000000::DECIMAL(38,0)])", "6E+37" },
         { "list_count(l)", "4" },
         { "list_count(s)", "3" },
         { "list_count(CAST([] AS INT[]))", "0" },
@@ -424,13 +434,8 @@ public class ListFunctionTests
     [InlineData("list_avg([0.1::DOUBLE, 0.2, 0.3])", "0.19999999999999998")]
     // The variance from exact moments, rounded once (DuckDB's Welford update: 2.333333333333333).
     [InlineData("list_var_samp([1, 2, 4])", "2.3333333333333335")]
-    // AVG of a DECIMAL is a DECIMAL, as DbspNet's AVG (DuckDB's is the DOUBLE 2.0).
-    [InlineData("list_avg([1.5, 2.5])", "2.0")]
     // A decimal literal is a DECIMAL(38, s) here, so its median interpolates in 128 bits (DuckDB's DECIMAL(2,1): -1.1).
     [InlineData("list_median([-1.1, -1.2])", "-1.2")]
-    // AVG of a DECIMAL keeps its scale, truncating (DuckDB's DOUBLE: 1.75 and 1.5), as DbspNet's AVG.
-    [InlineData("list_avg([1.5, 2.0])", "1.7")]
-    [InlineData("list_avg([1, 2]::DECIMAL(10,0)[])", "1")]
     // MIN and MAX of 0.0 and -0.0 keep the first (DuckDB the last: -0.0), as DbspNet's MIN and MAX.
     [InlineData("list_min([0.0::DOUBLE, -0.0::DOUBLE])", "0")]
     // An INTERVAL's whole days are written as days (DuckDB keeps an hour literal's hours: 25:00:00).
@@ -621,7 +626,9 @@ public class ListFunctionTests
     [InlineData("list_sum(b)", "HUGEINT")]
     [InlineData("list_sum([])", "HUGEINT")]
     [InlineData("list_sum([0.5, 0.25])", "DECIMAL(38,2)")]
+    [InlineData("list_sum([9.9::DECIMAL(2,1)])", "DECIMAL(38,1)")]
     [InlineData("list_avg(l)", "DOUBLE")]
+    [InlineData("list_avg([1.5::DECIMAL(2,1)])", "DOUBLE")]
     [InlineData("list_avg([NULL])", "DOUBLE")]
     [InlineData("list_count(l)", "BIGINT")]
     [InlineData("list_min(s)", "VARCHAR")]
@@ -758,8 +765,8 @@ public class ListFunctionTests
     [InlineData("list_resize([1], -0.6)", typeof(OverflowException), "Failed to cast decimal value -1 to type UINT64")]
     [InlineData("repeat('ab', 3000000000)", typeof(OverflowException), "Cannot create a string of size: '2' * '3000000000', the maximum supported string size is: '2147483591'")]
     [InlineData("repeat([1, 2], 2000000000)", typeof(OverflowException), "Cannot create a list of size: '2' * '2000000000', the result is too large")]
-    // DbspNet's SUM of a DECIMAL(p, s) is a DECIMAL(p, s), so it overflows at p digits (DuckDB's DECIMAL(38,1): 19.8).
-    [InlineData("list_sum([9.9::DECIMAL(2,1), 9.9::DECIMAL(2,1)])", typeof(OverflowException), "The result does not fit NUMERIC(2,1).")]
+    // A DECIMAL sum of 39 digits, DuckDB's message.
+    [InlineData("list_sum([60000000000000000000000000000000000000::DECIMAL(38,0), 60000000000000000000000000000000000000::DECIMAL(38,0)])", typeof(OverflowException), "Overflow in SUM of DECIMAL: the result does not fit in DECIMAL(38)")]
     public void FailsTheStep_OnEveryEngine(string expression, Type type, string message)
     {
         var e = Assert.ThrowsAny<Exception>(() => One(expression));

@@ -25,7 +25,7 @@ namespace DbspNet.Sql.TypeSystem;
 /// argument's type, as Calcite does: the sum, kept in a wider integer so it cannot overflow,
 /// divided by the count and truncated toward zero, so <c>AVG</c> of 1 and 2 is 1 and of
 /// −1 and −2 is −1. (PostgreSQL's is NUMERIC, which neither dialect follows.) AVG of a
-/// DECIMAL or a DOUBLE is the same in both.</description></item>
+/// DOUBLE is the same in both, and AVG of a DECIMAL (below).</description></item>
 /// <item><description><b><c>CAST(VARCHAR AS INTEGER / BIGINT)</c>:</b> what text is an integer.
 /// <see cref="Default"/> parses any number and rounds it, as DuckDB does (<c>'12.5'</c> is 13).
 /// <see cref="Feldera"/> trims surrounding whitespace and accepts only a sign and digits, as
@@ -50,6 +50,39 @@ namespace DbspNet.Sql.TypeSystem;
 /// DECIMAL(38, 0) and the sum a BIGINT, which raises past 2^63. A HUGEINT sums into a HUGEINT in every
 /// dialect. Decided with the user on 2026-12-19 (docs/design-hugeint.md); the resolver reads the dialect
 /// where it types the literal and the SUM.</description></item>
+/// <item><description><b><c>SUM</c> and <c>AVG</c> of a DECIMAL:</b> their types, values and errors. <see cref="Default"/>
+/// and <see cref="Feldera"/> keep the argument's type, as Feldera does: <c>SUM</c> of a <c>DECIMAL(p, s)</c> is a
+/// <c>DECIMAL(p, s)</c>, which raises past p digits (<c>The result does not fit NUMERIC(p,s).</c>), and <c>AVG</c> a
+/// <c>DECIMAL(p, s)</c>, the quotient truncated to its scale. <see cref="DuckDb"/> follows DuckDB 2.0.1: <c>SUM</c> is a
+/// <c>DECIMAL(38, s)</c>, which raises past 38 digits (<c>Overflow in SUM of DECIMAL: the result does not fit in
+/// DECIMAL(38)</c>, and past the 128-bit range <c>Overflow in HUGEINT addition</c>), and <c>AVG</c> is a DOUBLE. DuckDB
+/// computes that DOUBLE in one of two ways, which differ in the last digit for about one mean in eight (817.74,
+/// 20.66 and 693.55 give 510.65 and 510.65000000000003), and DbspNet computes it the way DuckDB does for the query:
+/// <list type="bullet">
+/// <item><description>DuckDB's <c>avg</c> function divides the sum of the mantissas, which must be within the 128-bit
+/// range, as the nearest DOUBLE, by the count times <c>10^s</c>, each a DOUBLE, their product rounded:
+/// <c>double(Σ) / (double(n) · double(10^s))</c>. (DuckDB divides in <c>long double</c>, which is a DOUBLE in its
+/// Windows build, where the reference runs; a build whose <c>long double</c> is wider, as GCC's on x86-64 Linux, can
+/// give another last digit.)</description></item>
+/// <item><description>Where DuckDB's optimizer rewrites the <c>AVG</c> to <c>SUM(x) / COUNT(x)</c> (its
+/// <c>AvgRewriteRule</c>), the sum is <c>SUM</c>'s <c>DECIMAL(38, s)</c>, with its checks, cast to the nearest DOUBLE and
+/// divided by the count. It does so without GROUP BY; with GROUP BY where a <c>SUM(x)</c> or <c>COUNT(x)</c> of the same
+/// argument is beside the <c>AVG</c> (in the SELECT list or HAVING), or where <c>x</c> is provably not NULL and a
+/// <c>COUNT(*)</c>, or a <c>COUNT</c> or <c>AVG</c> of a provably non-NULL value, is. It never rewrites an <c>AVG</c>
+/// written with <c>FILTER</c>, a window's or <c>list_avg</c>; one in a correlated subquery is grouped, as DuckDB groups it
+/// by the outer values before it optimizes. A value is provably not NULL as DuckDB's <c>NotNullExpressionAnalyzer</c> proves
+/// it: a non-NULL constant, or a column that a NOT NULL table column reaches through projections, filters, views,
+/// CTEs and joins with keys from a side the join keeps, or that a comparison or <c>IS NOT NULL</c> in WHERE rejects
+/// NULL in; not a value computed from columns. The resolver decides it so (<c>Resolver.MarkDuckDbAverages</c>) and
+/// stamps it on the call (<c>AggregateCall.SumOverCount</c>).</description></item>
+/// </list>
+/// DuckDB also takes a nullable column of a table whose statistics show no NULL as not NULL, which depends on the data
+/// and which DbspNet does not follow: a grouped <c>AVG</c> of such a column beside a <c>COUNT(*)</c>, or beside a
+/// <c>COUNT</c> or <c>AVG</c> of another such value, can differ from DuckDB's in the last digit. Whether a <c>SUM</c> or
+/// <c>AVG</c> raises depends only on its total, in any order of rows, as for BIGINT and HUGEINT sums
+/// (docs/design-data-errors.md); DuckDB's running sum also raises where a partial sum leaves the 128-bit range though the
+/// total is within it. Decided with the user on 2026-12-20; <c>list_sum</c> and <c>list_avg</c> follow
+/// (docs/design-list-functions.md).</description></item>
 /// </list>
 /// <para>The first two were found by the TPC-DI re-validation against Feldera (issue #6), AVG by
 /// the sqllogictest gate, which runs under <see cref="Feldera"/>, and REGEXP_REPLACE beside the
@@ -70,7 +103,8 @@ public enum SqlDialect
 
     /// <summary>DuckDB 2.0.1's behaviour, for programs whose results must be DuckDB's (Logicanet's): as
     /// <see cref="Default"/>, which follows DuckDB already, a DOUBLE, REAL or BOOLEAN cast to VARCHAR
-    /// written as DuckDB writes it, and an integer literal past BIGINT and SUM of an integer a HUGEINT.</summary>
+    /// written as DuckDB writes it, an integer literal past BIGINT and SUM of an integer a HUGEINT, SUM of a
+    /// DECIMAL(p, s) a DECIMAL(38, s), and AVG of a DECIMAL a DOUBLE with DuckDB's digits.</summary>
     DuckDb,
 }
 
@@ -78,8 +112,8 @@ public enum SqlDialect
 /// The <see cref="SqlDialect"/> in force while a program is resolved. The resolver
 /// stamps it onto the nodes it affects (<c>ResolvedCast.NumericEpochMillis</c>,
 /// <c>ResolvedCast.StrictIntegerText</c>,
-/// <c>ResolvedBinary.DecimalDivisionTowardZero</c>, <c>ResolvedFunctionCall.Dialect</c>), so both expression compilers read it
-/// from the plan and never from this thread-static.
+/// <c>ResolvedBinary.DecimalDivisionTowardZero</c>, <c>ResolvedFunctionCall.Dialect</c>, <c>AggregateCall.Dialect</c>),
+/// so both expression compilers and the aggregates read it from the plan and never from this thread-static.
 /// </summary>
 internal static class SqlDialectMode
 {

@@ -2515,8 +2515,8 @@ public static partial class TypedPlanCompiler
                 : typeof(TypedSumDecimalAggregator<>);
             var closed = open.MakeGenericType(inputRowType);
             return argNullable
-                ? Activator.CreateInstance(closed, argExtract, SignedInputsMode.Enabled, sumType.Precision, sumType.Scale)
-                : Activator.CreateInstance(closed, argExtract, sumType.Precision, sumType.Scale);
+                ? Activator.CreateInstance(closed, argExtract, SignedInputsMode.Enabled, sumType.Precision, sumType.Scale, call.DuckDbDecimalSum)
+                : Activator.CreateInstance(closed, argExtract, sumType.Precision, sumType.Scale, call.DuckDbDecimalSum);
         }
 
         return null;
@@ -2532,14 +2532,15 @@ public static partial class TypedPlanCompiler
             ? TypedExpressionCompiler.UnderlyingType(resultClr)
             : resultClr;
 
-        if (call.ResultType is SqlDecimalType)
+        // A DECIMAL argument's mean: a DECIMAL of its type, or under SqlDialect.DuckDb one of DuckDB's DOUBLEs.
+        if (call.Argument.Type is SqlDecimalType argType)
         {
             if (underlyingClr != typeof(Clast.DatabaseDecimal.Values.Decimal128)) return null;
             var open = argNullable
                 ? typeof(TypedAvgDecimalNullableAggregator<>)
                 : typeof(TypedAvgDecimalAggregator<>);
             var closed = open.MakeGenericType(inputRowType);
-            return Activator.CreateInstance(closed, argExtract);
+            return Activator.CreateInstance(closed, argExtract, argType.Scale, call.DecimalMean);
         }
 
         // AVG of an integer typed as the integer (SqlDialect.Feldera) has no typed

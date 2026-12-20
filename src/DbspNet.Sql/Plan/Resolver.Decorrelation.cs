@@ -177,10 +177,13 @@ public sealed partial class Resolver
         /// </summary>
         public LogicalPlan PushAggregate(AggregatePlan a, bool withEmptyGroups)
         {
+            // Grouped by the domain now, as DuckDB plans a correlated subquery before it optimizes
+            // (Resolver.MarkDuckDbAverages).
+            var input = Push(a.Input);
             var grouped = new AggregatePlan(
-                Push(a.Input),
+                input,
                 [.. DomainRefs(), .. a.GroupKeys.Select(Shift)],
-                [.. a.Aggregates.Select(c => c.MapExpressions(Shift))],
+                MarkDuckDbAverages([.. a.Aggregates.Select(c => c.MapExpressions(Shift))], grouped: true, input),
                 Widen(a.Schema));
             if (!withEmptyGroups)
             {

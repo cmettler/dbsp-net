@@ -191,7 +191,7 @@ public static class SqlProgram
                 case CreateViewPlan viewPlan:
                     // Register the view's output schema so downstream views resolve
                     // `FROM <view>` (the resolver treats it as a table).
-                    catalog.Register(viewPlan.ViewName, viewPlan.Query.Schema);
+                    catalog.RegisterView(viewPlan.ViewName, viewPlan.Query);
                     views.Add(new ProgramView(
                         viewPlan.ViewName, viewPlan.Query, outputViews.Contains(viewPlan.ViewName)));
                     break;

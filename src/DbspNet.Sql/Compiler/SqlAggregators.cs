@@ -250,6 +250,7 @@ internal sealed class SqlSumAggregator : SqlAggregator
     private readonly SqlType _resultType;
     private readonly bool _summedWeight;
     private readonly bool _exactDouble;
+    private readonly bool _duckDbDecimal;
 
     /// <param name="summedWeightPresence">DBSPNET_SIGNED_INPUTS (#25): the sum is NULL iff the
     /// summed weight of the non-NULL rows is zero (Feldera's linear SUM, and our linear SUM and
@@ -258,12 +259,16 @@ internal sealed class SqlSumAggregator : SqlAggregator
     /// <param name="exactDouble">A DOUBLE sum is exact, rounded once (<see cref="ExactDoubleSum"/>):
     /// a function of the group alone, whatever order and grouping the rows were folded in. A
     /// recursive loop's aggregate takes it, since it folds a group anew in every outer step.</param>
-    public SqlSumAggregator(Func<StructuralRow, object?> argExtract, SqlType resultType, bool summedWeightPresence = false, bool exactDouble = false)
+    /// <param name="duckDbDecimal">A DECIMAL sum is DuckDB's (<see cref="SqlDialect.DuckDb"/>): a
+    /// <c>DECIMAL(38, s)</c> with DuckDB's overflow errors (<see cref="DecimalRuntime.NarrowDuckDbSum"/>).</param>
+    public SqlSumAggregator(
+        Func<StructuralRow, object?> argExtract, SqlType resultType, bool summedWeightPresence = false, bool exactDouble = false, bool duckDbDecimal = false)
     {
         _argExtract = argExtract;
         _resultType = resultType;
         _summedWeight = summedWeightPresence;
         _exactDouble = exactDouble;
+        _duckDbDecimal = duckDbDecimal;
     }
 
     // State tracks the running sum plus the count of *distinct* non-null-valued
@@ -539,7 +544,7 @@ internal sealed class SqlSumAggregator : SqlAggregator
     private Decimal128 NarrowSum(Int256 sum)
     {
         var t = (SqlDecimalType)_resultType;
-        return DecimalRuntime.NarrowSumToDecimal(sum, t.Precision, t.Scale);
+        return DecimalRuntime.NarrowSum(sum, t.Precision, t.Scale, _duckDbDecimal);
     }
 
     // Only the DOUBLE accumulator is order-sensitive. The BIGINT, HUGEINT and DECIMAL forms
@@ -740,13 +745,21 @@ internal sealed class SqlAvgAggregator : SqlAggregator
     private readonly bool _hugeint;
     private readonly bool _exactDouble;
 
+    // A DECIMAL argument's scale (-1 for any other), and how its mean is made: a DECIMAL of its type, or one of
+    // DuckDB's DOUBLEs (SqlDialect.DuckDb).
+    private readonly int _decimalScale;
+    private readonly DecimalMean _decimalMean;
+
     /// <param name="argumentType">The argument's type. An integer argument is summed exactly
     /// (Int128) even when the mean is DOUBLE, so it doesn't depend on the order the rows arrive in:
     /// a double running total loses a small row beside a huge one, and retracting the huge one
     /// later leaves 0 where the group's mean is the small row (docs/design-data-errors.md).</param>
     /// <param name="exactDouble">A DOUBLE argument is summed exactly too (<see cref="ExactDoubleSum"/>),
     /// as a recursive loop's aggregate does.</param>
-    public SqlAvgAggregator(Func<StructuralRow, object?> argExtract, SqlType resultType, SqlType? argumentType = null, bool exactDouble = false)
+    /// <param name="sumOverCount">A DECIMAL argument's DOUBLE mean is DuckDB's <c>SUM(x) / COUNT(x)</c>
+    /// (<see cref="AggregateCall.SumOverCount"/>), not its <c>avg</c> function's.</param>
+    public SqlAvgAggregator(
+        Func<StructuralRow, object?> argExtract, SqlType resultType, SqlType? argumentType = null, bool exactDouble = false, bool sumOverCount = false)
     {
         _argExtract = argExtract;
         _resultType = resultType;
@@ -754,6 +767,10 @@ internal sealed class SqlAvgAggregator : SqlAggregator
             || argumentType is SqlIntegerType or SqlBigintType;
         _hugeint = argumentType is SqlHugeintType;
         _exactDouble = exactDouble;
+        _decimalScale = argumentType is SqlDecimalType a ? a.Scale : resultType is SqlDecimalType r ? r.Scale : -1;
+        _decimalMean = resultType is SqlDecimalType
+            ? DecimalMean.Decimal
+            : sumOverCount ? DecimalMean.SumOverCount : DecimalMean.Native;
     }
 
     private sealed class AvgStateDouble
@@ -787,6 +804,8 @@ internal sealed class SqlAvgAggregator : SqlAggregator
     }
 
     private bool IsInteger => _exactInteger;
+
+    private bool IsDecimal => _decimalScale >= 0;
 
     /// <summary>The integer AVG (SqlDialect.Feldera): Σ / n truncated toward zero, in the
     /// argument's type; or, typed DOUBLE (the default dialect), Σ / n in double. NULL when the
@@ -855,7 +874,7 @@ internal sealed class SqlAvgAggregator : SqlAggregator
             return FinishInteger(sum, count);
         }
 
-        if (_resultType is SqlDecimalType)
+        if (IsDecimal)
         {
             Int256 sum = Int256.Zero;
             long count = 0;
@@ -874,12 +893,9 @@ internal sealed class SqlAvgAggregator : SqlAggregator
 
             count = checked((long)(count + countExact));
 
-            // Result scale matches input column scale; integer-divide the
-            // accumulator by count (truncating) before narrowing back to
-            // Decimal128. Postgres-style precision extension is deferred.
-            return count == 0
-                ? null
-                : (object)DecimalRuntime.NarrowToDecimal128(sum / (Int256)count);
+            // A DECIMAL of the argument's type, the quotient truncated to its scale; or, under
+            // SqlDialect.DuckDb, DuckDB's DOUBLE (DecimalRuntime.Mean).
+            return count == 0 ? null : DecimalRuntime.Mean(sum, count, _decimalScale, _decimalMean);
         }
         else
         {
@@ -964,7 +980,7 @@ internal sealed class SqlAvgAggregator : SqlAggregator
             return FinishInteger(s.Sum, s.NonNullCount);
         }
 
-        if (_resultType is SqlDecimalType)
+        if (IsDecimal)
         {
             var s = state as AvgStateDecimal128 ?? new AvgStateDecimal128();
             Int128 nonNullCountExact = 0; // #49: summed exactly, narrowed once
@@ -983,9 +999,7 @@ internal sealed class SqlAvgAggregator : SqlAggregator
             s.NonNullCount = checked((long)(s.NonNullCount + nonNullCountExact));
 
             state = s;
-            return s.NonNullCount == 0
-                ? null
-                : (object)DecimalRuntime.NarrowToDecimal128(s.Sum / (Int256)s.NonNullCount);
+            return s.NonNullCount == 0 ? null : DecimalRuntime.Mean(s.Sum, s.NonNullCount, _decimalScale, _decimalMean);
         }
         else
         {
@@ -1019,9 +1033,9 @@ internal sealed class SqlAvgAggregator : SqlAggregator
         }
     }
 
-    // As with SUM: the DECIMAL and integer forms accumulate exactly, so only the
-    // DOUBLE accumulator can drift when re-derived by folding.
-    public override bool CanPersistState => _resultType is SqlDoubleType && !_exactInteger && !_hugeint && !_exactDouble;
+    // As with SUM: the DECIMAL and integer forms accumulate exactly (also where a DECIMAL's mean is a
+    // DOUBLE), so only the DOUBLE accumulator can drift when re-derived by folding.
+    public override bool CanPersistState => _resultType is SqlDoubleType && !_exactInteger && !_hugeint && !IsDecimal && !_exactDouble;
 
     public override void WriteState(IBufferWriter<byte> writer, object? state)
     {

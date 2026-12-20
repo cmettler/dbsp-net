@@ -33,8 +33,8 @@ the aggregate `name` names and gives its value. DuckDB's macros `list_x(l)` are 
 
 | Aggregate (other names) | Macro | Elements | Result | Value |
 |---|---|---|---|---|
-| `sum` | `list_sum` | numbers, BOOLEAN | DbspNet's `SUM` type: of an integer a HUGEINT under `SqlDialect.DuckDb` (BIGINT in the other dialects), a DECIMAL its own type, REAL and DOUBLE a DOUBLE; a BOOLEAN sums as an INTEGER | DbspNet's `SUM` over the elements, a DOUBLE sum exact and rounded once; a HUGEINT or DECIMAL list added from the left as DuckDB adds it (below) |
-| `avg` (`mean`) | `list_avg` | numbers | DbspNet's `AVG` type: DOUBLE, a DECIMAL its own type | DbspNet's `AVG`, the sum exact; a HUGEINT or DECIMAL list's sum checked from the left as `sum`'s |
+| `sum` | `list_sum` | numbers, BOOLEAN | DbspNet's `SUM` type: of an integer a HUGEINT under `SqlDialect.DuckDb` (BIGINT in the other dialects), of a `DECIMAL(p, s)` a `DECIMAL(38, s)` under `SqlDialect.DuckDb` (its own type in the other dialects), REAL and DOUBLE a DOUBLE; a BOOLEAN sums as an INTEGER | DbspNet's `SUM` over the elements, a DOUBLE sum exact and rounded once; a HUGEINT or DECIMAL list added from the left as DuckDB adds it (below) |
+| `avg` (`mean`) | `list_avg` | numbers | DbspNet's `AVG` type: DOUBLE; of a DECIMAL a DOUBLE under `SqlDialect.DuckDb` (its own type in the other dialects) | DbspNet's `AVG`, the sum exact; a DECIMAL's DOUBLE as DuckDB's `avg` function computes it, which `list_avg` calls (`SqlDialect`'s remarks); a HUGEINT or DECIMAL list's sum checked from the left as `sum`'s |
 | `var_samp` (`variance`), `var_pop`, `stddev_samp` (`stddev`), `stddev_pop` | `list_var_samp`, … | numbers | DOUBLE | DbspNet's aggregates: the moments exact, the variance computed from them and rounded once |
 | `approx_count_distinct` | `list_approx_count_distinct` | any but LIST and STRUCT | BIGINT | DbspNet's HyperLogLog (precision 12), exact for a few values |
 | `count` | `list_count` | any | BIGINT | the non-NULL elements |
@@ -177,15 +177,13 @@ which reads the list function's elements as rows. `LATERAL` before a subquery in
   `list_var_samp([1, 2, 4])` is 2.3333333333333335 (DuckDB 2.333333333333333), `list_var_samp([1.5, 2.5, 4.0])`
   1.5833333333333333 (DuckDB 1.5833333333333335).
 - **Types and values follow DbspNet's aggregates**, which differ from DuckDB's here (the regular aggregates' types and
-  rules, unchanged):
-  - `list_sum` of a `DECIMAL(p, s)` is a `DECIMAL(p, s)` (DuckDB's a `DECIMAL(38, s)`), so it overflows at p digits:
-    `list_sum([9.9::DECIMAL(2,1), 9.9::DECIMAL(2,1)])` raises `The result does not fit NUMERIC(2,1).`, where DuckDB
-    gives 19.8; past 38 digits DuckDB raises too (`Overflow in SUM of DECIMAL: the result does not fit in
-    DECIMAL(38)`), with another message.
-  - `list_avg` of a DECIMAL is a DECIMAL of its type (DuckDB's a DOUBLE), its mean truncated to the input's scale:
-    `list_avg([1.5, 2.0])` is 1.7 (DuckDB 1.75), `list_avg([1, 2]::DECIMAL(10,0)[])` is 1 (DuckDB 1.5).
+  rules):
   - `list_sum` of an integer outside `SqlDialect.DuckDb` is a BIGINT, `list_avg` of one under `SqlDialect.Feldera` an
-    integer.
+    integer; `list_sum` of a `DECIMAL(p, s)` outside `SqlDialect.DuckDb` is a `DECIMAL(p, s)`, `list_avg` of one a
+    DECIMAL of its type. Under `SqlDialect.DuckDb` both are DuckDB's since 2026-12-20: `list_sum([9.9::DECIMAL(2,1),
+    9.9::DECIMAL(2,1)])` is the `DECIMAL(38,1)` 19.8, `list_avg([1.5, 2.0])` the DOUBLE 1.75, `list_avg([1,
+    2]::DECIMAL(10,0)[])` 1.5, and a sum of 39 digits DuckDB's `Overflow in SUM of DECIMAL: the result does not fit in
+    DECIMAL(38)`.
   - `list_avg` of a DATE, TIMESTAMP, TIME or INTERVAL is refused (DbspNet's `AVG` takes numbers; DuckDB averages
     times).
   - `list_min` and `list_max` of values SQL holds equal (0.0 and -0.0) keep the first, as DbspNet's `MIN` and `MAX` do;

@@ -131,8 +131,21 @@ public sealed class Catalog
 {
     private readonly Dictionary<string, Schema> _tables = new(StringComparer.Ordinal);
     private readonly HashSet<string> _appendOnly = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, LogicalPlan> _views = new(StringComparer.Ordinal);
 
     public void Register(string name, Schema schema) => Register(name, schema, appendOnly: false);
+
+    /// <summary>A view, read as a table of its plan's schema; its plan is kept so the resolver can look into it where
+    /// DuckDB does (a column of it proved not NULL, <c>Resolver.ProvablyNotNull</c>).</summary>
+    public void RegisterView(string name, LogicalPlan plan)
+    {
+        ArgumentNullException.ThrowIfNull(plan);
+        Register(name, plan.Schema);
+        _views[name] = plan;
+    }
+
+    /// <summary>The plan of the view <paramref name="name"/>, registered with <see cref="RegisterView"/>.</summary>
+    internal bool TryGetView(string name, out LogicalPlan? plan) => _views.TryGetValue(name, out plan);
 
     /// <param name="appendOnly">
     /// The table's declared <c>WITH ('append_only' = 'true')</c> property: rows are
@@ -147,6 +160,7 @@ public sealed class Catalog
         ArgumentNullException.ThrowIfNull(name);
         ArgumentNullException.ThrowIfNull(schema);
         _tables[name] = schema;
+        _views.Remove(name);
         if (appendOnly)
         {
             _appendOnly.Add(name);

@@ -6846,7 +6846,8 @@ public static partial class PlanToCircuit
                     ExpressionCompiler.CompileScalar(call.Argument!),
                     call.ResultType,
                     summedWeightPresence: SignedInputsMode.Enabled && call.Argument!.Type.Nullable,
-                    exactDouble);
+                    exactDouble,
+                    call.DuckDbDecimalSum);
             case AggregateKind.Min:
                 return StructuralCompactAggregatorStateMode.BuildMinMax(
                     ExpressionCompiler.CompileScalar(call.Argument!),
@@ -6860,7 +6861,8 @@ public static partial class PlanToCircuit
                     ExpressionCompiler.CompileScalar(call.Argument!),
                     call.ResultType,
                     call.Argument!.Type,
-                    exactDouble);
+                    exactDouble,
+                    call.SumOverCount);
             case AggregateKind.VarSamp:
                 return new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: true, sqrt: false, exactDouble);
             case AggregateKind.VarPop:
