@@ -373,6 +373,55 @@ public class DecimalAggregateTests
         Assert.Equal(expected, Assert.Single(rows));
     }
 
+    /// <summary>
+    /// The proofs DuckDB 2.0.1's <c>NotNullExpressionAnalyzer</c> makes and does not make, after its expression
+    /// rewriter, through filters, joins and subqueries (after the inversion review of 2026-12-20): a BETWEEN, a cast the
+    /// rewriter cannot move onto the constant (a DOUBLE, a constant the column's type does not hold, a narrowing) and
+    /// <c>NOT (y IS NULL)</c> prove nothing; a NOT of a comparison, of NOT, and of an OR do; a comparison join (an
+    /// inequality too), an inner join's condition on one side, IN, NOT IN, and EXISTS or a scalar subquery correlated by
+    /// equalities of columns pass a proof on; a join on other conditions, a subquery correlated otherwise, a scalar
+    /// subquery of a count and an uncorrelated one do not; a constant DuckDB folds is not NULL. Each expected row is
+    /// DuckDB's (its CLI), whose double has the last digit of the formula it chose.
+    /// </summary>
+    [Theory]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM t WHERE y BETWEEN 0 AND 1000 GROUP BY g", "1|" + Native + "|3")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM t WHERE y NOT BETWEEN 1000 AND 2000 GROUP BY g", "1|" + Native + "|3")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM t WHERE y > 0.5e0 GROUP BY g", "1|" + Native + "|3")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM t WHERE y > 0.001 GROUP BY g", "1|" + Native + "|3")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM t WHERE CAST(y AS INTEGER) > 0 GROUP BY g", "1|" + Native + "|3")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM t WHERE y < 10000000 GROUP BY g", "1|" + Native + "|3")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM t WHERE y < 1000 GROUP BY g", "1|" + SumOverCount + "|3")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM t WHERE y > CAST(0 AS DECIMAL(10,4)) GROUP BY g", "1|" + SumOverCount + "|3")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM t WHERE NOT (y <= 0) GROUP BY g", "1|" + SumOverCount + "|3")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM t WHERE NOT (y <= 0 OR g <= 0) GROUP BY g", "1|" + SumOverCount + "|3")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM t WHERE NOT (y <= 0 AND g <= 0) GROUP BY g", "1|" + Native + "|3;2|NULL|1")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM t WHERE NOT NOT (y > 0) GROUP BY g", "1|" + SumOverCount + "|3")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM t WHERE NOT (y IS NULL) GROUP BY g", "1|" + Native + "|3")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM t WHERE (y > 0) = true GROUP BY g", "1|" + SumOverCount + "|3")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM t WHERE y > CAST(g AS DECIMAL(8,0)) GROUP BY g", "1|" + Native + "|3")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM t WHERE y > CAST(g AS DECIMAL(7,0)) GROUP BY g", "1|" + SumOverCount + "|3")]
+    [InlineData("SELECT g, AVG(x), COUNT(*) FROM t WHERE y NOT IN (SELECT x + 1000 FROM t) GROUP BY g", "1|" + SumOverCount + "|3")]
+    [InlineData("SELECT a.g, AVG(b.y), COUNT(*) FROM t a JOIN t b ON a.g = b.g AND b.y > 0 GROUP BY a.g", "1|" + SumOverCount + "|9")]
+    [InlineData("SELECT a.g, AVG(a.y), COUNT(*) FROM t a LEFT JOIN t b ON a.g = b.g AND a.y > 0 GROUP BY a.g", "1|" + Native + "|9;2|NULL|1")]
+    [InlineData("SELECT a.g, AVG(a.x), COUNT(*) FROM t a JOIN t b ON a.g <= b.g AND a.g >= b.g GROUP BY a.g", "1|" + SumOverCount + "|9;2|1|1")]
+    [InlineData("SELECT a.g, AVG(a.x), COUNT(*) FROM t a JOIN t b ON a.g <> b.g + 5 GROUP BY a.g", "1|" + SumOverCount + "|12;2|1|4")]
+    [InlineData("SELECT a.g, AVG(a.x), COUNT(*) FROM t a JOIN t b ON a.g + b.g > 2 GROUP BY a.g", "1|" + Native + "|3;2|1|4")]
+    [InlineData("SELECT g, AVG(x), COUNT(*) FROM t WHERE g IN (SELECT g FROM t WHERE g = 1) GROUP BY g", "1|" + SumOverCount + "|3")]
+    [InlineData("SELECT g, AVG(x), COUNT(*) FROM t WHERE g NOT IN (SELECT g + 10 FROM t) GROUP BY g", "1|" + SumOverCount + "|3;2|1|1")]
+    [InlineData("SELECT a.g, AVG(a.x), COUNT(*) FROM t a WHERE EXISTS (SELECT 1 FROM t b WHERE b.g = a.g AND b.y > 0) GROUP BY a.g", "1|" + SumOverCount + "|3")]
+    [InlineData("SELECT a.g, AVG(a.x), COUNT(*) FROM t a WHERE EXISTS (SELECT 1 FROM t b WHERE b.g = a.g + 0) GROUP BY a.g", "1|" + Native + "|3;2|1|1")]
+    [InlineData("SELECT a.g, AVG(a.x), COUNT(*) FROM t a WHERE NOT EXISTS (SELECT 1 FROM t b WHERE b.g = a.g + 10) GROUP BY a.g", "1|" + Native + "|3;2|1|1")]
+    [InlineData("SELECT a.g, AVG(a.x), COUNT(*) FROM t a WHERE NOT EXISTS (SELECT 1 FROM t b WHERE b.g = a.g AND b.y < 0) GROUP BY a.g", "1|" + SumOverCount + "|3;2|1|1")]
+    [InlineData("SELECT a.g, AVG(a.x), COUNT(*) FROM t a WHERE COALESCE((SELECT MAX(b.y) FROM t b WHERE b.g = a.g), 0) >= 0 GROUP BY a.g", "1|" + SumOverCount + "|3;2|1|1")]
+    [InlineData("SELECT a.g, AVG(a.x), COUNT(*) FROM t a WHERE (SELECT COUNT(*) FROM t b WHERE b.g = a.g) > 0 GROUP BY a.g", "1|" + Native + "|3;2|1|1")]
+    [InlineData("SELECT a.g, AVG(a.x), COUNT(*) FROM t a WHERE COALESCE((SELECT MAX(b.y) FROM t b), 0) >= 0 GROUP BY a.g", "1|" + Native + "|3;2|1|1")]
+    [InlineData("SELECT g, AVG(-0.1), COUNT(*) FROM t GROUP BY g", "1|-0.09999999999999999|3;2|-0.1|1")]
+    [InlineData("SELECT g, AVG(CAST(0.1 AS DECIMAL(10,2))), COUNT(*) FROM t GROUP BY g", "1|0.09999999999999999|3;2|0.1|1")]
+    [InlineData("SELECT g, AVG(y), COUNT(1 + 1) FROM t WHERE y > 0 GROUP BY g", "1|" + SumOverCount + "|3")]
+    [InlineData("SELECT g, AVG(x), COUNT(CAST(NULL AS INT)) FROM t GROUP BY g", "1|" + Native + "|0;2|1|0")]
+    public void AnAverage_IsProvedAsDuckDbProvesIt(string sql, string expected) =>
+        Assert.Equal(expected.Split(';'), Rows(sql, Groups));
+
     /// <summary>The typed compile takes a DECIMAL's DOUBLE mean and DECIMAL(38, s) sum itself, with the linear aggregate
     /// and without it, in a GROUP BY and in a window, rather than leaving them to the structural one.</summary>
     [Theory]

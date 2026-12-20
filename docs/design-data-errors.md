@@ -70,6 +70,7 @@ and direct `PushArrow`/IPC unless the `object?[]` push is named.
 | int, DECIMAL `/ %` by 0 | err (`DivideByZeroException`) | panic | keep; add Feldera's `DIV_NULL(a,b)` (NULL on a zero divisor or overflow) |
 | DOUBLE `/ %` by 0 | ±Inf / NaN | same (IEEE) | keep |
 | `/`, `//`, `%` under `SqlDialect.DuckDb` (added 2026-12-20, `SqlDialect`'s remarks) | — | DuckDB 2.0.1: `/` of integers and DECIMALs is a DOUBLE division, ±Inf / NaN by 0; `//` (and `%` of integers and DECIMALs) by 0 raises `Division by zero in expression (x // y). Use TRY(...)…`, of DOUBLEs too, as does an INTERVAL's `/`; `%` of REAL and DOUBLE is NaN by 0; `MIN // -1` raises `Overflow in division of MIN / -1`, `MIN % -1` is 0 | **built**: `/` IEEE; a zero divisor of the others a `DivideByZeroException` with DuckDB's message (the expression as DuckDB prints it, without its advice), `MIN // -1` an `OverflowException` with DuckDB's, `MIN % -1` 0. `DIV_NULL` keeps the other dialects' division |
+| `+`, `-`, `*` of DECIMALs under `SqlDialect.DuckDb` (added 2026-12-20, `SqlDialect`'s remarks) | — | DuckDB 2.0.1 keeps the scale and cuts the width (a product of two DECIMALs of at most 18 digits to 18, else to 38): a value past it raises `Overflow in multiplication of DECIMAL(18) (a * b). You might want to add an explicit cast to a bigger decimal.` (`addition`, `subtraction` likewise); a product's scale past 38 is a bind error `Needed scale 43 to accurately represent the multiplication result, …` | **built**: DuckDB's types, its operands read as DuckDB types them (a literal by its digits); a value past the type an `OverflowException` with DbspNet's message (`The result does not fit NUMERIC(18,17).`, or .NET's past 128 bits), not DuckDB's; the scale error DuckDB's, at resolve |
 | `printf`'s width or precision past the 32-bit `int` (`%*d` of 2^32, `%.*d` of -2^32, `%2147483648d`) (added 2026-12-20) | **⚠** a width made a string of that many characters (out of memory, the circuit poisoned); a precision below the `int` range was read as 0 | — | **built**: `FormatException` `number is too big`, where DuckDB's fork of fmt raises it: a width whose magnitude, a precision whose value, or a number written in the format (an index, a width, a precision) past the `int`; a precision of another type `precision is not integer` |
 | `CAST(x AS UBIGINT)` outside 0 to 2^64 - 1 (added 2026-12-20; docs/design-hugeint.md, "DuckDB's hash") | — | — | **built**: `OverflowException` with DuckDB's message; `TRY_CAST` gives NULL |
 | `CAST(VARCHAR AS INT)` malformed | err; `'12.5'`→13 and `'1e3'`→1000 (DuckDB-style) | error on both | Feldera dialect: error; Default dialect keeps DuckDB's (the existing `SqlDialect` split) |
@@ -583,6 +584,26 @@ keep the aggregate. The circuit stays poisoned, with the aggregate as the fault 
 `ParallelStepErrorTests` holds it for an overflow, a division by zero in each dialect, a bad cast and a SUM past
 BIGINT, with one bad row and with bad rows on every worker, on programs of two and four workers and on the
 structural and typed parallel queries.
+
+### Errors in rows DuckDB never evaluates (2026-12-20)
+
+DbspNet evaluates an expression for every row that reaches it in its plan; DuckDB, after its optimizer, only for the
+rows that reach it in DuckDB's plan, and DuckDB's optimizer moves filters further than DbspNet does: into an inlined
+CTE or subquery, below a join, and at run time into a join's other side (its join filters, built from the values the
+build side holds). So a zero divisor of `//` or `%` (or any other expression error) in a row that a filter outside it
+would drop can raise in DbspNet where DuckDB returns rows:
+
+- `WITH c AS (SELECT k, i // z AS q FROM t) SELECT k, q FROM c WHERE k > 5` raises on every path (a CTE is computed
+  whole) for a row with `k <= 5` and `z = 0`; DuckDB inlines the CTE, pushes `k > 5` into it and never divides that row.
+- The subquery joined to another table (`... s JOIN u ON s.k = u.k`) raises on every path for a row the join drops.
+- `SELECT k, q FROM (SELECT k, i // z AS q FROM t) s WHERE k > 5` raises on the query paths that do not run the
+  optimizer (typed, structural, spine) and in the batch oracle; programs and the optimized path push the filter down
+  as DuckDB does.
+
+Whether DuckDB raises depends on its own pushdown and, for its join filters, on the data, so DbspNet does not try to
+follow it: this is a known difference, not a defect to fix. It is older than DuckDB's division (an integer `%` by zero
+raised in DbspNet before 2026-12-20 as it does now). The tests against DuckDB keep their divisors guarded or their zero
+divisors in rows every plan evaluates (`DivisionDuckDbTests`).
 
 ## Decision
 

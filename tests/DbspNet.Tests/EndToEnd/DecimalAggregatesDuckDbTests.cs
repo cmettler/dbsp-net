@@ -80,6 +80,20 @@ public class DecimalAggregatesDuckDbTests
         { "joins", "SELECT x.g, AVG(y.a) AS aa, AVG(y.b) AS ab, SUM(y.b) AS sb, COUNT(*) AS n FROM t x JOIN t y ON x.g = y.g GROUP BY x.g" },
         { "left-join", "SELECT x.g, AVG(y.f) AS yf, AVG(x.f) AS xf, COUNT(*) AS n FROM t x LEFT JOIN t y ON x.g = y.g + 1 GROUP BY x.g" },
 
+        // Proofs that hold whatever the data (after the inversion review of 2026-12-20): a join on an inequality, an inner
+        // join's condition on one side, IN, NOT IN, EXISTS and a scalar subquery correlated by an equality of columns,
+        // a NOT of an OR, a folded constant; not a cross join with a WHERE.
+        { "a-comparison-join", "SELECT x.g, AVG(y.f) AS yf, COUNT(*) AS n FROM t x JOIN t y ON x.g <= y.g AND x.g >= y.g GROUP BY x.g" },
+        { "a-join-condition-on-one-side", "SELECT x.g, AVG(x.b) AS xb, COUNT(*) AS n FROM t x JOIN t y ON x.g = y.g AND x.b > 0 GROUP BY x.g" },
+        { "a-cross-join", "SELECT x.g, AVG(x.f) AS xf, COUNT(*) AS n FROM t x, t y WHERE x.g = y.g GROUP BY x.g" },
+        { "in-and-exists", "SELECT g, AVG(f) AS af, COUNT(*) AS n FROM t o WHERE g IN (SELECT g FROM t WHERE b > 0) " +
+            "AND EXISTS (SELECT 1 FROM t i WHERE i.g = o.g AND i.c > 0) GROUP BY g" },
+        { "not-in", "SELECT g, AVG(a) AS aa, COUNT(*) AS n FROM t WHERE g NOT IN (SELECT g + 5 FROM t WHERE b > 0) GROUP BY g" },
+        { "a-correlated-scalar-subquery", "SELECT o.g, AVG(o.f) AS af, COUNT(*) AS n FROM t o " +
+            "WHERE COALESCE((SELECT MAX(i.a) FROM t i WHERE i.g = o.g), 0) > -1000 GROUP BY o.g" },
+        { "negated-comparisons", "SELECT g, AVG(b) AS ab, AVG(c) AS ac, COUNT(*) AS n FROM t WHERE NOT (b <= 0 OR c <= 0) GROUP BY g" },
+        { "folded-constants", "SELECT g, AVG(-0.1) AS m, AVG(CAST(0.1 AS DECIMAL(10,2))) AS p, COUNT(*) AS n FROM t GROUP BY g" },
+
         // A correlated subquery's aggregate is grouped by the outer value (the function); an uncorrelated one is not.
         { "correlated-subquery", "SELECT o.g, (SELECT AVG(i.c) FROM t i WHERE i.g = o.g) AS ac FROM (SELECT DISTINCT g FROM t) o" },
         { "uncorrelated-subquery", "SELECT (SELECT AVG(b) FROM t) AS ab, COUNT(*) AS n FROM t" },

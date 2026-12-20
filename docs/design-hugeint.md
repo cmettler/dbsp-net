@@ -185,11 +185,22 @@ the `UniformHash` and `NormalHash` built on them, are `hash` of a value's text.
 - Outside `SqlDialect.DuckDb`, `%` by a zero DECIMAL of scale above 0 (read as a DOUBLE) is NaN, as DbspNet's DOUBLE
   `%` is (IEEE); DuckDB raises, as DbspNet does under `SqlDialect.DuckDb` since 2026-12-20. (`%` by a DOUBLE zero is
   NaN in both.)
-- Inherited from BIGINT and DECIMAL, not changed here: DbspNet types a decimal literal `DECIMAL(38, s)`, and
-  a decimal result whose precision passes 38 keeps 6 digits of scale (SQL Server's rule), so a literal of
-  more than 6 decimals loses digits: `3::HUGEINT * 0.1234567` is `0.370370` (`DECIMAL(38,6)`) where DuckDB
-  gives `0.3703701` (`DECIMAL(38,7)`), and a BIGINT's product the same. The text reader takes no `0x10` or
-  `1_000`, which DuckDB reads (BIGINT's reader neither).
+- Inherited from BIGINT and DECIMAL: DbspNet types a decimal literal `DECIMAL(38, s)`, where DuckDB gives it the
+  precision of its digits as written (`0.5` is a `DECIMAL(2,1)`). Outside `SqlDialect.DuckDb` a decimal result whose
+  precision passes 38 keeps 6 digits of scale (SQL Server's rule), so a literal of more than 6 decimals loses
+  digits: `3::HUGEINT * 0.1234567` is `0.370370` (`DECIMAL(38,6)`), and a BIGINT's product the same. Under
+  `SqlDialect.DuckDb` (since 2026-12-20, `SqlDialect`'s remarks) `+`, `-`, `*` and `%` read their operands as DuckDB
+  types them, a literal by its digits, also inside `+`, `-`, `*`, `%`, `COALESCE` and `CASE`: `3::HUGEINT * 0.1234567`
+  is `0.3703701`, a `DECIMAL(38,7)`, and `(d + 0.5) % 0.0001` of a `DECIMAL(9,3)` a `DECIMAL(11,4)`, as DuckDB's. What
+  remains of the wider literal: the literal itself, and a value computed from one by anything but `+`, `-` and `*`
+  (`GREATEST(d, 0.5)`, `COALESCE(d, 0.5)`, a CASE, a view's or a CTE's column of one, a lambda's accumulator started at
+  `0.5`), keep DbspNet's wider type. Where that alone makes a remainder pass 38 digits, the remainder stays exact as a
+  `DECIMAL(38, s)` (DuckDB's narrower type holds the same value); where such a column of a view is a remainder's
+  operand, DbspNet's remainder can be a DOUBLE where DuckDB's is exact. A SMALLINT or TINYINT column is an INTEGER here, 10 digits where DuckDB counts 5 or 3: its
+  remainder by a DECIMAL of scale 29 to 35 is a DOUBLE where DuckDB's is exact (a `CAST(x AS SMALLINT)` counts 5).
+  Overflow messages of DECIMAL arithmetic are DbspNet's (`The result does not fit NUMERIC(18,17).`), not DuckDB's
+  (`Overflow in multiplication of DECIMAL(18) (a * b). …`). The text reader takes no `0x10` or `1_000`, which DuckDB
+  reads (BIGINT's reader neither).
 - No literal is a `UHUGEINT` or a `BIGNUM`, and `-170141183460469231731687303715884105728` cannot be
   written as a literal (its digits are past the range); `-170141183460469231731687303715884105727 - 1` can.
 - A UBIGINT (and so `hash`'s result) is a HUGEINT, and its arithmetic is a HUGEINT's: `hash(a) + hash(b)` past

@@ -15,7 +15,8 @@ namespace DbspNet.Tests.Sql;
 /// <summary>
 /// DuckDB 2.0.1's division under <see cref="SqlDialect.DuckDb"/> (decided with the user on 2026-12-20; see
 /// <see cref="SqlDialect"/>'s remarks), each type, value and error as DuckDB gives it: <c>/</c> a DOUBLE (a REAL where a
-/// REAL meets no DOUBLE), <c>//</c> the integer quotient, <c>%</c> with DuckDB's DECIMAL widths, a zero divisor of
+/// REAL meets no DOUBLE), <c>//</c> the integer quotient, <c>%</c> with DuckDB's DECIMAL widths, a DECIMAL's <c>+</c>,
+/// <c>-</c> and <c>*</c> with DuckDB's scale, a DECIMAL operator with an untyped NULL a NULL, a zero divisor of
 /// <c>//</c> and <c>%</c> raising DuckDB's error with its text of the expression, <c>MIN // -1</c> raising and
 /// <c>MIN % -1</c> 0; the other dialects as before; and the division where expressions are moved, renumbered and
 /// compared (WHERE, aggregates, GROUP BY keys, windows, join conditions, lambdas, list functions, a recursive loop).
@@ -221,7 +222,26 @@ public class DuckDbDivisionTests
     [InlineData("NULL // 2", "INTEGER")]
     [InlineData("2 // NULL", "INTEGER")]
     [InlineData("NULL // NULL", "BIGINT")]
-    [InlineData("NULL % e", "DECIMAL(4,2)")]
+    [InlineData("NULL % e", "NULL")]
+
+    // A remainder's width from its operands as DuckDB types them, a decimal literal by its digits also inside an
+    // expression (DbspNet's own type of one is a DECIMAL(38, s)); past 38 digits a DOUBLE only where DuckDB's is.
+    [InlineData("(d + 0.5) % 0.0001", "DECIMAL(20,4)")]
+    [InlineData("(0.5 - e) % 0.0001", "DECIMAL(7,4)")]
+    [InlineData("COALESCE(e, 0.5) % 0.0001", "DECIMAL(6,4)")]
+    [InlineData("CASE WHEN k > 5 THEN e ELSE 0.5 END % 0.0001", "DECIMAL(6,4)")]
+    [InlineData("(e * 2.5) % 0.0001", "DECIMAL(7,4)")]
+    [InlineData("(e + 0.5) % 0.000000000000000000000000000000001", "DECIMAL(36,33)")]
+    [InlineData("CAST(i AS SMALLINT) % 0.000000000000000000000000000003", "DECIMAL(35,30)")]
+    [InlineData("(CAST(d AS DECIMAL(38,2)) + 0.5) % 0.001", "DOUBLE PRECISION")]
+    [InlineData("i % 0.000000000000000000000000000003", "DOUBLE PRECISION")]
+
+    // With an untyped NULL, DuckDB's DECIMAL operators fold to a NULL of no type.
+    [InlineData("d % NULL", "NULL")]
+    [InlineData("2.5 % NULL", "NULL")]
+    [InlineData("e + NULL", "NULL")]
+    [InlineData("NULL * d", "NULL")]
+    [InlineData("NULL - 2.5", "NULL")]
     public void Types_AreDuckDbs(string expression, string type) => Assert.Equal(type, TypeOf(expression));
 
     // ---- values ----
@@ -260,7 +280,76 @@ public class DuckDbDivisionTests
     [InlineData("h % CAST(4 AS DECIMAL(10,0))", "3")]
     [InlineData("CAST(-2147483648 AS INT) % CAST(-1 AS INT)", "0")]
     [InlineData("CAST(-9223372036854775808 AS BIGINT) % -1", "0")]
+    [InlineData("(d + 0.5) % 0.0001", "0.0000")]
+    [InlineData("COALESCE(e, 0.5) % 0.0001", "0.0000")]
+    [InlineData("CASE WHEN k > 5 THEN e ELSE 0.5 END % 0.0001", "0.0000")]
+    [InlineData("(e + 0.5) % 0.000000000000000000000000000000001", "0.000000000000000000000000000000000")]
+    [InlineData("CAST(i AS SMALLINT) % 0.000000000000000000000000000003", "0.000000000000000000000000000001")]
+    [InlineData("(CAST(d AS DECIMAL(38,2)) + 0.5) % 0.001", "0.0009999999999998335")]
+    [InlineData("i % 0.000000000000000000000000000003", "7.350758998047291E-31")]
+    [InlineData("d % NULL", "NULL")]
+    [InlineData("NULL % e", "NULL")]
+    [InlineData("e * NULL", "NULL")]
     public void Values_AreDuckDbs(string expression, string value) => Assert.Equal(value, One(expression));
+
+    /// <summary>A remainder past 38 digits only by DbspNet's wider types (a literal in a function, which DbspNet does not
+    /// type as DuckDB does) stays exact, in 38 digits, where DuckDB's narrower type holds it exactly too (DuckDB:
+    /// DECIMAL(35,33)).</summary>
+    [Fact]
+    public void ARemainderWideOnlyByDbspNetsTypes_StaysExact()
+    {
+        Assert.Equal("DECIMAL(38,33)", TypeOf("GREATEST(e, 0.5) % 0.000000000000000000000000000000001"));
+        Assert.Equal("0.000000000000000000000000000000000", One("GREATEST(e, 0.5) % 0.000000000000000000000000000000001"));
+    }
+
+    /// <summary>A DECIMAL's <c>+</c>, <c>-</c> and <c>*</c> keep DuckDB's scale (the sum of the scales for a product, the
+    /// larger for a sum) and cut only the width (a product of two DECIMALs of at most 18 digits to 18), each operand
+    /// read as DuckDB types it, a decimal literal by its digits.</summary>
+    [Theory]
+    [InlineData("2.0 * 3.141592653589793", "6.2831853071795860", "DECIMAL(18,16)")]
+    [InlineData("d * 3.141592653589793", "23.561944901923447500", "DECIMAL(34,18)")]
+    [InlineData("h * 0.1234567", "0.8641969", "DECIMAL(38,7)")]
+    [InlineData("b * 0.1234567", "-0.8641969", "DECIMAL(27,7)")]
+    [InlineData("i * 0.1234567", "0.8641969", "DECIMAL(18,7)")]
+    [InlineData("d + 0.0000001", "7.5000001", "DECIMAL(23,7)")]
+    [InlineData("e - 0.12345678901", "1.87654321099", "DECIMAL(14,11)")]
+    [InlineData("i + 0.0000001", "7.0000001", "DECIMAL(18,7)")]
+    [InlineData("h + 0.5", "7.5", "DECIMAL(38,1)")]
+    [InlineData("(e * 2.5 + 0.001) * 0.5", "2.5005", "DECIMAL(9,4)")]
+    [InlineData("GREATEST(e, 0.5) * 3.141592653589793", "6.28318530717958600", "DECIMAL(38,17)")] // DuckDB: DECIMAL(18,17)
+    [InlineData("d * e", "15.00000", "DECIMAL(18,5)")]
+    [InlineData("e * e", "4.0000", "DECIMAL(8,4)")]
+    [InlineData("d * d", "56.250000", "DECIMAL(18,6)")]
+    [InlineData("i * e", "14.00", "DECIMAL(14,2)")]
+    [InlineData("b * d", "-52.500", "DECIMAL(37,3)")]
+    [InlineData("d + e", "9.500", "DECIMAL(19,3)")]
+    public void DecimalArithmetic_KeepsDuckDbsScale(string expression, string value, string type)
+    {
+        Assert.Equal(type, TypeOf(expression));
+        Assert.Equal(value, One(expression));
+    }
+
+    /// <summary>A product's scale past 38 is DuckDB's error; a value past the cut width raises, also one past the
+    /// 18 digits of a product of a column and a literal.</summary>
+    [Fact]
+    public void DecimalProducts_RaiseWhereDuckDbDoes()
+    {
+        var scale = Assert.Throws<ResolveException>(() => Plan("SELECT 0.1234567890123456789 * 0.1234567890123456789 * 0.12345 AS x FROM t"));
+        Assert.StartsWith("Needed scale 43 to accurately represent the multiplication result", scale.Message, StringComparison.Ordinal);
+        Assert.IsType<OverflowException>(Fails("SELECT CAST(e AS DECIMAL(18,0)) * CAST(9999999999999999 AS DECIMAL(18,0)) * 1000 FROM t"));
+        Assert.Equal("DECIMAL(18,17)", TypeOf("CAST(i * 10000000 AS DECIMAL(10,2)) * 3.141592653589793"));
+        Assert.IsType<OverflowException>(Fails("SELECT CAST(i * 10000000 AS DECIMAL(10,2)) * 3.141592653589793 FROM t"));
+    }
+
+    /// <summary>The other dialects keep SQL Server's rule, which keeps 6 digits of scale past 38 digits.</summary>
+    [Theory]
+    [InlineData(SqlDialect.Default)]
+    [InlineData(SqlDialect.Feldera)]
+    public void OtherDialects_CutAProductsScale(SqlDialect dialect)
+    {
+        Assert.Equal("DECIMAL(38,6)", TypeOf("2.0 * 3.141592653589793", dialect));
+        Assert.Equal("6.283185", One("2.0 * 3.141592653589793", dialect));
+    }
 
     // ---- errors ----
 
@@ -299,6 +388,12 @@ public class DuckDbDivisionTests
     [InlineData("h % ez", "(CAST(h AS DOUBLE) % CAST(ez AS DOUBLE))")]
     [InlineData("h % CAST(z AS DECIMAL(10,0))", "(h % CAST(CAST(z AS DECIMAL(10,0)) AS DECIMAL(38,0)))")]
     [InlineData("list_transform(l, lambda x: x // z)", "(x // z)")]
+    [InlineData("MOD(i, z)", "mod(i, z)")]
+    [InlineData("mod(b, z)", "mod(b, CAST(z AS BIGINT))")]
+    [InlineData("MOD(MOD(i, 3), z)", "mod(mod(i, 3), z)")]
+    [InlineData("MOD(d, ez)", "mod(d, CAST(ez AS DECIMAL(18,3)))")]
+    [InlineData("MOD(e, 0.0)", "mod(e, 0.00)")]
+    [InlineData("abs(MOD(i, z))", "mod(i, z)")]
     public void ZeroDivisors_RaiseDuckDbsError(string expression, string text)
     {
         var e = Fails($"SELECT {expression} FROM t");

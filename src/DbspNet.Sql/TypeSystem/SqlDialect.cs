@@ -71,10 +71,19 @@ namespace DbspNet.Sql.TypeSystem;
 /// <c>COUNT(*)</c>, or a <c>COUNT</c> or <c>AVG</c> of a provably non-NULL value, is. It never rewrites an <c>AVG</c>
 /// written with <c>FILTER</c>, a window's or <c>list_avg</c>; one in a correlated subquery is grouped, as DuckDB groups it
 /// by the outer values before it optimizes. A value is provably not NULL as DuckDB's <c>NotNullExpressionAnalyzer</c> proves
-/// it: a non-NULL constant, or a column that a NOT NULL table column reaches through projections, filters, views,
-/// CTEs and joins with keys from a side the join keeps, or that a comparison or <c>IS NOT NULL</c> in WHERE rejects
-/// NULL in; not a value computed from columns. The resolver decides it so (<c>Resolver.MarkDuckDbAverages</c>) and
-/// stamps it on the call (<c>AggregateCall.SumOverCount</c>).</description></item>
+/// it on the plan its rewrite sees, its expressions rewritten first: a constant it folds to a value (<c>-0.1</c>,
+/// <c>1 + 1</c>); a column that a NOT NULL table column reaches through projections, views, CTEs, comparison joins (an
+/// equality or another comparison of the two sides; not a cross join with a WHERE, not a join on other conditions)
+/// from a side the join keeps, IN and NOT IN, and EXISTS and scalar subqueries correlated by equalities of columns;
+/// or a value a filter rejects NULL in: a comparison with it as one side after DuckDB moves a cast onto a constant
+/// (<c>x &gt; 0.5</c> of a <c>DECIMAL(5,2)</c>, not <c>x &gt; 0.001</c>, <c>x &gt; 0.5e0</c> or <c>CAST(x AS INTEGER) &gt;
+/// 0</c>), <c>IS NOT NULL</c>, a NOT of a comparison, an AND with such a conjunct, an OR of such disjuncts, an inner
+/// join's condition on one side; not a BETWEEN, which DuckDB keeps whole. The resolver decides it so
+/// (<c>Resolver.MarkDuckDbAverages</c>) and stamps it on the call (<c>AggregateCall.SumOverCount</c>). Shapes it does not
+/// follow: an EXISTS or IN under an OR or a NOT, which DuckDB decorrelates without a delim join where its correlation
+/// is an equality of columns and DbspNet always over the domain of the outer values (no proof here, DuckDB's proof);
+/// a comparison of a DECIMAL column with an integer column it holds (<c>x &gt; k</c> of a <c>DECIMAL(18,2)</c>), which
+/// DbspNet casts to <c>DECIMAL(38, 2)</c> and DuckDB keeps as it is (no proof here, DuckDB's proof).</description></item>
 /// </list>
 /// DuckDB also takes a nullable column of a table whose statistics show no NULL as not NULL, which depends on the data
 /// and which DbspNet does not follow: a grouped <c>AVG</c> of such a column beside a <c>COUNT(*)</c>, or beside a
@@ -98,14 +107,17 @@ namespace DbspNet.Sql.TypeSystem;
 /// 3.75), but a zero divisor raises.</description></item>
 /// <item><description><c>%</c> of integers is their remainder in their common type, of the dividend's sign; of a REAL or
 /// a DOUBLE IEEE's (C's <c>fmod</c>, NaN by zero); of DECIMALs (an integer with them counting as 10 digits, a BIGINT as
-/// 19, a HUGEINT as 38, a decimal literal as its digits as written) a <c>DECIMAL(w, s)</c>, s the larger scale and w
-/// the larger of s plus the most digits before the point and the widest operand, exact; where w would pass 38, the
-/// remainder of the two as DOUBLEs.</description></item>
+/// 19, a HUGEINT as 38, a decimal literal as its digits as written, also inside <c>+</c>, <c>-</c>, <c>*</c>, <c>%</c>,
+/// <c>COALESCE</c> and <c>CASE</c>) a <c>DECIMAL(w, s)</c>, s the larger scale and w the larger of s plus the most digits
+/// before the point and the widest operand, exact; where w would pass 38, the remainder of the two as DOUBLEs. Where w
+/// passes 38 only by DbspNet's own wider types (a literal in an expression DbspNet does not type as DuckDB, such as
+/// <c>GREATEST(e, 0.5)</c>), the remainder stays exact as a <c>DECIMAL(38, s)</c>, wider than DuckDB's type. With an
+/// untyped NULL it is a NULL of no type, as DuckDB folds it (an integer's <c>%</c> keeps its type).</description></item>
 /// <item><description>A zero divisor of <c>//</c>, of <c>%</c> (but a REAL's or a DOUBLE's) and of an INTERVAL's
 /// <c>/</c> raises <see cref="DivideByZeroException"/> with DuckDB's message, without its advice (DbspNet has neither
 /// <c>TRY</c> nor <c>error_on_division_by_zero</c>): <c>Division by zero in expression (b // CAST(z AS BIGINT)).</c>,
 /// the expression as DuckDB prints it bound (its implicit casts shown, a constant folded into its value, a column by its
-/// name). An integer's <c>MIN // -1</c> raises <see cref="OverflowException"/> <c>Overflow in division of MIN /
+/// name, <c>MOD(a, b)</c> as <c>mod(a, b)</c>). An integer's <c>MIN // -1</c> raises <see cref="OverflowException"/> <c>Overflow in division of MIN /
 /// -1</c>; its <c>MIN % -1</c> is 0.</description></item>
 /// </list>
 /// <c>DIV_NULL</c>, Feldera's, keeps the other dialects' division in every dialect. DbspNet's TINYINT and SMALLINT are
@@ -114,6 +126,18 @@ namespace DbspNet.Sql.TypeSystem;
 /// binder's view of the rest (a CASE, a subquery, an INTERVAL literal). Decided with the user on 2026-12-20; the
 /// resolver types the operator by the dialect (<c>Resolver.ResolveDuckDbDivision</c>) and stamps DuckDB's rules on the
 /// node (<c>ResolvedBinary.DuckDbDivision</c>).</description></item>
+/// <item><description><b><c>+</c>, <c>-</c> and <c>*</c> of DECIMALs:</b> their types. <see cref="Default"/> and
+/// <see cref="Feldera"/> follow SQL Server's rules: a result past 38 digits keeps 6 digits of scale, so a literal of more
+/// than 6 decimals loses digits (<c>2.0 * 3.141592653589793</c> is 6.283185). <see cref="DuckDb"/> follows DuckDB 2.0.1
+/// (<c>DecimalArithmeticResultType</c>, <c>DecimalMultiplyResultType</c>): a sum's scale is the larger, its width one
+/// more than the larger scale plus the most digits before the point; a product's scale the sum of the scales, its width
+/// the sum of the widths, cut to 18 where both operands have at most 18 digits and the scale is below 18; past 38 the
+/// width is 38 and the scale kept (6.2831853071795860, a <c>DECIMAL(18,16)</c>). The operands are read as DuckDB types
+/// them, a decimal literal by its digits (DbspNet's own type of one is <c>DECIMAL(38, s)</c>), so the type and the
+/// overflow where a value does not fit it are DuckDB's; a product's scale past 38 is DuckDB's error. With an untyped
+/// NULL the result is a NULL of no type. Found by Logicanet's corpus on 2026-12-20, where the cut scale changed a
+/// <c>cos</c> of a product in the seventh digit (<c>TypeInference.DuckDbDecimalArithmetic</c>,
+/// <c>Resolver.ResolveArithmetic</c>).</description></item>
 /// </list>
 /// <para>The first two were found by the TPC-DI re-validation against Feldera (issue #6), AVG by
 /// the sqllogictest gate, which runs under <see cref="Feldera"/>, and REGEXP_REPLACE beside the
@@ -135,8 +159,9 @@ public enum SqlDialect
     /// <summary>DuckDB 2.0.1's behaviour, for programs whose results must be DuckDB's (Logicanet's): as
     /// <see cref="Default"/>, which follows DuckDB already, a DOUBLE, REAL or BOOLEAN cast to VARCHAR
     /// written as DuckDB writes it, an integer literal past BIGINT and SUM of an integer a HUGEINT, SUM of a
-    /// DECIMAL(p, s) a DECIMAL(38, s), AVG of a DECIMAL a DOUBLE with DuckDB's digits, and DuckDB's division:
-    /// <c>/</c> a DOUBLE, <c>//</c> the integer quotient, <c>%</c> and a zero divisor as DuckDB's.</summary>
+    /// DECIMAL(p, s) a DECIMAL(38, s), AVG of a DECIMAL a DOUBLE with DuckDB's digits, DuckDB's division:
+    /// <c>/</c> a DOUBLE, <c>//</c> the integer quotient, <c>%</c> and a zero divisor as DuckDB's, and a DECIMAL's
+    /// <c>+</c>, <c>-</c> and <c>*</c> with DuckDB's types.</summary>
     DuckDb,
 }
 

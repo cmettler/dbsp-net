@@ -6060,7 +6060,7 @@ public sealed partial class Resolver
                 left = MaybeCast(left, commonType);
                 right = MaybeCast(right, commonType);
                 return new ResolvedBinary(bin.Operator, left, right,
-                    new SqlBooleanType(left.Type.Nullable || right.Type.Nullable));
+                    new SqlBooleanType(left.Type.Nullable || right.Type.Nullable)) { DuckDbBetween = bin.Between };
             case BinaryOperator.And:
             case BinaryOperator.Or:
                 if (!TypeInference.IsBoolean(left.Type) || !TypeInference.IsBoolean(right.Type))
@@ -6144,6 +6144,13 @@ public sealed partial class Resolver
             return ResolveDuckDbDivision(op, left, right, source!);
         }
 
+        // DuckDB folds a DECIMAL's +, - and * with an untyped NULL to a NULL of no type (its DECIMAL operators have no
+        // return type before their operands have one), as it does its remainder (ResolveDuckDbDivision).
+        if (duckDb && (left.Type, right.Type) is (SqlNullType, SqlDecimalType) or (SqlDecimalType, SqlNullType))
+        {
+            return new ResolvedLiteral(LiteralKind.Null, null, SqlNullType.Instance);
+        }
+
         if (HugeintWithDecimal(op, left.Type, right.Type) is { } typed)
         {
             // A DOUBLE takes both operands as DOUBLEs; the exact remainder takes them as they are, as a HUGEINT past
@@ -6188,7 +6195,19 @@ public sealed partial class Resolver
                 numType);
         }
 
-        return BuildDecimalArithmetic(op, left, right);
+        var decimalArithmetic = BuildDecimalArithmetic(op, left, right);
+
+        // Under DuckDB's dialect +, - and * of DECIMALs are typed from the operands as DuckDB types them (a decimal
+        // literal by its digits, not DbspNet's DECIMAL(38, s)), so that the type, and where a value does not fit it the
+        // error, are DuckDB's.
+        if (duckDb && decimalArithmetic is ResolvedBinary { Type: SqlDecimalType decimalType } binary
+            && DuckDbDecimalOf(left, source!.Left) is { DuckDbs: true } l && DuckDbDecimalOf(right, source.Right) is { DuckDbs: true } r)
+        {
+            var (width, scale) = TypeInference.DuckDbDecimalArithmetic(op, (l.Width, l.Scale), (r.Width, r.Scale));
+            return binary with { Type = new SqlDecimalType(width, scale, decimalType.Nullable) };
+        }
+
+        return decimalArithmetic;
     }
 
     /// <summary>
@@ -7154,7 +7173,7 @@ public sealed partial class Resolver
             case BinaryOperator.GreaterEqual:
                 var common = ComparisonType(l.Type, r.Type);
                 return new ResolvedBinary(bin.Operator, MaybeCast(l, common), MaybeCast(r, common),
-                    new SqlBooleanType(l.Type.Nullable || r.Type.Nullable));
+                    new SqlBooleanType(l.Type.Nullable || r.Type.Nullable)) { DuckDbBetween = bin.Between };
             case BinaryOperator.And:
             case BinaryOperator.Or:
                 if (!TypeInference.IsBoolean(l.Type) || !TypeInference.IsBoolean(r.Type))
@@ -7484,20 +7503,37 @@ public sealed partial class Resolver
 
     /// <summary>
     /// Whether <paramref name="e"/>, over the rows of <paramref name="plan"/>, is NULL in no row, as DuckDB 2.0.1's
-    /// <c>NotNullExpressionAnalyzer</c> proves it: a constant that is not NULL; a column that a projection passes
-    /// through, that a filter compares (or tests with <c>IS NOT NULL</c>), that comes through a join with keys from a
-    /// side the join keeps, through a view or a CTE (not a recursive one), or that is a table's NOT NULL column.
-    /// Anything else (an expression computed from columns, a column of an aggregate, a union or <c>VALUES</c>) is not
-    /// proved. DuckDB also counts a column its table's statistics show no NULL in, which depends on the data and which
-    /// this does not.
+    /// <c>NotNullExpressionAnalyzer</c> proves it on the plan its <c>AvgRewriteRule</c> sees (bound, its expressions
+    /// rewritten and its CTEs inlined, filters not pushed down yet):
+    /// <list type="bullet">
+    /// <item><description>an expression of no column with a value, as DuckDB folds it first (<c>-0.1</c>, <c>1 + 1</c>,
+    /// <c>CAST(0.1 AS DECIMAL(10, 2))</c>); one that is NULL or raises is not;</description></item>
+    /// <item><description>a value that a filter rejects NULL in (<see cref="RejectsNull"/>), also an expression it compares
+    /// as it is;</description></item>
+    /// <item><description>a column that a projection passes, that a table declares NOT NULL, that comes through a view or a
+    /// CTE (not a recursive one), or from a side a join keeps where the join is one of DuckDB's comparison joins
+    /// (<see cref="IsComparisonJoin"/>; an inner join's condition on one side a filter of that side), an IN's semi or
+    /// anti join, or an EXISTS or a scalar subquery correlated by equalities of columns.</description></item>
+    /// </list>
+    /// Anything else is not proved: an expression no filter compares, a column of an aggregate, a union, DISTINCT, a
+    /// window, VALUES, a cross join, a join on other conditions, an uncorrelated scalar or EXISTS subquery, a subquery
+    /// correlated otherwise (decorrelated over the domain of the outer values, null-safe keys: DuckDB's delim join) or a
+    /// scalar subquery of a count. DuckDB also counts a column its table's statistics show no NULL in, which depends on
+    /// the data and which this does not.
     /// </summary>
     internal static bool ProvablyNotNull(LogicalPlan plan, ResolvedExpression e) =>
-        e is ResolvedLiteral literal
-            ? literal.Kind != LiteralKind.Null
+        IsClosed(e)
+            ? TryEvaluateClosed(e, out var constant) && constant is not null
             : ColumnProvablyNotNull(plan, e, new HashSet<object>(ReferenceEqualityComparer.Instance));
 
     private static bool ColumnProvablyNotNull(LogicalPlan plan, ResolvedExpression e, HashSet<object> seen)
     {
+        // A filter proves any expression it compares; every other node only a column.
+        if (plan is FilterPlan filter)
+        {
+            return RejectsNull(filter.Predicate, e) || ColumnProvablyNotNull(filter.Input, e, seen);
+        }
+
         if (e is not ResolvedColumn column)
         {
             return false;
@@ -7507,14 +7543,32 @@ public sealed partial class Resolver
         {
             case ProjectPlan project:
                 return ColumnProvablyNotNull(project.Input, project.Projections[column.Index].Expression, seen);
-            case FilterPlan filter:
-                return RejectsNull(filter.Predicate, column.Index) || ColumnProvablyNotNull(filter.Input, column, seen);
-            case JoinPlan join when join.EquiKeys.Count > 0:
+            case JoinPlan join when IsComparisonJoin(join):
                 var left = join.Left.Schema.Count;
-                return column.Index < left
+                var onLeft = column.Index < left;
+
+                // DuckDB plans the conjuncts of an inner join's condition on one side as a filter of that side.
+                if (join.JoinType == JoinType.Inner && join.Residual is { } residual
+                    && Conjuncts(residual).Any(c => OnOneSide(c, left, onLeft) && RejectsNull(c, column)))
+                {
+                    return true;
+                }
+
+                return onLeft
                     ? join.JoinType is JoinType.Inner or JoinType.LeftOuter && ColumnProvablyNotNull(join.Left, column, seen)
                     : join.JoinType is JoinType.Inner or JoinType.RightOuter
                         && ColumnProvablyNotNull(join.Right, new ResolvedColumn(column.Index - left, column.Type), seen);
+            case SemiJoinPlan semi when semi.EquiKeys.Count > 0 && semi.EquiKeys.All(k => !k.NullSafe):
+                // An IN, or an EXISTS correlated by equalities of columns: DuckDB's MARK, SEMI or ANTI join. Null-safe keys
+                // are a decorrelation over the domain of the outer values, DuckDB's delim join, which proves nothing.
+                return ColumnProvablyNotNull(semi.IsAnti ? WithoutNotInCounts(semi.Input) : semi.Input, column, seen);
+            case CorrelatedScalarSubqueryJoinPlan scalar
+                when column.Index < scalar.Input.Schema.Count && scalar.CorrelationKeys.Count > 0
+                    && scalar.CorrelationKeys.All(k => !k.NullSafe)
+                    && scalar.EmptyValue is null or ResolvedLiteral { Kind: LiteralKind.Null }:
+                // A scalar subquery correlated by equalities of columns: DuckDB's SINGLE join; not one whose value over no
+                // row is a count (the "COUNT bug", which DuckDB decorrelates with a delim join).
+                return ColumnProvablyNotNull(scalar.Input, column, seen);
             case CteScanPlan cte:
                 // Each CTE once on a path: a recursive one reads itself, which DuckDB proves nothing through.
                 return seen.Add(cte.Cte) && ColumnProvablyNotNull(cte.Cte.Plan, column, seen);
@@ -7527,30 +7581,350 @@ public sealed partial class Resolver
         }
     }
 
-    /// <summary>Whether <paramref name="predicate"/> holds in no row where column <paramref name="index"/> is NULL, as
-    /// DuckDB's <c>FilterRejectsNull</c> reads it: a comparison with the column as one side, <c>IS NOT NULL</c> of it, an
-    /// AND with such a conjunct, an OR of such disjuncts. A column cast to a constant's type counts as the column, as
-    /// DuckDB's expression rewriter casts the constant instead (<c>ComparisonSimplificationRule</c>) before it
-    /// optimizes aggregates; a constant is an expression that reads no column (<c>-5</c>, <c>0.5</c>).</summary>
-    private static bool RejectsNull(ResolvedExpression predicate, int index) => predicate switch
+    /// <summary>The input of a <c>NOT IN</c>'s anti join without the counts of its subquery's rows and NULLs and the filter
+    /// on them (<c>LayerNullCountAndFilter</c>), which DuckDB's MARK join does not have: the uncorrelated counts would be
+    /// scalar subqueries, which prove nothing.</summary>
+    private static LogicalPlan WithoutNotInCounts(LogicalPlan input)
     {
-        ResolvedBinary { Operator: BinaryOperator.And } and_ => RejectsNull(and_.Left, index) || RejectsNull(and_.Right, index),
-        ResolvedBinary { Operator: BinaryOperator.Or } or_ => RejectsNull(or_.Left, index) && RejectsNull(or_.Right, index),
-        ResolvedIsNull { Negated: true, Operand: ResolvedColumn c } => c.Index == index,
-        ResolvedBinary { Operator: BinaryOperator.Equal or BinaryOperator.NotEqual or BinaryOperator.Less
-            or BinaryOperator.LessEqual or BinaryOperator.Greater or BinaryOperator.GreaterEqual } comparison =>
-            ComparedColumn(comparison.Left, comparison.Right, index) || ComparedColumn(comparison.Right, comparison.Left, index),
+        if (input is not FilterPlan { Input: ScalarSubqueryJoinPlan or CorrelatedScalarSubqueryJoinPlan } filter)
+        {
+            return input;
+        }
+
+        var plan = filter.Input;
+        while (plan is ScalarSubqueryJoinPlan { Subqueries: [AggregatePlan { Aggregates: [{ Kind: AggregateKind.CountStar }] }] } count)
+        {
+            plan = count.Input;
+        }
+
+        return plan;
+    }
+
+    /// <summary>
+    /// Whether DuckDB plans <paramref name="join"/> as a comparison join (<c>LogicalComparisonJoin::CreateJoin</c>), which
+    /// its analyzer looks through: a join whose condition has a comparison (<c>=</c>, <c>&lt;&gt;</c>, <c>&lt;</c>,
+    /// <c>&lt;=</c>, <c>&gt;</c>, <c>&gt;=</c>) of an expression of one side with one of the other. A cross join (a comma in
+    /// FROM, its WHERE a filter above it) and a join on other conditions only (<c>ON a.k + b.k &gt; 0</c>, an OR, a
+    /// condition of one side) are not.
+    /// </summary>
+    private static bool IsComparisonJoin(JoinPlan join)
+    {
+        if (join.EquiKeys.Count > 0)
+        {
+            return true;
+        }
+
+        var left = join.Left.Schema.Count;
+        return join.Residual is { } residual && Conjuncts(residual).Any(c =>
+            c is ResolvedBinary comparison && IsDuckDbComparison(comparison)
+            && JoinSideOf(comparison, left) == 3
+            && JoinSideOf(comparison.Left, left) != 3 && JoinSideOf(comparison.Right, left) != 3
+            && JoinSideOf(comparison.Left, left) != JoinSideOf(comparison.Right, left));
+    }
+
+    /// <summary>The sides of a join <paramref name="e"/> reads, as bits: 1 the left (columns below
+    /// <paramref name="left"/>), 2 the right, 0 neither.</summary>
+    private static int JoinSideOf(ResolvedExpression e, int left) =>
+        ExpressionRewriter.CollectColumnIndices(e).Aggregate(0, (side, i) => side | (i < left ? 1 : 2));
+
+    private static bool OnOneSide(ResolvedExpression conjunct, int left, bool onLeft) =>
+        JoinSideOf(conjunct, left) == (onLeft ? 1 : 2);
+
+    private static IEnumerable<ResolvedExpression> Conjuncts(ResolvedExpression e) =>
+        e is ResolvedBinary { Operator: BinaryOperator.And } and_ ? Conjuncts(and_.Left).Concat(Conjuncts(and_.Right)) : [e];
+
+    /// <summary>
+    /// Whether <paramref name="predicate"/> holds in no row where <paramref name="e"/> is NULL, as DuckDB's
+    /// <c>FilterRejectsNull</c> reads it after its expression rewriter: a comparison with <paramref name="e"/> as one
+    /// side (<see cref="ComparisonRejectsNull"/>), <c>IS NOT NULL</c> of it, an AND with such a conjunct, an OR of such
+    /// disjuncts, a NOT of a comparison or of NOT (DuckDB negates the comparison) and of an AND or OR that cannot raise
+    /// (De Morgan's dual). Not a BETWEEN (DuckDB keeps it whole), <c>NOT (x IS NULL)</c>, <c>IS DISTINCT FROM</c>,
+    /// <c>IN</c>, a CASE or a function.
+    /// </summary>
+    private static bool RejectsNull(ResolvedExpression predicate, ResolvedExpression e) => predicate switch
+    {
+        ResolvedBinary { Operator: BinaryOperator.And } and_ => RejectsNull(and_.Left, e) || RejectsNull(and_.Right, e),
+        ResolvedBinary { Operator: BinaryOperator.Or } or_ => RejectsNull(or_.Left, e) && RejectsNull(or_.Right, e),
+        ResolvedUnary { Operator: UnaryOperator.Not } not => NegationRejectsNull(not.Operand, e),
+        ResolvedIsNull { Negated: true } isNotNull => ResolvedExprEqual(isNotNull.Operand, e),
+        ResolvedBinary comparison when IsDuckDbComparison(comparison) => ComparisonRejectsNull(comparison, e),
         _ => false,
     };
 
-    private static bool ComparedColumn(ResolvedExpression side, ResolvedExpression other, int index) => side switch
+    /// <summary>Whether NOT <paramref name="negated"/> rejects NULL in <paramref name="e"/>, after DuckDB's
+    /// <c>NotComparisonSimplificationRule</c> and <c>NotConjunctionSimplificationRule</c>.</summary>
+    private static bool NegationRejectsNull(ResolvedExpression negated, ResolvedExpression e) => negated switch
     {
-        ResolvedColumn c => c.Index == index,
-        ResolvedCast { Operand: ResolvedColumn c } => c.Index == index
-            && ExpressionRewriter.CollectColumnIndices(other).Count == 0
-            && ExpressionRewriter.CollectCorrelationIndices(other).Count == 0,
+        ResolvedBinary comparison when IsDuckDbComparison(comparison) => ComparisonRejectsNull(comparison, e),
+        ResolvedBinary { Operator: BinaryOperator.And } and_ when !CanRaise(and_) =>
+            NegationRejectsNull(and_.Left, e) && NegationRejectsNull(and_.Right, e),
+        ResolvedBinary { Operator: BinaryOperator.Or } or_ when !CanRaise(or_) =>
+            NegationRejectsNull(or_.Left, e) || NegationRejectsNull(or_.Right, e),
+        ResolvedUnary { Operator: UnaryOperator.Not, Operand: ResolvedBinary inner }
+            when IsDuckDbComparison(inner) || inner.Operator is BinaryOperator.And or BinaryOperator.Or => RejectsNull(inner, e),
         _ => false,
     };
+
+    /// <summary>A comparison DuckDB binds as one (<c>BoundComparisonExpression</c>): not one the parser made of a
+    /// BETWEEN.</summary>
+    private static bool IsDuckDbComparison(ResolvedBinary b) =>
+        b.Operator is BinaryOperator.Equal or BinaryOperator.NotEqual or BinaryOperator.Less or BinaryOperator.LessEqual
+            or BinaryOperator.Greater or BinaryOperator.GreaterEqual
+        && !b.DuckDbBetween;
+
+    /// <summary>
+    /// Whether a comparison rejects NULL in <paramref name="e"/>: one of its sides is <paramref name="e"/> after DuckDB's
+    /// binder and rewriter (<see cref="SideIs"/>). A comparison with a NULL constant is a NULL constant, which rejects every
+    /// row; one of a comparison with a boolean constant (<c>(x &gt; 0) = true</c>) is that comparison.
+    /// </summary>
+    private static bool ComparisonRejectsNull(ResolvedBinary comparison, ResolvedExpression e)
+    {
+        var leftConstant = IsClosed(comparison.Left) && TryEvaluateClosed(comparison.Left, out var l) ? new Constant(l) : null;
+        var rightConstant = IsClosed(comparison.Right) && TryEvaluateClosed(comparison.Right, out var r) ? new Constant(r) : null;
+        if (leftConstant is { Value: null } || rightConstant is { Value: null })
+        {
+            return true;
+        }
+
+        if (comparison.Operator == BinaryOperator.Equal
+            && (comparison.Left, rightConstant?.Value) is (ResolvedBinary inner, bool) && IsDuckDbComparison(inner))
+        {
+            return ComparisonRejectsNull(inner, e);
+        }
+
+        return SideIs(comparison.Left, comparison.Right, rightConstant, e)
+            || SideIs(comparison.Right, comparison.Left, leftConstant, e);
+    }
+
+    /// <summary>
+    /// Whether DuckDB's side <paramref name="side"/> of a comparison is <paramref name="e"/> itself, as its
+    /// <c>FilterRejectsNull</c> requires. Where DbspNet leaves <paramref name="e"/> as it is, DuckDB's binder does too,
+    /// unless its common type of two values is wider than <paramref name="e"/>'s (<see cref="DuckDbKeepsSide"/>; a
+    /// constant it can cast back, below). Where a cast covers <paramref name="e"/> (one DbspNet put to the common type,
+    /// or one written), DuckDB's <c>ComparisonSimplificationRule</c> moves it onto the other side where that is a
+    /// constant, the cast is invertible (a widening DECIMAL or integer, an INTEGER to DOUBLE) and the constant has the
+    /// same value in <paramref name="e"/>'s type (<c>x &gt; 0.5</c> of a <c>DECIMAL(5, 2)</c> does; <c>x &gt; 0.001</c>,
+    /// <c>x &lt; 1000</c>, <c>x &gt; 0.5e0</c> and <c>CAST(x AS INTEGER) &gt; 0</c> do not).
+    /// </summary>
+    private static bool SideIs(ResolvedExpression side, ResolvedExpression other, Constant? constant, ResolvedExpression e)
+    {
+        if (ResolvedExprEqual(side, e))
+        {
+            return constant is not null
+                ? SameValueIn(constant.Value, other.Type, e.Type)
+                : DuckDbKeepsSide(e.Type, OperandTypeBeforeCast(other, side.Type));
+        }
+
+        if (side is not ResolvedCast { Safe: false } || constant is null)
+        {
+            return false;
+        }
+
+        // The outermost cast may be the resolver's to its common type of the two sides, which for DECIMALs keeps the
+        // larger width rather than the most digits before the point: DuckDB's own common type widens the operand.
+        var coercion = true;
+        while (side is ResolvedCast { Safe: false } cast && !ResolvedExprEqual(side, e))
+        {
+            coercion &= SameTypeIgnoringNullable(cast.Type, ComparisonType(cast.Operand.Type, other.Type));
+            if (!CastMovesToConstant(cast.Operand.Type, cast.Type, coercion, constant.Value, other.Type))
+            {
+                return false;
+            }
+
+            side = cast.Operand;
+            coercion = false;
+        }
+
+        return ResolvedExprEqual(side, e);
+    }
+
+    /// <summary>A constant's value, NULL included (<see cref="TryEvaluateClosed"/>).</summary>
+    private sealed record Constant(object? Value);
+
+    /// <summary>A comparison's other operand's type before the resolver cast it to the common type <paramref name="common"/>.</summary>
+    private static SqlType OperandTypeBeforeCast(ResolvedExpression other, SqlType common) =>
+        other is ResolvedCast { Safe: false } cast && SameTypeIgnoringNullable(cast.Type, common) ? cast.Operand.Type : other.Type;
+
+    /// <summary>
+    /// Whether DuckDB's binder leaves a value of type <paramref name="type"/> uncast where it is compared with one of
+    /// type <paramref name="other"/>: their common type (<see cref="DuckDbCommonNumber"/>) is <paramref name="type"/>; a
+    /// DOUBLE takes anything numeric, a REAL anything but a DOUBLE. Other types are DbspNet's common type, which leaves
+    /// the value uncast here.
+    /// </summary>
+    private static bool DuckDbKeepsSide(SqlType type, SqlType other) =>
+        DuckDbCommonNumber(type, other) is { } common
+            ? SameTypeIgnoringNullable(common, type)
+            : (type, other) switch
+            {
+                (SqlDecimalType or SqlIntegerType or SqlBigintType or SqlHugeintType, SqlRealType or SqlDoubleType) => false,
+                (SqlRealType, SqlDoubleType) => false,
+                _ => true,
+            };
+
+    /// <summary>
+    /// DuckDB's common type of two DECIMALs or integers, to which its binder casts both sides of a comparison: two
+    /// DECIMALs have the most digits before the point and the largest scale, past 38 digits the scale cut
+    /// (<c>CombineEqualDecimal</c>); an integer (10 digits, a BIGINT 19, a HUGEINT 38) widens a DECIMAL before the
+    /// point only (<c>DecimalSizeCheck</c>); two integers are the wider. Null for any other pair.
+    /// </summary>
+    private static SqlType? DuckDbCommonNumber(SqlType a, SqlType b)
+    {
+        static int? Digits(SqlType t) => t switch
+        {
+            SqlIntegerType => 10,
+            SqlBigintType => 19,
+            SqlHugeintType => 38,
+            _ => null,
+        };
+
+        switch (a, b)
+        {
+            case (SqlDecimalType x, SqlDecimalType y):
+                var digits = Math.Max(x.Precision - x.Scale, y.Precision - y.Scale);
+                var scale = Math.Max(x.Scale, y.Scale);
+                return digits + scale > 38 ? new SqlDecimalType(38, 38 - digits, true) : new SqlDecimalType(digits + scale, scale, true);
+            case (SqlDecimalType x, _) when Digits(b) is { } integerDigits:
+                return integerDigits > x.Precision - x.Scale ? new SqlDecimalType(Math.Min(integerDigits + x.Scale, 38), x.Scale, true) : x;
+            case (_, SqlDecimalType) when Digits(a) is not null:
+                return DuckDbCommonNumber(b, a);
+            default:
+                return Digits(a) is { } da && Digits(b) is { } db ? (da >= db ? a : b) : null;
+        }
+    }
+
+    /// <summary>
+    /// Whether DuckDB's <c>ComparisonSimplificationRule</c> moves a cast from <paramref name="source"/> to
+    /// <paramref name="target"/> off a column onto a constant <paramref name="value"/> (of type
+    /// <paramref name="valueType"/>): the cast is invertible (<c>BoundCastExpression::CastIsInvertible</c>: a DECIMAL or
+    /// integer to a DECIMAL that keeps its scale and its digits before the point, an integer to an integer no narrower,
+    /// or an INTEGER to a DOUBLE), and the constant casts back to <paramref name="source"/> keeping its value
+    /// (<c>ConstantCastIsInvertible</c>; an integer cast to a DECIMAL never does). A cast that may be the resolver's to
+    /// its common type (<paramref name="coercion"/>) stands for DuckDB's, which keeps the digits before the point.
+    /// </summary>
+    private static bool CastMovesToConstant(SqlType source, SqlType target, bool coercion, object? value, SqlType valueType) => (source, target) switch
+    {
+        (SqlDecimalType s, SqlDecimalType t) =>
+            t.Scale >= s.Scale && (coercion || t.Precision - t.Scale >= s.Precision - s.Scale) && SameValueIn(value, valueType, source),
+        (SqlIntegerType or SqlBigintType or SqlHugeintType, SqlIntegerType or SqlBigintType or SqlHugeintType) =>
+            IntegerBits(target) >= IntegerBits(source) && SameValueIn(value, valueType, source),
+        (SqlIntegerType, SqlDoubleType) => SameValueIn(value, valueType, source),
+        _ => false,
+    };
+
+    private static int IntegerBits(SqlType t) => t switch
+    {
+        SqlIntegerType => 32,
+        SqlBigintType => 64,
+        _ => 128,
+    };
+
+    /// <summary>
+    /// Whether a constant <paramref name="value"/> of type <paramref name="valueType"/> keeps its value in
+    /// <paramref name="type"/> (DuckDB's strict cast and its round trip): a number in a DECIMAL that holds its digits
+    /// before the point and after it, an integer value in an integer type's range; any number in a DOUBLE or REAL, which
+    /// DuckDB compares in; anything else in its own type.
+    /// </summary>
+    private static bool SameValueIn(object? value, SqlType valueType, SqlType type)
+    {
+        if (value is null)
+        {
+            return true;
+        }
+
+        (Int128 Mantissa, int Scale)? exact = value switch
+        {
+            Decimal128 d when valueType is SqlDecimalType dt => (d.Mantissa, dt.Scale),
+            int i => (i, 0),
+            long l => (l, 0),
+            Int128 h => (h, 0),
+            _ => null,
+        };
+        switch (type)
+        {
+            case SqlRealType or SqlDoubleType:
+                return exact is not null || value is double or float;
+            case SqlDecimalType d:
+                if (exact is not { } dec)
+                {
+                    return false;
+                }
+
+                var (mantissa, scale) = dec;
+                for (; scale > d.Scale; scale--)
+                {
+                    if (mantissa % 10 != 0)
+                    {
+                        return false;
+                    }
+
+                    mantissa /= 10;
+                }
+
+                return Int128.Abs(mantissa) < Int128Pow10(d.Precision - d.Scale + scale);
+            case SqlIntegerType or SqlBigintType or SqlHugeintType:
+                if (exact is not { } whole || (whole.Scale > 0 && whole.Mantissa % Int128Pow10(whole.Scale) != 0))
+                {
+                    return false;
+                }
+
+                var integer = whole.Mantissa / Int128Pow10(whole.Scale);
+                return type switch
+                {
+                    SqlIntegerType => integer >= int.MinValue && integer <= int.MaxValue,
+                    SqlBigintType => integer >= long.MinValue && integer <= long.MaxValue,
+                    _ => true,
+                };
+            default:
+                return exact is null;
+        }
+    }
+
+    /// <summary>Whether DuckDB's <c>Expression::CanThrow</c> may hold for <paramref name="e"/>, which keeps its
+    /// <c>NotConjunctionSimplificationRule</c> off: arithmetic, a function, a cast that can fail (to a DECIMAL that
+    /// does not hold every value of its operand, from text, from a floating-point number, a narrowing).</summary>
+    private static bool CanRaise(ResolvedExpression e) => e switch
+    {
+        ResolvedColumn or ResolvedLiteral or ResolvedCorrelationRef => false,
+        ResolvedIsNull n => CanRaise(n.Operand),
+        ResolvedUnary { Operator: UnaryOperator.Not } u => CanRaise(u.Operand),
+        ResolvedBinary b when b.Operator is BinaryOperator.And or BinaryOperator.Or || IsDuckDbComparison(b) || b.DuckDbBetween =>
+            CanRaise(b.Left) || CanRaise(b.Right),
+        ResolvedCast { Safe: false } c => CastCanRaise(c.Operand.Type, c.Type) || CanRaise(c.Operand),
+        _ => true,
+    };
+
+    private static bool CastCanRaise(SqlType source, SqlType target) => (source, target) switch
+    {
+        _ when SameTypeIgnoringNullable(source, target) => false,
+        (_, SqlVarcharType) => false,
+        (SqlDecimalType s, SqlDecimalType t) => t.Scale < s.Scale || t.Precision - t.Scale < s.Precision - s.Scale,
+        (SqlIntegerType or SqlBigintType or SqlHugeintType, SqlDecimalType t) =>
+            source is SqlHugeintType || t.Precision - t.Scale < (source is SqlIntegerType ? 10 : 19),
+        (SqlIntegerType or SqlBigintType or SqlHugeintType, SqlIntegerType or SqlBigintType or SqlHugeintType) =>
+            IntegerBits(target) < IntegerBits(source),
+        (SqlIntegerType or SqlBigintType or SqlHugeintType or SqlDecimalType, SqlDoubleType) => false,
+        _ => true,
+    };
+
+    private static bool IsClosed(ResolvedExpression e) =>
+        ExpressionRewriter.CollectColumnIndices(e).Count == 0 && ExpressionRewriter.CollectCorrelationIndices(e).Count == 0;
+
+    /// <summary>The value of an expression of no column, as DuckDB's expression rewriter folds such an expression into a
+    /// constant before it optimizes aggregates; false where it raises, which DuckDB leaves unfolded.</summary>
+    private static bool TryEvaluateClosed(ResolvedExpression e, out object? value)
+    {
+        try
+        {
+            value = ExpressionCompiler.CompileScalar(e)([]);
+            return true;
+        }
+        catch (Exception ex) when (ex is ArithmeticException or FormatException or ArgumentException
+            or InvalidOperationException or InvalidCastException or NotSupportedException)
+        {
+            value = null;
+            return false;
+        }
+    }
 
     // Structural equality on *resolved* scalar expressions — used to dedup
     // AggregateCalls (see AggregateKey). Like AstEqual below, record auto-equality
