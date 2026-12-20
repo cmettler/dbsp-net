@@ -33,17 +33,26 @@ BIGINT, which raised past 2^63. A loop that counts paths passes that easily. Dbs
 
 - `+`, `-`, `*` and unary `-` give a HUGEINT and raise an `OverflowException` with DuckDB's message
   (`Overflow in addition of INT128 (… + 1)!`, `Overflow in negation of numeric value!`).
-- `/` and `%` give a HUGEINT, truncating toward zero (`-7 / 2` is -3, `-7 % 2` is -1), as DbspNet's BIGINT
-  does. A zero divisor is a `DivideByZeroException`, `MIN / -1` and `MIN % -1` an `OverflowException`.
-  `DIV_NULL` makes either NULL.
+- Division, as DbspNet's BIGINT divides in each dialect (`SqlDialect`'s remarks; DuckDB's under
+  `SqlDialect.DuckDb` since 2026-12-20):
+  - under `SqlDialect.DuckDb`, `/` is DuckDB's DOUBLE division (a REAL one with a REAL), the HUGEINT read as a
+    DOUBLE (`7 / 2` is 3.5); `//` and `%` give a HUGEINT, truncating toward zero (`-7 // 2` is -3, `-7 % 2` is
+    -1); a zero divisor raises DuckDB's `Division by zero in expression (h // 0).`, `MIN // -1` DuckDB's
+    `Overflow in division of MIN / -1`, and `MIN % -1` is 0;
+  - in the other dialects `/` and `%` give a HUGEINT, truncating toward zero; a zero divisor is a
+    `DivideByZeroException`, `MIN / -1` and `MIN % -1` an `OverflowException`, and `//` is refused.
+  - `DIV_NULL`, Feldera's, divides as the other dialects do in every dialect, NULL where that raises.
 - With a DECIMAL operand, as DuckDB types it:
   - `+`, `-` and `*` give a `DECIMAL(38, s)`: the HUGEINT is a `DECIMAL(38, 0)` and the decimal kernels
     compute, the result checked (so `MAX * 0.00` is `0.00`, and a result past 38 digits raises);
-  - `/` gives a DOUBLE, both operands read as DOUBLEs;
+  - `/` gives a DOUBLE, both operands read as DOUBLEs (in every dialect), as does `//` under
+    `SqlDialect.DuckDb`;
   - `%` gives a `DECIMAL(38, 0)` when the decimal's scale is 0, exact in every HUGEINT, 39 digits included
     (`MAX % CAST(7 AS DECIMAL(10,0))` is 1; `MIN % -1` is 0 here, as in DuckDB), and a DOUBLE otherwise
     (DuckDB's exact remainder would need 38 + s digits): `h % 2.5` is IEEE's remainder of the two DOUBLEs, so
-    `99999999999999999999999999999999999999 % 2.5` is 0.5, the remainder of the nearest double.
+    `99999999999999999999999999999999999999 % 2.5` is 0.5, the remainder of the nearest double. Under
+    `SqlDialect.DuckDb` a zero divisor of either raises DuckDB's error, as DuckDB's DECIMAL remainder does; in the
+    other dialects the DOUBLE's is NaN.
 - A HUGEINT scales an INTERVAL (`INTERVAL '1' DAY * SUM(i)`), as a BIGINT does: read as a DOUBLE, the result
   range-checked.
 - `ABS` (an overflow at the least value, DuckDB's message), `SIGN`, `FLOOR`, `CEIL`, `ROUND` keep the type,
@@ -127,10 +136,9 @@ BIGINT, which raised past 2^63. A loop that counts paths passes that easily. Dbs
 
 - A `SUM` or `AVG` past the range raises iff the true total is past it; DuckDB raises when its running sum
   leaves the range, which can happen when the total fits (`MAX + 1 - 5`).
-- `/` of two integers is the integer quotient, as DbspNet's BIGINT `/` is; DuckDB's `/` gives a DOUBLE and
-  its `//` is DbspNet's `/`.
-- `MIN % -1` of two HUGEINTs raises, as BIGINT's does in DbspNet; DuckDB gives 0 (as DbspNet does when the
-  -1 is a DECIMAL of scale 0).
+- Outside `SqlDialect.DuckDb`, `/` of two integers is the integer quotient, as DbspNet's BIGINT `/` is there, and
+  `MIN % -1` of two HUGEINTs raises, as BIGINT's does; DuckDB's `/` gives a DOUBLE, its `//` is that quotient, and
+  its `MIN % -1` is 0. Under `SqlDialect.DuckDb` all three are DuckDB's since 2026-12-20 (`SqlDialect`'s remarks).
 - `SIGN` keeps the argument's type (DuckDB's is a TINYINT); `FLOOR` and `CEIL` keep it (DuckDB's are
   DOUBLEs); `ROUND(x, n)` of an integer returns `x`, also for a negative `n` (DuckDB rounds to tens,
   hundreds). These are BIGINT's rules in DbspNet.
@@ -142,8 +150,9 @@ BIGINT, which raised past 2^63. A loop that counts paths passes that easily. Dbs
   every frame DbspNet has (running, `n PRECEDING`, `CURRENT ROW`): it orders by the key's value, but its frame
   arithmetic runs in BIGINT, so a key value past BIGINT is an `OverflowException` (a data error), where
   DuckDB answers. A `PRECEDING` offset must be within BIGINT.
-- `%` by a zero DOUBLE (a HUGEINT with a decimal of scale above 0) is NaN, as DbspNet's DOUBLE `%` is (IEEE);
-  DuckDB raises for a constant zero and gives NaN for a computed one.
+- Outside `SqlDialect.DuckDb`, `%` by a zero DECIMAL of scale above 0 (read as a DOUBLE) is NaN, as DbspNet's DOUBLE
+  `%` is (IEEE); DuckDB raises, as DbspNet does under `SqlDialect.DuckDb` since 2026-12-20. (`%` by a DOUBLE zero is
+  NaN in both.)
 - Inherited from BIGINT and DECIMAL, not changed here: DbspNet types a decimal literal `DECIMAL(38, s)`, and
   a decimal result whose precision passes 38 keeps 6 digits of scale (SQL Server's rule), so a literal of
   more than 6 decimals loses digits: `3::HUGEINT * 0.1234567` is `0.370370` (`DECIMAL(38,6)`) where DuckDB

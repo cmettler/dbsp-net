@@ -83,6 +83,37 @@ namespace DbspNet.Sql.TypeSystem;
 /// (docs/design-data-errors.md); DuckDB's running sum also raises where a partial sum leaves the 128-bit range though the
 /// total is within it. Decided with the user on 2026-12-20; <c>list_sum</c> and <c>list_avg</c> follow
 /// (docs/design-list-functions.md).</description></item>
+/// <item><description><b><c>/</c>, <c>//</c> and <c>%</c>:</b> their types, values and errors. <see cref="Default"/> and
+/// <see cref="Feldera"/> keep DbspNet's rules, PostgreSQL's, Calcite's and Feldera's: <c>/</c> of two integers is their
+/// quotient in their common type, truncated toward zero (<c>7 / 2</c> is 3), of DECIMALs a DECIMAL by SQL Server's rules
+/// (cut to its scale as above), <c>%</c> of DECIMALs of SQL Server's type; a zero divisor of an integer or a DECIMAL
+/// raises <see cref="DivideByZeroException"/> and an integer's <c>MIN / -1</c> and <c>MIN % -1</c> an
+/// <see cref="OverflowException"/>, with .NET's messages; <c>//</c> is refused. <see cref="DuckDb"/> follows DuckDB 2.0.1:
+/// <list type="bullet">
+/// <item><description><c>/</c> divides floating-point numbers, REALs where a REAL meets no DOUBLE and DOUBLEs otherwise,
+/// an integer, HUGEINT or DECIMAL operand cast to that type (rounded once): <c>7 / 2</c> is 3.5, <c>1.5 / 0.5</c> the
+/// DOUBLE 3, and a zero divisor gives ±Infinity or NaN.</description></item>
+/// <item><description><c>//</c> of integers (INTEGER, BIGINT, HUGEINT) is their quotient in their common type, truncated
+/// toward zero (<c>-7 // 2</c> is -3); of other numbers the quotient <c>/</c> gives, not its floor (<c>7.5 // 2</c> is
+/// 3.75), but a zero divisor raises.</description></item>
+/// <item><description><c>%</c> of integers is their remainder in their common type, of the dividend's sign; of a REAL or
+/// a DOUBLE IEEE's (C's <c>fmod</c>, NaN by zero); of DECIMALs (an integer with them counting as 10 digits, a BIGINT as
+/// 19, a HUGEINT as 38, a decimal literal as its digits as written) a <c>DECIMAL(w, s)</c>, s the larger scale and w
+/// the larger of s plus the most digits before the point and the widest operand, exact; where w would pass 38, the
+/// remainder of the two as DOUBLEs.</description></item>
+/// <item><description>A zero divisor of <c>//</c>, of <c>%</c> (but a REAL's or a DOUBLE's) and of an INTERVAL's
+/// <c>/</c> raises <see cref="DivideByZeroException"/> with DuckDB's message, without its advice (DbspNet has neither
+/// <c>TRY</c> nor <c>error_on_division_by_zero</c>): <c>Division by zero in expression (b // CAST(z AS BIGINT)).</c>,
+/// the expression as DuckDB prints it bound (its implicit casts shown, a constant folded into its value, a column by its
+/// name). An integer's <c>MIN // -1</c> raises <see cref="OverflowException"/> <c>Overflow in division of MIN /
+/// -1</c>; its <c>MIN % -1</c> is 0.</description></item>
+/// </list>
+/// <c>DIV_NULL</c>, Feldera's, keeps the other dialects' division in every dialect. DbspNet's TINYINT and SMALLINT are
+/// INTEGERs, so their <c>//</c> and <c>%</c> are an INTEGER's (DuckDB's keep the narrow type and overflow there), and
+/// the text in the error is close to DuckDB's, not always equal: DuckDB folds every constant expression and prints its
+/// binder's view of the rest (a CASE, a subquery, an INTERVAL literal). Decided with the user on 2026-12-20; the
+/// resolver types the operator by the dialect (<c>Resolver.ResolveDuckDbDivision</c>) and stamps DuckDB's rules on the
+/// node (<c>ResolvedBinary.DuckDbDivision</c>).</description></item>
 /// </list>
 /// <para>The first two were found by the TPC-DI re-validation against Feldera (issue #6), AVG by
 /// the sqllogictest gate, which runs under <see cref="Feldera"/>, and REGEXP_REPLACE beside the
@@ -104,7 +135,8 @@ public enum SqlDialect
     /// <summary>DuckDB 2.0.1's behaviour, for programs whose results must be DuckDB's (Logicanet's): as
     /// <see cref="Default"/>, which follows DuckDB already, a DOUBLE, REAL or BOOLEAN cast to VARCHAR
     /// written as DuckDB writes it, an integer literal past BIGINT and SUM of an integer a HUGEINT, SUM of a
-    /// DECIMAL(p, s) a DECIMAL(38, s), and AVG of a DECIMAL a DOUBLE with DuckDB's digits.</summary>
+    /// DECIMAL(p, s) a DECIMAL(38, s), AVG of a DECIMAL a DOUBLE with DuckDB's digits, and DuckDB's division:
+    /// <c>/</c> a DOUBLE, <c>//</c> the integer quotient, <c>%</c> and a zero divisor as DuckDB's.</summary>
     DuckDb,
 }
 
@@ -112,7 +144,8 @@ public enum SqlDialect
 /// The <see cref="SqlDialect"/> in force while a program is resolved. The resolver
 /// stamps it onto the nodes it affects (<c>ResolvedCast.NumericEpochMillis</c>,
 /// <c>ResolvedCast.StrictIntegerText</c>,
-/// <c>ResolvedBinary.DecimalDivisionTowardZero</c>, <c>ResolvedFunctionCall.Dialect</c>, <c>AggregateCall.Dialect</c>),
+/// <c>ResolvedBinary.DecimalDivisionTowardZero</c>, <c>ResolvedBinary.DuckDbDivision</c>, <c>ResolvedFunctionCall.Dialect</c>,
+/// <c>AggregateCall.Dialect</c>),
 /// so both expression compilers and the aggregates read it from the plan and never from this thread-static.
 /// </summary>
 internal static class SqlDialectMode

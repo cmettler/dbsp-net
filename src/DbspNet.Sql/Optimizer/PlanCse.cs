@@ -453,9 +453,11 @@ public static class PlanCse
         switch (a, b)
         {
             case (ResolvedBinary x, ResolvedBinary y):
-                // DIV_NULL(a, b) is a / b that is NULL where the division raises.
+                // DIV_NULL(a, b) is a / b that is NULL where the division raises; DuckDB's // and % raise naming
+                // their text, which a shared node must keep.
                 return x.Operator == y.Operator
                     && x.NullOnArithmeticError == y.NullOnArithmeticError
+                    && string.Equals(x.DuckDbDivision, y.DuckDbDivision, StringComparison.Ordinal)
                     && ExprEqual(x.Left, y.Left) && ExprEqual(x.Right, y.Right);
             case (ResolvedUnary x, ResolvedUnary y):
                 return x.Operator == y.Operator && ExprEqual(x.Operand, y.Operand);

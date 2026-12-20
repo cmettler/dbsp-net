@@ -74,6 +74,18 @@ public sealed record ResolvedBinary(
     /// that rebuilds the node must use <c>with</c> to keep it.
     /// </summary>
     public bool NullOnArithmeticError { get; init; }
+
+    /// <summary>
+    /// DuckDB's division (<see cref="SqlDialect.DuckDb"/>; decided with the user on 2026-12-20): the expression as
+    /// DuckDB's error prints it, set by the resolver on <c>//</c>, on <c>%</c> other than of a REAL or DOUBLE, and on an
+    /// INTERVAL's <c>/</c>; null on every other node, the <c>/</c> of numbers among them (DuckDB's is a DOUBLE or REAL
+    /// division, ±Infinity or NaN by zero). Where set, a zero divisor raises
+    /// <see cref="DivideByZeroException"/> <c>Division by zero in expression (x // y).</c>, of a DOUBLE or REAL too;
+    /// an integer's <c>MIN // -1</c> raises <see cref="OverflowException"/> <c>Overflow in division of MIN / -1</c> and
+    /// its <c>MIN % -1</c> is 0. Both expression compilers call <c>DuckDbDivision</c>. A rewriter that rebuilds the
+    /// node must use <c>with</c> to keep it.
+    /// </summary>
+    public string? DuckDbDivision { get; init; }
 }
 
 public sealed record ResolvedUnary(

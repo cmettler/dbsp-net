@@ -170,7 +170,11 @@ raised. The same holds without lambdas (`k <> 2 AND 10 % (k - 2) = 0`).
   so a lambda that computes in DECIMALs can have another precision than DuckDB's (`list_reduce([1, 2], lambda a,
   b: a + b, 0.5)` is a `DECIMAL(38,1)` here, a `DECIMAL(12,1)` in DuckDB); the values agree where they fit.
 - TINYINT and SMALLINT are INTEGERs in DbspNet: `list_reduce([100::TINYINT, 100::TINYINT], lambda a, b: a + b)` is
-  200, where DuckDB overflows INT8. `/` of two integers is the integer quotient, as everywhere in DbspNet.
+  200, where DuckDB overflows INT8.
+- Division in a body is DuckDB's under `SqlDialect.DuckDb` since 2026-12-20 (`SqlDialect`'s remarks):
+  `list_transform(l, lambda x: x / 2)` is a `DOUBLE[]`, `lambda x: x // 2` the integer quotient, and a zero divisor
+  of `//` or `%` DuckDB's error naming the body's expression (`(x // z)`). In the other dialects `/` of two integers
+  is their quotient, as everywhere there.
 - A window function over a lambda's parameter is refused with a message; DuckDB fails with an internal error. An
   aggregate in a body whose argument has a lambda of its own is computed; DuckDB fails with an internal error.
 - Where DuckDB reads `list_reduce`'s accumulator with a type other than the one its body was bound with (step 4

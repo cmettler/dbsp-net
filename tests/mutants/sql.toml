@@ -4182,3 +4182,228 @@ find    = 'return !scan.Schema[column.Index].Type.Nullable;'
 replace = 'return true;'
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
 expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# DuckDB's division under SqlDialect.DuckDb (SqlDialect's remarks, 2026-12-20): / a DOUBLE or REAL division,
+# // the integer quotient, % with DuckDB's DECIMAL widths, a zero divisor raising DuckDB's error with its text of
+# the expression, MIN // -1 DuckDB's overflow and MIN % -1 zero.
+
+# / divides floating-point numbers, a REAL where a REAL meets no DOUBLE...
+[[mutant]]
+id      = "division-duckdb-slash-integer-quotient"
+file    = "src/DbspNet.Sql/Plan/Resolver.Division.cs"
+find    = "return Both(BinaryOperator.Divide, floating ?? new SqlDoubleType(nullable), raises: false);"
+replace = "return Both(BinaryOperator.Divide, integer ?? floating ?? new SqlDoubleType(nullable), raises: false);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbDivisionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "division-duckdb-real-with-an-integer-a-double"
+file    = "src/DbspNet.Sql/Plan/Resolver.Division.cs"
+find    = ": left.Type is SqlRealType || right.Type is SqlRealType ? (SqlType)new SqlRealType(nullable)"
+replace = ": left.Type is SqlRealType && right.Type is SqlRealType ? (SqlType)new SqlRealType(nullable)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbDivisionTests"
+expect  = "killed"
+
+# ...the // of DOUBLEs raises by zero, their % does not...
+[[mutant]]
+id      = "division-duckdb-floating-quotient-ieee-by-zero"
+file    = "src/DbspNet.Sql/Plan/Resolver.Division.cs"
+find    = "integer ?? floating ?? new SqlDoubleType(nullable), raises: true);"
+replace = "integer ?? floating ?? new SqlDoubleType(nullable), raises: integer is not null);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbDivisionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "division-duckdb-floating-remainder-raises"
+file    = "src/DbspNet.Sql/Plan/Resolver.Division.cs"
+find    = "return Both(BinaryOperator.Modulo, floating, raises: false);"
+replace = "return Both(BinaryOperator.Modulo, floating, raises: floating is SqlDoubleType);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbDivisionTests"
+expect  = "killed"
+
+# ...an integer's % and a wide DECIMAL remainder raise DuckDB's error by zero...
+[[mutant]]
+id      = "division-duckdb-integer-remainder-not-duckdbs"
+file    = "src/DbspNet.Sql/Plan/Resolver.Division.cs"
+find    = "return Both(BinaryOperator.Modulo, integer, raises: true);"
+replace = "return Both(BinaryOperator.Modulo, integer, raises: false);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbDivisionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "division-duckdb-wide-remainder-nan-by-zero"
+file    = "src/DbspNet.Sql/Plan/Resolver.Division.cs"
+find    = "return Both(BinaryOperator.Modulo, new SqlDoubleType(nullable), raises: true);"
+replace = "return Both(BinaryOperator.Modulo, new SqlDoubleType(nullable), raises: false);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbDivisionTests"
+expect  = "killed"
+
+# ...a DECIMAL remainder is DuckDB's DECIMAL(w, s), a DOUBLE past 38 digits...
+[[mutant]]
+id      = "division-duckdb-remainder-of-39-digits"
+file    = "src/DbspNet.Sql/Plan/Resolver.Division.cs"
+find    = "if (width > 38)"
+replace = "if (width > 39)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbDivisionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "division-duckdb-remainder-fewest-integer-digits"
+file    = "src/DbspNet.Sql/Plan/Resolver.Division.cs"
+find    = "return Math.Max(scale + Math.Max(lw - ls, rw - rs), Math.Max(lw, rw));"
+replace = "return Math.Max(scale + Math.Min(lw - ls, rw - rs), Math.Max(lw, rw));"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbDivisionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "division-duckdb-remainder-literal-of-38-digits"
+file    = "src/DbspNet.Sql/Plan/Resolver.Division.cs"
+find    = "SqlDecimalType d => DecimalLiteralOf(ast) is { } literal ? (Math.Max(literal.DecimalDigits, literal.DecimalScale), d.Scale) : (d.Precision, d.Scale),"
+replace = "SqlDecimalType d => (d.Precision, d.Scale),"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbDivisionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "division-duckdb-remainder-bigint-of-18-digits"
+file    = "src/DbspNet.Sql/Plan/Resolver.Division.cs"
+find    = "SqlBigintType => (19, 0),"
+replace = "SqlBigintType => (18, 0),"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbDivisionTests"
+expect  = "killed"
+
+# ...the error's text shows DuckDB's implicit casts and its folded constants...
+[[mutant]]
+id      = "division-duckdb-text-casts-a-hugeint"
+file    = "src/DbspNet.Sql/Plan/Resolver.Division.cs"
+find    = "SqlHugeintType => result.Scale != 0,"
+replace = "SqlHugeintType => true,"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbDivisionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "division-duckdb-text-without-casts"
+file    = "src/DbspNet.Sql/Plan/Resolver.Division.cs"
+find    = 'return target is null ? text : $"CAST({text} AS {DuckDbTypeName(target)})";'
+replace = "return text;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbDivisionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "division-duckdb-text-constants-cast"
+file    = "src/DbspNet.Sql/Plan/Resolver.Division.cs"
+find    = "if (DuckDbConstant(ast) is { } constant)"
+replace = "if (DuckDbConstant(ast) is { } constant && target is null)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbDivisionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "division-duckdb-message"
+file    = "src/DbspNet.Sql/Expressions/DuckDbDivision.cs"
+find    = 'new($"Division by zero in expression {expression}.");'
+replace = 'new($"Division by zero: {expression}");'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbDivisionTests"
+expect  = "killed"
+
+# ...an integer's MIN // -1 raises DuckDB's overflow, its MIN % -1 is 0...
+[[mutant]]
+id      = "division-duckdb-min-quotient-dotnets-overflow"
+file    = "src/DbspNet.Sql/Expressions/DuckDbDivision.cs"
+find    = "b == 0 ? throw ZeroDivisor(expression) : b == -1 && a == long.MinValue ? throw Overflow(a, b) : a / b;"
+replace = "b == 0 ? throw ZeroDivisor(expression) : a / b;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbDivisionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "division-duckdb-min-remainder-raises"
+file    = "src/DbspNet.Sql/Expressions/DuckDbDivision.cs"
+find    = "b == 0 ? throw ZeroDivisor(expression) : b == -1 ? 0 : a % b;"
+replace = "b == 0 ? throw ZeroDivisor(expression) : a % b;"
+count   = 3
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbDivisionTests"
+expect  = "killed"
+
+# ...only under the DuckDB dialect...
+[[mutant]]
+id      = "division-duckdb-in-every-dialect"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "var duckDb = SqlDialectMode.IsDuckDb && source is not null;"
+replace = "var duckDb = source is not null;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbDivisionTests"
+expect  = "killed"
+
+# ...on every path: the structural compiler's integers and DECIMALs, the typed compiler's, a HUGEINT's exact
+# remainder and an INTERVAL's quotient.
+[[mutant]]
+id      = "division-duckdb-structural-integers-dotnets"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "else if (duckDbDivision is not null)"
+replace = "else if (duckDbDivision is not null && resultType is SqlHugeintType)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbDivisionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "division-duckdb-structural-decimals-dotnets"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = '''
+        if (duckDbDivision is not null)
+        {
+            // DuckDB's remainder of DECIMALs: its zero divisor raises DuckDB's error.'''
+replace = '''
+        if (duckDbDivision is not null && op == BinOp.Add)
+        {
+            // DuckDB's remainder of DECIMALs: its zero divisor raises DuckDB's error.'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbDivisionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "division-duckdb-structural-hugeint-remainder-dotnets"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "compute = duckDbDivision is null"
+replace = "compute = duckDbDivision is not { Length: > 1000 }"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbDivisionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "division-duckdb-structural-interval-dotnets"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "if (lInterval && duckDbDivision is not null) return DuckDbIntervalDivision(Iv(l), ToDouble(r, rt), duckDbDivision);"
+replace = "if (lInterval && duckDbDivision is { Length: > 1000 }) return DuckDbIntervalDivision(Iv(l), ToDouble(r, rt), duckDbDivision);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbDivisionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "division-duckdb-typed-integers-dotnets"
+file    = "src/DbspNet.Sql/Expressions/TypedExpressionCompiler.cs"
+find    = '''
+            if (duckDbDivision is not null)
+            {
+                // DuckDB's // and % (ResolvedBinary.DuckDbDivision).'''
+replace = '''
+            if (duckDbDivision is not null && arithClr == typeof(string))
+            {
+                // DuckDB's // and % (ResolvedBinary.DuckDbDivision).'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbDivisionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "division-duckdb-typed-decimals-dotnets"
+file    = "src/DbspNet.Sql/Expressions/TypedExpressionCompiler.cs"
+find    = '''
+            if (duckDbDivision is not null)
+            {
+                // DuckDB's remainder of DECIMALs: its zero divisor raises DuckDB's error.'''
+replace = '''
+            if (duckDbDivision is not null && op == BinOp.Add)
+            {
+                // DuckDB's remainder of DECIMALs: its zero divisor raises DuckDB's error.'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbDivisionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "division-duckdb-typed-interval-dotnets"
+file    = "src/DbspNet.Sql/Expressions/TypedExpressionCompiler.cs"
+find    = "if (lInterval && duckDbDivision is not null) return ExpressionCompiler.DuckDbIntervalDivision(l, Dbl(r), duckDbDivision);"
+replace = "if (lInterval && duckDbDivision is { Length: > 1000 }) return ExpressionCompiler.DuckDbIntervalDivision(l, Dbl(r), duckDbDivision);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbDivisionTests"
+expect  = "killed"

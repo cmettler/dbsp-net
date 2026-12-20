@@ -6047,8 +6047,9 @@ public sealed partial class Resolver
             case BinaryOperator.Subtract:
             case BinaryOperator.Multiply:
             case BinaryOperator.Divide:
+            case BinaryOperator.IntegerDivide:
             case BinaryOperator.Modulo:
-                return ResolveArithmetic(bin.Operator, left, right);
+                return ResolveArithmetic(bin.Operator, left, right, bin);
             case BinaryOperator.Equal:
             case BinaryOperator.NotEqual:
             case BinaryOperator.Less:
@@ -6112,17 +6113,35 @@ public sealed partial class Resolver
     /// rescale internally. For non-decimal numeric mixes (INT + INT,
     /// DOUBLE + REAL, etc.) the result is the simple <c>CommonNumericType</c>
     /// promotion and operands are coerced to the common type.
+    /// <para>Under <see cref="SqlDialect.DuckDb"/>, <c>/</c>, <c>//</c> and <c>%</c> are DuckDB 2.0.1's
+    /// (<see cref="ResolveDuckDbDivision"/>), and an INTERVAL's <c>/</c> raises DuckDB's error by zero;
+    /// <paramref name="source"/> is the operator as written, which that error prints. Without it (<c>DIV_NULL</c>,
+    /// Feldera's function) the division is the other dialects' in every dialect. <c>//</c> is DuckDB's alone.</para>
     /// </summary>
     private static ResolvedExpression ResolveArithmetic(
-        BinaryOperator op, ResolvedExpression left, ResolvedExpression right)
+        BinaryOperator op, ResolvedExpression left, ResolvedExpression right, BinaryExpression? source = null)
     {
+        var duckDb = SqlDialectMode.IsDuckDb && source is not null;
+        if (op == BinaryOperator.IntegerDivide && !duckDb)
+        {
+            throw new ResolveException("// (DuckDB's integer division) needs SqlDialect.DuckDb; in this dialect / of integers is their quotient");
+        }
+
         // Temporal / interval arithmetic (date ± interval, ts − ts,
         // interval ± interval, interval * n, …) is resolved separately —
         // it doesn't follow the numeric-promotion lattice.
         if (TypeInference.IsTemporal(left.Type) || TypeInference.IsTemporal(right.Type)
             || left.Type is SqlIntervalType || right.Type is SqlIntervalType)
         {
-            return ResolveTemporalArithmetic(op, left, right);
+            var temporal = ResolveTemporalArithmetic(op, left, right);
+            return duckDb && op == BinaryOperator.Divide && temporal is ResolvedBinary { Left.Type: SqlIntervalType } interval
+                ? interval with { DuckDbDivision = DuckDbDivisionText(source!, left, null, right, new SqlDoubleType(true)) }
+                : temporal;
+        }
+
+        if (duckDb && op is BinaryOperator.Divide or BinaryOperator.IntegerDivide or BinaryOperator.Modulo)
+        {
+            return ResolveDuckDbDivision(op, left, right, source!);
         }
 
         if (HugeintWithDecimal(op, left.Type, right.Type) is { } typed)
@@ -7124,8 +7143,9 @@ public sealed partial class Resolver
             case BinaryOperator.Subtract:
             case BinaryOperator.Multiply:
             case BinaryOperator.Divide:
+            case BinaryOperator.IntegerDivide:
             case BinaryOperator.Modulo:
-                return ResolveArithmetic(bin.Operator, l, r);
+                return ResolveArithmetic(bin.Operator, l, r, bin);
             case BinaryOperator.Equal:
             case BinaryOperator.NotEqual:
             case BinaryOperator.Less:
@@ -7555,9 +7575,11 @@ public sealed partial class Resolver
         switch (a, b)
         {
             case (ResolvedBinary x, ResolvedBinary y):
-                // DIV_NULL(a, b) is a / b that is NULL where the division raises.
+                // DIV_NULL(a, b) is a / b that is NULL where the division raises; DuckDB's // and % raise naming
+                // their text, which a shared node must keep.
                 return x.Operator == y.Operator
                     && x.NullOnArithmeticError == y.NullOnArithmeticError
+                    && string.Equals(x.DuckDbDivision, y.DuckDbDivision, StringComparison.Ordinal)
                     && ResolvedExprEqual(x.Left, y.Left)
                     && ResolvedExprEqual(x.Right, y.Right);
             case (ResolvedUnary x, ResolvedUnary y):

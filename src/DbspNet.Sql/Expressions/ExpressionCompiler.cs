@@ -322,7 +322,7 @@ public static class ExpressionCompiler
                 }
 
                 return NullPropagatingNumericOp(
-                    bin.Operator, l, r, bin.Left.Type, bin.Right.Type, bin.Type, bin.DecimalDivisionTowardZero);
+                    bin.Operator, l, r, bin.Left.Type, bin.Right.Type, bin.Type, bin.DecimalDivisionTowardZero, bin.DuckDbDivision);
             case BinOp.Equal:
             case BinOp.NotEqual:
             case BinOp.Less:
@@ -335,6 +335,21 @@ public static class ExpressionCompiler
                 throw new InvalidOperationException($"unhandled binary operator {bin.Operator}");
         }
     }
+
+    /// <summary>
+    /// DuckDB's <c>//</c> (a <see cref="BinOp.Divide"/>) or <c>%</c> of two operands of one type (INTEGER, BIGINT,
+    /// HUGEINT, REAL or DOUBLE), unboxed, through <see cref="DuckDbDivision"/>; <paramref name="expression"/> is the
+    /// text its division-by-zero error names. Shared by both compilers.
+    /// </summary>
+    internal static Expression DuckDbDivisionCall(BinOp op, Expression l, Expression r, string expression) =>
+        Expression.Call(
+            typeof(DuckDbDivision).GetMethod(
+                op == BinOp.Divide ? nameof(DuckDbDivision.Divide) : nameof(DuckDbDivision.Remainder),
+                [l.Type, r.Type, typeof(string)])
+                ?? throw new InvalidOperationException($"DuckDB's {op} of {l.Type.Name}"),
+            l,
+            r,
+            Expression.Constant(expression));
 
     /// <summary>
     /// A DOUBLE/REAL divisor with -0.0 mapped to +0.0 (<see cref="SqlCasts.CanonicalZero(double)"/>),
@@ -368,7 +383,7 @@ public static class ExpressionCompiler
 
     private static Expression NullPropagatingNumericOp(
         BinOp op, Expression l, Expression r,
-        SqlType leftType, SqlType rightType, SqlType resultType, bool decimalDivisionTowardZero)
+        SqlType leftType, SqlType rightType, SqlType resultType, bool decimalDivisionTowardZero, string? duckDbDivision)
     {
         var isNull = Expression.OrElse(
             Expression.Equal(l, NullObject),
@@ -382,17 +397,29 @@ public static class ExpressionCompiler
             Expression IntegerOf(Expression e, SqlType t) => t is SqlHugeintType
                 ? Expression.Convert(e, typeof(Int128))
                 : Expression.PropertyOrField(Expression.Convert(e, typeof(Clast.DatabaseDecimal.Values.Decimal128)), nameof(Clast.DatabaseDecimal.Values.Decimal128.Mantissa));
-            compute = Expression.Call(
-                typeof(HugeintRuntime).GetMethod(nameof(HugeintRuntime.RemainderAsDecimal))!,
-                IntegerOf(l, leftType),
-                IntegerOf(r, rightType));
+            compute = duckDbDivision is null
+                ? Expression.Call(
+                    typeof(HugeintRuntime).GetMethod(nameof(HugeintRuntime.RemainderAsDecimal))!,
+                    IntegerOf(l, leftType),
+                    IntegerOf(r, rightType))
+                : Expression.Call(
+                    typeof(DuckDbDivision).GetMethod(nameof(DuckDbDivision.RemainderAsDecimal))!,
+                    IntegerOf(l, leftType),
+                    IntegerOf(r, rightType),
+                    Expression.Constant(duckDbDivision));
         }
         else if (resultType is SqlDecimalType decResult)
         {
             // Decimal arithmetic dispatches to a kernel with operand and
             // result DecimalType baked in as constants. The kernel handles
             // cross-scale rescaling internally via ScaleHelper.
-            compute = EmitDecimalBinaryOp(op, l, leftType, r, rightType, decResult, decimalDivisionTowardZero);
+            compute = EmitDecimalBinaryOp(op, l, leftType, r, rightType, decResult, decimalDivisionTowardZero, duckDbDivision);
+        }
+        else if (duckDbDivision is not null)
+        {
+            // DuckDB's // and % (ResolvedBinary.DuckDbDivision): both operands have the result's type.
+            var clr = resultType.ClrType;
+            compute = DuckDbDivisionCall(op, Expression.Convert(l, clr), Expression.Convert(r, clr), duckDbDivision);
         }
         else if (resultType is SqlHugeintType)
         {
@@ -445,12 +472,12 @@ public static class ExpressionCompiler
         var isNull = Expression.OrElse(
             Expression.Equal(l, NullObject),
             Expression.Equal(r, NullObject));
-        var compute = EmitTemporalCompute(bin.Operator, l, bin.Left.Type, r, bin.Right.Type);
+        var compute = EmitTemporalCompute(bin.Operator, l, bin.Left.Type, r, bin.Right.Type, bin.DuckDbDivision);
         return Expression.Condition(isNull, NullObject, Expression.Convert(compute, typeof(object)));
     }
 
     private static Expression EmitTemporalCompute(
-        BinOp op, Expression l, SqlType lt, Expression r, SqlType rt)
+        BinOp op, Expression l, SqlType lt, Expression r, SqlType rt, string? duckDbDivision)
     {
         var lInterval = lt is SqlIntervalType;
         var rInterval = rt is SqlIntervalType;
@@ -480,6 +507,7 @@ public static class ExpressionCompiler
                 if (rInterval) return CallTemporal(nameof(TemporalArithmetic.MulInterval), Iv(r), ToDouble(l, lt));
                 break;
             case BinOp.Divide:
+                if (lInterval && duckDbDivision is not null) return DuckDbIntervalDivision(Iv(l), ToDouble(r, rt), duckDbDivision);
                 if (lInterval) return CallTemporal(nameof(TemporalArithmetic.DivInterval), Iv(l), ToDouble(r, rt));
                 break;
         }
@@ -514,6 +542,10 @@ public static class ExpressionCompiler
 
     private static Expression CallTemporal(string method, params Expression[] args) =>
         Expression.Call(typeof(TemporalArithmetic).GetMethod(method)!, args);
+
+    /// <summary>DuckDB's INTERVAL / n (<see cref="DuckDbDivision.DivideInterval"/>). Shared by both compilers.</summary>
+    internal static Expression DuckDbIntervalDivision(Expression interval, Expression divisor, string expression) =>
+        Expression.Call(typeof(DuckDbDivision).GetMethod(nameof(DuckDbDivision.DivideInterval))!, interval, divisor, Expression.Constant(expression));
 
     /// <summary>
     /// Convert a boxed numeric operand expression to a typed
@@ -566,11 +598,23 @@ public static class ExpressionCompiler
 
     private static Expression EmitDecimalBinaryOp(
         BinOp op, Expression l, SqlType leftType, Expression r, SqlType rightType,
-        SqlDecimalType resultDec, bool divisionTowardZero)
+        SqlDecimalType resultDec, bool divisionTowardZero, string? duckDbDivision)
     {
         var (lExpr, lType) = ToDecimalOperand(l, leftType);
         var (rExpr, rType) = ToDecimalOperand(r, rightType);
         var resultType = Clast.DatabaseDecimal.DecimalType.Numeric(resultDec.Precision, resultDec.Scale);
+        if (duckDbDivision is not null)
+        {
+            // DuckDB's remainder of DECIMALs: its zero divisor raises DuckDB's error.
+            return Expression.Call(
+                typeof(DuckDbDivision).GetMethod(nameof(DuckDbDivision.Remainder), [typeof(Clast.DatabaseDecimal.Values.Decimal128), typeof(Clast.DatabaseDecimal.DecimalType), typeof(Clast.DatabaseDecimal.Values.Decimal128), typeof(Clast.DatabaseDecimal.DecimalType), typeof(Clast.DatabaseDecimal.DecimalType), typeof(string)])!,
+                lExpr,
+                Expression.Constant(lType),
+                rExpr,
+                Expression.Constant(rType),
+                Expression.Constant(resultType),
+                Expression.Constant(duckDbDivision));
+        }
 
         var methodName = op switch
         {

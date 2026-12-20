@@ -426,15 +426,15 @@ public static class TypedExpressionCompiler
             case BinOp.Modulo:
                 if (bin.Type is SqlDecimalType decResult)
                 {
-                    return BuildDecimalArith(bin.Operator, l, bin.Left.Type, r, bin.Right.Type, decResult, bin.DecimalDivisionTowardZero);
+                    return BuildDecimalArith(bin.Operator, l, bin.Left.Type, r, bin.Right.Type, decResult, bin.DecimalDivisionTowardZero, bin.DuckDbDivision);
                 }
 
                 if (IsTemporalOrInterval(bin.Left.Type) || IsTemporalOrInterval(bin.Right.Type))
                 {
-                    return BuildTemporalArith(bin.Operator, l, bin.Left.Type, r, bin.Right.Type);
+                    return BuildTemporalArith(bin.Operator, l, bin.Left.Type, r, bin.Right.Type, bin.DuckDbDivision);
                 }
 
-                return BuildNumericArith(bin.Operator, l, r, bin.Type.ClrType);
+                return BuildNumericArith(bin.Operator, l, r, bin.Type.ClrType, bin.DuckDbDivision);
 
             case BinOp.Equal:
             case BinOp.NotEqual:
@@ -482,7 +482,7 @@ public static class TypedExpressionCompiler
             Expression.Condition(Expression.Equal(left, decides), decides, Expression.Call(method, left, lift(r))));
     }
 
-    private static Expression BuildNumericArith(BinOp op, Expression l, Expression r, Type arithClr)
+    private static Expression BuildNumericArith(BinOp op, Expression l, Expression r, Type arithClr, string? duckDbDivision)
     {
         if (!IsNumericNonDecimal(arithClr)) throw Unsupported();
 
@@ -493,6 +493,12 @@ public static class TypedExpressionCompiler
         {
             if (lv.Type != arithClr) lv = Expression.Convert(lv, arithClr);
             if (rv.Type != arithClr) rv = Expression.Convert(rv, arithClr);
+            if (duckDbDivision is not null)
+            {
+                // DuckDB's // and % (ResolvedBinary.DuckDbDivision).
+                return ExpressionCompiler.DuckDbDivisionCall(op, lv, rv, duckDbDivision);
+            }
+
             return op switch
             {
                 BinOp.Add => Expression.AddChecked(lv, rv),
@@ -573,10 +579,10 @@ public static class TypedExpressionCompiler
     /// <see cref="TemporalArithmetic"/> runtime helper the structural path uses,
     /// with no box/unbox. NULL propagates when either operand is nullable.
     /// </summary>
-    private static Expression BuildTemporalArith(BinOp op, Expression l, SqlType lt, Expression r, SqlType rt) =>
-        PropagateBinary(l, r, (lv, rv) => EmitTemporalTyped(op, lv, lt, rv, rt));
+    private static Expression BuildTemporalArith(BinOp op, Expression l, SqlType lt, Expression r, SqlType rt, string? duckDbDivision) =>
+        PropagateBinary(l, r, (lv, rv) => EmitTemporalTyped(op, lv, lt, rv, rt, duckDbDivision));
 
-    private static Expression EmitTemporalTyped(BinOp op, Expression l, SqlType lt, Expression r, SqlType rt)
+    private static Expression EmitTemporalTyped(BinOp op, Expression l, SqlType lt, Expression r, SqlType rt, string? duckDbDivision)
     {
         var lInterval = lt is SqlIntervalType;
         var rInterval = rt is SqlIntervalType;
@@ -601,6 +607,7 @@ public static class TypedExpressionCompiler
                 if (rInterval) return CallTemporal(nameof(TemporalArithmetic.MulInterval), r, Dbl(l));
                 break;
             case BinOp.Divide:
+                if (lInterval && duckDbDivision is not null) return ExpressionCompiler.DuckDbIntervalDivision(l, Dbl(r), duckDbDivision);
                 if (lInterval) return CallTemporal(nameof(TemporalArithmetic.DivInterval), l, Dbl(r));
                 break;
         }
@@ -647,13 +654,24 @@ public static class TypedExpressionCompiler
     /// </summary>
     private static Expression BuildDecimalArith(
         BinOp op, Expression l, SqlType leftType, Expression r, SqlType rightType,
-        SqlDecimalType resultDec, bool divisionTowardZero)
+        SqlDecimalType resultDec, bool divisionTowardZero, string? duckDbDivision)
     {
         return PropagateBinary(l, r, (lv, rv) =>
         {
             var (lExpr, lType) = ToDecimalOperand(lv, leftType);
             var (rExpr, rType) = ToDecimalOperand(rv, rightType);
             var resultType = DecimalType.Numeric(resultDec.Precision, resultDec.Scale);
+            if (duckDbDivision is not null)
+            {
+                // DuckDB's remainder of DECIMALs: its zero divisor raises DuckDB's error.
+                return Expression.Call(
+                    typeof(DuckDbDivision).GetMethod(nameof(DuckDbDivision.Remainder), [typeof(Decimal128), typeof(DecimalType), typeof(Decimal128), typeof(DecimalType), typeof(DecimalType), typeof(string)])!,
+                    lExpr, Expression.Constant(lType),
+                    rExpr, Expression.Constant(rType),
+                    Expression.Constant(resultType),
+                    Expression.Constant(duckDbDivision));
+            }
+
             var methodName = op switch
             {
                 BinOp.Add => nameof(DecimalRuntime.Add),

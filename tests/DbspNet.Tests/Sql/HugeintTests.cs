@@ -239,7 +239,10 @@ public class HugeintTests
     [InlineData("CAST(1 AS HUGEINT) * CAST(2 AS BIGINT)", "HUGEINT")]
     [InlineData("-CAST(1 AS HUGEINT)", "HUGEINT")]
     [InlineData("CAST(1 AS HUGEINT) % 2", "HUGEINT")]
-    [InlineData("CAST(7 AS HUGEINT) / 2", "HUGEINT")]
+    [InlineData("CAST(7 AS HUGEINT) // 2", "HUGEINT")]
+    [InlineData("CAST(7 AS HUGEINT) // CAST(2 AS BIGINT)", "HUGEINT")]
+    [InlineData("CAST(7 AS HUGEINT) / 2", "DOUBLE PRECISION")]
+    [InlineData("CAST(7 AS HUGEINT) / CAST(2 AS REAL)", "REAL")]
     [InlineData("CAST(1 AS HUGEINT) + CAST(1 AS DECIMAL(10,2))", "DECIMAL(38,2)")]
     [InlineData("CAST(1 AS HUGEINT) * 2.5", "DECIMAL(38,1)")]
     [InlineData("CAST(1 AS HUGEINT) + CAST(1.5 AS REAL)", "REAL")]
@@ -283,6 +286,20 @@ public class HugeintTests
     [InlineData($"CAST('{Max}' AS HUGEINT) * CAST(0 AS DECIMAL(10,2))", "0.00")]
     public void AHugeintWithADecimal_DividesAsDuckDb(string expression, string value) => Assert.Equal(value, One(expression));
 
+    /// <summary>In the other dialects too, where <c>/</c> and <c>%</c> are not DuckDB's division (<c>SqlDialect</c>'s
+    /// remarks), a HUGEINT with a DECIMAL divides as DuckDB does.</summary>
+    [Theory]
+    [InlineData(SqlDialect.Default)]
+    [InlineData(SqlDialect.Feldera)]
+    public void AHugeintWithADecimal_DividesAsDuckDb_InEveryDialect(SqlDialect dialect)
+    {
+        Assert.Equal("DOUBLE PRECISION", TypeOf("h / 2.5", dialect));
+        Assert.Equal("DOUBLE PRECISION", TypeOf("h % 2.5", dialect));
+        Assert.Equal("DECIMAL(38,0)", TypeOf("h % CAST(7 AS DECIMAL(10,0))", dialect));
+        Assert.Equal("2.8", One("CAST(7 AS HUGEINT) / 2.5", dialect));
+        Assert.Equal("2", One("CAST(7 AS HUGEINT) % 2.5", dialect));
+    }
+
     [Fact]
     public void AUnionColumn_UnifiesToAHugeint()
     {
@@ -302,8 +319,10 @@ public class HugeintTests
     [InlineData($"CAST({Max} AS HUGEINT) - 1", "170141183460469231731687303715884105726")]
     [InlineData("CAST(9223372036854775807 AS HUGEINT) * CAST(9223372036854775807 AS HUGEINT)", "85070591730234615847396907784232501249")]
     [InlineData("CAST(9223372036854775807 AS BIGINT) + CAST(1 AS HUGEINT)", "9223372036854775808")]
-    [InlineData("CAST(7 AS HUGEINT) / 2", "3")]
-    [InlineData("CAST(-7 AS HUGEINT) / 2", "-3")]
+    [InlineData("CAST(7 AS HUGEINT) // 2", "3")]
+    [InlineData("CAST(-7 AS HUGEINT) // 2", "-3")]
+    [InlineData("CAST(7 AS HUGEINT) / 2", "3.5")]
+    [InlineData($"CAST({Max} AS HUGEINT) / 2", "8.507059173023462E+37")]
     [InlineData("CAST(-7 AS HUGEINT) % 2", "-1")]
     [InlineData("CAST(7 AS HUGEINT) % -2", "1")]
     [InlineData("-CAST(5 AS HUGEINT)", "-5")]
@@ -319,7 +338,7 @@ public class HugeintTests
         "Overflow in multiplication of INT128 (85070591730234615847396907784232501249 * 4)!")]
     [InlineData($"-(-CAST({Max} AS HUGEINT) - 1)", "Overflow in negation of numeric value!")]
     [InlineData($"abs(-CAST({Max} AS HUGEINT) - 1)", $"Overflow on abs({Min})")]
-    [InlineData($"(-CAST({Max} AS HUGEINT) - 1) / -1", $"Overflow in division of {Min} / -1")]
+    [InlineData($"(-CAST({Max} AS HUGEINT) - 1) // -1", $"Overflow in division of {Min} / -1")]
     public void Overflow_RaisesDuckDbsError(string expression, string message)
     {
         var e = Fails(expression);
@@ -328,10 +347,28 @@ public class HugeintTests
     }
 
     [Theory]
-    [InlineData("CAST(7 AS HUGEINT) / 0")]
-    [InlineData("CAST(7 AS HUGEINT) % 0")]
-    public void DivisionByZero_IsAnError_AsForABigint(string expression) =>
-        Assert.IsType<DivideByZeroException>(Fails(expression));
+    [InlineData("CAST(7 AS HUGEINT) // 0", "(7 // 0)")]
+    [InlineData("h % 0", "(h % 0)")]
+    public void DivisionByZero_RaisesDuckDbsError(string expression, string text)
+    {
+        var e = Fails(expression, rows: [Row(1, h: 7)]);
+        Assert.IsType<DivideByZeroException>(e);
+        Assert.Equal($"Division by zero in expression {text}.", e.Message);
+    }
+
+    /// <summary>Under the other dialects a zero divisor raises .NET's error and MIN % -1 raises, as BIGINT's do.</summary>
+    [Fact]
+    public void OtherDialects_DivideAsBigint()
+    {
+        Assert.Equal("3", One("CAST(7 AS HUGEINT) / 2", SqlDialect.Default));
+        Assert.IsType<DivideByZeroException>(Fails("CAST(7 AS HUGEINT) / 0", SqlDialect.Default));
+        Assert.IsType<OverflowException>(Fails($"(-CAST('{Max}' AS HUGEINT) - 1) % -1", SqlDialect.Default));
+        Assert.Equal($"Overflow in division of {Min} / -1", Fails($"(-CAST('{Max}' AS HUGEINT) - 1) / -1", SqlDialect.Default).Message);
+    }
+
+    [Fact]
+    public void TheRemainderOfMinByMinusOne_IsZero() =>
+        Assert.Equal(["0|0"], Rows($"SELECT (-CAST({Max} AS HUGEINT) - 1) % -1, (-CAST({Max} AS HUGEINT) - 1) % CAST(-1 AS BIGINT) FROM t"));
 
     [Fact]
     public void DivNull_IsNullOnAZeroDivisorOrAnOverflow() =>
