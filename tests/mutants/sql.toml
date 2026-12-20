@@ -3161,8 +3161,8 @@ expect  = "killed"
 [[mutant]]
 id      = "listfn-sum-running"
 file    = "src/DbspNet.Sql/Expressions/ListAggregateFunctions.cs"
-find    = 'row => row[0], r, exactDouble: true))),'
-replace = 'row => row[0], r, exactDouble: false))),'
+find    = 'row => row[0], r, exactDouble: true,'
+replace = 'row => row[0], r, exactDouble: false,'
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListFunctionsDuckDbTests"
 expect  = "killed"
 
@@ -3750,4 +3750,435 @@ file    = "src/DbspNet.Sql/Expressions/FloatText.cs"
 find    = 'finite ? RealDigits.Text(canonical) : null'
 replace = 'null'
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.CastsToFloatAndTextDuckDbTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# SUM and AVG of a DECIMAL under SqlDialect.DuckDb (decided 2026-12-20; SqlDialect's remarks): SUM a DECIMAL(38, s) with
+# DuckDB's overflow errors, AVG a DOUBLE computed as DuckDB's avg function or, where its optimizer rewrites the AVG,
+# as its SUM(x) / COUNT(x).
+
+# A DECIMAL's SUM is a DECIMAL(38, s) under the DuckDB dialect...
+[[mutant]]
+id      = "decimal-agg-sum-type-precision"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'SqlDecimalType d when SqlDialectMode.IsDuckDb => new SqlDecimalType(38, d.Scale, true),'
+replace = 'SqlDecimalType d when SqlDialectMode.IsDuckDb => new SqlDecimalType(d.Precision, d.Scale, true),'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+# ...and only there...
+[[mutant]]
+id      = "decimal-agg-sum-type-every-dialect"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'SqlDecimalType d when SqlDialectMode.IsDuckDb => new SqlDecimalType(38, d.Scale, true),'
+replace = 'SqlDecimalType d when !SqlDialectMode.IsFeldera => new SqlDecimalType(38, d.Scale, true),'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+# ...and its AVG a DOUBLE.
+[[mutant]]
+id      = "decimal-agg-avg-type-dialect"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'SqlDecimalType when SqlDialectMode.IsDuckDb => new SqlDoubleType(true),'
+replace = 'SqlDecimalType when SqlDialectMode.IsFeldera => new SqlDoubleType(true),'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+# DuckDB's avg function divides the sum as a DOUBLE by the count times 10^s...
+[[mutant]]
+id      = "decimal-agg-native-mean-as-sum-over-count"
+file    = "src/DbspNet.Sql/Expressions/DecimalRuntime.cs"
+find    = 'HugeintRuntime.ToDouble(HugeintSum.Result(sum)) / (count * DoublePowersOfTen[scale]);'
+replace = 'ToDouble(new Decimal128(HugeintSum.Result(sum)), scale) / count;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.DecimalAggregatesDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "decimal-agg-native-mean-divides-twice"
+file    = "src/DbspNet.Sql/Expressions/DecimalRuntime.cs"
+find    = 'HugeintRuntime.ToDouble(HugeintSum.Result(sum)) / (count * DoublePowersOfTen[scale]);'
+replace = 'HugeintRuntime.ToDouble(HugeintSum.Result(sum)) / count / DoublePowersOfTen[scale];'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.DecimalAggregatesDuckDbTests"
+expect  = "killed"
+
+# ...whose sum must be within the 128-bit range.
+[[mutant]]
+id      = "decimal-agg-native-mean-unchecked"
+file    = "src/DbspNet.Sql/Expressions/DecimalRuntime.cs"
+find    = 'HugeintRuntime.ToDouble(HugeintSum.Result(sum)) / (count * DoublePowersOfTen[scale]);'
+replace = 'HugeintRuntime.ToDouble((Int128)sum) / (count * DoublePowersOfTen[scale]);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+# Its SUM(x) / COUNT(x) checks the sum as SUM does...
+[[mutant]]
+id      = "decimal-agg-sum-over-count-unchecked"
+file    = "src/DbspNet.Sql/Expressions/DecimalRuntime.cs"
+find    = 'ToDouble(NarrowDuckDbSum(sum), scale) / count;'
+replace = 'ToDouble(NarrowToDecimal128(sum), scale) / count;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+# ...and casts it to the nearest DOUBLE before it divides.
+[[mutant]]
+id      = "decimal-agg-sum-over-count-rounds-the-mantissa"
+file    = "src/DbspNet.Sql/Expressions/DecimalRuntime.cs"
+find    = 'ToDouble(NarrowDuckDbSum(sum), scale) / count;'
+replace = 'HugeintRuntime.ToDouble(NarrowDuckDbSum(sum).Mantissa) / DoublePowersOfTen[scale] / count;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.DecimalAggregatesDuckDbTests"
+expect  = "killed"
+
+# DuckDB's SUM of a DECIMAL raises past 38 digits...
+[[mutant]]
+id      = "decimal-agg-duckdb-sum-no-38-digit-check"
+file    = "src/DbspNet.Sql/Expressions/DecimalRuntime.cs"
+find    = 'if (narrowed >= Pow10[38] || narrowed <= -Pow10[38])'
+replace = 'if (false)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+# ...either sign...
+[[mutant]]
+id      = "decimal-agg-duckdb-sum-38-digits-one-sided"
+file    = "src/DbspNet.Sql/Expressions/DecimalRuntime.cs"
+find    = 'if (narrowed >= Pow10[38] || narrowed <= -Pow10[38])'
+replace = 'if (narrowed >= Pow10[38])'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+# ...and past the 128-bit range with its HUGEINT error.
+[[mutant]]
+id      = "decimal-agg-duckdb-sum-wraps"
+file    = "src/DbspNet.Sql/Expressions/DecimalRuntime.cs"
+find    = 'var narrowed = HugeintSum.Result(value);'
+replace = 'var narrowed = (Int128)value;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+# Every compile path reads the dialect for the error: the shared narrowing...
+[[mutant]]
+id      = "decimal-agg-sum-dialect-ignored"
+file    = "src/DbspNet.Sql/Expressions/DecimalRuntime.cs"
+find    = 'duckDb ? NarrowDuckDbSum(value) : NarrowSumToDecimal(value, precision, scale);'
+replace = 'NarrowSumToDecimal(value, precision, scale);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests|FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests"
+expect  = "killed"
+
+# ...the structural compile...
+[[mutant]]
+id      = "decimal-agg-structural-sum-default-error"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = '''
+exactDouble,
+                    call.DuckDbDecimalSum);'''
+replace = '''
+exactDouble,
+                    false);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+# ...the batch oracle...
+[[mutant]]
+id      = "decimal-agg-batch-sum-default-error"
+file    = "src/DbspNet.Sql/Compiler/BatchPlanEvaluator.cs"
+find    = 'exactDouble, call.DuckDbDecimalSum),'
+replace = 'exactDouble, false),'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+# ...the typed one...
+[[mutant]]
+id      = "decimal-agg-typed-sum-default-error"
+file    = "src/DbspNet.Sql/Compiler/TypedPlanCompiler.cs"
+find    = '''
+sumType.Precision, sumType.Scale, call.DuckDbDecimalSum)
+                : Activator.CreateInstance(closed, argExtract, sumType.Precision, sumType.Scale, call.DuckDbDecimalSum);'''
+replace = '''
+sumType.Precision, sumType.Scale, false)
+                : Activator.CreateInstance(closed, argExtract, sumType.Precision, sumType.Scale, false);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+# ...the linear aggregate...
+[[mutant]]
+id      = "decimal-agg-linear-sum-default-error"
+file    = "src/DbspNet.Sql/Compiler/TypedPlanCompiler.LinearAggregate.cs"
+find    = '''
+sumType.Scale,
+                    call.DuckDbDecimalSum);'''
+replace = '''
+sumType.Scale,
+                    false);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+# ...and list_sum.
+[[mutant]]
+id      = "decimal-agg-list-sum-default-error"
+file    = "src/DbspNet.Sql/Expressions/ListAggregateFunctions.cs"
+find    = 'duckDbDecimal: dialect == SqlDialect.DuckDb))),'
+replace = 'duckDbDecimal: false))),'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests|FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+# Every compile path computes the mean the way the call says: the structural one...
+[[mutant]]
+id      = "decimal-agg-structural-mean-native-only"
+file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
+find    = ': sumOverCount ? DecimalMean.SumOverCount : DecimalMean.Native;'
+replace = ': DecimalMean.Native;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+# ...the typed one...
+[[mutant]]
+id      = "decimal-agg-typed-mean-native-only"
+file    = "src/DbspNet.Sql/Compiler/TypedPlanCompiler.cs"
+find    = 'argType.Scale, call.DecimalMean);'
+replace = 'argType.Scale, call.SumOverCount ? DbspNet.Sql.Expressions.DecimalMean.Native : call.DecimalMean);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+# ...and the linear one.
+[[mutant]]
+id      = "decimal-agg-linear-mean-native-only"
+file    = "src/DbspNet.Sql/Compiler/TypedPlanCompiler.LinearAggregate.cs"
+find    = 'true, call.DecimalMean,'
+replace = 'true, call.SumOverCount ? DecimalMean.Native : call.DecimalMean,'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+# A DOUBLE mean of a DECIMAL is the decimal's, not the DOUBLE aggregators' (which would read the mantissa)...
+[[mutant]]
+id      = "decimal-agg-linear-mean-read-as-a-double"
+file    = "src/DbspNet.Sql/Compiler/TypedPlanCompiler.LinearAggregate.cs"
+find    = 'case AggregateKind.Avg when call.Argument!.Type is SqlDecimalType argType:'
+replace = 'case AggregateKind.Avg when call.Argument!.Type is SqlDecimalType argType && call.ResultType is SqlDecimalType:'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "decimal-agg-typed-mean-read-as-a-double"
+file    = "src/DbspNet.Sql/Compiler/TypedPlanCompiler.cs"
+find    = 'if (call.Argument.Type is SqlDecimalType argType)'
+replace = 'if (call.Argument.Type is SqlDecimalType argType && call.ResultType is SqlDecimalType)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+# A DECIMAL's DOUBLE mean keeps its exact state, not a DOUBLE accumulator's: in a large group, and through a snapshot.
+[[mutant]]
+id      = "decimal-agg-structural-mean-persisted"
+file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
+find    = '&& !_hugeint && !IsDecimal && !_exactDouble;'
+replace = '&& !_hugeint && !_exactDouble;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.DecimalAggregateSnapshotTests|FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+# DuckDB's AvgRewriteRule: never an AVG with FILTER...
+[[mutant]]
+id      = "decimal-agg-filtered-avg-rewritten"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'var sumOverCount = !call.Filtered && (!grouped || SharesSumOrCount(aggregates, i, input));'
+replace = 'var sumOverCount = !grouped || SharesSumOrCount(aggregates, i, input);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+# ...which the parser marks...
+[[mutant]]
+id      = "decimal-agg-filter-not-marked"
+file    = "src/DbspNet.Sql/Parser/Parser.cs"
+find    = 'All: all, OrderBy: orderBy, Filtered: true);'
+replace = 'All: all, OrderBy: orderBy);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+# ...and which is not the same call as the CASE it folds into...
+[[mutant]]
+id      = "decimal-agg-filter-deduplicated"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '''
+                || a.Filtered != b.Filtered
+'''
+replace = ''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+# ...always without GROUP BY...
+[[mutant]]
+id      = "decimal-agg-global-avg-native"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'var sumOverCount = !call.Filtered && (!grouped || SharesSumOrCount(aggregates, i, input));'
+replace = 'var sumOverCount = !call.Filtered && SharesSumOrCount(aggregates, i, input);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+# ...with GROUP BY only beside a SUM or COUNT it shares...
+[[mutant]]
+id      = "decimal-agg-grouped-avg-always-rewritten"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'var sumOverCount = !call.Filtered && (!grouped || SharesSumOrCount(aggregates, i, input));'
+replace = 'var sumOverCount = !call.Filtered;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "decimal-agg-count-of-x-not-shared"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'if (other.Kind is AggregateKind.Sum or AggregateKind.Count && ResolvedExprEqual(other.Argument, avg.Argument))'
+replace = 'if (other.Kind is AggregateKind.Sum && ResolvedExprEqual(other.Argument, avg.Argument))'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+# ...of the same argument...
+[[mutant]]
+id      = "decimal-agg-any-sum-shared"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'if (other.Kind is AggregateKind.Sum or AggregateKind.Count && ResolvedExprEqual(other.Argument, avg.Argument))'
+replace = 'if (other.Kind is AggregateKind.Sum or AggregateKind.Count && other.Argument is not null)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+# ...or, where the argument is provably not NULL, any COUNT or AVG of a provably non-NULL value...
+[[mutant]]
+id      = "decimal-agg-count-star-without-proof"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'if (notNull && (other.Kind == AggregateKind.CountStar'
+replace = 'if ((other.Kind == AggregateKind.CountStar'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "decimal-agg-sibling-without-proof"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '|| (other.Kind is AggregateKind.Count or AggregateKind.Avg && ProvablyNotNull(input, other.Argument!))))'
+replace = '|| (other.Kind is AggregateKind.Count or AggregateKind.Avg)))'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+# ...and a correlated subquery's aggregate is grouped by the outer values, on both decorrelation paths.
+[[mutant]]
+id      = "decimal-agg-correlated-on-equalities-global"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'MarkDuckDbAverages(aggregate.Aggregates, grouped: true, filteredInput)'
+replace = 'aggregate.Aggregates'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "decimal-agg-correlated-over-the-domain-global"
+file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
+find    = 'MarkDuckDbAverages([.. a.Aggregates.Select(c => c.MapExpressions(Shift))], grouped: true, input),'
+replace = '[.. a.Aggregates.Select(c => c.MapExpressions(Shift))],'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+# Provably not NULL, as DuckDB's NotNullExpressionAnalyzer: a projection passes a column, not an expression...
+[[mutant]]
+id      = "decimal-agg-not-null-by-a-projections-type"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'return ColumnProvablyNotNull(project.Input, project.Projections[column.Index].Expression, seen);'
+replace = 'return !project.Schema[column.Index].Type.Nullable;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+# ...a WHERE that rejects NULL proves it...
+[[mutant]]
+id      = "decimal-agg-not-null-filter-ignored"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'return RejectsNull(filter.Predicate, column.Index) || ColumnProvablyNotNull(filter.Input, column, seen);'
+replace = 'return ColumnProvablyNotNull(filter.Input, column, seen);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+# ...an OR only where each side does...
+[[mutant]]
+id      = "decimal-agg-not-null-or-of-any"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'RejectsNull(or_.Left, index) && RejectsNull(or_.Right, index)'
+replace = 'RejectsNull(or_.Left, index) || RejectsNull(or_.Right, index)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+# ...an AND where either does...
+[[mutant]]
+id      = "decimal-agg-not-null-and-of-all"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'RejectsNull(and_.Left, index) || RejectsNull(and_.Right, index)'
+replace = 'RejectsNull(and_.Left, index) && RejectsNull(and_.Right, index)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+# ...a column cast to a constant's type counts as the column...
+[[mutant]]
+id      = "decimal-agg-not-null-cast-column-ignored"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '''
+ResolvedCast { Operand: ResolvedColumn c } => c.Index == index
+'''
+replace = '''
+ResolvedCast { Operand: ResolvedColumn c } => false
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+# ...but not one compared with another column.
+[[mutant]]
+id      = "decimal-agg-not-null-cast-against-a-column"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '''
+            && ExpressionRewriter.CollectColumnIndices(other).Count == 0
+'''
+replace = ''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+# A join keeps a side's NOT NULL only where it pads no row of it...
+[[mutant]]
+id      = "decimal-agg-not-null-left-joins-right-side"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = ': join.JoinType is JoinType.Inner or JoinType.RightOuter'
+replace = ': join.JoinType is JoinType.Inner or JoinType.RightOuter or JoinType.LeftOuter'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "decimal-agg-not-null-full-joins-left-side"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '? join.JoinType is JoinType.Inner or JoinType.LeftOuter'
+replace = '? join.JoinType is JoinType.Inner or JoinType.LeftOuter or JoinType.FullOuter'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+# ...a view and a CTE are looked into...
+[[mutant]]
+id      = "decimal-agg-not-null-view-by-type"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'case ScanPlan scan when _resolving?.TryGetView(scan.TableName, out var view) == true:'
+replace = 'case ScanPlan scan when _resolving?.TryGetView(scan.TableName, out var view) == false:'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "decimal-agg-not-null-cte-unproved"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'return seen.Add(cte.Cte) && ColumnProvablyNotNull(cte.Cte.Plan, column, seen);'
+replace = 'return false;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+# ...a constant NULL is not, and a nullable column is not.
+[[mutant]]
+id      = "decimal-agg-not-null-a-null-literal"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '? literal.Kind != LiteralKind.Null'
+replace = '? true'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "decimal-agg-not-null-a-nullable-column"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'return !scan.Schema[column.Index].Type.Nullable;'
+replace = 'return true;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
 expect  = "killed"

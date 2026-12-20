@@ -225,6 +225,77 @@ internal static class DecimalRuntime
         return new Decimal128(narrowed);
     }
 
+    /// <summary>
+    /// A DECIMAL <c>SUM</c>'s value from its exact sum of mantissas: under <see cref="SqlDialect.DuckDb"/>
+    /// (<paramref name="duckDb"/>) DuckDB 2.0.1's <c>DECIMAL(38, s)</c> (<see cref="NarrowDuckDbSum"/>), else the
+    /// argument's <c>DECIMAL(p, s)</c> (<see cref="NarrowSumToDecimal"/>). Only the total is checked, so whether a
+    /// SUM raises does not depend on the order its rows come in.
+    /// </summary>
+    public static Decimal128 NarrowSum(Int256 value, int precision, int scale, bool duckDb) =>
+        duckDb ? NarrowDuckDbSum(value) : NarrowSumToDecimal(value, precision, scale);
+
+    /// <summary>
+    /// DuckDB 2.0.1's <c>SUM</c> of a DECIMAL: a <c>DECIMAL(38, s)</c>. A total past the 128-bit range is DuckDB's
+    /// <c>Overflow in HUGEINT addition</c> (its running sum raises it there), one of 39 digits its
+    /// <c>Overflow in SUM of DECIMAL: the result does not fit in DECIMAL(38)</c>.
+    /// </summary>
+    public static Decimal128 NarrowDuckDbSum(Int256 value)
+    {
+        var narrowed = HugeintSum.Result(value);
+        if (narrowed >= Pow10[38] || narrowed <= -Pow10[38])
+        {
+            throw new OverflowException("Overflow in SUM of DECIMAL: the result does not fit in DECIMAL(38)");
+        }
+
+        return new Decimal128(narrowed);
+    }
+
+    /// <summary>
+    /// An <c>AVG</c> of a DECIMAL(p, <paramref name="scale"/>) from the exact sum of its mantissas and its count
+    /// (not 0), as <paramref name="mean"/> says: a DECIMAL of the argument's type (boxed <see cref="Decimal128"/>)
+    /// or one of DuckDB's DOUBLEs (boxed <see cref="double"/>).
+    /// </summary>
+    public static object Mean(Int256 sum, long count, int scale, DecimalMean mean) => mean switch
+    {
+        DecimalMean.Native => DuckDbNativeMean(sum, count, scale),
+        DecimalMean.SumOverCount => DuckDbSumOverCount(sum, count, scale),
+        _ => NarrowToDecimal128(sum / (Int256)count),
+    };
+
+    /// <summary>
+    /// DuckDB 2.0.1's <c>avg</c> function of a DECIMAL (<c>IntegerAverageOperationHugeint</c> and its kin, built with
+    /// MSVC, where <c>long double</c> is a DOUBLE): the sum, which must be within the 128-bit range (DuckDB's
+    /// <c>Overflow in HUGEINT addition</c>), as the nearest DOUBLE, divided by the count times <c>10^s</c>, each a
+    /// DOUBLE and their product rounded: <c>double(Σ) / (double(n) · double(10^s))</c>.
+    /// </summary>
+    public static double DuckDbNativeMean(Int256 sum, long count, int scale) =>
+        HugeintRuntime.ToDouble(HugeintSum.Result(sum)) / (count * DoublePowersOfTen[scale]);
+
+    /// <summary>
+    /// DuckDB 2.0.1's <c>AVG</c> of a DECIMAL where its optimizer rewrites it to <c>SUM(x) / COUNT(x)</c>
+    /// (<c>AvgRewriteRule</c>): the sum as <see cref="NarrowDuckDbSum"/> gives it (so a total of 39 digits raises),
+    /// cast to the nearest DOUBLE (<see cref="ToDouble"/>), divided by the count as a DOUBLE.
+    /// </summary>
+    public static double DuckDbSumOverCount(Int256 sum, long count, int scale) =>
+        ToDouble(NarrowDuckDbSum(sum), scale) / count;
+
+    /// <summary>10^0 … 10^38, each the nearest DOUBLE (exact to 10^22), as DuckDB casts its powers of ten.</summary>
+    private static readonly double[] DoublePowersOfTen = BuildDoublePowersOfTen();
+
+    private static double[] BuildDoublePowersOfTen()
+    {
+        // From its own powers: the static fields initialise in textual order, and Pow10 comes after.
+        var p = new double[39];
+        Int128 power = 1;
+        for (var i = 0; i < p.Length; i++)
+        {
+            p[i] = HugeintRuntime.ToDouble(power);
+            power = i < p.Length - 1 ? power * 10 : power;
+        }
+
+        return p;
+    }
+
     // 10^0 .. 10^38: every power a DECIMAL precision needs. 10^38 < Int128.MaxValue.
     private static readonly Int128[] Pow10 = BuildPow10();
 
@@ -372,4 +443,20 @@ internal static class DecimalRuntime
         // Pad zeros back to the column's scale so the result type matches.
         return new Decimal128(q * pow);
     }
+}
+
+/// <summary>How an <c>AVG</c> of a DECIMAL makes its value from the exact sum and the count
+/// (<see cref="DecimalRuntime.Mean"/>).</summary>
+internal enum DecimalMean : byte
+{
+    /// <summary>A DECIMAL of the argument's type, the quotient truncated to its scale: <see cref="SqlDialect.Default"/>
+    /// and <see cref="SqlDialect.Feldera"/>.</summary>
+    Decimal,
+
+    /// <summary>DuckDB's <c>avg</c> function, a DOUBLE (<see cref="DecimalRuntime.DuckDbNativeMean"/>).</summary>
+    Native,
+
+    /// <summary>DuckDB's <c>SUM(x) / COUNT(x)</c>, a DOUBLE, where its optimizer rewrites the <c>AVG</c>
+    /// (<see cref="DecimalRuntime.DuckDbSumOverCount"/>).</summary>
+    SumOverCount,
 }

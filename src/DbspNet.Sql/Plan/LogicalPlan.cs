@@ -617,6 +617,11 @@ public enum AggregateKind
 /// <c>DISTINCT</c>; <see cref="Separator"/> <see cref="AggregateKind.StringAgg"/>'s constant separator;
 /// <see cref="TopN"/> the count of <c>ARG_MIN(a, v, n)</c>, which gives a list of the first n. A
 /// rewrite of the input's columns goes through <see cref="MapExpressions"/>, which reaches them all.
+/// <see cref="Filtered"/>: the call was written with <c>FILTER (WHERE p)</c>, folded into <see cref="Argument"/>.
+/// <see cref="Dialect"/>: the <see cref="SqlDialect"/> it was resolved under, which decides a DECIMAL
+/// <c>SUM</c>'s overflow error. <see cref="SumOverCount"/>: an <c>AVG</c> of a DECIMAL under
+/// <see cref="SqlDialect.DuckDb"/> that DuckDB's optimizer rewrites to <c>SUM(x) / COUNT(x)</c>, whose DOUBLE has other
+/// digits than DuckDB's <c>avg</c> function gives (the remarks of <see cref="SqlDialect"/>).
 /// </summary>
 public sealed record AggregateCall(
     AggregateKind Kind, ResolvedExpression? Argument, SqlType ResultType,
@@ -625,8 +630,21 @@ public sealed record AggregateCall(
     IReadOnlyList<SortKey>? OrderBy = null,
     bool Distinct = false,
     string? Separator = null,
-    int? TopN = null)
+    int? TopN = null,
+    bool Filtered = false,
+    SqlDialect Dialect = SqlDialect.Default,
+    bool SumOverCount = false)
 {
+    /// <summary>How an <c>AVG</c> of a DECIMAL makes its value: in the argument's type (a DECIMAL result), or as
+    /// one of DuckDB's two DOUBLEs (<see cref="SumOverCount"/>).</summary>
+    internal DbspNet.Sql.Expressions.DecimalMean DecimalMean =>
+        ResultType is not SqlDoubleType
+            ? DbspNet.Sql.Expressions.DecimalMean.Decimal
+            : SumOverCount ? DbspNet.Sql.Expressions.DecimalMean.SumOverCount : DbspNet.Sql.Expressions.DecimalMean.Native;
+
+    /// <summary>A DECIMAL <c>SUM</c> is DuckDB's (<c>DECIMAL(38, s)</c>, DuckDB's overflow errors).</summary>
+    internal bool DuckDbDecimalSum => Dialect == SqlDialect.DuckDb;
+
     /// <summary>Every expression the call evaluates over its input row.</summary>
     public IEnumerable<ResolvedExpression> Expressions()
     {

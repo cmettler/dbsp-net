@@ -137,9 +137,11 @@ internal abstract class ListAggregate(string name)
 
 /// <summary>An aggregate DbspNet has as a regular aggregate: typed and computed by that aggregate
 /// (<see cref="Resolver.ComputeAggregateResultType"/>, <see cref="SqlAggregator.Compute"/>) over the elements as rows,
-/// DOUBLE sums exact, so a list gives what the aggregate gives over the same values.</summary>
+/// DOUBLE sums exact, so a list gives what the aggregate gives over the same values. The aggregator is built for the
+/// element's type, the result's and the dialect (a DECIMAL sum's errors are DuckDB's under
+/// <see cref="SqlDialect.DuckDb"/>).</summary>
 internal sealed class RegularListAggregate(
-    string name, AggregateKind kind, Func<SqlType, bool> takes, SqlType nullElement, Func<SqlType, SqlType, SqlAggregator> aggregator)
+    string name, AggregateKind kind, Func<SqlType, bool> takes, SqlType nullElement, Func<SqlType, SqlType, SqlDialect, SqlAggregator> aggregator)
     : ListAggregate(name)
 {
     protected override SqlType NullElement => nullElement;
@@ -158,7 +160,7 @@ internal sealed class RegularListAggregate(
 
     public override Func<StructuralRow, object?> Build(SqlType element, SqlType result, IReadOnlyList<ResolvedExpression> extras, SqlDialect dialect)
     {
-        var fold = aggregator(element, result);
+        var fold = aggregator(element, result, dialect);
 
         // A list's order is part of its value, so its sum is DuckDB's running one: a HUGEINT or DECIMAL partial sum past
         // the 128-bit range is DuckDB's overflow, even where the total fits (DbspNet's SUM checks only the total, which
@@ -428,9 +430,14 @@ internal static class ListAggregates
             // The aggregates DbspNet has: their types, and their values over the elements, DOUBLE sums exact.
             ([ "sum" ], n => new RegularListAggregate(
                 n, AggregateKind.Sum, t => IsNumber(t) || t is SqlBooleanType, IntegerType,
-                (e, r) => new SqlSumAggregator(e is SqlBooleanType ? row => row[0] is bool b ? (b ? 1 : 0) : null : row => row[0], r, exactDouble: true))),
+                (e, r, dialect) => new SqlSumAggregator(
+                    e is SqlBooleanType ? row => row[0] is bool b ? (b ? 1 : 0) : null : row => row[0], r, exactDouble: true,
+                    duckDbDecimal: dialect == SqlDialect.DuckDb))),
+
+            // A DECIMAL list's mean under SqlDialect.DuckDb is DuckDB's avg function's DOUBLE: list_avg calls the
+            // function, which no optimizer rewrites to SUM / COUNT.
             ([ "avg", "mean" ], n => new RegularListAggregate(
-                n, AggregateKind.Avg, IsNumber, IntegerType, (e, r) => new SqlAvgAggregator(row => row[0], r, e, exactDouble: true))),
+                n, AggregateKind.Avg, IsNumber, IntegerType, (e, r, _) => new SqlAvgAggregator(row => row[0], r, e, exactDouble: true))),
             ([ "var_samp", "variance" ], n => Moments(n, AggregateKind.VarSamp, sample: true, sqrt: false)),
             ([ "var_pop" ], n => Moments(n, AggregateKind.VarPop, sample: false, sqrt: false)),
             ([ "stddev_samp", "stddev" ], n => Moments(n, AggregateKind.StddevSamp, sample: true, sqrt: true)),
@@ -438,7 +445,7 @@ internal static class ListAggregates
             // (DbspNet's HyperLogLog hashes no LIST or STRUCT value.)
             ([ "approx_count_distinct" ], n => new RegularListAggregate(
                 n, AggregateKind.ApproxCountDistinct, t => t is not (SqlListType or SqlStructType), IntegerType,
-                (_, _) => new SqlApproxCountDistinctAggregator(row => row[0]))),
+                (_, _, _) => new SqlApproxCountDistinctAggregator(row => row[0]))),
 
             // min and max in SQL's order (DbspNet's MIN and MAX); count of the non-NULL elements.
             ([ "min" ], n => new FoldListAggregate(n, _ => true, t => t, _ => list => ListValues.Min(list))),
@@ -496,7 +503,7 @@ internal static class ListAggregates
 
     /// <summary>VAR_SAMP, VAR_POP, STDDEV_SAMP, STDDEV_POP: DbspNet's, of the elements as DOUBLEs, the moments exact.</summary>
     private static RegularListAggregate Moments(string name, AggregateKind kind, bool sample, bool sqrt) => new(
-        name, kind, IsNumber, DoubleType, (e, _) =>
+        name, kind, IsNumber, DoubleType, (e, _, _) =>
         {
             var toDouble = Double(e);
             return new SqlStddevAggregator(row => row[0] is { } x ? toDouble(x) : null, sample, sqrt, exactDouble: true);

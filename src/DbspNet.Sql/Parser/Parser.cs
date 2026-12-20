@@ -2643,7 +2643,7 @@ public sealed class Parser
                     var oneArm = new CaseExpression(
                         new[] { new CaseWhenClause(starFilter, new LiteralExpression(LiteralKind.Integer, 1L)) },
                         ElseResult: null);
-                    return new FunctionCallExpression(first.Text, new Expression[] { oneArm }, IsStar: false);
+                    return new FunctionCallExpression(first.Text, new Expression[] { oneArm }, IsStar: false, Filtered: true);
                 }
 
                 if (IsContextualKeyword("over"))
@@ -2829,7 +2829,7 @@ public sealed class Parser
                 var arm = new CaseExpression(
                     new[] { new CaseWhenClause(filter, args[0]) }, ElseResult: null);
                 return new FunctionCallExpression(
-                    first.Text, [arm, .. args.Skip(1)], IsStar: false, Distinct: distinct, All: all, OrderBy: orderBy);
+                    first.Text, [arm, .. args.Skip(1)], IsStar: false, Distinct: distinct, All: all, OrderBy: orderBy, Filtered: true);
             }
 
             // A trailing OVER (...) turns the call into a window function. The

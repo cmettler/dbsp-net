@@ -240,9 +240,8 @@ internal sealed class TypedSumDoubleAggregator<TIn> : TypedSqlAggregator<TIn>
 /// total. Like the structural variant, accumulates in <see cref="Int256"/>
 /// so per-row <c>mantissa × weight</c> can't silently wrap; narrows
 /// back to <see cref="Decimal128"/> at output via
-/// <see cref="DecimalRuntime.NarrowToDecimal128"/> (which throws
-/// <see cref="OverflowException"/> if the running total exceeds
-/// Int128 capacity).
+/// <see cref="DecimalRuntime.NarrowSum"/> (which throws
+/// <see cref="OverflowException"/> if the total does not fit the result type).
 /// </summary>
 internal sealed class TypedSumDecimalAggregator<TIn> : TypedSqlAggregator<TIn>
     where TIn : notnull
@@ -250,14 +249,18 @@ internal sealed class TypedSumDecimalAggregator<TIn> : TypedSqlAggregator<TIn>
     private readonly Func<TIn, Decimal128> _argExtract;
     private readonly int _precision;
     private readonly int _scale;
+    private readonly bool _duckDb;
 
-    /// <param name="precision">The result type's (the argument's) precision; a sum that needs more
-    /// digits is an <see cref="OverflowException"/> (<see cref="DecimalRuntime.NarrowSumToDecimal"/>).</param>
-    public TypedSumDecimalAggregator(Func<TIn, Decimal128> argExtract, int precision, int scale)
+    /// <param name="precision">The result type's precision (the argument's, or 38 under
+    /// <see cref="DbspNet.Sql.TypeSystem.SqlDialect.DuckDb"/>); a sum that needs more digits is an <see cref="OverflowException"/>
+    /// (<see cref="DecimalRuntime.NarrowSum"/>).</param>
+    /// <param name="duckDb">The sum is DuckDB's, with its overflow errors.</param>
+    public TypedSumDecimalAggregator(Func<TIn, Decimal128> argExtract, int precision, int scale, bool duckDb = false)
     {
         _argExtract = argExtract;
         _precision = precision;
         _scale = scale;
+        _duckDb = duckDb;
     }
 
     public override Type ResultClrType => typeof(Decimal128);
@@ -270,7 +273,7 @@ internal sealed class TypedSumDecimalAggregator<TIn> : TypedSqlAggregator<TIn>
             sum += (Int256)_argExtract(row).Mantissa * w.Value;
         }
 
-        return DecimalRuntime.NarrowSumToDecimal(sum, _precision, _scale);
+        return DecimalRuntime.NarrowSum(sum, _precision, _scale, _duckDb);
     }
 
     public override object? Update(ref object? state, ZSet<TIn, Z64> delta, IMultiset<TIn, Z64> after)
@@ -282,23 +285,28 @@ internal sealed class TypedSumDecimalAggregator<TIn> : TypedSqlAggregator<TIn>
         }
 
         state = s;
-        return DecimalRuntime.NarrowSumToDecimal(s, _precision, _scale);
+        return DecimalRuntime.NarrowSum(s, _precision, _scale, _duckDb);
     }
 }
 
 /// <summary>
 /// <c>AVG</c>-of-non-null over a DECIMAL column. State is sum +
 /// count (in <see cref="Int256"/> to handle the same overflow case
-/// SUM does); result rescales to the column's scale at output.
+/// SUM does); the result is a DECIMAL of the column's scale or, under
+/// <see cref="DbspNet.Sql.TypeSystem.SqlDialect.DuckDb"/>, one of DuckDB's DOUBLEs (<see cref="DecimalRuntime.Mean"/>).
 /// </summary>
 internal sealed class TypedAvgDecimalAggregator<TIn> : TypedSqlAggregator<TIn>
     where TIn : notnull
 {
     private readonly Func<TIn, Decimal128> _argExtract;
+    private readonly int _scale;
+    private readonly DecimalMean _mean;
 
-    public TypedAvgDecimalAggregator(Func<TIn, Decimal128> argExtract)
+    public TypedAvgDecimalAggregator(Func<TIn, Decimal128> argExtract, int scale, DecimalMean mean)
     {
         _argExtract = argExtract;
+        _scale = scale;
+        _mean = mean;
     }
 
     private sealed class AvgState
@@ -307,7 +315,7 @@ internal sealed class TypedAvgDecimalAggregator<TIn> : TypedSqlAggregator<TIn>
         public long Count;
     }
 
-    public override Type ResultClrType => typeof(Decimal128);
+    public override Type ResultClrType => _mean == DecimalMean.Decimal ? typeof(Decimal128) : typeof(double);
 
     public override object? Compute(IMultiset<TIn, Z64> rows)
     {
@@ -323,7 +331,7 @@ internal sealed class TypedAvgDecimalAggregator<TIn> : TypedSqlAggregator<TIn>
         count = checked((long)(count + countExact));
 
         // An emptied group: the operator drops it, but may still ask for its value.
-        return count == 0 ? null : DecimalRuntime.NarrowToDecimal128(sum / (Int256)count);
+        return count == 0 ? null : DecimalRuntime.Mean(sum, count, _scale, _mean);
     }
 
     public override object? Update(ref object? state, ZSet<TIn, Z64> delta, IMultiset<TIn, Z64> after)
@@ -339,7 +347,7 @@ internal sealed class TypedAvgDecimalAggregator<TIn> : TypedSqlAggregator<TIn>
         s.Count = checked((long)(s.Count + countExact));
 
         state = s;
-        return s.Count == 0 ? null : DecimalRuntime.NarrowToDecimal128(s.Sum / (Int256)s.Count);
+        return s.Count == 0 ? null : DecimalRuntime.Mean(s.Sum, s.Count, _scale, _mean);
     }
 }
 
@@ -616,15 +624,18 @@ internal sealed class TypedSumDecimalNullableAggregator<TIn> : TypedSqlAggregato
     private readonly bool _summedWeight;
     private readonly int _precision;
     private readonly int _scale;
+    private readonly bool _duckDb;
 
     /// <param name="summedWeightPresence">DBSPNET_SIGNED_INPUTS: NULL iff the non-NULL rows' summed
     /// weight is zero (see <see cref="SqlSumAggregator"/>).</param>
-    public TypedSumDecimalNullableAggregator(Func<TIn, Decimal128?> argExtract, bool summedWeightPresence, int precision, int scale)
+    /// <param name="duckDb">The sum is DuckDB's, with its overflow errors (<see cref="DecimalRuntime.NarrowSum"/>).</param>
+    public TypedSumDecimalNullableAggregator(Func<TIn, Decimal128?> argExtract, bool summedWeightPresence, int precision, int scale, bool duckDb = false)
     {
         _precision = precision;
         _scale = scale;
         _argExtract = argExtract;
         _summedWeight = summedWeightPresence;
+        _duckDb = duckDb;
     }
 
     private sealed class SumState
@@ -652,7 +663,7 @@ internal sealed class TypedSumDecimalNullableAggregator<TIn> : TypedSqlAggregato
 
         n = checked((long)(n + nExact));
 
-        return SumPresence.Present(_summedWeight, any, n) ? (object)DecimalRuntime.NarrowSumToDecimal(sum, _precision, _scale) : null;
+        return SumPresence.Present(_summedWeight, any, n) ? (object)DecimalRuntime.NarrowSum(sum, _precision, _scale, _duckDb) : null;
     }
 
     public override object? Update(ref object? state, ZSet<TIn, Z64> delta, IMultiset<TIn, Z64> after)
@@ -671,7 +682,7 @@ internal sealed class TypedSumDecimalNullableAggregator<TIn> : TypedSqlAggregato
 
         state = s;
         return SumPresence.Present(_summedWeight, s.DistinctNonNullRows)
-            ? (object)DecimalRuntime.NarrowSumToDecimal(s.Sum, _precision, _scale)
+            ? (object)DecimalRuntime.NarrowSum(s.Sum, _precision, _scale, _duckDb)
             : null;
     }
 }
@@ -814,15 +825,20 @@ internal sealed class TypedAvgDoubleNullableAggregator<TIn> : TypedSqlAggregator
         };
 }
 
-/// <summary><c>AVG</c>-of-non-null over a DECIMAL column with nullable-arg extraction.</summary>
+/// <summary><c>AVG</c>-of-non-null over a DECIMAL column with nullable-arg extraction; its value as
+/// <see cref="TypedAvgDecimalAggregator{TIn}"/>'s.</summary>
 internal sealed class TypedAvgDecimalNullableAggregator<TIn> : TypedSqlAggregator<TIn>
     where TIn : notnull
 {
     private readonly Func<TIn, Decimal128?> _argExtract;
+    private readonly int _scale;
+    private readonly DecimalMean _mean;
 
-    public TypedAvgDecimalNullableAggregator(Func<TIn, Decimal128?> argExtract)
+    public TypedAvgDecimalNullableAggregator(Func<TIn, Decimal128?> argExtract, int scale, DecimalMean mean)
     {
         _argExtract = argExtract;
+        _scale = scale;
+        _mean = mean;
     }
 
     private sealed class AvgState
@@ -831,7 +847,7 @@ internal sealed class TypedAvgDecimalNullableAggregator<TIn> : TypedSqlAggregato
         public long NonNullCount;
     }
 
-    public override Type ResultClrType => typeof(Decimal128);
+    public override Type ResultClrType => _mean == DecimalMean.Decimal ? typeof(Decimal128) : typeof(double);
 
     public override object? Compute(IMultiset<TIn, Z64> rows)
     {
@@ -848,9 +864,7 @@ internal sealed class TypedAvgDecimalNullableAggregator<TIn> : TypedSqlAggregato
 
         count = checked((long)(count + countExact));
 
-        return count == 0
-            ? null
-            : (object)DecimalRuntime.NarrowToDecimal128(sum / (Int256)count);
+        return count == 0 ? null : DecimalRuntime.Mean(sum, count, _scale, _mean);
     }
 
     public override object? Update(ref object? state, ZSet<TIn, Z64> delta, IMultiset<TIn, Z64> after)
@@ -868,9 +882,7 @@ internal sealed class TypedAvgDecimalNullableAggregator<TIn> : TypedSqlAggregato
         s.NonNullCount = checked((long)(s.NonNullCount + nonNullCountExact));
 
         state = s;
-        return s.NonNullCount == 0
-            ? null
-            : (object)DecimalRuntime.NarrowToDecimal128(s.Sum / (Int256)s.NonNullCount);
+        return s.NonNullCount == 0 ? null : DecimalRuntime.Mean(s.Sum, s.NonNullCount, _scale, _mean);
     }
 }
 

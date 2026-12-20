@@ -191,6 +191,20 @@ public class RecursionAgainstIteratedDuckDbTests
             B("walk", "src INT, dst INT", "SELECT src, dst FROM edges UNION ALL SELECT w.src, e.dst FROM walk w JOIN edges e ON w.dst = e.src"),
             B("cnt", "src INT, s HUGEINT", "SELECT src, SUM(CAST(4611686018427387904 AS BIGINT) + dst) FROM walk GROUP BY src"))
             with { Dialect = SqlDialect.DuckDb },
+
+        // DECIMAL SUM and AVG under DuckDB's dialect (decided 2026-12-20): sums of DECIMAL(4,2) values past four digits,
+        // which a DECIMAL(38, 2) holds, in rounds; and means of walks' decimals, grouped (DuckDB's avg function) and
+        // without GROUP BY (its SUM / COUNT), whose DOUBLEs differ in their last digits.
+        ["decimal-sums-past-their-precision"] = Mutual(["starts", "edges"], 4, "SELECT n, CAST(v AS VARCHAR) FROM s",
+            B("s", "n INT, v DECIMAL(38,2)", "SELECT x, CAST(9.99 - x * 0.37 AS DECIMAL(4,2)) FROM starts " +
+                "UNION ALL SELECT e.dst, SUM(CAST(9.99 - s.n * 0.37 AS DECIMAL(4,2))) + SUM(s.v) FROM s JOIN edges e ON s.n = e.src GROUP BY e.dst"))
+            with { Dialect = SqlDialect.DuckDb },
+        ["decimal-means-in-rounds"] = Mutual(["starts", "edges"], 3, "SELECT 'a', n, m, NULL FROM a UNION ALL SELECT 'g', NULL, m, CAST(t AS VARCHAR) FROM g",
+            B("s", "n INT, v DECIMAL(9,2)", "SELECT x, CAST(x * 0.37 AS DECIMAL(9,2)) FROM starts " +
+                "UNION ALL SELECT e.dst, CAST(s.v + e.src * 1.13 AS DECIMAL(9,2)) FROM s JOIN edges e ON s.n = e.src"),
+            B("a", "n INT, m DOUBLE", "SELECT n, AVG(v) FROM s GROUP BY n"),
+            B("g", "m DOUBLE, t DECIMAL(38,2)", "SELECT AVG(v), SUM(v) FROM s"))
+            with { Dialect = SqlDialect.DuckDb },
     };
 
     public static TheoryData<string> CaseNames()
