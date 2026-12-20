@@ -70,6 +70,8 @@ and direct `PushArrow`/IPC unless the `object?[]` push is named.
 | int, DECIMAL `/ %` by 0 | err (`DivideByZeroException`) | panic | keep; add Feldera's `DIV_NULL(a,b)` (NULL on a zero divisor or overflow) |
 | DOUBLE `/ %` by 0 | ±Inf / NaN | same (IEEE) | keep |
 | `/`, `//`, `%` under `SqlDialect.DuckDb` (added 2026-12-20, `SqlDialect`'s remarks) | — | DuckDB 2.0.1: `/` of integers and DECIMALs is a DOUBLE division, ±Inf / NaN by 0; `//` (and `%` of integers and DECIMALs) by 0 raises `Division by zero in expression (x // y). Use TRY(...)…`, of DOUBLEs too, as does an INTERVAL's `/`; `%` of REAL and DOUBLE is NaN by 0; `MIN // -1` raises `Overflow in division of MIN / -1`, `MIN % -1` is 0 | **built**: `/` IEEE; a zero divisor of the others a `DivideByZeroException` with DuckDB's message (the expression as DuckDB prints it, without its advice), `MIN // -1` an `OverflowException` with DuckDB's, `MIN % -1` 0. `DIV_NULL` keeps the other dialects' division |
+| `printf`'s width or precision past the 32-bit `int` (`%*d` of 2^32, `%.*d` of -2^32, `%2147483648d`) (added 2026-12-20) | **⚠** a width made a string of that many characters (out of memory, the circuit poisoned); a precision below the `int` range was read as 0 | — | **built**: `FormatException` `number is too big`, where DuckDB's fork of fmt raises it: a width whose magnitude, a precision whose value, or a number written in the format (an index, a width, a precision) past the `int`; a precision of another type `precision is not integer` |
+| `CAST(x AS UBIGINT)` outside 0 to 2^64 - 1 (added 2026-12-20; docs/design-hugeint.md, "DuckDB's hash") | — | — | **built**: `OverflowException` with DuckDB's message; `TRY_CAST` gives NULL |
 | `CAST(VARCHAR AS INT)` malformed | err; `'12.5'`→13 and `'1e3'`→1000 (DuckDB-style) | error on both | Feldera dialect: error; Default dialect keeps DuckDB's (the existing `SqlDialect` split) |
 | `CAST(VARCHAR AS DOUBLE/DATE/TIMESTAMP/TIME)` malformed | err (`FormatException`) | error | keep |
 | `CAST(VARCHAR AS BOOLEAN)` | `InvalidOperationException` at **compile** | supported, error on bad text | out of scope (a missing cast, not a data error): a clean compile error |
@@ -565,6 +567,22 @@ Not changed: `PartitionedOffsetOp` (LAG/LEAD) and ROW_NUMBER as a column still e
 copies, since each copy is an output row. Their key merges are checked, but a weight near 2^63 is
 out of reach there in practice. Direct tests: `WeightPositionTests` (each site family, both TOP-K
 state modes, the engine and the batch oracle). Mutants: the #55 `weights-*` entries.
+
+### Parallel steps (2026-12-20)
+
+A data error fails a parallel step as it fails the serial one: the step raises the exception itself, of the
+same type and with the same message. `ParallelCircuit.Step` gathers the failures of its workers into an
+`AggregateException`, worker by worker, and that is its contract in Core. The SQL layer's parallel query and
+program (`ParallelStructuralCompiledQuery`, `ParallelTypedCompiledQuery`, `ParallelCompiledProgram`, so every
+program `SqlProgram.TryCompileParallel` compiles) step through `ParallelStepErrors.Step`, which raises the first
+worker's failure with that worker's stack, as `Snapshot.ReadAsync` already raised a parallel restore's first
+failing load. Where several workers fail, the serial step would have raised the error of whichever row it met
+first; the parallel one raises the lowest worker's, so with two different bad rows the two may name different
+rows. A hang (`DbspHangException`, which a serial step cannot have) and a step whose workers were only cancelled
+keep the aggregate. The circuit stays poisoned, with the aggregate as the fault a later step reports.
+`ParallelStepErrorTests` holds it for an overflow, a division by zero in each dialect, a bad cast and a SUM past
+BIGINT, with one bad row and with bad rows on every worker, on programs of two and four workers and on the
+structural and typed parallel queries.
 
 ## Decision
 

@@ -33,4 +33,66 @@ public class DuckDbSemanticsDuckDbTests
     [MemberData(nameof(Queries))]
     public void EveryStep_EqualsDuckDb(string name, string sql, string? duckDbSql) =>
         ListsDuckDbTests.EveryStepEqualsDuckDb(name, sql, duckDbSql);
+
+    /// <summary>printf's width and precision at fmt's limits (2026-12-20): DbspNet gives DuckDB's string, or fails
+    /// with DuckDB's message (its <c>Invalid Input Error: </c> left off).</summary>
+    [Theory]
+    [InlineData("printf('[%*d]', 4294967296, 5)")]
+    [InlineData("printf('[%*d]', CAST(4294967296 AS HUGEINT), 5)")]
+    [InlineData("printf('[%*d]', 2147483648, 5)")]
+    [InlineData("printf('[%*d]', -2147483648, 5)")]
+    [InlineData("printf('[%*d]', CAST(-2147483648 AS INTEGER), 5)")]
+    [InlineData("printf('[%*d]', -9223372036854775808, 5)")]
+    [InlineData("printf('[%*d]', CAST('-170141183460469231731687303715884105728' AS HUGEINT), 5)")]
+    [InlineData("printf('[%*d]', CAST('170141183460469231731687303715884105727' AS HUGEINT), 5)")]
+    [InlineData("printf('[%*s]', 4294967296, 'x')")]
+    [InlineData("printf('[%*d]', 4294967296, 'x')")]
+    [InlineData("printf('[%.*d]', -4294967296, 7)")]
+    [InlineData("printf('[%.*d]', -2147483649, 7)")]
+    [InlineData("printf('[%.*d]', -2147483648, 7)")]
+    [InlineData("printf('[%.*d]', 2147483648, 7)")]
+    [InlineData("printf('[%.*d]', CAST(-3 AS HUGEINT), 1)")]
+    [InlineData("printf('[%.*f]', CAST('170141183460469231731687303715884105727' AS HUGEINT), CAST(1.5 AS DOUBLE))")]
+    [InlineData("printf('[%2147483648d]', 5)")]
+    [InlineData("printf('[%.2147483648d]', 5)")]
+    [InlineData("printf('[%99999999999$d]', 5)")]
+    [InlineData("printf('[%*d|%-*d|%.*s|%*d]', 3, 1, -4, 2, 1, 'ab', true, 3)")]
+    [InlineData("printf('[%*d]', 'a', 5)")]
+    [InlineData("printf('[%.*d]', 'a', 5)")]
+    public void PrintfLimits_AreDuckDbs(string call)
+    {
+        string? expected;
+        using (var duck = new DuckDB.NET.Data.DuckDBConnection("Data Source=:memory:"))
+        {
+            duck.Open();
+            using var cmd = duck.CreateCommand();
+            cmd.CommandText = "SELECT " + call;
+            try
+            {
+                expected = "value " + cmd.ExecuteScalar();
+            }
+            catch (DuckDB.NET.Data.DuckDBException e)
+            {
+                expected = "error " + e.Message.Replace("Invalid Input Error: ", "", StringComparison.Ordinal);
+            }
+        }
+
+        string actual;
+        try
+        {
+            var program = DbspNet.Sql.Compiler.SqlProgram.Compile(
+                ["CREATE TABLE t (x INT)", "CREATE VIEW v AS SELECT " + call + " AS p FROM t"], new HashSet<string>(["v"]),
+                dialect: DbspNet.Sql.TypeSystem.SqlDialect.DuckDb);
+            program.Inputs["t"].Insert(1);
+            program.Step();
+            var row = Assert.Single(program.Outputs["v"].CurrentView).Key;
+            actual = "value " + row[0];
+        }
+        catch (FormatException e)
+        {
+            actual = "error " + e.Message;
+        }
+
+        Assert.Equal(expected, actual);
+    }
 }

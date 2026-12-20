@@ -132,6 +132,7 @@ internal static class ScalarFunctionRegistry
             new NullIfFunction(),
             new GreatestLeastFunction("greatest", greatest: true),
             new GreatestLeastFunction("least", greatest: false),
+            new HashFunction(),
 
             // String.
             new UpperLowerFunction("upper", isUpper: true),

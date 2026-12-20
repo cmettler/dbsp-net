@@ -305,6 +305,15 @@ public sealed class Parser
                 // DuckDB's 128-bit integer; contextual words, as FLOAT is.
                 Advance();
                 return new SqlTypeSpec("HUGEINT");
+            case TokenKind.Identifier when t.Text is "ubigint" or "uint64":
+                // DuckDB's unsigned 64-bit integer, the type of its hash: a HUGEINT, a CAST to it range-checked
+                // (TypeInference.FromSpec; 2026-12-20).
+                Advance();
+                return new SqlTypeSpec("UBIGINT");
+            case TokenKind.Identifier when t.Text == "string":
+                // DuckDB's other name of VARCHAR.
+                Advance();
+                return new SqlTypeSpec("VARCHAR");
             case TokenKind.Row:
                 return ParseRowTypeSpec();
             case TokenKind.Identifier when t.Text == "struct" && PeekAt(1).Kind == TokenKind.LParen:

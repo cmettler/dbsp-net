@@ -129,6 +129,7 @@ public class DuckDbSemanticsTests
         { "printf('[%5s|%-5s|%.0s|%05s|%+s|% s|%ls|%hs]', 'ab', 'ab', 'ab', 'ab', 'x', 'y', 'a', 'b')", "[   ab|ab   ||   ab|x|y|a|b]" },
         { "printf('[%.20f|%.17g|%.25g|%g|%g|%g]', CAST(0.1 AS DOUBLE), CAST(0.1 AS DOUBLE), CAST(0.1 AS DOUBLE), CAST(1e-5 AS DOUBLE), CAST(1e16 AS DOUBLE), CAST(1e15 AS DOUBLE))", "[0.10000000000000000555|0.10000000000000001|0.1000000000000000055511151|1e-05|1e+16|1e+15]" },
         { "printf('[%*d|%-*d|%*d|%.*s]', 5, 1, 5, 2, -5, 3, 2, 'abc')", "[    1|2    |3    |ab]" },
+        { "printf('[%.*d|%-*d|%.*d|%*d|%.*d]', -2147483648, 7, -3, 5, CAST(-3 AS HUGEINT), 1, CAST(-4 AS HUGEINT), 2, true, 3)", "[7|5  |1|2   |3]" },
         { "printf('[%3$s %1$s %2$s]', 'a', 'b', 'c')", "[c a b]" },
         { "printf('[%.0g|%.g|%.1g|%.3g|%g|%g]', CAST(1234.5678 AS DOUBLE), CAST(1234.5678 AS DOUBLE), CAST(1234.5678 AS DOUBLE), CAST(1234.5678 AS DOUBLE), CAST(0.0 AS DOUBLE), CAST(123456.0 AS DOUBLE))", "[1000|1000|1e+03|1.23e+03|0|123456]" },
         { "printf('[%s|%s|%hf|%lf|%Lf]', DATE '2020-01-02', TIMESTAMP '2020-01-02 03:04:05', CAST(1.5 AS DOUBLE), CAST(1.5 AS DOUBLE), CAST(1.5 AS DOUBLE))", "[2020-01-02|2020-01-02 03:04:05|1.500000|1.500000|1.500000]" },
@@ -167,7 +168,34 @@ public class DuckDbSemanticsTests
     [InlineData("SELECT printf('abc%', 1)", "Invalid type specifier \"%\" for formatting a value of type int")]
     [InlineData("SELECT printf('%c', 'a')", "Invalid type specifier \"c\" for formatting a value of type string")]
     [InlineData("SELECT printf('%f', true)", "Invalid type specifier \"f\" for formatting a value of type int")]
+    [InlineData("SELECT printf('[%*d]', 'a', 5)", "width is not integer")]
+    [InlineData("SELECT printf('[%.*d]', 'a', 5)", "precision is not integer")]
     public void Printf_Refuses_AsDuckDbDoes(string sql, string message) => Assert.Contains(message, Fails(sql).Message);
+
+    // fmt's limits (2026-12-20): a width or precision past the 32-bit int, from an argument of any width or written
+    // in the format, is an error, not a string of that many characters (DbspNet ran out of memory on the width and
+    // took a huge negative precision for 0). The comparison with DuckDB is in EndToEnd/DuckDbSemanticsDuckDbTests.
+    [Theory]
+    [InlineData("printf('[%*d]', 4294967296, 5)")]
+    [InlineData("printf('[%*d]', CAST(4294967296 AS HUGEINT), 5)")]
+    [InlineData("printf('[%*d]', 2147483648, 5)")]
+    [InlineData("printf('[%*d]', -2147483648, 5)")]
+    [InlineData("printf('[%*d]', -9223372036854775807 - 1, 5)")]
+    [InlineData("printf('[%*d]', CAST('-170141183460469231731687303715884105728' AS HUGEINT), 5)")]
+    [InlineData("printf('[%*s]', 4294967296, 'x')")]
+    [InlineData("printf('[%.*d]', -4294967296, 7)")]
+    [InlineData("printf('[%.*d]', -2147483649, 7)")]
+    [InlineData("printf('[%.*d]', 2147483648, 7)")]
+    [InlineData("printf('[%.*f]', CAST('170141183460469231731687303715884105727' AS HUGEINT), CAST(1.5 AS DOUBLE))")]
+    [InlineData("printf('[%2147483648d]', 5)")]
+    [InlineData("printf('[%.2147483648d]', 5)")]
+    [InlineData("printf('[%99999999999$d]', 5)")]
+    public void Printf_AWidthOrPrecisionPastAnInt_IsTooBig(string call)
+    {
+        var e = Fails("SELECT " + call);
+        Assert.IsType<FormatException>(e);
+        Assert.Equal("number is too big", e.Message);
+    }
 
     // ---- ROW, TUPLE and STRUCT casts ----
 

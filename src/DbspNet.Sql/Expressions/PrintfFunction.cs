@@ -72,7 +72,9 @@ internal sealed class PrintfFunction : IScalarFunction
 /// <c>,</c> <c>'</c> <c>_</c> (a separator between thousands; an integer is then written in decimal whatever its
 /// type). A width that starts with 0 is the 0 flag and the width, and ends the flags. <c>%.d</c> (a point without a
 /// precision) separates thousands by points. Width and precision may be <c>*</c> (the next argument; a negative
-/// width aligns left, a negative precision is 0). Arguments are taken in order or by <c>n$</c>, not both.</description></item>
+/// width aligns left, a negative precision is 0). Arguments are taken in order or by <c>n$</c>, not both. A number
+/// written in the format (an index, a width, a precision), a width whose magnitude, and a precision whose value,
+/// is past the 32-bit <c>int</c> is an error, <c>number is too big</c>, as in fmt (2026-12-20).</description></item>
 /// <item><description>length <c>hh</c> and <c>h</c> narrow an integer to 8 and 16 bits (signed for <c>d i</c>,
 /// else unsigned); <c>l ll j z t</c> narrow a signed type (<c>d i</c>) to 64 bits and leave an unsigned one the
 /// integer's own width, as fmt's <c>long long</c> conversion does in DuckDB (DbspNet reads <c>l</c> as a 64-bit
@@ -207,9 +209,10 @@ internal static class Printf
                 }
                 else if (p == '*')
                 {
+                    // fmt's printf_precision_handler: an int, a negative one 0.
                     i++;
-                    var n = Integer(args.Next(), '*');
-                    spec.Precision = n < 0 ? 0 : (int)Math.Min(n, int.MaxValue);
+                    var n = Star(args.Next(), "precision");
+                    spec.Precision = n < int.MinValue || n > int.MaxValue ? throw TooBig() : Math.Max((int)n, 0);
                 }
                 else
                 {
@@ -360,31 +363,47 @@ internal static class Printf
             }
             else if (format[i] == '*')
             {
+                // fmt's printf_width_handler: a negative width aligns left; its magnitude is an int.
                 i++;
-                var w = Integer(args.Next(), '*');
+                var w = Star(args.Next(), "width");
                 if (w < 0)
                 {
                     spec.Align = Align.Left;
-                    w = -w;
                 }
 
-                spec.Width = (int)Math.Min(w, int.MaxValue);
+                spec.Width = w < -int.MaxValue || w > int.MaxValue ? throw TooBig() : (int)Int128.Abs(w);
             }
         }
 
         return index;
     }
 
+    /// <summary>fmt's <c>parse_nonnegative_int</c>: digits, an int.</summary>
     private static int ReadNumber(string s, ref int i)
     {
         long n = 0;
         while (i < s.Length && char.IsAsciiDigit(s[i]))
         {
-            n = Math.Min((n * 10) + (s[i++] - '0'), int.MaxValue);
+            n = (n * 10) + (s[i++] - '0');
+            if (n > int.MaxValue)
+            {
+                throw TooBig();
+            }
         }
 
         return (int)n;
     }
+
+    private static FormatException TooBig() => new("number is too big");
+
+    /// <summary>A <c>*</c> width's or precision's argument, exactly.</summary>
+    private static Int128 Star(object value, string what) => value switch
+    {
+        long l => l,
+        Int128 h => h,
+        bool b => b ? 1 : 0,
+        _ => throw new FormatException(what + " is not integer"),
+    };
 
     private static string Kind(object value) => value switch
     {
@@ -402,7 +421,6 @@ internal static class Printf
         long l => l,
         Int128 h => (long)Int128.Clamp(h, long.MinValue, long.MaxValue),
         bool b => b ? 1 : 0,
-        _ when type == '*' => throw new FormatException("width is not integer"),
         _ => throw TypeError(type, value),
     };
 

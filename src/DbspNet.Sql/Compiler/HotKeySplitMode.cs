@@ -18,6 +18,11 @@ internal static class HotKeySplitMode
     /// <summary>Joins split on a hot key since start (diagnostics).</summary>
     internal static long Built;
 
+    /// <summary>Joins this thread split on a hot key (tests: a compile runs on its caller's thread, and
+    /// <see cref="Built"/> counts the splits of tests running beside it too).</summary>
+    [ThreadStatic]
+    internal static long BuiltOnThisThread;
+
     /// <summary>The hot key of the last join this thread split (tests).</summary>
     [ThreadStatic]
     internal static Core.Collections.StructuralRow? LastHotKey;

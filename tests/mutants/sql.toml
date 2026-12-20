@@ -408,14 +408,14 @@ find    = '''
             Expression.Equal(r, NullObject));
 
         Expression compute;
-        if (resultType is SqlDecimalType decResult)'''
+        if (op == BinOp.Modulo && resultType is SqlDecimalType'''
 replace = '''
         var isNull = Expression.AndAlso(
             Expression.Equal(l, NullObject),
             Expression.Equal(r, NullObject));
 
         Expression compute;
-        if (resultType is SqlDecimalType decResult)'''
+        if (op == BinOp.Modulo && resultType is SqlDecimalType'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ExpressionCompilerTests"
 expect  = "killed"
 
@@ -1568,8 +1568,8 @@ expect  = "killed"
 [[mutant]]
 id      = "list-contains-null-is-false"
 file    = "src/DbspNet.Sql/Expressions/ListFunctions.cs"
-find    = "return value is null ? null : Items(l).Any("
-replace = "return value is null ? false : Items(l).Any("
+find    = "value is null ? null : Items(l).Any("
+replace = "value is null ? false : Items(l).Any("
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ListsDuckDbTests|FullyQualifiedName~DbspNet.Tests.Sql.UnnestTests"
 expect  = "killed"
 
@@ -1901,8 +1901,8 @@ expect  = "killed"
 [[mutant]]
 id      = "printf-h-not-narrowing"
 file    = "src/DbspNet.Sql/Expressions/PrintfFunction.cs"
-find    = "16 => signed ? (ulong)(long)(short)value : (ushort)value,"
-replace = "16 => (ulong)value,"
+find    = "16 => ((Int128)(short)value, (UInt128)(ushort)value),"
+replace = "16 => (value, (UInt128)value),"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbSemanticsTests"
 expect  = "killed"
 
@@ -4406,4 +4406,360 @@ file    = "src/DbspNet.Sql/Expressions/TypedExpressionCompiler.cs"
 find    = "if (lInterval && duckDbDivision is not null) return ExpressionCompiler.DuckDbIntervalDivision(l, Dbl(r), duckDbDivision);"
 replace = "if (lInterval && duckDbDivision is { Length: > 1000 }) return ExpressionCompiler.DuckDbIntervalDivision(l, Dbl(r), duckDbDivision);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbDivisionTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Fixes and additions of 2026-12-20: DuckDB's hash and UBIGINT (docs/design-hugeint.md, "DuckDB's hash"), printf within
+# fmt's limits, a parallel step's error, the blockers walk over loops and LIST and STRUCT keys
+# (docs/design-structural-parallel.md §11), and filters over outer joins (docs/skipped.md, the optimizer).
+
+# DuckDB hashes an INTEGER's bits as an unsigned 32-bit integer...
+[[mutant]]
+id      = "hash-integer-as-64-bits"
+file    = "src/DbspNet.Sql/Expressions/DuckDbHash.cs"
+find    = "int i => Murmur((uint)i),"
+replace = "int i => Murmur((ulong)(long)i),"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.HashDuckDbTests"
+expect  = "killed"
+
+# ...a HUGEINT by both halves...
+[[mutant]]
+id      = "hash-hugeint-low-half-only"
+file    = "src/DbspNet.Sql/Expressions/DuckDbHash.cs"
+find    = "Int128 h => Murmur((ulong)h) ^ Murmur((ulong)(h >> 64)),"
+replace = "Int128 h => Murmur((ulong)h),"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.HashDuckDbTests"
+expect  = "killed"
+
+# ...a REAL by its own 32 bits, -0.0 as 0.0 and NaN as the quiet NaN...
+[[mutant]]
+id      = "hash-real-as-double"
+file    = "src/DbspNet.Sql/Expressions/DuckDbHash.cs"
+find    = "float f => Murmur(f == 0f ? 0U : float.IsNaN(f) ? QuietNaNSingle : BitConverter.SingleToUInt32Bits(f)),"
+replace = "float f => Murmur(BitConverter.DoubleToUInt64Bits(f)),"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.HashDuckDbTests"
+expect  = "killed"
+
+# ...every NaN as C++'s quiet NaN, not .NET's, whose sign bit is set...
+[[mutant]]
+id      = "hash-double-nan-dotnets"
+file    = "src/DbspNet.Sql/Expressions/DuckDbHash.cs"
+find    = "double.IsNaN(d) ? QuietNaNDouble :"
+replace = "double.IsNaN(d) ? BitConverter.DoubleToUInt64Bits(double.NaN) :"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.HashDuckDbTests"
+expect  = "killed"
+
+# ...-0.0 as 0.0...
+[[mutant]]
+id      = "hash-double-negative-zero-kept"
+file    = "src/DbspNet.Sql/Expressions/DuckDbHash.cs"
+find    = "double d => Murmur(d == 0.0 ? 0UL :"
+replace = "double d => Murmur(BitConverter.DoubleToUInt64Bits(d) == 0 ? 0UL :"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.HashDuckDbTests"
+expect  = "killed"
+
+# ...a DECIMAL in its storage width: 64 bits up to precision 18...
+[[mutant]]
+id      = "hash-decimal-18-as-128"
+file    = "src/DbspNet.Sql/Expressions/DuckDbHash.cs"
+find    = "<= 18 => Murmur((ulong)(long)m.Mantissa),"
+replace = "<= 18 => Murmur((ulong)m.Mantissa) ^ Murmur((ulong)(m.Mantissa >> 64)),"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.HashDuckDbTests"
+expect  = "killed"
+
+# ...32 bits up to precision 9...
+[[mutant]]
+id      = "hash-decimal-9-as-64"
+file    = "src/DbspNet.Sql/Expressions/DuckDbHash.cs"
+find    = "<= 9 => Murmur((uint)(int)m.Mantissa),"
+replace = "<= 9 => Murmur((ulong)(long)m.Mantissa),"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.HashDuckDbTests"
+expect  = "killed"
+
+# ...text seeded with its length...
+[[mutant]]
+id      = "hash-text-without-length"
+file    = "src/DbspNet.Sql/Expressions/DuckDbHash.cs"
+find    = "var h = 0xe17a1465UL ^ ((ulong)bytes.Length * 0xc6a4a7935bd1e995UL);"
+replace = "var h = 0xe17a1465UL;"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.HashDuckDbTests"
+expect  = "killed"
+
+# ...the last bytes of text read little-endian, padded with zeros...
+[[mutant]]
+id      = "hash-text-tail-shifted"
+file    = "src/DbspNet.Sql/Expressions/DuckDbHash.cs"
+find    = "h ^= BinaryPrimitives.ReadUInt64LittleEndian(rest);"
+replace = "h ^= BinaryPrimitives.ReadUInt64LittleEndian(rest) >> 8;"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.HashDuckDbTests"
+expect  = "killed"
+
+# ...a DATE's days as 32 bits (a date before 1970 tells)...
+[[mutant]]
+id      = "hash-date-as-64-bits"
+file    = "src/DbspNet.Sql/Expressions/DuckDbHash.cs"
+find    = "Date32 d => Murmur((uint)d.Days),"
+replace = "Date32 d => Murmur((ulong)(long)d.Days),"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.HashDuckDbTests"
+expect  = "killed"
+
+# ...an INTERVAL normalized: days carried into months of 30...
+[[mutant]]
+id      = "hash-interval-days-not-carried"
+file    = "src/DbspNet.Sql/Expressions/DuckDbHash.cs"
+find    = "var carryMonths = days / 30;"
+replace = "var carryMonths = 0L;"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.HashDuckDbTests"
+expect  = "killed"
+
+# ...with remainders that are not negative...
+[[mutant]]
+id      = "hash-interval-negative-not-borrowed"
+file    = "src/DbspNet.Sql/Expressions/DuckDbHash.cs"
+find    = "if (micros < 0)"
+replace = "if (micros < long.MinValue + 1)"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.HashDuckDbTests"
+expect  = "killed"
+
+# ...a NULL or empty list adds nothing to the hash of several values...
+[[mutant]]
+id      = "hash-null-list-combined"
+file    = "src/DbspNet.Sql/Expressions/DuckDbHash.cs"
+find    = "if (value is StructuralRow list)"
+replace = "if (value is not StructuralRow list) { h = Combine(h, NullHash); } else"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.HashDuckDbTests"
+expect  = "killed"
+
+# ...a STRUCT starts from its first field's hash...
+[[mutant]]
+id      = "hash-struct-first-field-combined"
+file    = "src/DbspNet.Sql/Expressions/DuckDbHash.cs"
+find    = "var h = First(row?[0], s.Fields[0].Type);"
+replace = "var h = CombineInto(NullHash, row?[0], s.Fields[0].Type);"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.HashDuckDbTests"
+expect  = "killed"
+
+# ...the hash so far mixed before the next one is XORed in...
+[[mutant]]
+id      = "hash-combine-not-mixed"
+file    = "src/DbspNet.Sql/Expressions/DuckDbHash.cs"
+find    = "a ^= a >> 32;"
+replace = "a ^= 0;"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.HashDuckDbTests"
+expect  = "killed"
+
+# ...NULL as DuckDB's constant...
+[[mutant]]
+id      = "hash-null-constant"
+file    = "src/DbspNet.Sql/Expressions/DuckDbHash.cs"
+find    = "public const ulong NullHash = 0xbf58476d1ce4e5b9UL;"
+replace = "public const ulong NullHash = 0UL;"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.HashDuckDbTests"
+expect  = "killed"
+
+# A CAST to UBIGINT is range-checked...
+[[mutant]]
+id      = "ubigint-cast-not-checked"
+file    = "src/DbspNet.Sql/Plan/TypeInference.cs"
+find    = "\"UBIGINT\" => 64,"
+replace = "\"UBIGINT\" => 0,"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.HashDuckDbTests"
+expect  = "killed"
+
+# ...from 0...
+[[mutant]]
+id      = "ubigint-negative-allowed"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "value >= 0 && value <= ulong.MaxValue ? value"
+replace = "value <= ulong.MaxValue ? value"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.HashDuckDbTests"
+expect  = "killed"
+
+# STRING is VARCHAR (Logica's casts)...
+[[mutant]]
+id      = "string-is-not-varchar"
+file    = "src/DbspNet.Sql/Parser/Parser.cs"
+find    = "case TokenKind.Identifier when t.Text == \"string\":"
+replace = "case TokenKind.Identifier when t.Text == \"strings\":"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.HashDuckDbTests"
+expect  = "killed"
+
+# printf: a width past the int is too big, not that many characters...
+[[mutant]]
+id      = "printf-width-clamped"
+file    = "src/DbspNet.Sql/Expressions/PrintfFunction.cs"
+find    = "spec.Width = w < -int.MaxValue || w > int.MaxValue ? throw TooBig() : (int)Int128.Abs(w);"
+replace = "spec.Width = (int)Int128.Min(Int128.Abs(Int128.Max(w, -long.MaxValue)), int.MaxValue);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbSemanticsTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbSemanticsDuckDbTests.PrintfLimits"
+expect  = "killed"
+
+# ...a precision past the int too...
+[[mutant]]
+id      = "printf-precision-below-int-is-zero"
+file    = "src/DbspNet.Sql/Expressions/PrintfFunction.cs"
+find    = "spec.Precision = n < int.MinValue || n > int.MaxValue ? throw TooBig() : Math.Max((int)n, 0);"
+replace = "spec.Precision = n < 0 ? 0 : (int)Int128.Min(n, int.MaxValue);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbSemanticsTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbSemanticsDuckDbTests.PrintfLimits"
+expect  = "killed"
+
+# ...a number written in the format too...
+[[mutant]]
+id      = "printf-written-number-clamped"
+file    = "src/DbspNet.Sql/Expressions/PrintfFunction.cs"
+find    = "                throw TooBig();"
+replace = "                n = int.MaxValue;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbSemanticsTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbSemanticsDuckDbTests.PrintfLimits"
+expect  = "killed"
+
+# ...a precision of another type is not a width...
+[[mutant]]
+id      = "printf-precision-says-width"
+file    = "src/DbspNet.Sql/Expressions/PrintfFunction.cs"
+find    = "var n = Star(args.Next(), \"precision\");"
+replace = "var n = Star(args.Next(), \"width\");"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbSemanticsTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbSemanticsDuckDbTests.PrintfLimits"
+expect  = "killed"
+
+# A parallel step raises its first worker's failure itself, as the serial step does...
+[[mutant]]
+id      = "parallel-step-raises-the-aggregate"
+file    = "src/DbspNet.Sql/Compiler/ParallelStepErrors.cs"
+find    = "ExceptionDispatchInfo.Throw(first);"
+replace = "ExceptionDispatchInfo.Throw(e);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ParallelStepErrorTests"
+expect  = "killed"
+
+# ...the typed parallel query's step too...
+[[mutant]]
+id      = "parallel-typed-step-raises-the-aggregate"
+file    = "src/DbspNet.Sql/Compiler/ParallelTypedCompiledQuery.cs"
+find    = "public void Step() => ParallelStepErrors.Step(Circuit);"
+replace = "public void Step() => Circuit.Step();"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ParallelStepErrorTests"
+expect  = "killed"
+
+# The blockers walk takes a CTE once...
+[[mutant]]
+id      = "blockers-cte-walked-per-read"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "return Once(c.Cte, () => Walk(c.Cte.Plan));"
+replace = "return Walk(c.Cte.Plan);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.MutuallyRecursiveTests.ParallelBlockers"
+expect  = "killed"
+
+# ...and a loop once, however many of its bindings are read...
+[[mutant]]
+id      = "blockers-loop-walked-per-binding"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "return Once(r.Loop, () =>"
+replace = "return Once(new object(), () =>"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.MutuallyRecursiveTests.ParallelBlockers"
+expect  = "killed"
+
+# A LIST key shards...
+[[mutant]]
+id      = "nested-list-not-hashable"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "SqlListType l => l.Element is SqlNullType || IsHashableType(l.Element),"
+replace = "SqlListType l => false,"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NestedPartitionHashTests|FullyQualifiedName~DbspNet.Tests.Sql.StablePartitionHashTests"
+expect  = "killed"
+
+# ...a STRUCT key too...
+[[mutant]]
+id      = "nested-struct-not-hashable"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "SqlStructType s => s.Fields.All(f => f.Type is SqlNullType || IsHashableType(f.Type)),"
+replace = "SqlStructType s => false,"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NestedPartitionHashTests|FullyQualifiedName~DbspNet.Tests.Sql.StablePartitionHashTests"
+expect  = "killed"
+
+# ...an element hashed by its value, an INTEGER as the BIGINT of it...
+[[mutant]]
+id      = "nested-integer-widths-apart"
+file    = "src/DbspNet.Sql/Compiler/StablePartitionHash.cs"
+find    = "        int i => Of((long)i),"
+replace = "        int i => Of(i),"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NestedPartitionHashTests|FullyQualifiedName~DbspNet.Tests.Sql.StablePartitionHashTests"
+expect  = "killed"
+
+# ...a nested value's arity in its hash (pinned)...
+[[mutant]]
+id      = "nested-arity-dropped"
+file    = "src/DbspNet.Sql/Compiler/StablePartitionHash.cs"
+find    = "hashes[0] = NestedSeed ^ value.Count;"
+replace = "hashes[0] = NestedSeed;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NestedPartitionHashTests|FullyQualifiedName~DbspNet.Tests.Sql.StablePartitionHashTests"
+expect  = "killed"
+
+# ...the fingerprint of a program without nested columns unchanged...
+[[mutant]]
+id      = "nested-fingerprint-for-every-program"
+file    = "src/DbspNet.Sql/Compiler/StablePartitionHash.cs"
+find    = "nested ? StableHash.Combine(Fingerprint, NestedFingerprint) : Fingerprint;"
+replace = "StableHash.Combine(Fingerprint, NestedFingerprint);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NestedPartitionHashTests|FullyQualifiedName~DbspNet.Tests.Sql.StablePartitionHashTests"
+expect  = "killed"
+
+# ...and a nested program's its own...
+[[mutant]]
+id      = "nested-fingerprint-for-no-program"
+file    = "src/DbspNet.Sql/Compiler/StablePartitionHash.cs"
+find    = "nested ? StableHash.Combine(Fingerprint, NestedFingerprint) : Fingerprint;"
+replace = "Fingerprint;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NestedPartitionHashTests|FullyQualifiedName~DbspNet.Tests.Sql.StablePartitionHashTests"
+expect  = "killed"
+
+# ...also where the nested value is made in a view...
+[[mutant]]
+id      = "nested-columns-of-tables-only"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "return tables.Any(Nested) || plans.Any(Walk);"
+replace = "return tables.Any(Nested);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NestedPartitionHashTests|FullyQualifiedName~DbspNet.Tests.Sql.StablePartitionHashTests"
+expect  = "killed"
+
+# A conjunct on a NULL-padded side stays above the join: both sides of a FULL join...
+[[mutant]]
+id      = "optimizer-full-join-takes-left-conjuncts"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "var leftTakes = join.JoinType is JoinType.Inner or JoinType.LeftOuter;"
+replace = "var leftTakes = join.JoinType is JoinType.Inner or JoinType.LeftOuter or JoinType.FullOuter;"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.OuterJoinFiltersDuckDbTests"
+expect  = "killed"
+
+# ...
+[[mutant]]
+id      = "optimizer-full-join-takes-right-conjuncts"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "var rightTakes = join.JoinType is JoinType.Inner or JoinType.RightOuter;"
+replace = "var rightTakes = join.JoinType is JoinType.Inner or JoinType.RightOuter or JoinType.FullOuter;"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.OuterJoinFiltersDuckDbTests"
+expect  = "killed"
+
+# ...the right side of a LEFT join...
+[[mutant]]
+id      = "optimizer-left-join-takes-right-conjuncts"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "var rightTakes = join.JoinType is JoinType.Inner or JoinType.RightOuter;"
+replace = "var rightTakes = join.JoinType is JoinType.Inner or JoinType.RightOuter or JoinType.LeftOuter;"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.OuterJoinFiltersDuckDbTests"
+expect  = "killed"
+
+# ...the left side of a RIGHT join...
+[[mutant]]
+id      = "optimizer-right-join-takes-left-conjuncts"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "var leftTakes = join.JoinType is JoinType.Inner or JoinType.LeftOuter;"
+replace = "var leftTakes = join.JoinType is JoinType.Inner or JoinType.LeftOuter or JoinType.RightOuter;"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.OuterJoinFiltersDuckDbTests"
+expect  = "killed"
+
+# ...and what stays above keeps its written order, a guard first...
+[[mutant]]
+id      = "optimizer-conjuncts-over-both-sides-first"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "                keepAbove.Add(c);"
+replace = "                keepAbove.Insert(0, c);"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.OuterJoinFiltersDuckDbTests"
 expect  = "killed"

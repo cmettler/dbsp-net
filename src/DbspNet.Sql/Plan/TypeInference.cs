@@ -23,6 +23,10 @@ internal static class TypeInference
         "SMALLINT" or "TINYINT" => new SqlIntegerType(nullable),
         "BIGINT" => new SqlBigintType(nullable),
         "HUGEINT" => new SqlHugeintType(nullable),
+        // DuckDB's UBIGINT, the type of its hash: no native unsigned type, so a HUGEINT holding the value, 0 to
+        // 2^64 - 1; a CAST to it range-checks (ResolvedCast.NarrowIntegerBits 64). Arithmetic on it is a HUGEINT's,
+        // which does not fail where DuckDB's leaves that range (docs/design-hugeint.md, "DuckDB's hash").
+        "UBIGINT" => new SqlHugeintType(nullable),
         "REAL" => new SqlRealType(nullable),
         "DOUBLE PRECISION" => new SqlDoubleType(nullable),
         "DECIMAL" => new SqlDecimalType(spec.Parameter1 ?? 38, spec.Parameter2 ?? 0, nullable),
@@ -65,11 +69,12 @@ internal static class TypeInference
     }
 
     /// <summary>The width a CAST to <paramref name="spec"/> range-checks to: 16 for SMALLINT,
-    /// 8 for TINYINT, 0 for any other type.</summary>
+    /// 8 for TINYINT, 64 for UBIGINT (unsigned: 0 to 2^64 - 1, on a HUGEINT), 0 for any other type.</summary>
     public static int NarrowIntegerBits(SqlTypeSpec spec) => spec.Name switch
     {
         "SMALLINT" => 16,
         "TINYINT" => 8,
+        "UBIGINT" => 64,
         _ => 0,
     };
 

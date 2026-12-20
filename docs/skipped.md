@@ -1001,7 +1001,9 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
   does not fit (Feldera's conversion panics there).
   Since 5b2 (DuckDB's names and meaning): `MOD` (as `%`), `POW`, `SIN`, `COS`, `TAN`, `COT`,
   `ASIN`, `ACOS`, `ATAN`, `ATAN2`, `DEGREES`, `RADIANS`, `PI`, `PRINTF` (DuckDB's fork of fmt's
-  printf), the aggregate `ANY_VALUE` (the smallest value: a function of the group, where
+  printf; since 2026-12-20 within fmt's limits, a width or precision past the 32-bit `int` an error,
+  `docs/design-data-errors.md`), `HASH` (DuckDB's bits, a HUGEINT for its UBIGINT, since 2026-12-20,
+  `docs/design-hugeint.md`), the aggregate `ANY_VALUE` (the smallest value: a function of the group, where
   DuckDB's is its first in scan order), `GROUP BY` of a position (it was a constant key, one
   group, silently), casts VARCHAR to BOOLEAN and BOOLEAN to a number, and `SqlDialect.DuckDb`
   (a DOUBLE, REAL or BOOLEAN written as text as DuckDB writes it; since 2026-12-19 a TIME and an
@@ -1156,7 +1158,13 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
 
 - **[P1]** Logical-plan optimizer — partial. <c>DbspNet.Sql.Optimizer.PlanOptimizer</c>
   does predicate pushdown (through Project, InnerJoin + outer-join-safe,
-  UnionAll, Distinct, Difference; adjacent-filter merging), projection
+  UnionAll, Distinct, Difference; adjacent-filter merging; since 2026-12-20 a
+  conjunct on a NULL-padded side stays above the join, which for a FULL join is
+  every side-only conjunct: FULL took them below it, and the optimized path, so
+  every program, returned the other side's unmatched rows padded; the join is not
+  reduced to an inner or one-sided one under a conjunct that rejects its padded
+  rows, as a fuller optimizer would, and kept-above conjuncts keep their written
+  order, so a guard still comes first), projection
   composition, and aggregate-input column pruning (inserts a narrowing
   <c>ProjectPlan</c> between <c>AggregatePlan</c> and its input when
   the input carries more columns than the aggregate references). Still

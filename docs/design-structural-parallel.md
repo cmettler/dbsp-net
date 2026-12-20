@@ -529,3 +529,50 @@ stay equal to a batch re-computation over three Delta batches.
 already gets from `TryCompileProgramParallel`: a view whose gathered delta and summed integral equal
 the serial program's. Add it to `ParallelProgramRunnerTests.ProgramSql`, which checks exactly that
 through the runner.
+
+## 11. Fixes of 2026-12-20
+
+### 11.1 The blockers walk and recursive loops
+
+`SqlProgram.ParallelBlockers` (and `PlanToCircuit.ParallelBlockers`) overflowed the stack on any program with a
+`WITH RECURSIVE` or `WITH MUTUALLY RECURSIVE` loop, whatever its column types; a stack overflow ends the process.
+The walk that collects every blocker went on into a refused node's children: into a loop's bodies, whose scans
+of the loop's bindings lead back to the loop, round and round. The walk now keeps the verdict of each CTE and
+each loop it has walked (`CollectParallelBlockers`' `seen`): a CTE read in several places is walked once, a scan
+that leads back into a loop being walked adds nothing, and a loop is named once ("recursive CTE"), however many
+of its bindings are read. `CanCompileParallel`, which stops at the first blocker, gives the same answers.
+`MutuallyRecursiveTests.ParallelBlockers_NameEachLoopOnce` holds it for a loop of one binding, of two that read
+each other, and for `WITH RECURSIVE`.
+
+### 11.2 Nested values: LIST and STRUCT keys
+
+A parallel program shards LIST and STRUCT values. Before, `StablePartitionHash` had no hash for them, so a
+parallel program could not read a table with such a column (its rows are split by a hash of the whole row), and
+a GROUP BY, join key, DISTINCT or partition over one was a blocker.
+
+- **The hash.** `StablePartitionHash.OfNested` hashes a list or struct (a `StructuralRow` of its elements or
+  fields) by its content: its arity, then each element, recursively, through `StableHash.Combine`. It is
+  consistent with the value's equality (a row's, element by element): an element hashes by its value, not by
+  which CLR type holds it where two can hold one value, so an INTEGER, a BIGINT and a HUGEINT of one value hash
+  alike, a REAL as the DOUBLE it widens to, -0.0 as 0.0 and every NaN as one. An element of the untyped NULL
+  literal is NULL. `IsHashableType` accepts a list or struct whose element types are hashable.
+- **The fingerprint.** Every parallel snapshot records `StablePartitionHash.Fingerprint`
+  (`ParallelSnapshotManifest.PartitionHash`; the checkpoint corpus pins it at 1117521462), and a restore refuses a snapshot whose fingerprint differs. A program with a
+  LIST or STRUCT column anywhere in its tables or plans records `FingerprintFor(nested: true)`, the fingerprint
+  combined with `NestedFingerprint` (the nested hash of a few values); every other program records the
+  fingerprint as before. So every snapshot written before nested values could be sharded still restores, and a
+  later change of the nested hash refuses the snapshots of nested programs instead of putting their keys on
+  other workers.
+- **Tests.** `NestedPartitionHashTests` runs a program over two tables with INTEGER, BIGINT and HUGEINT lists,
+  a struct of a list and a struct, at two and three workers, against the serial program after every step of
+  random inserts and deletes: the tables themselves, GROUP BY a list and a struct, DISTINCT, joins on a list,
+  on a struct and on an INTEGER list against a BIGINT one, a LEFT join with a residual (whose preserved side is
+  shuffled by its whole row), COUNT(DISTINCT) of a list and of a struct, and keys of nested lists and structs.
+  A checkpoint of it restores and continues equal, and a program without nested columns keeps the fingerprint.
+  `StablePartitionHashTests` pins the nested hash and checks its consistency with equality.
+
+### 11.3 A failed step raises the serial error
+
+A data error in a parallel step raises the exception itself, as the serial step does, not the
+`AggregateException` the parallel circuit gathers: [design-data-errors.md](design-data-errors.md), "Parallel
+steps".

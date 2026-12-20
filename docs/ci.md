@@ -454,3 +454,13 @@ fails again at the same assertion.
 
 PR #11 had fixed an earlier variant of this test, a real CI flake: gen0 survivors weren't always
 promoted. That cause was different. CI runs Release, so it never saw this one.
+
+### A count other tests share: HotKeySplitTests (2026-12-20)
+
+`HotKeySplitTests.No_split_at_one_worker` failed now and then in the full suite. It read
+`HotKeySplitMode.Built`, the process-wide count of joins split on a hot key, before and after a serial
+compile, and a test compiling a parallel program at the same time could split a join in between. The
+count is diagnostics, shared by design. The test now reads `HotKeySplitMode.BuiltOnThisThread`, the
+splits made on its own thread: a compile builds on its caller's thread, as `HotKeySplitMode.Enabled` and
+`LastHotKey`, also thread-local, already rely on. The test then compiles a parallel program on the same
+thread and checks that the count sees that split, so it cannot pass by counting nothing.

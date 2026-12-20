@@ -108,7 +108,9 @@ public sealed record ResolvedCast(ResolvedExpression Operand, SqlType Type, bool
     /// <summary>
     /// A cast written to SMALLINT (16) or TINYINT (8), which are stored as INTEGER: the result
     /// is range-checked to that width, and a value outside it is an <see cref="OverflowException"/>.
-    /// 0 for every other cast. A rewriter that rebuilds the node must use <c>with</c> to keep it.
+    /// 64 for a cast written to UBIGINT, stored as HUGEINT: the result is range-checked to 0 to 2^64 - 1,
+    /// with DuckDB's message. 0 for every other cast. A rewriter that rebuilds the node must use <c>with</c>
+    /// to keep it.
     /// </summary>
     public int NarrowIntegerBits { get; init; }
 

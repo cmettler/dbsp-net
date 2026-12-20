@@ -132,6 +132,38 @@ BIGINT, which raised past 2^63. A loop that counts paths passes that easily. Dbs
 - **Block storage.** HUGEINT has no block encoding (`CellKind`): a trace with a HUGEINT column stays
   managed, as one with a STRUCT or LIST column does.
 
+## DuckDB's hash (2026-12-20)
+
+`hash(value, …)` is DuckDB 2.0.1's, bit for bit (`Expressions/DuckDbHash.cs`, from DuckDB's `src/common/types/hash.cpp`,
+`src/common/vector_operations/vector_hash.cpp` and `DataChunk::Hash`). Logica's `Fingerprint` and `NaturalHash`, and
+the `UniformHash` and `NormalHash` built on them, are `hash` of a value's text.
+
+- **The result is a HUGEINT.** DuckDB's is a UBIGINT, which DbspNet does not have. A HUGEINT holds the same unsigned
+  value, 0 to 2^64 - 1, so integer division, modulo, comparison and the text of it are DuckDB's. Logicanet prints
+  `NaturalHash(x)` for DbspNet as `CAST(hash(cast(x as string)) // cast(2 as ubigint) AS BIGINT)`, and DbspNet gives
+  DuckDB's value for it. A BIGINT with the same bits would be negative for half of the values, so `// 2` and `% n`
+  would be wrong for them; a DECIMAL would divide as a DECIMAL. The result is never NULL.
+- **Per type**, as DuckDB's physical type decides. An integer of 32 bits or fewer (INTEGER, and so SMALLINT and
+  TINYINT, which DbspNet holds as INTEGER; BOOLEAN; a DATE's days) is `MurmurHash64` of its bits as an unsigned 32-bit
+  integer; a BIGINT, a TIME and a TIMESTAMP (microseconds) of their 64 bits; a HUGEINT the hash of its low half XOR the
+  hash of its high half. A negative INTEGER and the same BIGINT hash apart. A REAL or DOUBLE hashes by its bits, -0.0 as
+  0.0 and every NaN as C++'s quiet NaN (`0x7FC00000`, `0x7FF8000000000000`; .NET's NaN constants have the sign bit
+  set). A DECIMAL hashes its unscaled value in its storage width: 16 or 32 bits up to precision 9, 64 bits up to 18,
+  else 128. A VARCHAR hashes its UTF-8 bytes, eight at a time. An INTERVAL is normalized (microseconds carried into
+  days, days into months of 30, the remainders not negative), and the hashes of its days, months and microseconds are
+  XORed. NULL is `0xbf58476d1ce4e5b9`.
+- **Nested values.** A STRUCT is its first field's hash with each other field combined in (DuckDB's
+  `CombineHashScalar`); a NULL struct hashes as one whose fields are NULL. A LIST is its first element's hash with
+  each other element combined in; an empty or NULL list is the NULL hash.
+- **Several arguments.** The first one's hash, each other one combined in. A STRUCT argument adds its fields one by
+  one, a LIST its elements, and an empty or NULL list adds nothing: `hash(1, {'a': 2, 'b': 3})`, `hash(1, [2, 3])` and
+  `hash(1, 2, 3)` are equal.
+- **`ubigint` and `string`.** Logica's SQL casts to them. `UBIGINT` (and `UINT64`) is a HUGEINT, and a CAST to it is
+  range-checked to 0 to 2^64 - 1 with DuckDB's message (`Type INT32 with value -1 can't be cast because the value is
+  out of range for the destination type UINT64`; of a DECIMAL `Failed to cast decimal value -2 to type UINT64`), on
+  both compile paths; `TRY_CAST` gives NULL. `STRING` is VARCHAR.
+- `hash` compiles on the structural path only: a query that calls it falls back from the typed path.
+
 ## Differences from DuckDB
 
 - A `SUM` or `AVG` past the range raises iff the true total is past it; DuckDB raises when its running sum
@@ -160,6 +192,15 @@ BIGINT, which raised past 2^63. A loop that counts paths passes that easily. Dbs
   `1_000`, which DuckDB reads (BIGINT's reader neither).
 - No literal is a `UHUGEINT` or a `BIGNUM`, and `-170141183460469231731687303715884105728` cannot be
   written as a literal (its digits are past the range); `-170141183460469231731687303715884105727 - 1` can.
+- A UBIGINT (and so `hash`'s result) is a HUGEINT, and its arithmetic is a HUGEINT's: `hash(a) + hash(b)` past
+  2^64 - 1 and `CAST(2 AS UBIGINT) - 3` give the HUGEINT's value where DuckDB raises `Overflow in addition of UINT64`
+  and `Overflow in subtraction of UINT64`; a column of it is a HUGEINT column. Only a CAST to UBIGINT checks the range.
+- A DECIMAL hashes in the storage width of DbspNet's type of it. DbspNet types a decimal literal `DECIMAL(38, s)`
+  (above) where DuckDB gives it the precision of its digits, so a negative literal hashes apart (`hash(-1.5)`); a
+  column's declared `DECIMAL(p, s)` hashes as DuckDB's.
+- The message of a DOUBLE or VARCHAR cast to UBIGINT out of range names the integer the value became; DuckDB's names
+  the value (`Type DOUBLE with value 1e+20`, `Could not convert string '-1'`). DuckDB adds ` when casting from source
+  column x` to a column's message; DbspNet's casts never add it.
 
 ## Tests
 
@@ -173,6 +214,12 @@ BIGINT, which raised past 2^63. A loop that counts paths passes that easily. Dbs
 - `EndToEnd/HugeintDuckDbTests`: seventeen queries against DuckDB 2.0.1 after every step of random
   histories, values near ±2^31, ±2^63 and ±2^127, on four compile paths, each column's type checked
   against DuckDB's `DESCRIBE`; a step DuckDB refuses with an overflow must be refused by every path.
+- `EndToEnd/HashDuckDbTests` (2026-12-20): `hash` against DuckDB 2.0.1, bit for bit: constants of every type, NULL
+  and the edges (NaN payloads, -0.0, the 8-byte boundaries of text, a DECIMAL in each storage width, an INTERVAL
+  normalized, nested and several values); 480 random rows of 23 columns, one of each type and nesting (lists of
+  lists, lists of structs, structs of lists and structs), each hashed alone and in 11 combinations; Logica's
+  `Fingerprint` as Logicanet prints it, over 300 random rows of a table; and casts to UBIGINT and STRING on the
+  structural and the typed path, values and messages.
 - `EndToEnd/RecursionAgainstIteratedDuckDbTests`: walk counts past 2^63 and BIGINT sums into a HUGEINT, in
   rounds, under the DuckDB dialect.
 - `Arrow/HugeintArrowTests`, `Persistence/HugeintSnapshotTests`: the Arrow mapping, the export check, the
