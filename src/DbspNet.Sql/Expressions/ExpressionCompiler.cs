@@ -472,12 +472,12 @@ public static class ExpressionCompiler
         var isNull = Expression.OrElse(
             Expression.Equal(l, NullObject),
             Expression.Equal(r, NullObject));
-        var compute = EmitTemporalCompute(bin.Operator, l, bin.Left.Type, r, bin.Right.Type, bin.DuckDbDivision);
+        var compute = EmitTemporalCompute(bin.Operator, l, bin.Left.Type, r, bin.Right.Type, bin.Type, bin.DuckDbDivision);
         return Expression.Condition(isNull, NullObject, Expression.Convert(compute, typeof(object)));
     }
 
     private static Expression EmitTemporalCompute(
-        BinOp op, Expression l, SqlType lt, Expression r, SqlType rt, string? duckDbDivision)
+        BinOp op, Expression l, SqlType lt, Expression r, SqlType rt, SqlType result, string? duckDbDivision)
     {
         var lInterval = lt is SqlIntervalType;
         var rInterval = rt is SqlIntervalType;
@@ -489,6 +489,16 @@ public static class ExpressionCompiler
         Expression ToDouble(Expression e, SqlType t) => t is SqlHugeintType
             ? Expression.Call(typeof(HugeintRuntime).GetMethod(nameof(HugeintRuntime.ToDouble))!, Expression.Convert(e, typeof(Int128)))
             : Expression.Convert(Expression.Convert(e, ClrOf(t)), typeof(double));
+
+        // DuckDB's DATE arithmetic (SqlDialect.DuckDb), which the result type says: DATE ± INTERVAL a TIMESTAMP,
+        // DATE ± INTEGER a DATE, DATE - DATE a BIGINT.
+        if (TemporalArithmetic.DuckDbDateMethod(op, lt, rt, result) is { } duckDb)
+        {
+            var dateFirst = lt is SqlDateType;
+            var (date, other, otherType) = dateFirst ? (l, r, rt) : (r, l, lt);
+            return CallTemporal(
+                duckDb, Expression.Convert(date, typeof(Date32)), otherType is SqlIntervalType ? Iv(other) : Expression.Convert(other, ClrOf(otherType)));
+        }
 
         switch (op)
         {
@@ -759,7 +769,7 @@ public static class ExpressionCompiler
     /// <summary><paramref name="cast"/> applied to an already-built operand (only the cast's
     /// operand <em>type</em> is read).</summary>
     internal static Expression CastValue(ResolvedCast cast, Expression operand) =>
-        cast.Operand.Type == cast.Type && cast.NarrowIntegerBits == 0 ? operand : BuildCastValue(cast, operand);
+        cast.Operand.Type == cast.Type && cast.NarrowIntegerBits == 0 && cast.NestedNarrowing is null ? operand : BuildCastValue(cast, operand);
 
     /// <summary>
     /// A STRUCT cast to a STRUCT, its fields mapped as DuckDB maps them (<see cref="SqlStructType.CastMapping"/>:
@@ -782,9 +792,10 @@ public static class ExpressionCompiler
 
             var source = from.Fields[sources[i]].Type;
             var target = to.Fields[i].Type;
-            fields[i] = source.WithNullable(true) == target.WithNullable(true)
+            var part = NestedNarrowingText.Field(cast.NestedNarrowing, i);
+            fields[i] = source.WithNullable(true) == target.WithNullable(true) && part is null
                 ? null
-                : CompileScalar(Inner(cast, new ResolvedColumn(0, source), target));
+                : CompileScalar(Inner(cast, new ResolvedColumn(0, source), target, part));
         }
 
         return Expression.Call(
@@ -794,13 +805,16 @@ public static class ExpressionCompiler
 
     /// <summary>The cast of a part of a value <paramref name="outer"/> casts (a field, an element), built when
     /// <paramref name="outer"/> is compiled: as safe as it, and stamped with its dialect's rules, which the
-    /// resolver took from the dialect in force then (now another may be).</summary>
-    private static ResolvedCast Inner(ResolvedCast outer, ResolvedExpression operand, SqlType target) =>
+    /// resolver took from the dialect in force then (now another may be), and with the range check of the part
+    /// (<paramref name="narrowing"/>, its share of <see cref="ResolvedCast.NestedNarrowing"/>; 2026-12-21).</summary>
+    private static ResolvedCast Inner(ResolvedCast outer, ResolvedExpression operand, SqlType target, string? narrowing) =>
         new(operand, target, outer.Safe)
         {
             NumericEpochMillis = outer.NumericEpochMillis,
             StrictIntegerText = outer.StrictIntegerText,
             DuckDbText = outer.DuckDbText,
+            NarrowIntegerBits = NestedNarrowingText.Bits(narrowing),
+            NestedNarrowing = NestedNarrowingText.Nested(narrowing),
         };
 
     /// <summary>
@@ -813,7 +827,7 @@ public static class ExpressionCompiler
         var text = new SqlVarcharType(null, true);
         if (cast.Type is SqlListType list)
         {
-            var element = CompileScalar(Inner(cast, new ResolvedColumn(0, text), list.Element.WithNullable(true)));
+            var element = CompileScalar(Inner(cast, new ResolvedColumn(0, text), list.Element.WithNullable(true), NestedNarrowingText.Element(cast.NestedNarrowing)));
             return Expression.Call(
                 typeof(NestedText).GetMethod(nameof(NestedText.ToList))!,
                 operand, Expression.Constant(element), Expression.Constant(cast.Type.WithNullable(false).Display));
@@ -821,7 +835,7 @@ public static class ExpressionCompiler
 
         var to = (SqlStructType)cast.Type;
         var fields = to.Fields
-            .Select(f => CompileScalar(Inner(cast, new ResolvedColumn(0, text), f.Type)))
+            .Select((f, i) => CompileScalar(Inner(cast, new ResolvedColumn(0, text), f.Type, NestedNarrowingText.Field(cast.NestedNarrowing, i))))
             .ToArray();
         return Expression.Call(
             typeof(NestedText).GetMethod(nameof(NestedText.ToStruct))!,
@@ -832,13 +846,23 @@ public static class ExpressionCompiler
             Expression.Constant(cast.Type.WithNullable(false).Display));
     }
 
+    /// <summary>A LIST or a STRUCT cast to VARCHAR, DuckDB's text of it (<see cref="NestedToText"/>; the resolver allows
+    /// it under <see cref="SqlDialect.DuckDb"/>): each scalar part cast to VARCHAR as the cast is.</summary>
+    private static Expression BuildNestedToTextCast(ResolvedCast cast, Expression operand)
+    {
+        var text = new SqlVarcharType(null, true);
+        var writer = new NestedToText(
+            cast.Operand.Type, part => CompileScalar(Inner(cast, new ResolvedColumn(0, part.WithNullable(true)), text, null)));
+        return Expression.Call(Expression.Constant(writer), typeof(NestedToText).GetMethod(nameof(NestedToText.Text))!, operand);
+    }
+
     /// <summary>A LIST cast to a LIST (the resolver allows no other): each element cast to the new element
     /// type; a NULL list stays NULL.</summary>
     private static Expression BuildListCast(ResolvedCast cast, Expression operand)
     {
         var from = ((SqlListType)cast.Operand.Type).Element;
         var to = ((SqlListType)cast.Type).Element;
-        var element = CompileScalar(Inner(cast, new ResolvedColumn(0, from), to));
+        var element = CompileScalar(Inner(cast, new ResolvedColumn(0, from), to, NestedNarrowingText.Element(cast.NestedNarrowing)));
         return Expression.Call(
             typeof(ListValues).GetMethod(nameof(ListValues.Cast))!, operand, Expression.Constant(element));
     }
@@ -851,8 +875,11 @@ public static class ExpressionCompiler
             0 => value,
             64 => Expression.Call(typeof(SqlCasts).GetMethod(nameof(SqlCasts.CheckUbigintBoxed))!,
                 value, Expression.Constant(SqlCasts.UbigintSource(cast.Operand.Type))),
-            _ => Expression.Call(typeof(SqlCasts).GetMethod(nameof(SqlCasts.CheckNarrowBoxed))!,
-                value, Expression.Constant(cast.NarrowIntegerBits)),
+            _ => cast.DuckDbText
+                ? Expression.Call(typeof(SqlCasts).GetMethod(nameof(SqlCasts.CheckNarrowDuckDbBoxed))!,
+                    value, Expression.Constant(cast.NarrowIntegerBits), Expression.Constant(SqlCasts.UbigintSource(cast.Operand.Type)))
+                : Expression.Call(typeof(SqlCasts).GetMethod(nameof(SqlCasts.CheckNarrowBoxed))!,
+                    value, Expression.Constant(cast.NarrowIntegerBits)),
         };
     }
 
@@ -866,6 +893,11 @@ public static class ExpressionCompiler
         if (cast.Type is SqlStructType or SqlListType && cast.Operand.Type is SqlVarcharType)
         {
             return BuildTextToNestedCast(cast, operand);
+        }
+
+        if (cast.Type is SqlVarcharType && cast.Operand.Type is SqlStructType or SqlListType)
+        {
+            return BuildNestedToTextCast(cast, operand);
         }
 
         if (cast.Type is SqlStructType || cast.Operand.Type is SqlStructType)
@@ -1388,6 +1420,23 @@ internal static class SqlCasts
     public static object? CheckNarrowBoxed(object? value, int bits) =>
         value is int i ? CheckNarrow(i, bits) : value;
 
+    /// <summary><see cref="CheckNarrow"/> with DuckDB's message (<see cref="ResolvedCast.DuckDbText"/>), naming the
+    /// cast's source type as <see cref="CheckUbigint"/> does: <c>Type INT32 with value 300 can't be cast because the
+    /// value is out of range for the destination type INT8</c>.</summary>
+    public static int CheckNarrowDuckDb(int value, int bits, string source) =>
+        bits switch
+        {
+            16 when value is < short.MinValue or > short.MaxValue => throw new OverflowException(
+                $"Type {source} with value {value} can't be cast because the value is out of range for the destination type INT16"),
+            8 when value is < sbyte.MinValue or > sbyte.MaxValue => throw new OverflowException(
+                $"Type {source} with value {value} can't be cast because the value is out of range for the destination type INT8"),
+            _ => value,
+        };
+
+    /// <summary><see cref="CheckNarrowDuckDb"/> over a boxed value; NULL passes.</summary>
+    public static object? CheckNarrowDuckDbBoxed(object? value, int bits, string source) =>
+        value is int i ? CheckNarrowDuckDb(i, bits, source) : value;
+
     /// <summary>The range check of a CAST to UBIGINT, which is stored as HUGEINT
     /// (<see cref="ResolvedCast.NarrowIntegerBits"/> 64): 0 to 2^64 - 1, else DuckDB's error for a value of
     /// <paramref name="source"/> (<see cref="UbigintSource"/>). A DOUBLE's and a VARCHAR's message name the integer
@@ -1833,6 +1882,25 @@ internal static class SqlCasts
 
     /// <summary>SIGN of a HUGEINT, in its type (as BIGINT's is in BIGINT; DuckDB's is a TINYINT).</summary>
     public static Int128 Sign(Int128 v) => Int128.Sign(v);
+
+    /// <summary>DuckDB's <c>SIGN</c> (<see cref="SqlDialect.DuckDb"/>): -1, 0 or 1 as its TINYINT, which DbspNet holds as
+    /// an INTEGER; NaN and both zeros 0.</summary>
+    public static int DuckDbSign(double v) => v > 0.0 ? 1 : v < 0.0 ? -1 : 0;
+
+    /// <inheritdoc cref="DuckDbSign(double)"/>
+    public static int DuckDbSign(float v) => DuckDbSign((double)v);
+
+    /// <inheritdoc cref="DuckDbSign(double)"/>
+    public static int DuckDbSign(int v) => Math.Sign(v);
+
+    /// <inheritdoc cref="DuckDbSign(double)"/>
+    public static int DuckDbSign(long v) => Math.Sign(v);
+
+    /// <inheritdoc cref="DuckDbSign(double)"/>
+    public static int DuckDbSign(Int128 v) => Int128.Sign(v);
+
+    /// <inheritdoc cref="DuckDbSign(double)"/>
+    public static int DuckDbSign(Clast.DatabaseDecimal.Values.Decimal128 v) => Int128.Sign(v.Mantissa);
 
     public static string NumericToString(decimal v) => v.ToString(CultureInfo.InvariantCulture);
 }

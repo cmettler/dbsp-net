@@ -195,7 +195,7 @@ public static partial class TypedPlanCompiler
 
             var errors = new IngestErrorSink(compileOptions.ResolvedIngestErrors);
             var errorInput = circuit.ShardedInput<StructuralRow, Z64>(
-                ErrorView.Name, row => StablePartitionHash.OfWholeRow(row, ErrorView.Schema));
+                ErrorView.Name, StablePartitionHash.WholeRow(ErrorView.Schema));
             var errorOutput = circuit.ShardedOutput<StructuralRow, Z64>(ErrorView.Name + ":out");
             errors.Push = errorInput.Push;
             errors.Discard = errorInput.Discard;
@@ -2189,10 +2189,11 @@ public static partial class TypedPlanCompiler
             case AggregateKind.Count:
                 {
                     if (call.Argument is null) return null;
-                    // For non-null arg, COUNT(col) reduces to COUNT(*).
-                    // For nullable arg, build a TypedCountNullableAggregator
-                    // with an isPresent extractor.
-                    if (!call.Argument.Type.Nullable)
+                    // For a non-null arg that cannot raise (a column, a literal), COUNT(col) reduces to COUNT(*).
+                    // For a nullable arg, or one that may raise (COUNT(i // z): its error is DuckDB's and the
+                    // structural path's, 2026-12-21), build a TypedCountNullableAggregator with an isPresent
+                    // extractor, which evaluates it.
+                    if (!call.Argument.Type.Nullable && !Optimizer.PlanOptimizer.MayRaise(call.Argument))
                     {
                         var inParam = Expression.Parameter(inputRowType, "in");
                         if (TypedExpressionCompiler.TryBuildInto(call.Argument, inParam) is null)
@@ -2448,8 +2449,9 @@ public static partial class TypedPlanCompiler
         }
         else
         {
-            // Definite-value arg (non-nullable struct) — always present.
-            body = Expression.Constant(true);
+            // Definite-value arg (non-nullable struct) — always present, but evaluated, so an error it raises is raised
+            // (COUNT of an argument that may raise).
+            body = Expression.Block(built, Expression.Constant(true));
         }
 
         var delegateType = typeof(Func<,>).MakeGenericType(inputRowType, typeof(bool));
@@ -2783,7 +2785,7 @@ public static partial class TypedPlanCompiler
     // doesn't change the value; see through it so FILTER members share a base.
     // A SMALLINT / TINYINT cast is typed INTEGER but checks its range: not one of them.
     private static ResolvedExpression UnwrapNullableCast(ResolvedExpression e)
-        => e is ResolvedCast { Operand: ResolvedColumn c, NarrowIntegerBits: 0 } cast && c.Type.WithNullable(true).Equals(cast.Type.WithNullable(true))
+        => e is ResolvedCast { Operand: ResolvedColumn c, NarrowIntegerBits: 0, NestedNarrowing: null } cast && c.Type.WithNullable(true).Equals(cast.Type.WithNullable(true))
             ? c
             : e;
 

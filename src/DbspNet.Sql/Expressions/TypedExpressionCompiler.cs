@@ -431,7 +431,7 @@ public static class TypedExpressionCompiler
 
                 if (IsTemporalOrInterval(bin.Left.Type) || IsTemporalOrInterval(bin.Right.Type))
                 {
-                    return BuildTemporalArith(bin.Operator, l, bin.Left.Type, r, bin.Right.Type, bin.DuckDbDivision);
+                    return BuildTemporalArith(bin.Operator, l, bin.Left.Type, r, bin.Right.Type, bin.Type, bin.DuckDbDivision);
                 }
 
                 return BuildNumericArith(bin.Operator, l, r, bin.Type.ClrType, bin.DuckDbDivision);
@@ -579,11 +579,17 @@ public static class TypedExpressionCompiler
     /// <see cref="TemporalArithmetic"/> runtime helper the structural path uses,
     /// with no box/unbox. NULL propagates when either operand is nullable.
     /// </summary>
-    private static Expression BuildTemporalArith(BinOp op, Expression l, SqlType lt, Expression r, SqlType rt, string? duckDbDivision) =>
-        PropagateBinary(l, r, (lv, rv) => EmitTemporalTyped(op, lv, lt, rv, rt, duckDbDivision));
+    private static Expression BuildTemporalArith(BinOp op, Expression l, SqlType lt, Expression r, SqlType rt, SqlType result, string? duckDbDivision) =>
+        PropagateBinary(l, r, (lv, rv) => EmitTemporalTyped(op, lv, lt, rv, rt, result, duckDbDivision));
 
-    private static Expression EmitTemporalTyped(BinOp op, Expression l, SqlType lt, Expression r, SqlType rt, string? duckDbDivision)
+    private static Expression EmitTemporalTyped(BinOp op, Expression l, SqlType lt, Expression r, SqlType rt, SqlType result, string? duckDbDivision)
     {
+        // DuckDB's DATE arithmetic (SqlDialect.DuckDb), which the result type says (the structural EmitTemporalCompute).
+        if (TemporalArithmetic.DuckDbDateMethod(op, lt, rt, result) is { } duckDb)
+        {
+            return lt is SqlDateType ? CallTemporal(duckDb, l, r) : CallTemporal(duckDb, r, l);
+        }
+
         var lInterval = lt is SqlIntervalType;
         var rInterval = rt is SqlIntervalType;
         var lTemporal = lt is SqlDateType or SqlTimeType or SqlTimestampType;
@@ -802,7 +808,7 @@ public static class TypedExpressionCompiler
     /// <summary><paramref name="cast"/> applied to an already-built operand (only the cast's
     /// operand <em>type</em> is read).</summary>
     internal static Expression StrictCast(ResolvedCast cast, Expression operand) =>
-        cast.Operand.Type == cast.Type && cast.NarrowIntegerBits == 0 ? operand : BuildStrictCast(cast, operand);
+        cast.Operand.Type == cast.Type && cast.NarrowIntegerBits == 0 && cast.NestedNarrowing is null ? operand : BuildStrictCast(cast, operand);
 
     private static Expression BuildStrictCast(ResolvedCast cast, Expression operand)
     {
@@ -812,9 +818,13 @@ public static class TypedExpressionCompiler
             0 => value,
             // UBIGINT is a HUGEINT, which the typed path does not have (Build refuses it first).
             64 => throw Unsupported(),
-            _ => PropagateUnary(value, v => Expression.Call(
-                typeof(SqlCasts).GetMethod(nameof(SqlCasts.CheckNarrow))!, v,
-                Expression.Constant(cast.NarrowIntegerBits))),
+            _ => cast.DuckDbText
+                ? PropagateUnary(value, v => Expression.Call(
+                    typeof(SqlCasts).GetMethod(nameof(SqlCasts.CheckNarrowDuckDb))!, v,
+                    Expression.Constant(cast.NarrowIntegerBits), Expression.Constant(SqlCasts.UbigintSource(cast.Operand.Type))))
+                : PropagateUnary(value, v => Expression.Call(
+                    typeof(SqlCasts).GetMethod(nameof(SqlCasts.CheckNarrow))!, v,
+                    Expression.Constant(cast.NarrowIntegerBits))),
         };
     }
 

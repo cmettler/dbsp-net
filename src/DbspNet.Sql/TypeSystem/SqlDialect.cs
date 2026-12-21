@@ -138,6 +138,16 @@ namespace DbspNet.Sql.TypeSystem;
 /// NULL the result is a NULL of no type. Found by Logicanet's corpus on 2026-12-20, where the cut scale changed a
 /// <c>cos</c> of a product in the seventh digit (<c>TypeInference.DuckDbDecimalArithmetic</c>,
 /// <c>Resolver.ResolveArithmetic</c>).</description></item>
+/// <item><description><b>Types and values <c>hash</c> shows</b> (2026-12-21; docs/design-hugeint.md, "Types and values
+/// that hash shows"): <see cref="DuckDb"/> follows DuckDB 2.0.1 where the others keep DbspNet's: <c>DATE - DATE</c> a
+/// BIGINT of days (an INTERVAL DAY), <c>DATE ± INTEGER</c> a DATE (refused), <c>DATE ± INTERVAL</c> a TIMESTAMP (a
+/// DATE); <c>DECIMAL</c> without precision a <c>DECIMAL(18,3)</c> (<c>DECIMAL(38,0)</c>); <c>length</c>, <c>strpos</c>
+/// and <c>position</c> BIGINTs, <c>list_position</c> an INTEGER; <c>ROUND</c>, <c>FLOOR</c> and <c>CEIL</c> of a DECIMAL
+/// in DuckDB's narrower types, of an integer <c>FLOOR</c> and <c>CEIL</c> DOUBLEs and <c>ROUND(x, -n)</c> rounded to
+/// tens; <c>SIGN</c> an INTEGER for DuckDB's TINYINT; <c>EXTRACT(SECOND …)</c> a BIGINT of whole seconds; an integer
+/// beside a DECIMAL in a common type counted by its digits (an INTEGER 10, a BIGINT 19); a LIST or a STRUCT cast to
+/// VARCHAR as DuckDB writes it (refused). The resolver decides each by the types it gives and stamps ROUND's on the
+/// call (<c>ResolvedFunctionCall.Dialect</c>).</description></item>
 /// </list>
 /// <para>The first two were found by the TPC-DI re-validation against Feldera (issue #6), AVG by
 /// the sqllogictest gate, which runs under <see cref="Feldera"/>, and REGEXP_REPLACE beside the
@@ -160,8 +170,10 @@ public enum SqlDialect
     /// <see cref="Default"/>, which follows DuckDB already, a DOUBLE, REAL or BOOLEAN cast to VARCHAR
     /// written as DuckDB writes it, an integer literal past BIGINT and SUM of an integer a HUGEINT, SUM of a
     /// DECIMAL(p, s) a DECIMAL(38, s), AVG of a DECIMAL a DOUBLE with DuckDB's digits, DuckDB's division:
-    /// <c>/</c> a DOUBLE, <c>//</c> the integer quotient, <c>%</c> and a zero divisor as DuckDB's, and a DECIMAL's
-    /// <c>+</c>, <c>-</c> and <c>*</c> with DuckDB's types.</summary>
+    /// <c>/</c> a DOUBLE, <c>//</c> the integer quotient, <c>%</c> and a zero divisor as DuckDB's, a DECIMAL's
+    /// <c>+</c>, <c>-</c> and <c>*</c> with DuckDB's types, and DuckDB's types of DATE arithmetic, of a DECIMAL without
+    /// precision, of lengths, positions, ROUND, FLOOR, CEIL, SIGN and EXTRACT(SECOND), and the text of a LIST or a
+    /// STRUCT.</summary>
     DuckDb,
 }
 

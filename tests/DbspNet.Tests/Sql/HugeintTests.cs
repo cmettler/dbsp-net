@@ -253,7 +253,7 @@ public class HugeintTests
     [InlineData("greatest(CAST(1 AS HUGEINT), CAST(2.5 AS DOUBLE))", "DOUBLE PRECISION")]
     [InlineData("list_value(CAST(1 AS HUGEINT), CAST(2 AS BIGINT))", "HUGEINT[]")]
     [InlineData("abs(h)", "HUGEINT")]
-    [InlineData("sign(h)", "HUGEINT")]
+    [InlineData("sign(h)", "INTEGER")]
     [InlineData("h - CAST(1 AS DECIMAL(38,5))", "DECIMAL(38,5)")]
     [InlineData("h * CAST(7 AS DECIMAL(10,0))", "DECIMAL(38,0)")]
     [InlineData("h / 2.5", "DOUBLE PRECISION")]

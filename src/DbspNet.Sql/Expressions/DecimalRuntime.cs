@@ -409,6 +409,35 @@ internal static class DecimalRuntime
     }
 
     /// <summary>
+    /// DuckDB's <c>FLOOR</c> or <c>CEIL</c> of a <c>DECIMAL(w, s)</c> (<see cref="SqlDialect.DuckDb"/>): the value rounded
+    /// toward −∞ or +∞, as a <c>DECIMAL(w, 0)</c>, which always holds it (a carry adds a digit, and s is at least 1 where
+    /// one can happen).
+    /// </summary>
+    public static Decimal128 DuckDbFloorCeil(Decimal128 v, byte scale, bool floor) =>
+        new((floor ? Floor(v, scale) : Ceil(v, scale)).Mantissa / Pow10[scale]);
+
+    /// <summary>
+    /// DuckDB's <c>ROUND(x, digits)</c> of a <c>DECIMAL(w, s)</c> (<see cref="SqlDialect.DuckDb"/>), half away from zero, at
+    /// the result's scale (<see cref="BuiltinScalarFunctions.DuckDbRoundType"/>): digits at or past s leave the value; a
+    /// negative number reaching past the w − s digits before the point gives 0; past 38 digits the result raises.
+    /// </summary>
+    public static Decimal128 DuckDbRound(Decimal128 v, byte scale, int precision, int digits, int resultScale, int resultPrecision)
+    {
+        if (digits >= scale)
+        {
+            return v;
+        }
+
+        if (digits < -(precision - scale))
+        {
+            return new Decimal128(Int128.Zero);
+        }
+
+        var rounded = Round(v, scale, digits);
+        return CheckPrecision(new Decimal128(rounded.Mantissa / Pow10[scale - resultScale]), resultPrecision);
+    }
+
+    /// <summary>
     /// <c>ROUND</c> to <paramref name="digits"/> decimal places, rounding half
     /// away from zero (<c>ROUND(2.5) = 3</c>, <c>ROUND(-2.5) = -3</c>) — the SQL
     /// convention (Calcite/PostgreSQL-numeric/SQL Server/Oracle/DuckDB/Spark).

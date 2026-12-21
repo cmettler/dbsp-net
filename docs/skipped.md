@@ -1164,7 +1164,12 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
   every program, returned the other side's unmatched rows padded; the join is not
   reduced to an inner or one-sided one under a conjunct that rejects its padded
   rows, as a fuller optimizer would, and kept-above conjuncts keep their written
-  order, so a guard still comes first), projection
+  order, so a guard still comes first. DuckDB does reduce a LEFT join under a WHERE
+  that rejects its padded rows to an inner one, and then pushes the WHERE's
+  conjuncts below it, so a cast there meets rows the join would drop and can raise
+  where DbspNet, which keeps the filter above the join, returns rows:
+  `a LEFT JOIN b ON a.k = b.k WHERE a.s <> b.t AND CAST(b.t AS INTEGER) > 0` raises
+  `Could not convert string 'bad' to INT32` in DuckDB for an unmatched `b` row (2026-12-21)), projection
   composition, and aggregate-input column pruning (inserts a narrowing
   <c>ProjectPlan</c> between <c>AggregatePlan</c> and its input when
   the input carries more columns than the aggregate references). Still

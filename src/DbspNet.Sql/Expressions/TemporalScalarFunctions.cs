@@ -90,8 +90,10 @@ internal sealed class ExtractFunction : IScalarFunction
             throw new ResolveException($"EXTRACT field {field} is not valid for {args[1].Type.Display}");
         }
 
+        // SECOND is DuckDB's BIGINT of whole seconds under its dialect (SqlDialect.DuckDb), a DOUBLE with the
+        // fraction in the others.
         var nullable = args[1].Type.Nullable;
-        SqlType result = field is TemporalField.Second or TemporalField.Epoch
+        SqlType result = field is TemporalField.Epoch || (field is TemporalField.Second && !SqlDialectMode.IsDuckDb)
             ? new SqlDoubleType(nullable)
             : new SqlBigintType(nullable);
         return new ResolvedFunctionCall(Name, args, result);
@@ -100,10 +102,13 @@ internal sealed class ExtractFunction : IScalarFunction
     public Expression BuildStructural(ResolvedFunctionCall fn, Func<ResolvedExpression, Expression> buildArg)
     {
         var field = TemporalFunctionSupport.ConstField(fn.Arguments, "EXTRACT");
-        return Expression.Call(
+        var value = Expression.Call(
             TemporalFunctionSupport.Method(nameof(TemporalFunctions.Extract)),
             buildArg(fn.Arguments[1]),
             Expression.Constant(field));
+        return field is TemporalField.Second && fn.Type is SqlBigintType
+            ? Expression.Call(TemporalFunctionSupport.Method(nameof(TemporalFunctions.WholeSeconds)), value)
+            : value;
     }
 
     public Expression? BuildTyped(
@@ -438,6 +443,10 @@ internal static class TemporalFunctions
         Time64 tm => ExtractFromTime(tm, field),
         _ => throw new InvalidOperationException($"EXTRACT: unsupported source {src.GetType().Name}"),
     };
+
+    /// <summary>EXTRACT(SECOND …) as DuckDB's BIGINT: the whole seconds of the DOUBLE <see cref="Extract"/> gives
+    /// (never negative); NULL stays NULL.</summary>
+    public static object? WholeSeconds(object? seconds) => seconds is double s ? (long)Math.Truncate(s) : null;
 
     public static object? DateTrunc(object? src, TemporalField unit) => src switch
     {

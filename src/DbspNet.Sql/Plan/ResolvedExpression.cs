@@ -123,6 +123,15 @@ public sealed record ResolvedCast(ResolvedExpression Operand, SqlType Type, bool
     public int NarrowIntegerBits { get; init; }
 
     /// <summary>
+    /// The range checks of the parts of a cast to a LIST or a STRUCT, whose elements or fields are SMALLINT, TINYINT
+    /// or UBIGINT (2026-12-21): the <see cref="NarrowIntegerBits"/> of each part, written <c>[e]</c> for a list's element
+    /// and <c>{f1,f2}</c> for a struct's fields in order, so <c>CAST(x AS STRUCT(a UBIGINT, b SMALLINT[]))</c> is
+    /// <c>{64,[16]}</c> (<see cref="TypeInference.NestedNarrowing"/>); null where no part has one. The compiler gives
+    /// each part's cast its share. A rewriter that rebuilds the node must use <c>with</c> to keep it.
+    /// </summary>
+    public string? NestedNarrowing { get; init; }
+
+    /// <summary>
     /// A VARCHAR-to-integer cast accepts only an optionally signed run of digits, with ASCII
     /// whitespace around it, as Feldera's sqllib does (<see cref="SqlDialect.Feldera"/>); a
     /// fraction or an exponent is a <see cref="FormatException"/>. Otherwise (the default

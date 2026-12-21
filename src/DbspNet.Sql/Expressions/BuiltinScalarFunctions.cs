@@ -65,7 +65,7 @@ internal static class BuiltinScalarFunctions
     {
         RequireArity("length", args, 1);
         RequireString("length", args[0]);
-        return new ResolvedFunctionCall("length", args, new SqlIntegerType(args[0].Type.Nullable));
+        return new ResolvedFunctionCall("length", args, DuckDbBigint(args[0].Type.Nullable));
     }
 
     internal static ResolvedFunctionCall ResolveConcat(IReadOnlyList<ResolvedExpression> args)
@@ -226,6 +226,20 @@ internal static class BuiltinScalarFunctions
     {
         RequireArity(name, args, 1);
         RequireNumeric(name, args[0]);
+        if (SqlDialectMode.IsDuckDb)
+        {
+            // DuckDB's types: a DECIMAL(w, s)'s is a DECIMAL(w, 0); an integer, which DuckDB has no FLOOR or CEIL
+            // of, is cast to a DOUBLE.
+            switch (args[0].Type)
+            {
+                case SqlDecimalType d:
+                    return new ResolvedFunctionCall(name, args, new SqlDecimalType(d.Precision, 0, d.Nullable));
+                case SqlIntegerType or SqlBigintType or SqlHugeintType:
+                    var dbl = new SqlDoubleType(args[0].Type.Nullable);
+                    return new ResolvedFunctionCall(name, [MaybeCast(args[0], dbl)], dbl);
+            }
+        }
+
         return new ResolvedFunctionCall(name, args, args[0].Type);
     }
 
@@ -289,8 +303,17 @@ internal static class BuiltinScalarFunctions
         RequireArity(name, args, 2);
         RequireString(name, args[0]);
         RequireString(name, args[1]);
-        return new ResolvedFunctionCall(name, args, new SqlIntegerType(AnyNullable(args)));
+        return new ResolvedFunctionCall(name, args, DuckDbBigint(AnyNullable(args)));
     }
+
+    /// <summary>The type of a string's length or position: an INTEGER, but DuckDB's BIGINT under its dialect
+    /// (<see cref="SqlDialect.DuckDb"/>). The builders widen the count to it (<see cref="WidenCount"/>).</summary>
+    internal static SqlType DuckDbBigint(bool nullable) =>
+        SqlDialectMode.IsDuckDb ? new SqlBigintType(nullable) : new SqlIntegerType(nullable);
+
+    /// <summary>An unboxed INTEGER count, widened to a long where the call is typed BIGINT (<see cref="DuckDbBigint"/>).</summary>
+    internal static Expression WidenCount(Expression count, SqlType type) =>
+        type is SqlBigintType ? Expression.Convert(count, typeof(long)) : count;
 
     // ---- Build wrappers for the arms that were inline in the old dispatch ----
 
@@ -305,10 +328,13 @@ internal static class BuiltinScalarFunctions
 
     // POSITION(sub IN str) → (needle=sub, haystack=str); STRPOS(str, sub) is the
     // same with the arguments swapped.
-    internal static Expression BuildPosition(Expression[] c, bool swapped) =>
-        swapped
+    internal static Expression BuildPosition(Expression[] c, bool swapped, SqlType type)
+    {
+        var call = swapped
             ? Expression.Call(PositionRuntime, c[1], c[0])
             : Expression.Call(PositionRuntime, c[0], c[1]);
+        return type is SqlBigintType ? Expression.Call(typeof(SqlBuiltinRuntime).GetMethod(nameof(SqlBuiltinRuntime.WidenBoxedInt))!, call) : call;
+    }
 
     internal static readonly MethodInfo RegexMatchRuntime =
         typeof(SqlBuiltinRuntime).GetMethod(nameof(SqlBuiltinRuntime.RegexMatch))!;
@@ -461,16 +487,25 @@ internal static class BuiltinScalarFunctions
         return true;
     }
 
-    internal static Expression BuildSign(Expression arg, SqlType argType) =>
-        NullPropagatingUnary(arg, ClrOf(argType), v => SignOf(v, argType));
+    internal static Expression BuildSign(Expression arg, SqlType argType, SqlType type) =>
+        NullPropagatingUnary(arg, ClrOf(argType), v => SignOf(v, argType, type));
 
     /// <summary>
     /// <c>SIGN</c> over an unboxed value, in the argument's own type (both compilers):
     /// <see cref="SqlCasts.Sign(double)"/> and its overloads, or
     /// <see cref="DecimalRuntime.Sign"/> with the precision and scale baked in.
     /// </summary>
-    internal static Expression SignOf(Expression v, SqlType argType)
+    internal static Expression SignOf(Expression v, SqlType argType, SqlType type)
     {
+        // DuckDB's (an INTEGER result of another argument type): SqlCasts.DuckDbSign.
+        if (type is SqlIntegerType && argType is not SqlIntegerType)
+        {
+            return Expression.Call(
+                typeof(SqlCasts).GetMethod(nameof(SqlCasts.DuckDbSign), [v.Type])
+                    ?? throw new InvalidOperationException($"no SqlCasts.DuckDbSign({v.Type.Name}) overload"),
+                v);
+        }
+
         if (argType is SqlDecimalType d)
         {
             return Expression.Call(
@@ -560,8 +595,48 @@ internal static class BuiltinScalarFunctions
             throw new ResolveException("ROUND second argument must be an integer");
         }
 
-        return new ResolvedFunctionCall(name, args, args[0].Type);
+        if (!SqlDialectMode.IsDuckDb)
+        {
+            return new ResolvedFunctionCall(name, args, args[0].Type);
+        }
+
+        // DuckDB's ROUND (SqlDialect.DuckDb, stamped on the call): an integer rounds to a negative number of digits
+        // (ROUND(15, -1) is 20), and a DECIMAL(w, s) gets the scale it is rounded to (RoundFun in DuckDB's numeric.cpp).
+        var call = new ResolvedFunctionCall(name, args, args[0].Type) { Dialect = SqlDialect.DuckDb };
+        if (args[0].Type is not SqlDecimalType dec)
+        {
+            return call;
+        }
+
+        if (args.Count == 1)
+        {
+            return call with { Type = new SqlDecimalType(dec.Precision, 0, dec.Nullable) };
+        }
+
+        var digits = DuckDbRoundDigits(args[1]);
+        return call with { Type = DuckDbRoundType(dec, digits) };
     }
+
+    /// <summary>The constant number of digits of DuckDB's <c>ROUND(DECIMAL, n)</c>, which must be a constant.</summary>
+    internal static int DuckDbRoundDigits(ResolvedExpression digits) => digits switch
+    {
+        ResolvedLiteral { Value: int i } => i,
+        ResolvedLiteral { Value: long l } => checked((int)l),
+        ResolvedUnary { Operator: DbspNet.Sql.Parser.Ast.UnaryOperator.Negate, Operand: ResolvedLiteral { Value: int i } } => -i,
+        ResolvedUnary { Operator: DbspNet.Sql.Parser.Ast.UnaryOperator.Negate, Operand: ResolvedLiteral { Value: long l } } => checked((int)-l),
+        _ => throw new ResolveException("The \"precision\" argument in function \"round\" must be a constant expression"),
+    };
+
+    /// <summary>
+    /// DuckDB's type of <c>ROUND(x, n)</c> of a <c>DECIMAL(w, s)</c> (<c>ResolveDecimalRoundPrecision</c>): n at or past
+    /// s leaves it; n from 0 below s makes it a <c>DECIMAL(w, n)</c>; a negative n a <c>DECIMAL(w, 0)</c>, one digit wider
+    /// where s is 0 and n reaches no further than w digits, since the value can carry into a new digit there.
+    /// </summary>
+    internal static SqlDecimalType DuckDbRoundType(SqlDecimalType dec, int digits) =>
+        digits >= dec.Scale ? dec
+        : digits >= 0 ? new SqlDecimalType(dec.Precision, digits, dec.Nullable)
+        : new SqlDecimalType(
+            dec.Scale == 0 && digits >= -dec.Precision ? Math.Min(dec.Precision + 1, 38) : dec.Precision, 0, dec.Nullable);
 
     internal static ResolvedFunctionCall ResolveGreatestLeast(string name, IReadOnlyList<ResolvedExpression> args)
     {
@@ -667,8 +742,9 @@ internal static class BuiltinScalarFunctions
 
         // Typed by the argument, as Calcite (ReturnTypes.ARG0) and Feldera: -1 / 0 / 1 in
         // INTEGER, BIGINT, REAL, DOUBLE or the argument's DECIMAL(p, s); NaN gives NaN.
-        // An untyped NULL is refused above, as ABS / LN / EXP refuse it.
-        return new ResolvedFunctionCall("sign", args, args[0].Type);
+        // An untyped NULL is refused above, as ABS / LN / EXP refuse it. Under DuckDB's dialect
+        // DuckDB's TINYINT, which DbspNet holds as an INTEGER, NaN 0 (SignOperator).
+        return new ResolvedFunctionCall("sign", args, SqlDialectMode.IsDuckDb ? new SqlIntegerType(args[0].Type.Nullable) : args[0].Type);
     }
 
     internal static ResolvedFunctionCall ResolveUnaryDouble(string name, IReadOnlyList<ResolvedExpression> args)
@@ -753,11 +829,11 @@ internal static class BuiltinScalarFunctions
     internal static readonly MethodInfo Utf8CodePointCount =
         typeof(Utf8String).GetMethod(nameof(Utf8String.CodePointCount))!;
 
-    internal static Expression BuildLength(Expression arg)
+    internal static Expression BuildLength(Expression arg, SqlType type)
     {
-        // PG semantics: LENGTH = number of code points (not bytes).
+        // PG semantics: LENGTH = number of code points (not bytes); a BIGINT under DuckDB's dialect.
         return NullPropagatingUnary(arg, typeof(Utf8String),
-            s => Expression.Call(s, Utf8CodePointCount));
+            s => WidenCount(Expression.Call(s, Utf8CodePointCount), type));
     }
 
     internal static readonly MethodInfo ConcatRuntime =
@@ -986,12 +1062,18 @@ internal static class BuiltinScalarFunctions
         return NullPropagatingUnary(arg, clr, unboxed => Expression.Call(mathMethod, unboxed));
     }
 
-    internal static Expression BuildFloorCeil(Expression arg, SqlType argType, bool floor)
+    internal static Expression BuildFloorCeil(Expression arg, SqlType argType, SqlType type, bool floor)
     {
         // Integer types: no-op (FLOOR(5) = 5, CEIL(5) = 5).
         if (argType is SqlIntegerType or SqlBigintType or SqlHugeintType)
         {
             return arg;
+        }
+
+        // DuckDB's: a DECIMAL(w, 0) of a DECIMAL(w, s).
+        if (argType is SqlDecimalType ds && type is SqlDecimalType { Scale: 0 } && ds.Scale > 0)
+        {
+            return NullPropagatingUnary(arg, typeof(Clast.DatabaseDecimal.Values.Decimal128), unboxed => DuckDbFloorCeil(unboxed, ds, floor));
         }
 
         if (argType is SqlDecimalType d)
@@ -1011,12 +1093,63 @@ internal static class BuiltinScalarFunctions
         return NullPropagatingUnary(arg, clr, unboxed => Expression.Call(fallback, unboxed));
     }
 
-    internal static Expression BuildRound(Expression[] args, IReadOnlyList<ResolvedExpression> argTypes) =>
-        ExpressionCompiler.Once(args, a => BuildRoundOver(a, argTypes));
+    internal static Expression BuildRound(Expression[] args, ResolvedFunctionCall fn) =>
+        ExpressionCompiler.Once(args, a => BuildRoundOver(a, fn));
 
-    private static Expression BuildRoundOver(Expression[] args, IReadOnlyList<ResolvedExpression> argTypes)
+    /// <summary>DuckDB's <c>FLOOR</c> or <c>CEIL</c> of an unboxed <c>DECIMAL(w, s)</c>, a <c>DECIMAL(w, 0)</c> (both compilers).</summary>
+    internal static Expression DuckDbFloorCeil(Expression v, SqlDecimalType argType, bool floor) =>
+        Expression.Call(
+            typeof(DecimalRuntime).GetMethod(nameof(DecimalRuntime.DuckDbFloorCeil))!, v, Expression.Constant((byte)argType.Scale), Expression.Constant(floor));
+
+    /// <summary>
+    /// DuckDB's <c>ROUND</c> of an unboxed value (both compilers; <c>fn.Dialect</c> is <see cref="SqlDialect.DuckDb"/>):
+    /// an integer by <see cref="SqlBuiltinRuntime.DuckDbRound(int, int)"/>, a DECIMAL by
+    /// <see cref="DecimalRuntime.DuckDbRound"/> into the call's type; null for any other type.
+    /// </summary>
+    internal static Expression? DuckDbRound(Expression value, Expression? digits, ResolvedFunctionCall fn)
     {
+        var argType = fn.Arguments[0].Type;
+        if (argType is SqlIntegerType or SqlBigintType or SqlHugeintType)
+        {
+            return digits is null
+                ? value
+                : Expression.Call(typeof(SqlBuiltinRuntime).GetMethod(nameof(SqlBuiltinRuntime.DuckDbRound), [value.Type, typeof(int)])!, value, digits);
+        }
+
+        if (argType is not SqlDecimalType dec || fn.Type is not SqlDecimalType result)
+        {
+            return null;
+        }
+
+        var n = fn.Arguments.Count > 1 ? DuckDbRoundDigits(fn.Arguments[1]) : 0;
+        return Expression.Call(
+            typeof(DecimalRuntime).GetMethod(nameof(DecimalRuntime.DuckDbRound))!,
+            value, Expression.Constant((byte)dec.Scale), Expression.Constant(dec.Precision), Expression.Constant(n),
+            Expression.Constant(result.Scale), Expression.Constant(result.Precision));
+    }
+
+    private static Expression BuildRoundOver(Expression[] args, ResolvedFunctionCall fn)
+    {
+        var argTypes = fn.Arguments;
         var argType = argTypes[0].Type;
+        if (fn.Dialect == SqlDialect.DuckDb && argType is not (SqlDoubleType or SqlRealType))
+        {
+            var valueClr = ClrOf(argType);
+            if (args.Length == 1)
+            {
+                return NullPropagatingUnary(args[0], valueClr, v => DuckDbRound(v, null, fn)!);
+            }
+
+            var digitsType = ClrOf(argTypes[1].Type);
+            var digits = digitsType == typeof(int)
+                ? Expression.Convert(args[1], typeof(int))
+                : Expression.Convert(Expression.Convert(args[1], digitsType), typeof(int));
+            return Expression.Condition(
+                Expression.OrElse(Expression.Equal(args[0], NullObject), Expression.Equal(args[1], NullObject)),
+                NullObject,
+                Expression.Convert(DuckDbRound(Expression.Convert(args[0], valueClr), digits, fn)!, typeof(object)));
+        }
+
         if (argType is SqlIntegerType or SqlBigintType or SqlHugeintType)
         {
             return args[0];
@@ -1481,6 +1614,9 @@ internal static class SqlBuiltinRuntime
         needle is null || haystack is null
             ? null
             : (object)PositionCore((Utf8String)haystack, (Utf8String)needle);
+
+    /// <summary>A boxed INTEGER as a boxed BIGINT (a position typed as DuckDB's BIGINT); NULL stays NULL.</summary>
+    public static object? WidenBoxedInt(object? value) => value is int i ? (long)i : value;
 
     /// <summary>
     /// Match against a pattern compiled at build time (the constant-pattern fast
@@ -2101,6 +2237,54 @@ internal static class SqlBuiltinRuntime
     public static decimal Round(decimal x, int digits) => Math.Round(x, digits, MidpointRounding.AwayFromZero);
     public static double Round(double x, int digits) => Math.Round(x, digits, MidpointRounding.AwayFromZero);
     public static float Round(float x, int digits) => (float)Math.Round((double)x, digits, MidpointRounding.AwayFromZero);
+
+    /// <summary>
+    /// DuckDB's <c>ROUND</c> of an integer to <paramref name="digits"/> (<see cref="SqlDialect.DuckDb"/>,
+    /// <c>RoundIntegerOperator</c>): a negative number of digits rounds half away from zero to that power of ten
+    /// (<c>ROUND(15, -1)</c> is 20), past 38 digits to 0; a result past the type raises DuckDB's
+    /// <c>Overflow in ROUND of integer</c>.
+    /// </summary>
+    public static Int128 DuckDbRoundInteger(Int128 x, int digits, Int128 min, Int128 max)
+    {
+        if (digits >= 0)
+        {
+            return x;
+        }
+
+        if (digits <= -39)
+        {
+            return Int128.Zero;
+        }
+
+        Int128 power = 1;
+        for (var i = 0; i < -digits; i++)
+        {
+            power *= 10;
+        }
+
+        var half = power / 2;
+        var rounded = x / power;
+        var remainder = x % power;
+        if (remainder >= half && remainder > 0)
+        {
+            rounded += 1;
+        }
+        else if (remainder <= -half && remainder < 0)
+        {
+            rounded -= 1;
+        }
+
+        // |rounded| * power past Int128 is past every type's range too.
+        var fits = Int128.Abs(rounded) <= Int128.MaxValue / power;
+        var result = fits ? rounded * power : Int128.Zero;
+        return !fits || result < min || result > max ? throw new OverflowException("Overflow in ROUND of integer") : result;
+    }
+
+    public static int DuckDbRound(int x, int digits) => (int)DuckDbRoundInteger(x, digits, int.MinValue, int.MaxValue);
+
+    public static long DuckDbRound(long x, int digits) => (long)DuckDbRoundInteger(x, digits, long.MinValue, long.MaxValue);
+
+    public static Int128 DuckDbRound(Int128 x, int digits) => DuckDbRoundInteger(x, digits, Int128.MinValue, Int128.MaxValue);
 
     // ---- GREATEST / LEAST (PG semantics: NULLs skipped, all-NULL → NULL) ----
 

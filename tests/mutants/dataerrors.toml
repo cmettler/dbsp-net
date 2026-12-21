@@ -99,6 +99,7 @@ id      = "dataerrors-smallint-cast-unchecked"
 file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
 find    = "            16 when value is < short.MinValue or > short.MaxValue => throw new OverflowException("
 replace = "            16 when value < short.MinValue && value > short.MaxValue => throw new OverflowException("
+count   = 2
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
 expect  = "killed"
 
@@ -107,6 +108,7 @@ id      = "dataerrors-tinyint-cast-unchecked"
 file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
 find    = "            8 when value is < sbyte.MinValue or > sbyte.MaxValue => throw new OverflowException("
 replace = "            8 when value < sbyte.MinValue && value > sbyte.MaxValue => throw new OverflowException("
+count   = 2
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
 expect  = "killed"
 
@@ -276,7 +278,7 @@ expect  = "killed"
 [[mutant]]
 id      = "dataerrors-narrow-cast-seen-as-nullability-only"
 file    = "src/DbspNet.Sql/Compiler/TypedPlanCompiler.cs"
-find    = "e is ResolvedCast { Operand: ResolvedColumn c, NarrowIntegerBits: 0 } cast"
+find    = "e is ResolvedCast { Operand: ResolvedColumn c, NarrowIntegerBits: 0, NestedNarrowing: null } cast"
 replace = "e is ResolvedCast { Operand: ResolvedColumn c } cast"
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
 expect  = "killed"
@@ -322,8 +324,8 @@ expect  = "killed"
 [[mutant]]
 id      = "dataerrors-correlated-key-strips-a-raising-cast"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = "e is ResolvedCast { Safe: false, NarrowIntegerBits: 0 } c && IsNonRaisingWidening(c.Operand.Type, c.Type)"
-replace = "e is ResolvedCast { Safe: false, NarrowIntegerBits: 0 } c"
+find    = "e is ResolvedCast { Safe: false, NarrowIntegerBits: 0, NestedNarrowing: null } c && IsNonRaisingWidening(c.Operand.Type, c.Type)"
+replace = "e is ResolvedCast { Safe: false, NarrowIntegerBits: 0, NestedNarrowing: null } c"
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
 expect  = "killed"
 

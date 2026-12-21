@@ -1811,7 +1811,7 @@ expect  = "killed"
 [[mutant]]
 id      = "text-to-list-try-cast-whole-list"
 file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
-find    = "var element = CompileScalar(Inner(cast, new ResolvedColumn(0, text), list.Element.WithNullable(true)));"
+find    = "var element = CompileScalar(Inner(cast, new ResolvedColumn(0, text), list.Element.WithNullable(true), NestedNarrowingText.Element(cast.NestedNarrowing)));"
 replace = "var element = CompileScalar(new ResolvedCast(new ResolvedColumn(0, text), list.Element.WithNullable(true)));"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbSemanticsTests"
 expect  = "killed"
@@ -4953,13 +4953,41 @@ replace = "Fingerprint;"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NestedPartitionHashTests|FullyQualifiedName~DbspNet.Tests.Sql.StablePartitionHashTests"
 expect  = "killed"
 
-# ...also where the nested value is made in a view...
+# ...a nested key is one a partition hash reads, also where the nested value is made in a view (2026-12-21)...
 [[mutant]]
-id      = "nested-columns-of-tables-only"
-file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
-find    = "return tables.Any(Nested) || plans.Any(Walk);"
-replace = "return tables.Any(Nested);"
-tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NestedPartitionHashTests|FullyQualifiedName~DbspNet.Tests.Sql.StablePartitionHashTests"
+id      = "nested-key-unnoticed"
+file    = "src/DbspNet.Sql/Compiler/StablePartitionHash.cs"
+find    = "watch.Nested = true;"
+replace = "watch.Nested = false;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NestedPartitionHashTests|FullyQualifiedName~DbspNet.Tests.Persistence.NestedPayloadSnapshotTests"
+expect  = "killed"
+
+# ...a key hash over a nested column noticed, not only a whole-row one...
+[[mutant]]
+id      = "nested-key-of-key-columns-unnoticed"
+file    = "src/DbspNet.Sql/Compiler/StablePartitionHash.cs"
+find    = "        Note(keySchema);"
+replace = "        _ = keySchema;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NestedPartitionHashTests|FullyQualifiedName~DbspNet.Tests.Persistence.NestedPayloadSnapshotTests"
+expect  = "killed"
+
+# ...and a LIST or STRUCT that is no key does not count: an older build's snapshot of such a program restores
+# (the regression of 964d651, which counted a nested column anywhere)
+[[mutant]]
+id      = "nested-payload-counts-as-key"
+file    = "src/DbspNet.Sql/Compiler/StablePartitionHash.cs"
+find    = "if (t_watch is { Nested: false } watch && schema.Columns.Any(c => c.Type is SqlListType or SqlStructType))"
+replace = "if (t_watch is { Nested: false } watch)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.NestedPayloadSnapshotTests"
+expect  = "killed"
+
+# A refused snapshot's error says what changed, not the NaN change of long ago (2026-12-21)
+[[mutant]]
+id      = "partition-hash-change-misnamed"
+file    = "src/DbspNet.Persistence/ParallelSnapshot.cs"
+find    = "_ when recorded == nested && expected == flat =>"
+replace = "_ when recorded == nested && expected == nested =>"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.NestedPayloadSnapshotTests"
 expect  = "killed"
 
 # A conjunct on a NULL-padded side stays above the join: both sides of a FULL join...
@@ -5005,4 +5033,259 @@ file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
 find    = "                keepAbove.Add(c);"
 replace = "                keepAbove.Insert(0, c);"
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.OuterJoinFiltersDuckDbTests"
+expect  = "killed"
+
+# DuckDB's types and values that hash() shows (2026-12-21, DuckDbTypesDuckDbTests): DATE - DATE a BIGINT...
+[[mutant]]
+id      = "duckdb-date-minus-date-interval"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "return Result(new SqlBigintType(nullable));"
+replace = "return Result(new SqlIntervalType(IntervalQualifier.Day, nullable));"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbTypesDuckDbTests"
+expect  = "killed"
+
+# ...DATE ± INTERVAL a TIMESTAMP, which keeps the hours...
+[[mutant]]
+id      = "duckdb-date-plus-interval-a-date"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "SqlDialectMode.IsDuckDb && temporal is SqlDateType ? new SqlTimestampType(temporal.Nullable) : temporal;"
+replace = "temporal;"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbTypesDuckDbTests"
+expect  = "killed"
+
+# ...DATE + INTEGER a DATE...
+[[mutant]]
+id      = "duckdb-date-plus-integer-refused"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "if (SqlDialectMode.IsDuckDb && (lt, rt) is (SqlDateType, SqlIntegerType) or (SqlIntegerType, SqlDateType))"
+replace = "if (SqlDialectMode.IsFeldera && (lt, rt) is (SqlDateType, SqlIntegerType) or (SqlIntegerType, SqlDateType))"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbTypesDuckDbTests"
+expect  = "killed"
+
+# ...a DECIMAL without precision DuckDB's DECIMAL(18,3)...
+[[mutant]]
+id      = "duckdb-decimal-without-precision-38-0"
+file    = "src/DbspNet.Sql/Plan/TypeInference.cs"
+find    = "\"DECIMAL\" when spec.Parameter1 is null && SqlDialectMode.IsDuckDb => new SqlDecimalType(18, 3, nullable),"
+replace = "\"DECIMAL\" when spec.Parameter1 is null && SqlDialectMode.IsDuckDb => new SqlDecimalType(38, 0, nullable),"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbTypesDuckDbTests"
+expect  = "killed"
+
+# ...a string's length and position a BIGINT...
+[[mutant]]
+id      = "duckdb-length-an-integer"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "SqlDialectMode.IsDuckDb ? new SqlBigintType(nullable) : new SqlIntegerType(nullable);"
+replace = "new SqlIntegerType(nullable);"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbTypesDuckDbTests"
+expect  = "killed"
+
+# ...a list position an INTEGER...
+[[mutant]]
+id      = "duckdb-list-position-a-bigint"
+file    = "src/DbspNet.Sql/Expressions/ListFunctions.cs"
+find    = "SqlDialectMode.IsDuckDb ? new SqlIntegerType(true) : new SqlBigintType(true)"
+replace = "new SqlBigintType(true)"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbTypesDuckDbTests"
+expect  = "killed"
+
+# ...ROUND of a DECIMAL in DuckDB's type...
+[[mutant]]
+id      = "duckdb-round-decimal-keeps-its-scale"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "return call with { Type = new SqlDecimalType(dec.Precision, 0, dec.Nullable) };"
+replace = "return call;"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbTypesDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "duckdb-round-decimal-no-carry-digit"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "dec.Scale == 0 && digits >= -dec.Precision ? Math.Min(dec.Precision + 1, 38) : dec.Precision"
+replace = "dec.Precision"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbTypesDuckDbTests"
+expect  = "killed"
+
+# ...an integer rounded to tens (structural and typed)...
+[[mutant]]
+id      = "duckdb-round-integer-ignores-digits"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "if (fn.Dialect == SqlDialect.DuckDb && argType is not (SqlDoubleType or SqlRealType))"
+replace = "if (fn.Dialect == SqlDialect.Feldera && argType is not (SqlDoubleType or SqlRealType))"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbTypesDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "duckdb-round-integer-ignores-digits-typed"
+file    = "src/DbspNet.Sql/Expressions/TypedBuiltinScalarFunctions.cs"
+find    = "if (fn.Dialect == SqlDialect.DuckDb && argType is not (SqlDoubleType or SqlRealType))"
+replace = "if (fn.Dialect == SqlDialect.Feldera && argType is not (SqlDoubleType or SqlRealType))"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbTypesDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "duckdb-round-integer-half-down"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "if (remainder >= half && remainder > 0)"
+replace = "if (remainder > half && remainder > 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbTypesDuckDbTests"
+expect  = "killed"
+
+# ...FLOOR and CEIL of a DECIMAL a DECIMAL(w, 0), of an integer a DOUBLE...
+[[mutant]]
+id      = "duckdb-floor-decimal-keeps-its-scale"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "return new ResolvedFunctionCall(name, args, new SqlDecimalType(d.Precision, 0, d.Nullable));"
+replace = "return new ResolvedFunctionCall(name, args, d);"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbTypesDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "duckdb-floor-integer-an-integer"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "return new ResolvedFunctionCall(name, [MaybeCast(args[0], dbl)], dbl);"
+replace = "return new ResolvedFunctionCall(name, args, args[0].Type);"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbTypesDuckDbTests"
+expect  = "killed"
+
+# ...SIGN DuckDB's TINYINT, NaN 0...
+[[mutant]]
+id      = "duckdb-sign-in-its-argument-type"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "SqlDialectMode.IsDuckDb ? new SqlIntegerType(args[0].Type.Nullable) : args[0].Type"
+replace = "args[0].Type"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbTypesDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "duckdb-sign-of-nan-nan"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "public static int DuckDbSign(double v) => v > 0.0 ? 1 : v < 0.0 ? -1 : 0;"
+replace = "public static int DuckDbSign(double v) => v > 0.0 ? 1 : v < 0.0 ? -1 : double.IsNaN(v) ? 2 : 0;"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbTypesDuckDbTests"
+expect  = "killed"
+
+# ...EXTRACT(SECOND) DuckDB's BIGINT of whole seconds
+[[mutant]]
+id      = "duckdb-extract-second-a-double"
+file    = "src/DbspNet.Sql/Expressions/TemporalScalarFunctions.cs"
+find    = "field is TemporalField.Epoch || (field is TemporalField.Second && !SqlDialectMode.IsDuckDb)"
+replace = "field is TemporalField.Epoch || field is TemporalField.Second"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbTypesDuckDbTests"
+expect  = "killed"
+
+# The common type of two DECIMALs holds both (817.74 against a DECIMAL(4,3)), an integer counted as DuckDB counts it (2026-12-21)
+[[mutant]]
+id      = "decimal-common-type-lossy"
+file    = "src/DbspNet.Sql/Plan/TypeInference.cs"
+find    = "return new SqlDecimalType(Math.Min(38, whole + scale), scale, nullable);"
+replace = "return new SqlDecimalType(Math.Max(da.Precision, db.Precision), scale, nullable);"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbTypesDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "decimal-common-type-integer-38-digits"
+file    = "src/DbspNet.Sql/Plan/TypeInference.cs"
+find    = "SqlIntegerType => 10,"
+replace = "SqlIntegerType => 38,"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbTypesDuckDbTests"
+expect  = "killed"
+
+# COUNT evaluates a NOT NULL argument that may raise on the typed paths, as DuckDB and the structural path do (2026-12-21)
+[[mutant]]
+id      = "count-raising-argument-not-evaluated"
+file    = "src/DbspNet.Sql/Compiler/TypedPlanCompiler.cs"
+find    = "if (!call.Argument.Type.Nullable && !Optimizer.PlanOptimizer.MayRaise(call.Argument))"
+replace = "if (!call.Argument.Type.Nullable)"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbTypesDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "count-raising-argument-not-evaluated-linear"
+file    = "src/DbspNet.Sql/Compiler/TypedPlanCompiler.LinearAggregate.cs"
+find    = "var evaluate = call.Argument.Type.Nullable || Optimizer.PlanOptimizer.MayRaise(call.Argument);"
+replace = "var evaluate = call.Argument.Type.Nullable;"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbTypesDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "count-presence-skips-the-argument"
+file    = "src/DbspNet.Sql/Compiler/TypedPlanCompiler.cs"
+find    = "body = Expression.Block(built, Expression.Constant(true));"
+replace = "body = Expression.Constant(true);"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbTypesDuckDbTests"
+expect  = "killed"
+
+# The range checks inside a cast to a LIST or a STRUCT, with DuckDB's messages (2026-12-21)
+[[mutant]]
+id      = "nested-cast-element-unchecked"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "NarrowIntegerBits = NestedNarrowingText.Bits(narrowing),"
+replace = "NarrowIntegerBits = 0,"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbTypesDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "nested-cast-narrowing-not-recorded"
+file    = "src/DbspNet.Sql/Plan/TypeInference.cs"
+find    = "return text.Any(c => c is >= '1' and <= '9') ? text : null;"
+replace = "return null;"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbTypesDuckDbTests|FullyQualifiedName~DbspNet.Tests.Sql.NestedNarrowingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "nested-cast-same-type-field-skipped"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "fields[i] = source.WithNullable(true) == target.WithNullable(true) && part is null"
+replace = "fields[i] = source.WithNullable(true) == target.WithNullable(true)"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbTypesDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "nested-cast-same-type-list-skipped"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "cast.Operand.Type == cast.Type && cast.NarrowIntegerBits == 0 && cast.NestedNarrowing is null ? operand : BuildCastValue(cast, operand);"
+replace = "cast.Operand.Type == cast.Type && cast.NarrowIntegerBits == 0 ? operand : BuildCastValue(cast, operand);"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbTypesDuckDbTests|FullyQualifiedName~DbspNet.Tests.Sql.NestedNarrowingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "narrow-cast-duckdb-message"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "$\"Type {source} with value {value} can't be cast because the value is out of range for the destination type INT16\"),"
+replace = "$\"value {value} is out of range for SMALLINT\"),"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbTypesDuckDbTests"
+expect  = "killed"
+
+# A LIST or a STRUCT cast to VARCHAR as DuckDB writes it (2026-12-21)
+[[mutant]]
+id      = "nested-text-null-unquoted"
+file    = "src/DbspNet.Sql/Expressions/NestedToText.cs"
+find    = "|| string.Equals(text, \"null\", StringComparison.OrdinalIgnoreCase))"
+replace = ")"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbTypesDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "nested-text-one-field-tuple"
+file    = "src/DbspNet.Sql/Expressions/NestedToText.cs"
+find    = "if (tuple && _parts.Length == 1)"
+replace = "if (tuple && _parts.Length == 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbTypesDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "nested-text-quote-unescaped"
+file    = "src/DbspNet.Sql/Expressions/NestedToText.cs"
+find    = "            if (c is '\\'' or '\\\\')"
+replace = "            if (c is '\\\\')"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbTypesDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "nested-text-refused"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "if (to is SqlVarcharType && from is SqlStructType or SqlListType && SqlDialectMode.IsDuckDb)"
+replace = "if (to is SqlVarcharType && from is SqlStructType or SqlListType && SqlDialectMode.IsFeldera)"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbTypesDuckDbTests"
 expect  = "killed"

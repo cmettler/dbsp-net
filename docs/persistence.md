@@ -684,8 +684,9 @@ state. `ParallelSnapshot.RecordedWorkersAsync` reports it: W, 1 for a serial sna
 `DbspNetEngine.DeployAsync` uses the recorded W over `DBSPNET_WORKERS` and logs the override.
 Serial and parallel restores refuse each other's snapshots and name the worker count.
 The hash function is pinned too. `parallel.json` records the circuit's `PartitionFingerprint`,
-and a circuit whose fingerprint differs refuses the snapshot. The SQL compilers set it to
-`StablePartitionHash.Fingerprint`; a hand-built `ParallelCircuit` sets its own or leaves it null. The fingerprint came with manifest
+and a circuit whose fingerprint differs refuses the snapshot, naming what differs. The SQL compilers set it to
+`StablePartitionHash.Fingerprint`, combined with the nested hash's fingerprint for a program that places rows by
+a LIST or STRUCT key (design-structural-parallel.md §11.2); a hand-built `ParallelCircuit` sets its own or leaves it null. The fingerprint came with manifest
 schema version 3, so a build from before it refuses a new snapshot too instead of ignoring the field. Run files record the row hash of
 `RunFile.FingerprintRow`, and a run from another hash is refused when it is opened. Both
 fingerprints include a NaN whose payload differs from `double.NaN`. The stream layout has no run

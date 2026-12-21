@@ -29,6 +29,8 @@ internal static class TypeInference
         "UBIGINT" => new SqlHugeintType(nullable),
         "REAL" => new SqlRealType(nullable),
         "DOUBLE PRECISION" => new SqlDoubleType(nullable),
+        // DECIMAL without a precision: DECIMAL(38, 0), but DuckDB's DECIMAL(18, 3) under its dialect.
+        "DECIMAL" when spec.Parameter1 is null && SqlDialectMode.IsDuckDb => new SqlDecimalType(18, 3, nullable),
         "DECIMAL" => new SqlDecimalType(spec.Parameter1 ?? 38, spec.Parameter2 ?? 0, nullable),
         "VARCHAR" => new SqlVarcharType(spec.Parameter1, nullable),
         "CHAR" => new SqlVarcharType(spec.Parameter1, nullable),
@@ -76,6 +78,26 @@ internal static class TypeInference
         "TINYINT" => 8,
         "UBIGINT" => 64,
         _ => 0,
+    };
+
+    /// <summary>The range checks inside a cast to <paramref name="spec"/> when it is a LIST or a STRUCT with a
+    /// SMALLINT, TINYINT or UBIGINT inside (<c>ResolvedCast.NestedNarrowing</c>), or null.</summary>
+    public static string? NestedNarrowing(SqlTypeSpec spec)
+    {
+        if (spec.Name is not ("LIST" or "STRUCT" or "ROW"))
+        {
+            return null;
+        }
+
+        var text = Narrowing(spec);
+        return text.Any(c => c is >= '1' and <= '9') ? text : null;
+    }
+
+    private static string Narrowing(SqlTypeSpec spec) => spec.Name switch
+    {
+        "LIST" => "[" + Narrowing(spec.Fields![0].Type) + "]",
+        "STRUCT" or "ROW" => "{" + string.Join(",", spec.Fields!.Select(f => Narrowing(f.Type))) + "}",
+        _ => NarrowIntegerBits(spec).ToString(System.Globalization.CultureInfo.InvariantCulture),
     };
 
     public static bool IsNumeric(SqlType t) =>
@@ -271,13 +293,43 @@ internal static class TypeInference
         _ => 0,
     };
 
+    /// <summary>
+    /// The common type of a DECIMAL and another number at most a DECIMAL (2026-12-21), which a comparison, a CASE, a
+    /// UNION and the like cast both to. Two DECIMALs: as many digits before the point as the wider of them and the
+    /// larger scale, so a value of either fits (DuckDB's <c>CombineEqualDecimal</c> and its comparison type,
+    /// <c>BoundComparisonExpression::TryBindComparison</c>); past 38 digits the width is 38 and the scale kept, so a value
+    /// with too many digits before the point raises, as in DuckDB's comparison. (DuckDB's union gives way on the scale
+    /// there instead; DbspNet keeps it, since its own type of a decimal literal is a <c>DECIMAL(38, s)</c>, which would
+    /// otherwise round every other operand to the literal's scale.) It took the larger precision and the larger scale, so
+    /// 817.74, a <c>DECIMAL(5,2)</c>, overflowed the <c>DECIMAL(5,3)</c> a comparison with a <c>DECIMAL(4,3)</c> cast it
+    /// to. An integer with a <c>DECIMAL(w, s)</c>: a <c>DECIMAL(38, s)</c>, but under <see cref="SqlDialect.DuckDb"/> as
+    /// DuckDB counts the integer (INTEGER 10 digits, BIGINT 19, HUGEINT 38; <c>DecimalSizeCheck</c>), the DECIMAL
+    /// widened only where the integer has more digits than its whole part, to at most 38 digits with its scale kept.
+    /// </summary>
     private static SqlDecimalType CombineDecimal(SqlType a, SqlType b, bool nullable)
     {
-        var pa = a is SqlDecimalType da ? da.Precision : 38;
-        var sa = a is SqlDecimalType da2 ? da2.Scale : 0;
-        var pb = b is SqlDecimalType db ? db.Precision : 38;
-        var sb = b is SqlDecimalType db2 ? db2.Scale : 0;
-        return new SqlDecimalType(Math.Max(pa, pb), Math.Max(sa, sb), nullable);
+        if (a is SqlDecimalType da && b is SqlDecimalType db)
+        {
+            var whole = Math.Max(da.Precision - da.Scale, db.Precision - db.Scale);
+            var scale = Math.Max(da.Scale, db.Scale);
+            return new SqlDecimalType(Math.Min(38, whole + scale), scale, nullable);
+        }
+
+        var (dec, other) = a is SqlDecimalType d ? (d, b) : ((SqlDecimalType)b, a);
+        if (!SqlDialectMode.IsDuckDb)
+        {
+            return new SqlDecimalType(38, dec.Scale, nullable);
+        }
+
+        var digits = other switch
+        {
+            SqlIntegerType => 10,
+            SqlBigintType => 19,
+            _ => 38,
+        };
+        return digits > dec.Precision - dec.Scale
+            ? new SqlDecimalType(Math.Min(digits + dec.Scale, 38), dec.Scale, nullable)
+            : new SqlDecimalType(dec.Precision, dec.Scale, nullable);
     }
 
     /// <summary>

@@ -468,6 +468,7 @@ public static class PlanCse
                 // integer parse raises where a rounding one doesn't (docs/design-data-errors.md).
                 return x.Safe == y.Safe
                     && x.NarrowIntegerBits == y.NarrowIntegerBits
+                    && x.NestedNarrowing == y.NestedNarrowing
                     && x.StrictIntegerText == y.StrictIntegerText
                     && x.DuckDbText == y.DuckDbText
                     && ExprEqual(x.Operand, y.Operand);
