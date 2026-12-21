@@ -164,6 +164,73 @@ the `UniformHash` and `NormalHash` built on them, are `hash` of a value's text.
   both compile paths; `TRY_CAST` gives NULL. `STRING` is VARCHAR.
 - `hash` compiles on the structural path only: a query that calls it falls back from the typed path.
 
+## Types and values that hash shows (2026-12-21)
+
+A hash is bit for bit DuckDB's for a value of DuckDB's type, so a function whose type or value differs from DuckDB's
+shows in `hash` of it, and in Logica's `Fingerprint` of its text. A review of 964d651 found these, older than it;
+under `SqlDialect.DuckDb` they are now DuckDB's (`EndToEnd/DuckDbTypesDuckDbTests`, every compile path against DuckDB
+2.0.1, types by `DESCRIBE`):
+
+- **DATE arithmetic.** `DATE - DATE` is the BIGINT number of days (`DATE '2024-01-01' - DATE '2024-01-05'` is -4;
+  INTERVAL DAY before); `DATE ± INTEGER` the DATE that many days on (refused before); `DATE ± INTERVAL` a TIMESTAMP,
+  which keeps the interval's hours (a DATE before, which dropped them: `DATE '2024-01-01' + INTERVAL '1' HOUR` gave
+  the DATE).
+- **DECIMAL without precision** (`CAST(x AS DECIMAL)`, `NUMERIC`, a column so declared) is DuckDB's `DECIMAL(18,3)`;
+  it was `DECIMAL(38,0)`, which rounded -1.25 to -1.
+- **Integer results.** `length`, `len` (of a string), `strpos` and `position` are BIGINTs (INTEGERs before);
+  `list_position`, `list_indexof`, `array_position` and `array_indexof` INTEGERs (BIGINTs before). `len` of a list,
+  `array_length`, `list_unique`, `date_diff` and `EXTRACT` were DuckDB's already (`list_unique` a BIGINT for DuckDB's
+  UBIGINT). DbspNet has no `instr`, `strlen`, `bit_length`, `unicode`, `year`, `trunc` and the like.
+- **ROUND, FLOOR, CEIL, SIGN** (DuckDB's `numeric.cpp`). Of a `DECIMAL(w, s)`: `FLOOR`, `CEIL` and `ROUND(x)` are a
+  `DECIMAL(w, 0)`; `ROUND(x, n)` keeps the type for n at or past s, is a `DECIMAL(w, n)` for n from 0 below s, and a
+  `DECIMAL(w, 0)` for a negative n, one digit wider where s is 0 and n reaches no further than w digits (the value
+  may carry into a new digit there), 0 where it reaches past the w - s digits before the point; n must be a constant,
+  as DuckDB requires. Before, each kept the argument's type, so `ROUND(999.99)` overflowed its `DECIMAL(5,2)`. Of an
+  integer: `FLOOR` and `CEIL` are DOUBLEs, as DuckDB has them only of floating-point numbers and DECIMALs;
+  `ROUND(x, n)` rounds to tens, hundreds for a negative n, half away from zero (`ROUND(15, -1)` is 20; before, `x`),
+  raising DuckDB's `Overflow in ROUND of integer` past the type. `SIGN` is DuckDB's TINYINT, which DbspNet holds as
+  an INTEGER, NaN 0 (the argument's type before, NaN NaN).
+- **EXTRACT(SECOND …)** is DuckDB's BIGINT of whole seconds (a DOUBLE with the fraction before: 1.5 for DuckDB's 1).
+- **The common type of two DECIMALs**, for a comparison, a CASE, a UNION, COALESCE and the like, has room for either:
+  the larger scale and the wider whole part (`TypeInference.CombineDecimal`, DuckDB's `CombineEqualDecimal` and its
+  comparison type), 38 digits at most. It took the larger precision and the larger scale, so 817.74, a
+  `DECIMAL(5,2)`, overflowed the `DECIMAL(5,3)` that `m > CAST(0 AS DECIMAL(4,3))` cast it to; in every dialect.
+  Under `SqlDialect.DuckDb` an integer counts as DuckDB counts it (INTEGER 10 digits, BIGINT 19, HUGEINT 38), so
+  `COALESCE(m, i)` of a `DECIMAL(5,2)` and an INTEGER is a `DECIMAL(12,2)`; the other dialects count 38.
+
+What still differs, and why:
+
+- **Decimal literals.** DbspNet types a decimal literal `DECIMAL(38, s)` where DuckDB gives it its digits as written
+  (above; a later item), and a DECIMAL hashes in the storage width of its type, so a negative value made from one
+  hashes apart (a positive one hashes alike in every width): `hash(-1.5)`, `hash(-123456789.123)`,
+  `hash([1.5, -22.25])`, `hash(floor(-1.5))` (a `DECIMAL(38,0)`, DuckDB's `DECIMAL(2,0)`); `hash(1.5)`,
+  `hash([1.5, 2])` and `hash(-0.0)` are DuckDB's.
+- **TINYINT, SMALLINT and UBIGINT** are INTEGER and HUGEINT (`SIGN`, a cast to `SMALLINT[]`): equal values and equal
+  hashes (DuckDB hashes the narrow integers in 32 bits too, and UBIGINT as 64 bits), other type names.
+- **INTERVAL.** DbspNet's interval holds months and microseconds; DuckDB's holds months, days and microseconds
+  apart, so `CAST(INTERVAL '26' HOUR AS VARCHAR)` is `26:00:00` in DuckDB and `1 day 02:00:00` here, which a
+  `Fingerprint` of its text shows (a hash of the interval itself is DuckDB's: DuckDB hashes it normalized). DuckDB
+  also orders and compares intervals normalized (a month as 30 days), where DbspNet compares months first:
+  `INTERVAL '1' MONTH < INTERVAL '31' DAY` is true in DuckDB, false here. Not built, as it is more than a day's work
+  and touches stored state: a third field (days) in `Interval`; its parse, arithmetic (days added to a date or
+  timestamp before the microseconds, as DuckDB does) and text; equality, order, the row hash and the partition hash
+  on the normalized value (DuckDB's `Interval::Normalize`), so that equal intervals stay one value and the partition
+  fingerprint does not change; the Arrow codec (Arrow's month-day-nano interval has the field); and a test of each
+  against DuckDB, with a snapshot written before restored.
+- **-0.0** is written `0.0` (DuckDB: `-0.0`), and NaN never `-nan`: equal rows give equal text (`FloatText`), so a
+  `Fingerprint` of the text of a DOUBLE or REAL -0.0 differs. A hash of the number is DuckDB's.
+- **COUNT of an argument that may raise** is evaluated on every path, as DuckDB evaluates it unless its statistics
+  prove the argument never NULL: then DuckDB counts rows without evaluating it, so `COUNT(CAST(i * 1000000000 AS
+  INTEGER))` is a count in DuckDB and the overflow here (docs/design-data-errors.md).
+- **UBIGINT arithmetic** is a HUGEINT's (below): `CAST(1 AS UBIGINT) - 2` is -1, `-hash(k)` negative and
+  `hash(k) * 1000` past 2^64 where DuckDB raises `Overflow in subtraction of UINT64`, `Overflow in multiplication of
+  UINT64 (… * 1000)!`; the type of it is HUGEINT.
+- **Messages.** `CAST('abc' AS UBIGINT)` is `invalid integer input` (DuckDB: `Could not convert string 'abc' to
+  UINT64`); `CAST(hash(k) AS INTEGER)` names `INT128` where DuckDB names `UINT64`; a DECIMAL cast past its precision
+  is `The result does not fit NUMERIC(18,0).` (DuckDB: `Could not cast value 4717996019076358352 to
+  DECIMAL(18,0)`); `hash()` with no argument `HASH takes at least one value` (DuckDB's binder: no function
+  `hash()`).
+
 ## Differences from DuckDB
 
 - A `SUM` or `AVG` past the range raises iff the true total is past it; DuckDB raises when its running sum
@@ -171,9 +238,10 @@ the `UniformHash` and `NormalHash` built on them, are `hash` of a value's text.
 - Outside `SqlDialect.DuckDb`, `/` of two integers is the integer quotient, as DbspNet's BIGINT `/` is there, and
   `MIN % -1` of two HUGEINTs raises, as BIGINT's does; DuckDB's `/` gives a DOUBLE, its `//` is that quotient, and
   its `MIN % -1` is 0. Under `SqlDialect.DuckDb` all three are DuckDB's since 2026-12-20 (`SqlDialect`'s remarks).
-- `SIGN` keeps the argument's type (DuckDB's is a TINYINT); `FLOOR` and `CEIL` keep it (DuckDB's are
-  DOUBLEs); `ROUND(x, n)` of an integer returns `x`, also for a negative `n` (DuckDB rounds to tens,
-  hundreds). These are BIGINT's rules in DbspNet.
+- Outside `SqlDialect.DuckDb`, `SIGN` keeps the argument's type (DuckDB's is a TINYINT); `FLOOR` and `CEIL` keep
+  it (DuckDB's are DOUBLEs); `ROUND(x, n)` of an integer returns `x`, also for a negative `n` (DuckDB rounds to
+  tens, hundreds). These are BIGINT's rules in DbspNet; under `SqlDialect.DuckDb` all are DuckDB's since
+  2026-12-21 ("Types and values that hash shows").
 - `||` and `CONCAT` take VARCHAR operands only, as for BIGINT (DuckDB casts a number to text).
 - A list index, `range`, `substring`, `split_part` and a `LATENESS` column take no HUGEINT, as DuckDB takes
   none in the first four. A list slice's bound may be one: it is cast to BIGINT, range-checked, as DuckDB

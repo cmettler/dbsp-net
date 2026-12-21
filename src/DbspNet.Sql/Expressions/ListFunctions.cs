@@ -93,6 +93,9 @@ internal static partial class ListValues
         return null;
     }
 
+    /// <summary><see cref="IndexOf"/> as an INTEGER, DuckDB's type of a position (<see cref="SqlDialect.DuckDb"/>).</summary>
+    public static object? IndexOfInteger(object? list, object? value) => IndexOf(list, value) is long i ? (int)i : null;
+
     /// <summary>list_concat: a NULL list reads as empty.</summary>
     public static object Concat(object?[] lists) => Of(lists.OfType<StructuralRow>().SelectMany(Items));
 
@@ -255,9 +258,14 @@ internal sealed class ListFunction(
     string name,
     Func<string, IReadOnlyList<ResolvedExpression>, ResolvedFunctionCall> resolve,
     string method,
-    bool variadic = false) : IScalarFunction
+    bool variadic = false,
+    string? integerMethod = null) : IScalarFunction
 {
     private readonly MethodInfo _method = typeof(ListValues).GetMethod(method)!;
+
+    /// <summary>The method of a call the resolver typed INTEGER (DuckDB's type of a position), if it is not
+    /// <see cref="_method"/>.</summary>
+    private readonly MethodInfo? _integerMethod = integerMethod is null ? null : typeof(ListValues).GetMethod(integerMethod)!;
 
     public string Name => name;
 
@@ -266,9 +274,10 @@ internal sealed class ListFunction(
     public Expression BuildStructural(ResolvedFunctionCall fn, Func<ResolvedExpression, Expression> buildArg)
     {
         var args = BuiltinScalarFunctions.CompileArgs(fn, buildArg);
+        var method = fn.Type is SqlIntegerType && _integerMethod is not null ? _integerMethod : _method;
         return variadic
-            ? Expression.Call(_method, Expression.NewArrayInit(typeof(object), args))
-            : Expression.Call(_method, args);
+            ? Expression.Call(method, Expression.NewArrayInit(typeof(object), args))
+            : Expression.Call(method, args);
     }
 
     public Expression? BuildTyped(ResolvedFunctionCall fn, IReadOnlyList<ResolvedExpression> a, Expression[] t) => null;
@@ -450,7 +459,7 @@ internal static partial class ListFunctions
 
         foreach (var n in new[] { "list_position", "array_position", "list_indexof", "array_indexof" })
         {
-            yield return new ListFunction(n, Position, nameof(ListValues.IndexOf));
+            yield return new ListFunction(n, Position, nameof(ListValues.IndexOf), integerMethod: nameof(ListValues.IndexOfInteger));
         }
 
         foreach (var n in new[] { "list_concat", "array_concat", "list_cat", "array_cat" })
@@ -533,11 +542,13 @@ internal static partial class ListFunctions
         return new ResolvedFunctionCall(name, [list, value], new SqlBooleanType(true));
     }
 
+    /// <summary>list_position and its names: a BIGINT, but DuckDB's INTEGER under its dialect (<see cref="SqlDialect.DuckDb"/>),
+    /// which <see cref="ListValues.IndexOfInteger"/> gives.</summary>
     private static ResolvedFunctionCall Position(string name, IReadOnlyList<ResolvedExpression> args)
     {
         Arity(name, args, 2);
         var (list, value) = ListAndValue(name, args[0], args[1]);
-        return new ResolvedFunctionCall(name, [list, value], new SqlBigintType(true));
+        return new ResolvedFunctionCall(name, [list, value], SqlDialectMode.IsDuckDb ? new SqlIntegerType(true) : new SqlBigintType(true));
     }
 
     private static ResolvedFunctionCall Append(string name, IReadOnlyList<ResolvedExpression> args)

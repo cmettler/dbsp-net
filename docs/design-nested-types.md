@@ -47,9 +47,25 @@ DuckDB's `LIST`, written `T[]` (Feldera's ARRAY), is one column holding one sequ
   loop too.
 - **Boundaries.** Pushed as a `StructuralRow` of the elements, checked and encoded like a struct;
   Arrow list columns (offsets, child, validity) both ways.
+- **Casts with range checks inside** (2026-12-21). A cast to a list or a struct whose element or field is a
+  SMALLINT, TINYINT or UBIGINT (`CAST([k] AS UBIGINT[])`, `CAST({'a': k} AS STRUCT(a UBIGINT))`, `SMALLINT[][]`)
+  range-checks each part as the scalar cast does, with DuckDB's message (`Type INT32 with value -1 can't be cast
+  because the value is out of range for the destination type UINT64`; `INT16`, `INT8`); a `TRY_CAST` makes the
+  failing part NULL (`[NULL, 5]`), as DuckDB does. DbspNet holds those types as INTEGER and HUGEINT, so the check
+  rides on the cast (`ResolvedCast.NestedNarrowing`), which before gave `[-1]` and `[100000]`. Under
+  `SqlDialect.DuckDb` a scalar cast to SMALLINT or TINYINT gives DuckDB's message too.
+- **To VARCHAR** (2026-12-21, under `SqlDialect.DuckDb`). A list or a struct cast to VARCHAR is DuckDB's text of it
+  (`NestedToText`): `[1, 2]`, `{'a': 1, 'b': x y}`, `(1, a)` of a tuple and `(a,)` of one of one field, `NULL` for a
+  NULL part; each scalar part its own cast to VARCHAR, quoted with `'` where it is empty, starts or ends with a
+  blank, is `null` in any case, or holds one of `" ' ( ) , : = [ \ ] { }`, a `'` and a `\` in it escaped with a
+  backslash (`'it\'s'`, `'2024-01-01 10:00:00'`); a struct's name always quoted. So `hash` of such a text, Logica's
+  `Fingerprint` of a record, is DuckDB's. What differs is a part's own text where it differs from DuckDB's: -0.0
+  is `0.0`, an INTERVAL past 24 hours `1 day 02:00:00` ([design-hugeint.md](design-hugeint.md), "Types and
+  values that hash shows"). The other dialects still refuse the cast.
 - **Parallel programs** (2026-12-20). A list or struct has a partition hash by its content
   (`StablePartitionHash.OfNested`), so a parallel program reads tables with such columns and shards on them
-  (GROUP BY, join keys, DISTINCT); a program with one records a partition fingerprint of its own
+  (GROUP BY, join keys, DISTINCT); a program with a nested key records a partition fingerprint of its own, one
+  whose lists and structs are no key the fingerprint of every other program
   ([design-structural-parallel.md](design-structural-parallel.md) §11.2). DuckDB's `hash` of a list or struct is
   DuckDB's bits ([design-hugeint.md](design-hugeint.md), "DuckDB's hash").
 - **Tests.** `ListTests` (the type, every function with DuckDB's results, refusals, aggregates),
@@ -83,7 +99,8 @@ Logicanet prints as DuckDB structs):
   maps it to an Arrow struct of its fields, validity kept (`ArrowSchemaBridge`, `ArrowColumns`);
   `FromArrowType` still rejects Arrow structs, so connectors keep flattening.
 - **Not yet.** The typed path (a query with a struct compiles structurally), `row(…)` (DuckDB's
-  unnamed tuple), a struct cast to or from text, struct functions beyond construction and access.
+  unnamed tuple), a struct cast to text outside `SqlDialect.DuckDb`, struct functions beyond construction and
+  access.
 - **Tests.** `StructTests` (types, spellings, refusals, results on both paths and in the oracle,
   the input check), `StructsDuckDbTests` (twelve queries against DuckDB 2.0.1 after every step
   of random histories on four compile paths), `StructSnapshotTests` (restored midway equals

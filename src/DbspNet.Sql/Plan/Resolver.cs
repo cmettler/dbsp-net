@@ -4487,7 +4487,7 @@ public sealed partial class Resolver
     private static bool IsNonRaisingCastOfColumn(ResolvedExpression e) => e switch
     {
         ResolvedColumn => true,
-        ResolvedCast { Safe: false, NarrowIntegerBits: 0 } c =>
+        ResolvedCast { Safe: false, NarrowIntegerBits: 0, NestedNarrowing: null } c =>
             (IsNonRaisingWidening(c.Operand.Type, c.Type) || (c.Operand.Type is SqlTimestampType && c.Type is SqlDateType))
             && IsNonRaisingCastOfColumn(c.Operand),
         _ => false,
@@ -4515,7 +4515,7 @@ public sealed partial class Resolver
     // cast under it stays: in CAST(b AS REAL) = d (a DOUBLE) the REAL cast is the inner key, or leaves
     // an outer one to the domain path (#63 review).
     private static ResolvedExpression TryUnwrapCast(ResolvedExpression e) =>
-        e is ResolvedCast { Safe: false, NarrowIntegerBits: 0 } c && IsNonRaisingWidening(c.Operand.Type, c.Type)
+        e is ResolvedCast { Safe: false, NarrowIntegerBits: 0, NestedNarrowing: null } c && IsNonRaisingWidening(c.Operand.Type, c.Type)
             ? c.Operand
             : e;
 
@@ -6275,17 +6275,24 @@ public sealed partial class Resolver
         switch (op)
         {
             case BinaryOperator.Add:
-                // temporal + interval  (and the commuted interval + temporal)
+                // temporal + interval  (and the commuted interval + temporal); under DuckDB's dialect a DATE's is a
+                // TIMESTAMP, which keeps the interval's hours, as DuckDB's
                 if (lTemporal && rInterval)
                 {
                     RejectMonthsOnTime(lt, rt);
-                    return Result(lt.WithNullable(nullable));
+                    return Result(DuckDbDateShift(lt).WithNullable(nullable));
                 }
 
                 if (lInterval && rTemporal)
                 {
                     RejectMonthsOnTime(rt, lt);
-                    return Result(rt.WithNullable(nullable));
+                    return Result(DuckDbDateShift(rt).WithNullable(nullable));
+                }
+
+                // DATE + INTEGER, either way round: the date that many days on, under DuckDB's dialect
+                if (SqlDialectMode.IsDuckDb && (lt, rt) is (SqlDateType, SqlIntegerType) or (SqlIntegerType, SqlDateType))
+                {
+                    return Result(new SqlDateType(nullable));
                 }
 
                 if (lInterval && rInterval)
@@ -6299,7 +6306,12 @@ public sealed partial class Resolver
                 if (lTemporal && rInterval)
                 {
                     RejectMonthsOnTime(lt, rt);
-                    return Result(lt.WithNullable(nullable));
+                    return Result(DuckDbDateShift(lt).WithNullable(nullable));
+                }
+
+                if (SqlDialectMode.IsDuckDb && (lt, rt) is (SqlDateType, SqlIntegerType))
+                {
+                    return Result(new SqlDateType(nullable));
                 }
 
                 if (lTemporal && rTemporal)
@@ -6310,8 +6322,13 @@ public sealed partial class Resolver
                             $"cannot subtract {rt.Display} from {lt.Display}");
                     }
 
-                    // DATE − DATE → INTERVAL DAY; TIME/TIMESTAMP − same →
-                    // INTERVAL DAY TO SECOND (a microsecond span).
+                    // DATE − DATE → INTERVAL DAY (under DuckDB's dialect the BIGINT number of days, as DuckDB's);
+                    // TIME/TIMESTAMP − same → INTERVAL DAY TO SECOND (a microsecond span).
+                    if (SqlDialectMode.IsDuckDb && lt is SqlDateType)
+                    {
+                        return Result(new SqlBigintType(nullable));
+                    }
+
                     var q = lt is SqlDateType ? IntervalQualifier.Day : IntervalQualifier.DayToSecond;
                     return Result(new SqlIntervalType(q, nullable));
                 }
@@ -6354,6 +6371,11 @@ public sealed partial class Resolver
     /// of integers under its dialect) scale one.</summary>
     private static bool IsScalableNumeric(SqlType t) =>
         t is SqlIntegerType or SqlBigintType or SqlHugeintType or SqlRealType or SqlDoubleType;
+
+    /// <summary>The type of a temporal shifted by an interval: its own, but a DATE's under DuckDB's dialect, which is a
+    /// TIMESTAMP (DuckDB's <c>DATE + INTERVAL</c>; DbspNet's own DATE drops the interval's part below a day).</summary>
+    private static SqlType DuckDbDateShift(SqlType temporal) =>
+        SqlDialectMode.IsDuckDb && temporal is SqlDateType ? new SqlTimestampType(temporal.Nullable) : temporal;
 
     private static bool SameTemporalKind(SqlType a, SqlType b) =>
         (a is SqlDateType && b is SqlDateType)
@@ -6439,6 +6461,7 @@ public sealed partial class Resolver
         return new ResolvedCast(operand, target, cast.Safe)
         {
             NarrowIntegerBits = TypeInference.NarrowIntegerBits(cast.TargetType),
+            NestedNarrowing = TypeInference.NestedNarrowing(cast.TargetType),
         };
     }
 
@@ -6452,6 +6475,12 @@ public sealed partial class Resolver
     private static string? NestedCastError(SqlType from, SqlType to)
     {
         if (from is SqlNullType || (from is SqlVarcharType && to is SqlStructType or SqlListType))
+        {
+            return null;
+        }
+
+        // A LIST or a STRUCT to VARCHAR: DuckDB's text of it, under its dialect (NestedToText, 2026-12-21).
+        if (to is SqlVarcharType && from is SqlStructType or SqlListType && SqlDialectMode.IsDuckDb)
         {
             return null;
         }
@@ -7221,6 +7250,7 @@ public sealed partial class Resolver
         return new ResolvedCast(op, target, cast.Safe)
         {
             NarrowIntegerBits = TypeInference.NarrowIntegerBits(cast.TargetType),
+            NestedNarrowing = TypeInference.NestedNarrowing(cast.TargetType),
         };
     }
 
@@ -7889,7 +7919,8 @@ public sealed partial class Resolver
         ResolvedUnary { Operator: UnaryOperator.Not } u => CanRaise(u.Operand),
         ResolvedBinary b when b.Operator is BinaryOperator.And or BinaryOperator.Or || IsDuckDbComparison(b) || b.DuckDbBetween =>
             CanRaise(b.Left) || CanRaise(b.Right),
-        ResolvedCast { Safe: false } c => CastCanRaise(c.Operand.Type, c.Type) || CanRaise(c.Operand),
+        ResolvedCast { Safe: false } c =>
+            c.NarrowIntegerBits != 0 || c.NestedNarrowing is not null || CastCanRaise(c.Operand.Type, c.Type) || CanRaise(c.Operand),
         _ => true,
     };
 
@@ -7965,6 +7996,7 @@ public sealed partial class Resolver
                 // integer parse raises where a rounding one doesn't (docs/design-data-errors.md).
                 return x.Safe == y.Safe
                     && x.NarrowIntegerBits == y.NarrowIntegerBits
+                    && x.NestedNarrowing == y.NestedNarrowing
                     && x.StrictIntegerText == y.StrictIntegerText
                     && x.DuckDbText == y.DuckDbText
                     && ResolvedExprEqual(x.Operand, y.Operand);

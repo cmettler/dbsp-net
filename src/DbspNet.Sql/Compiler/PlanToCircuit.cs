@@ -139,6 +139,9 @@ public static partial class PlanToCircuit
         var emptyShareable = (IReadOnlySet<ArrangementKey>)
             System.Collections.Immutable.ImmutableHashSet<ArrangementKey>.Empty;
 
+        // Every partition hash this compile builds, the inputs' among them: whether one reads a LIST or STRUCT column
+        // decides the fingerprint (StablePartitionHash.Watch).
+        using var nestedKeys = StablePartitionHash.Watch();
         var inputSchemas = new Dictionary<string, Schema>(StringComparer.Ordinal);
         var appendOnly = new HashSet<string>(StringComparer.Ordinal);
 
@@ -208,8 +211,6 @@ public static partial class PlanToCircuit
 
                 late.AddRange(replicaLate);
             });
-            circuit.PartitionFingerprint = StablePartitionHash.FingerprintFor(
-                HasNestedColumns([plan], tables.Values.Select(t => t.Schema)));
         }
         finally
         {
@@ -217,7 +218,7 @@ public static partial class PlanToCircuit
         }
 
         var errorInput = circuit.ShardedInput<StructuralRow, Z64>(
-            ErrorView.Name, row => StablePartitionHash.OfWholeRow(row, ErrorView.Schema));
+            ErrorView.Name, StablePartitionHash.WholeRow(ErrorView.Schema));
         var errorOutput = circuit.ShardedOutput<StructuralRow, Z64>(ErrorView.Name + ":out");
         var lateOutputs = new List<(LateSource, Func<ZSet<StructuralRow, Z64>>)>();
         foreach (var (source, port) in lateNames)
@@ -231,11 +232,11 @@ public static partial class PlanToCircuit
         var inputs = new Dictionary<string, ShardedTableInput>(StringComparer.Ordinal);
         foreach (var (name, schema) in inputSchemas)
         {
-            var handle = circuit.ShardedInput<StructuralRow, Z64>(
-                name, row => StablePartitionHash.OfWholeRow(row, schema));
+            var handle = circuit.ShardedInput<StructuralRow, Z64>(name, StablePartitionHash.WholeRow(schema));
             inputs[name] = new ShardedTableInput(handle, schema, codec, name, appendOnly.Contains(name), errors);
         }
 
+        circuit.PartitionFingerprint = StablePartitionHash.FingerprintFor(nestedKeys.Nested);
         var output = circuit.ShardedOutput<StructuralRow, Z64>(ParallelResultPort);
         compiled = new ParallelStructuralCompiledQuery(circuit, inputs, output, plan.Schema)
         {
@@ -933,6 +934,9 @@ public static partial class PlanToCircuit
             System.Collections.Immutable.ImmutableHashSet<ArrangementKey>.Empty;
         var programViews = new HashSet<string>(prepared.Select(p => p.View.ViewName), StringComparer.Ordinal);
 
+        // Every partition hash this compile builds, the inputs' among them: whether one reads a LIST or STRUCT column
+        // decides the fingerprint (StablePartitionHash.Watch).
+        using var nestedKeys = StablePartitionHash.Watch();
         var inputSchemas = new Dictionary<string, Schema>(StringComparer.Ordinal);
         var appendOnly = new HashSet<string>(StringComparer.Ordinal);
         var outputSchemas = new Dictionary<string, Schema>(StringComparer.Ordinal);
@@ -1083,8 +1087,6 @@ public static partial class PlanToCircuit
                     }
                 }
             });
-            circuit.PartitionFingerprint = StablePartitionHash.FingerprintFor(
-                HasNestedColumns(prepared.Select(p => p.Optimized), tables.Select(t => t.Schema)));
         }
         finally
         {
@@ -1094,18 +1096,18 @@ public static partial class PlanToCircuit
         var inputs = new Dictionary<string, ShardedTableInput>(StringComparer.Ordinal);
         foreach (var (name, schema) in inputSchemas)
         {
-            var handle = circuit.ShardedInput<StructuralRow, Z64>(
-                name, row => StablePartitionHash.OfWholeRow(row, schema));
+            var handle = circuit.ShardedInput<StructuralRow, Z64>(name, StablePartitionHash.WholeRow(schema));
             inputs[name] = new ShardedTableInput(handle, schema, codec, name, appendOnly.Contains(name), errors);
         }
 
         ShardedTableInput? errorInput = null;
         if (buildErrorView)
         {
-            var handle = circuit.ShardedInput<StructuralRow, Z64>(
-                ErrorView.Name, row => StablePartitionHash.OfWholeRow(row, ErrorView.Schema));
+            var handle = circuit.ShardedInput<StructuralRow, Z64>(ErrorView.Name, StablePartitionHash.WholeRow(ErrorView.Schema));
             errorInput = new ShardedTableInput(handle, ErrorView.Schema, codec, ErrorView.Name);
         }
+
+        circuit.PartitionFingerprint = StablePartitionHash.FingerprintFor(nestedKeys.Nested);
 
         WireErrorSink(errors, errorInput is null ? null : errorInput.PushEncoded, errorInput is null ? null : errorInput.DiscardQueued, late);
 
@@ -1212,7 +1214,7 @@ public static partial class PlanToCircuit
             positions[i] = Array.IndexOf(groupIndices, pk[i]);
         }
 
-        return new ReshardPlacement.Hash(key => StablePartitionHash.OfRow(key, positions, keySchema));
+        return new ReshardPlacement.Hash(StablePartitionHash.Key(positions, keySchema));
     }
 
     /// <summary>The partition an elided aggregate's output carries: its input's columns, at their group-key
@@ -1610,29 +1612,6 @@ public static partial class PlanToCircuit
         SqlStructType s => s.Fields.All(f => f.Type is SqlNullType || IsHashableType(f.Type)),
         _ => false,
     };
-
-    /// <summary>Whether a LIST or STRUCT value flows anywhere in <paramref name="plans"/> or
-    /// <paramref name="tables"/>: a partition hash may then be over one, and the circuit records
-    /// <see cref="StablePartitionHash.FingerprintFor"/> of it.</summary>
-    private static bool HasNestedColumns(IEnumerable<LogicalPlan> plans, IEnumerable<Schema> tables)
-    {
-        static bool Nested(Schema schema) => schema.Columns.Any(c => c.Type is SqlListType or SqlStructType);
-
-        var seen = new HashSet<CteRef>();
-        bool Walk(LogicalPlan plan)
-        {
-            if (Nested(plan.Schema) || (plan is CteScanPlan c && seen.Add(c.Cte) && Walk(c.Cte.Plan)))
-            {
-                return true;
-            }
-
-            var found = false;
-            ForEachChild(plan, child => found = found || Walk(child));
-            return found;
-        }
-
-        return tables.Any(Nested) || plans.Any(Walk);
-    }
 
     private sealed class CompileContext
     {
@@ -3260,7 +3239,7 @@ public static partial class PlanToCircuit
         if (input.PartitionKey is { } key && input.KeySchema is { } keySchema)
         {
             // The hash the upstream exchange used, from the key columns the row still carries.
-            return new ReshardPlacement.Hash(row => StablePartitionHash.OfRow(row, key, keySchema));
+            return new ReshardPlacement.Hash(StablePartitionHash.Key(key, keySchema));
         }
 
         return wholeRow is not null ? ReshardPlacement.WholeRow(wholeRow) : null;
@@ -3397,9 +3376,10 @@ public static partial class PlanToCircuit
         if (ctx.Workers > 1 && plan.PartitionKeys.Count > 0)
         {
             var partitionSchema = SyntheticKeySchema(plan.PartitionKeys);
+            var partitionHash = StablePartitionHash.WholeRow(partitionSchema);
             input = CompileExchangedInput(
-                builder, plan.Input, ctx, row => StablePartitionHash.OfWholeRow(PartitionOf(row), partitionSchema));
-            reshardPlace = new ReshardPlacement.Hash(row => StablePartitionHash.OfWholeRow(PartitionOf(row), partitionSchema));
+                builder, plan.Input, ctx, row => partitionHash(PartitionOf(row)));
+            reshardPlace = new ReshardPlacement.Hash(row => partitionHash(PartitionOf(row)));
         }
         else if (ctx.Workers > 1)
         {
@@ -3514,9 +3494,10 @@ public static partial class PlanToCircuit
         if (ctx.Workers > 1 && plan.PartitionKeys.Count > 0)
         {
             var partitionSchema = SyntheticKeySchema(plan.PartitionKeys);
+            var partitionHash = StablePartitionHash.WholeRow(partitionSchema);
             input = builder.Exchange(
-                input, row => StablePartitionHash.OfWholeRow(PartitionOf(row), partitionSchema));
-            reshardPlace = new ReshardPlacement.Hash(row => StablePartitionHash.OfWholeRow(PartitionOf(row), partitionSchema));
+                input, row => partitionHash(PartitionOf(row)));
+            reshardPlace = new ReshardPlacement.Hash(row => partitionHash(PartitionOf(row)));
         }
         else if (ctx.Workers > 1)
         {
@@ -3572,9 +3553,10 @@ public static partial class PlanToCircuit
         if (ctx.Workers > 1 && plan.PartitionKeys.Count > 0)
         {
             var partitionSchema = SyntheticKeySchema(plan.PartitionKeys);
+            var partitionHash = StablePartitionHash.WholeRow(partitionSchema);
             input = builder.Exchange(
-                input, row => StablePartitionHash.OfWholeRow(PartitionOf(row), partitionSchema));
-            reshardPlace = new ReshardPlacement.Hash(row => StablePartitionHash.OfWholeRow(PartitionOf(row), partitionSchema));
+                input, row => partitionHash(PartitionOf(row)));
+            reshardPlace = new ReshardPlacement.Hash(row => partitionHash(PartitionOf(row)));
         }
         else if (ctx.Workers > 1)
         {
@@ -3741,9 +3723,10 @@ public static partial class PlanToCircuit
         if (ctx.Workers > 1 && plan.PartitionKeys.Count > 0)
         {
             var partitionSchema = SyntheticKeySchema(plan.PartitionKeys);
+            var partitionHash = StablePartitionHash.WholeRow(partitionSchema);
             input = builder.Exchange(
-                input, row => StablePartitionHash.OfWholeRow(PartitionOf(row), partitionSchema));
-            reshardPlace = new ReshardPlacement.Hash(row => StablePartitionHash.OfWholeRow(PartitionOf(row), partitionSchema));
+                input, row => partitionHash(PartitionOf(row)));
+            reshardPlace = new ReshardPlacement.Hash(row => partitionHash(PartitionOf(row)));
         }
         else if (ctx.Workers > 1)
         {
@@ -4051,10 +4034,9 @@ public static partial class PlanToCircuit
     private static bool FusesExchange(CompileContext ctx) =>
         ctx.Workers > 1 && ExchangeFusionMode.Enabled && IndexFusionMode.Enabled;
 
-    /// <summary>A whole-row partition function over <paramref name="schema"/> (DISTINCT's key). Its own
-    /// method so the delegate captures only the schema (never a compiler context).</summary>
-    private static Func<StructuralRow, int> WholeRowPartition(Schema schema) =>
-        row => StablePartitionHash.OfWholeRow(row, schema);
+    /// <summary>A whole-row partition function over <paramref name="schema"/> (DISTINCT's key). The delegate
+    /// captures only the schema (never a compiler context).</summary>
+    private static Func<StructuralRow, int> WholeRowPartition(Schema schema) => StablePartitionHash.WholeRow(schema);
 
     /// <summary>
     /// Compile <paramref name="plan"/> and re-shard it by <paramref name="partition"/> with a plain exchange
@@ -4382,7 +4364,7 @@ public static partial class PlanToCircuit
         // worker, then index by that key. At W<=1 `ExchangeIndex`/`ExchangeIndexJoin`
         // degrade to exactly `GroupProject(side, keyOf, row => row)` — byte-identical
         // to the pre-parallel emit (docs/design-structural-parallel.md §1).
-        int LeftPart(StructuralRow row) => StablePartitionHash.OfRow(row, leftIndices, leftKeySchema);
+        var leftPart = StablePartitionHash.Key(leftIndices, leftKeySchema);
         var leftKeyOf = KeyOf(codec, leftKeySchema, leftIndices);
         StructuralRow Combine(StructuralRow _, StructuralRow lrow, StructuralRow rrow) =>
             MergeRows(codec, joinedSchema, lrow, rrow, leftCount, rightCount);
@@ -4437,7 +4419,7 @@ public static partial class PlanToCircuit
             var shared = GetOrBuildSharedArrangement(
                 builder, ctx, plan, rightIndices, rightKeySchema,
                 new ArrangementKey(shareSource, string.Join(",", rightIndices)));
-            var leftIndexed = IndexSide(leftFiltered, leftPre, LeftPart, leftKeyOf);
+            var leftIndexed = IndexSide(leftFiltered, leftPre, leftPart, leftKeyOf);
             joined = EmitSharedRightInnerJoin(
                 builder, ctx, leftIndexed, shared.RightIndexed, shared.Arrangement, Combine, residualFn);
         }
@@ -4461,7 +4443,7 @@ public static partial class PlanToCircuit
             var rightFiltered = plan.AllowNullKeys || fuseIndexing || fuseExchange
                 ? right
                 : builder.Filter(right, row => HasNoNullKey(row, rightIndices));
-            int RightPart(StructuralRow row) => StablePartitionHash.OfRow(row, rightIndices, rightKeySchema);
+            var rightPart = StablePartitionHash.Key(rightIndices, rightKeySchema);
             var rightKeyOf = KeyOf(codec, rightKeySchema, rightIndices);
 
             // A cross join (no equi-key) has nothing to shard on. When the right side is
@@ -4497,13 +4479,13 @@ public static partial class PlanToCircuit
                 // wall to (docs/design-structural-parallel.md §15). At W<=1 each
                 // side still degrades to the identical GroupProject.
                 (leftIndexed, rightIndexed) = builder.ExchangeIndexJoin(
-                    leftFiltered, LeftPart, leftKeyOf,
-                    rightFiltered, RightPart, rightKeyOf);
+                    leftFiltered, leftPart, leftKeyOf,
+                    rightFiltered, rightPart, rightKeyOf);
             }
             else
             {
-                leftIndexed = IndexSide(leftFiltered, leftPre, LeftPart, leftKeyOf);
-                rightIndexed = IndexSide(rightFiltered, rightPre, RightPart, rightKeyOf);
+                leftIndexed = IndexSide(leftFiltered, leftPre, leftPart, leftKeyOf);
+                rightIndexed = IndexSide(rightFiltered, rightPre, rightPart, rightKeyOf);
             }
 
             var leftCodec = ctx.SnapshotCodecs?.CreateIndexedZSetTraceCodec(leftKeySchema, plan.Left.Schema);
@@ -4764,7 +4746,7 @@ public static partial class PlanToCircuit
         var leftPartition = ctx.Workers > 1 && !leftProjects ? ctx.GetPartition(left) : default;
         if (!broadcastRight && !fuseExchange)
         {
-            left = builder.Exchange(left, row => StablePartitionHash.OfRow(row, leftIndices, leftKeySchema));
+            left = builder.Exchange(left, StablePartitionHash.Key(leftIndices, leftKeySchema));
         }
 
         // NULL-keyed left rows can never find a match (NULL = anything is
@@ -4778,7 +4760,7 @@ public static partial class PlanToCircuit
                 builder,
                 left,
                 leftPre,
-                row => StablePartitionHash.OfRow(row, leftIndices, leftKeySchema),
+                StablePartitionHash.Key(leftIndices, leftKeySchema),
                 KeyOf(codec, leftKeySchema, leftIndices));
         }
         else if (fuseLeft)
@@ -4809,7 +4791,7 @@ public static partial class PlanToCircuit
                 builder,
                 validKeyRight,
                 rightPre,
-                row => StablePartitionHash.OfRow(row, rightIndices, rightKeySchema),
+                StablePartitionHash.Key(rightIndices, rightKeySchema),
                 KeyOf(codec, rightKeySchema, rightIndices));
 
         var leftCodec = ctx.SnapshotCodecs?.CreateIndexedZSetTraceCodec(leftKeySchema, plan.Left.Schema);
@@ -4925,11 +4907,11 @@ public static partial class PlanToCircuit
         // matched pair is produced on the worker its key hashes to. GroupProject at W<=1.
         var leftIndexed = builder.ExchangeIndex(
             validKeyLeft,
-            row => StablePartitionHash.OfRow(row, leftIndices, leftKeySchema),
+            StablePartitionHash.Key(leftIndices, leftKeySchema),
             KeyOf(codec, leftKeySchema, leftIndices));
         var rightIndexed = builder.ExchangeIndex(
             validKeyRight,
-            row => StablePartitionHash.OfRow(row, rightIndices, rightKeySchema),
+            StablePartitionHash.Key(rightIndices, rightKeySchema),
             KeyOf(codec, rightKeySchema, rightIndices));
 
         // Push the residual INTO the inner join's combine (flat path) instead of
@@ -4960,7 +4942,7 @@ public static partial class PlanToCircuit
         // Matched rows sit on the worker their (left = right) equi-key hashes to; the left
         // columns lead the joined row.
         var matchedPlace = ctx.Workers > 1
-            ? new ReshardPlacement.Hash(row => StablePartitionHash.OfRow(row, leftIndices, leftKeySchema))
+            ? new ReshardPlacement.Hash(StablePartitionHash.Key(leftIndices, leftKeySchema))
             : null;
 
         var parts = new List<Stream<ZSet<StructuralRow, Z64>>> { matched };
@@ -5081,8 +5063,8 @@ public static partial class PlanToCircuit
         // at W<=1. The final Difference subtracts the semi rows from the UNshuffled
         // `side`; it is linear, so a row and its cancelling semi row may sit on
         // different workers.
-        int WholeRowPart(StructuralRow row) => StablePartitionHash.OfWholeRow(row, sideSchema);
-        projected = builder.Exchange(projected, WholeRowPart);
+        var wholeRowPart = StablePartitionHash.WholeRow(sideSchema);
+        projected = builder.Exchange(projected, wholeRowPart);
 
         // Collapse the per-match multiplicity: a preserved row that matched k
         // rows must be subtracted exactly once, not k times. Weights here are
@@ -5096,7 +5078,7 @@ public static partial class PlanToCircuit
         // Both sides are keyed by the whole row with an empty value: the row is the key, so each
         // trace holds it once (docs/design-flat-trace-state.md §3.26).
         var sideIndexed = builder.GroupProject<StructuralRow, StructuralRow, StructuralRow, Z64>(
-            builder.Exchange(side, WholeRowPart), static row => row, static _ => s_noValue);
+            builder.Exchange(side, wholeRowPart), static row => row, static _ => s_noValue);
         var distinctIndexed = builder.GroupProject<StructuralRow, StructuralRow, StructuralRow, Z64>(
             distinct, static row => row, static _ => s_noValue);
 
@@ -5146,7 +5128,7 @@ public static partial class PlanToCircuit
         // Parallel: the mirror of LEFT JOIN. Shuffle the whole preserved (right)
         // side by its key hash before the NULL-key split, and the probed (left) side
         // by the same key inside ExchangeIndex. Identity / GroupProject at W<=1.
-        right = builder.Exchange(right, row => StablePartitionHash.OfRow(row, rightIndices, rightKeySchema));
+        right = builder.Exchange(right, StablePartitionHash.Key(rightIndices, rightKeySchema));
 
         // NULL-keyed right rows bypass the join and emit as unmatched.
         // NULL-keyed left rows can never match and are dropped.
@@ -5158,7 +5140,7 @@ public static partial class PlanToCircuit
         var codec = ctx.Codec;
         var leftIndexed = builder.ExchangeIndex(
             validKeyLeft,
-            row => StablePartitionHash.OfRow(row, leftIndices, leftKeySchema),
+            StablePartitionHash.Key(leftIndices, leftKeySchema),
             KeyOf(codec, leftKeySchema, leftIndices));
         var rightIndexed = builder.GroupProject(
             validKeyRight,
@@ -5251,11 +5233,11 @@ public static partial class PlanToCircuit
         // column set co-locates every row. GroupProject at W<=1.
         var leftIndexed = builder.ExchangeIndex(
             validKeyLeft,
-            row => StablePartitionHash.OfRow(row, leftIndices, leftKeySchema),
+            StablePartitionHash.Key(leftIndices, leftKeySchema),
             KeyOf(codec, leftKeySchema, leftIndices));
         var rightIndexed = builder.ExchangeIndex(
             validKeyRight,
-            row => StablePartitionHash.OfRow(row, rightIndices, rightKeySchema),
+            StablePartitionHash.Key(rightIndices, rightKeySchema),
             KeyOf(codec, rightKeySchema, rightIndices));
 
         var leftCodec = ctx.SnapshotCodecs?.CreateIndexedZSetTraceCodec(leftKeySchema, plan.Left.Schema);
@@ -6064,8 +6046,8 @@ public static partial class PlanToCircuit
         // subquery rows ARE key tuples, so shuffle them before the Distinct (which must
         // see every copy of a tuple); the outer rows shuffle by their probe tuple inside
         // ExchangeIndex below. Identity / GroupProject at W<=1.
-        int KeyPart(StructuralRow keyRow) => StablePartitionHash.OfWholeRow(keyRow, keySchema);
-        subqueryProjected = builder.Exchange(subqueryProjected, KeyPart);
+        var keyPart = StablePartitionHash.WholeRow(keySchema);
+        subqueryProjected = builder.Exchange(subqueryProjected, keyPart);
 
         var keyPlace = ctx.Workers > 1 ? ReshardPlacement.WholeRow(keySchema) : null;
         var subqueryDistinct = EmitDistinct(
@@ -6091,7 +6073,7 @@ public static partial class PlanToCircuit
         }
 
         var outerIndexed = builder.ExchangeIndex<StructuralRow, StructuralRow, Z64>(
-            outerNonNull, row => KeyPart(ProbeKeyOf(row)), ProbeKeyOf);
+            outerNonNull, row => keyPart(ProbeKeyOf(row)), ProbeKeyOf);
         // The subquery's distinct key tuples are the keys; the value would repeat them, so it is
         // empty (docs/design-flat-trace-state.md §3.26).
         var subqIndexed = builder.GroupProject<StructuralRow, StructuralRow, StructuralRow, Z64>(
@@ -6642,9 +6624,16 @@ public static partial class PlanToCircuit
         Func<StructuralRow, StructuralRow> keyRowOf = bareGroupIndices is { } bareKey
             ? KeyOf(keyCodec, groupKeySchema, bareKey)
             : KeyRowOf;
-        Func<StructuralRow, int> keyPartition = bareGroupIndices is { } bareKeyColumns && StructuralKeyColumns.ProbeEnabled
-            ? row => StablePartitionHash.OfRow(row, bareKeyColumns, groupKeySchema)
-            : row => StablePartitionHash.OfWholeRow(KeyRowOf(row), groupKeySchema);
+        Func<StructuralRow, int> keyPartition;
+        if (bareGroupIndices is { } bareKeyColumns && StructuralKeyColumns.ProbeEnabled)
+        {
+            keyPartition = StablePartitionHash.Key(bareKeyColumns, groupKeySchema);
+        }
+        else
+        {
+            var keyRowPartition = StablePartitionHash.WholeRow(groupKeySchema);
+            keyPartition = row => keyRowPartition(KeyRowOf(row));
+        }
         var indexed = needsExchange
             ? ExchangeIndexFused(
                 builder,
@@ -6819,7 +6808,7 @@ public static partial class PlanToCircuit
 
     /// <summary>
     /// A synthetic key-row schema whose column types are those of a PARTITION BY /
-    /// group-key expression list — the types <see cref="StablePartitionHash.OfWholeRow"/>
+    /// group-key expression list — the types <see cref="StablePartitionHash.WholeRow"/>
     /// dispatches on when hashing the projected key row.
     /// </summary>
     private static Schema SyntheticKeySchema(IReadOnlyList<ResolvedExpression> keys)

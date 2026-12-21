@@ -68,9 +68,9 @@ public class HugeintDuckDbTests
         { "join-of-a-bigint-and-a-hugeint", "SELECT a.g, c.g, a.b FROM t a JOIN t c ON a.b = c.h", null },
         { "window-sums", "SELECT g, b, SUM(b) OVER (PARTITION BY g), SUM(i) OVER (PARTITION BY g), MAX(h) OVER (PARTITION BY g) FROM t", null },
         { "lists-and-structs", "SELECT g, LIST(h ORDER BY h NULLS LAST), list_value(MAX(h), MIN(b)), MAX({'a': h, 'b': i}) FROM t GROUP BY g", null },
-        // SIGN is in its argument's type, as of a BIGINT (DuckDB's is a TINYINT).
+        // SIGN is DuckDB's TINYINT, which DbspNet holds as an INTEGER (2026-12-21).
         { "functions", "SELECT g, abs(h % 99999999999999999999999999999999999999), sign(h), printf('%d|%x|%5d|%lld|%llu|%Lx|%hd', h, h % 4096, i, h, h, h, h), nullif(h, 1), sqrt(abs(h % 1000)) FROM t",
-            "SELECT g, abs(h % 99999999999999999999999999999999999999), CAST(sign(h) AS HUGEINT), printf('%d|%x|%5d|%lld|%llu|%Lx|%hd', h, h % 4096, i, h, h, h, h), nullif(h, 1), sqrt(abs(h % 1000)) FROM t" },
+            "SELECT g, abs(h % 99999999999999999999999999999999999999), CAST(sign(h) AS INTEGER), printf('%d|%x|%5d|%lld|%llu|%Lx|%hd', h, h % 4096, i, h, h, h, h), nullif(h, 1), sqrt(abs(h % 1000)) FROM t" },
         // A HUGEINT with a DECIMAL: a quotient a DOUBLE, a remainder a DOUBLE or (with a scale-0 decimal) a DECIMAL(38, 0).
         { "with-decimals", "SELECT g, h % 2.5, h / 2.5, h % CAST(7 AS DECIMAL(10,0)), h % CAST(7 AS DECIMAL(10,2)), (h % 1000) * CAST(2.5 AS DECIMAL(10,2)), " +
             "-(-9223372036854775808), -(+9223372036854775808) FROM t", null },

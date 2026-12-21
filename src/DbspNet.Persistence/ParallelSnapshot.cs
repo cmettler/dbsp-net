@@ -477,10 +477,30 @@ public sealed record ParallelSnapshotManifest(
         {
             throw new InvalidDataException(
                 $"parallel snapshot '{snapshot}' was partitioned by a different hash than this circuit's " +
-                $"(recorded {PartitionHash?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "none"}, expected {expected?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "none"}; " +
-                "for SQL, every NaN now hashes alike, docs/input-contract.md row K), so its keys may be on " +
-                "the wrong workers; it cannot be restored. Start the program from empty state.");
+                $"(recorded {Show(PartitionHash)}, expected {Show(expected)}: {PartitionHashChange(PartitionHash, expected)}), " +
+                "so its keys may be on the wrong workers; it cannot be restored. Start the program from empty state.");
         }
+
+        static string Show(int? hash) => hash?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "none";
+    }
+
+    /// <summary>What differs between the partition function a snapshot recorded and the restoring circuit's, by the
+    /// fingerprints the SQL compilers record (<see cref="DbspNet.Sql.Compiler.StablePartitionHash.FingerprintFor"/>).</summary>
+    internal static string PartitionHashChange(int? recorded, int? expected)
+    {
+        var flat = DbspNet.Sql.Compiler.StablePartitionHash.FingerprintFor(nested: false);
+        var nested = DbspNet.Sql.Compiler.StablePartitionHash.FingerprintFor(nested: true);
+        return (recorded, expected) switch
+        {
+            (null, _) or (_, null) => "one of the two circuits records no partition function (a circuit built by hand)",
+            _ when recorded == flat && expected == nested =>
+                "this program places rows by the hash of a LIST or STRUCT key, the snapshot's program places none so",
+            _ when recorded == nested && expected == flat =>
+                "the snapshot's program placed rows by the hash of a LIST or STRUCT key, this program places none so",
+            _ when expected == flat || expected == nested =>
+                "the snapshot was written by a build or a circuit whose partition hash differs from this build's SQL hash",
+            _ => "this circuit was built by hand with a partition function of its own",
+        };
     }
 
     /// <summary>4: content checksums — sealed, and each worker manifest's checksum recorded
