@@ -1119,3 +1119,23 @@ find    = "w -= kv.Value.Value;"
 replace = "w -= Math.Abs(kv.Value.Value);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TypedPlanCompilerTests|FullyQualifiedName~RandomProgramFindingsTests.EmptyGlobalAggregate"
 expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Recursive CTEs (Compiler/PlanToCircuit.cs, Compiler/TypedPlanCompiler.cs)
+
+# The recursion limit of the options not passed to the loop: the default 10,000 applies.
+[[mutant]]
+id      = "recursive-limit-ignored-typed"
+file    = "src/DbspNet.Sql/Compiler/TypedPlanCompiler.cs"
+find    = "ctx.Options.ResolvedRecursionLimit,"
+replace = "10_000,"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests.RecursionLimit"
+expect  = "killed"
+
+[[mutant]]
+id      = "recursive-limit-ignored"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "ctx.Options.ResolvedRecursionLimit, RecursiveSpineConfig(ctx.Options));"
+replace = "10_000, RecursiveSpineConfig(ctx.Options));"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests.RecursionLimit"
+expect  = "killed"
