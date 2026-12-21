@@ -239,9 +239,14 @@ public class ListFunctionsDuckDbTests
                     Assert.True(expected is not null, $"{name}, {path} path, step {s}: DuckDB raised its error, the path gave rows\n  " + string.Join("\n  ", history));
                     accumulated[path] += q.Current;
                     var actual = Normalize(accumulated[path], approximate, plan.Schema);
+
+                    // Where DuckDB's long double is wider than a double, its AVG over a 128-bit state may differ in
+                    // the last bit (PlatformAverages).
+                    var why = string.Empty;
                     Assert.True(
-                        Same(actual, expected!),
-                        $"{name}, {path} path, step {s}: expected {Show(expected!)}, got {Show(actual)}\n  " + string.Join("\n  ", history));
+                        Same(actual, expected!)
+                        || PlatformAverages.Accepts(expected!, actual, plan.Schema.Columns.Count, duckDbSql ?? sql, states => Query(duck, states, approximate), out why),
+                        $"{name}, {path} path, step {s}: expected {Show(expected!)}, got {Show(actual)}{why}\n  " + string.Join("\n  ", history));
                 }
 
                 if (expected is null)

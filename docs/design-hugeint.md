@@ -95,7 +95,8 @@ BIGINT, which raised past 2^63. A loop that counts paths passes that easily. Dbs
   (docs/design-data-errors.md); DuckDB's running sum raises as soon as a partial sum leaves the range. A
   window `SUM` follows the same rule.
 - **AVG** of a HUGEINT is a DOUBLE in every dialect: the exact sum, which must fit a HUGEINT as DuckDB's
-  must, divided once by the count. (Feldera's integer AVG has no HUGEINT to follow.)
+  must, divided once by the count, in a double, as DuckDB divides on Windows ("AVG's last bit across platforms",
+  below). (Feldera's integer AVG has no HUGEINT to follow.)
 - **STDDEV and VARIANCE** read the values as DOUBLEs, as for BIGINT.
 - **MIN, MAX, COUNT, COUNT(DISTINCT), APPROX_COUNT_DISTINCT, APPROX_PERCENTILE, ARG_MIN, ARG_MAX, LIST,
   ARRAY_AGG, ANY_VALUE** take HUGEINT values, also over windows and in loops.
@@ -416,6 +417,55 @@ What still differs, and why:
   the value (`Type DOUBLE with value 1e+20`, `Could not convert string '-1'`), as DbspNet's casts to the signed integers
   do since 2026-12-21. DuckDB adds ` when casting from source column x` to a column's message; DbspNet's casts never add
   it.
+- Where C++'s `long double` is wider than a double (DuckDB on Linux), DuckDB's AVG of an INTEGER, a BIGINT, a HUGEINT
+  or a DECIMAL of 5 to 38 digits can differ from DbspNet's in the last bit; DbspNet's is DuckDB's on Windows (below).
+
+## AVG's last bit across platforms (2026-12-21)
+
+DuckDB 2.0.1 keeps the AVG of an INTEGER, a BIGINT, a HUGEINT and a DECIMAL of 5 to 38 digits as a HUGEINT sum and a
+count, and finalizes it in C++'s `long double` (`IntegerAverageOperationHugeint` and `HugeintAverageOperation`,
+`extension/core_functions/aggregate/algebraic/avg.cpp`): `Hugeint::Cast<long double>(sum) /
+GetAverageDivident<long double>(count, bind_data)`, stored into a DOUBLE. Each step rounds to the `long double`'s
+precision, half to even: the sum (`CastUhugeintToFloating`, `src/common/types/uhugeint.cpp`, one rounding of the exact
+value), the count times the bind data's scale (`10^s` as a DOUBLE, exact up to 10^22), the quotient, and the store
+into the DOUBLE, a second rounding where the `long double` is wider. A window's AVG and `list_avg` (DuckDB's macro for
+`list_aggr(l, 'avg')`) finalize through the same function; `mean` is its alias. The other AVGs use no `long double`:
+of a SMALLINT, a TINYINT and a DECIMAL of up to 4 digits (`IntegerAverageOperation`, a 64-bit sum divided in double),
+of a DOUBLE or REAL, `favg`, and the AVG DuckDB's optimizer rewrites to `SUM(x) / COUNT(x)` (a DECIMAL sum cast to a
+DOUBLE, rounded once to 53 bits).
+
+`long double` is a double in MSVC's builds (DuckDB on Windows) and on Apple's arm64; x87's extended format, a 64-bit
+mantissa, under GCC on x86-64 Linux; IEEE quad, 113 bits, under GCC on AArch64 Linux. So DuckDB's own AVG differs
+between platforms in the last bit for some means: upstream's CI (2026-12-21) failed 15 tests on Linux x86-64 and
+AArch64, all such means, e.g. the mean of 964851007360079.90968 and itself, a `DECIMAL(27,5)`: 964851007360079.9 on
+Linux, 964851007360080 on Windows. Where the double's divisor is exact (a scale up to 22 and `n · 5^s` below 2^53),
+the three widths give at most two values; a `DECIMAL(38,30)`'s mean can take three.
+
+**DbspNet computes the double's steps on every platform** (decided with the user on 2026-12-21), which is DuckDB's
+value on Windows and on macOS arm64: a program gives the same DOUBLEs from the same data on every machine, so its
+snapshots and logs carry the same values from one platform to another, and a mean retracted after a restore on
+another machine is the one emitted before it. Following DuckDB on Linux would make DbspNet's results depend on the
+machine it runs on, and would need x87's or quad's arithmetic emulated per mean (.NET has no `long double`).
+
+**The oracle tests** (`EndToEnd/PlatformAverages`, `EndToEnd/LongDoubleAverage`) compare with the DuckDB they run,
+DuckDB.NET's native library for the platform, and accept for these AVGs exactly that platform's value, with no
+tolerance. A DOUBLE that differs is accepted only if DbspNet's is the 53-bit result and DuckDB's the result of
+DuckDB's steps at the platform's width, the two different, both computed exactly (rationals, each step rounded half
+to even) from the cell's exact state. DuckDB gives the state: the query once more, each `AVG`, `mean`, `list_avg` and
+`list_aggregate(l, 'avg')` replaced by its argument's type, the exact sum of its mantissas (a HUGEINT, from the
+value's text without its point) and its count, under the same FILTER, OVER and DISTINCT. DuckDB's rows, DbspNet's and
+the states' are paired by their other cells, which must be equal; any other difference fails, with the reason in the
+message. The width is calibrated once per run, not read off the OS: six AVGs whose DOUBLEs tell 53, 64 and 113 bits
+apart (two of a `DECIMAL(38,30)` give three different values), asked of that DuckDB; exactly one width must give all
+six, else the tests fail. The emulation reproduces all 30 means of the CI failures, DuckDB's at 64 and 113 bits and
+DbspNet's at 53. On Windows the calibration gives 53 and nothing is accepted: DuckDB's AVG is DbspNet's there, so
+every AVG, DuckDB's function or its `SUM / COUNT`, is still compared bit for bit, and a wrong decision between the
+two is caught there. (On Linux a cell where DbspNet chose the function and DuckDB the rewrite would pass if the
+rewrite's DOUBLE happened to equal the wider mean.) The acceptance is in `DecimalAggregatesDuckDbTests`,
+`HugeintDuckDbTests`, `ListFunctionsDuckDbTests`, `DivisionDuckDbTests` and `RecursionAgainstIteratedDuckDbTests`,
+whose iterated oracle runs its loop once more with the states, the columns that hold one declared VARCHAR. (The means
+of `ListFunctionsDuckDbTests` and `DivisionDuckDbTests` cannot differ with their data: exact sums below 2^53 and
+divisors below 2^11, where every width gives the double's result.)
 
 ## Snapshots across a change of type (2026-12-21)
 
@@ -460,6 +510,14 @@ name's case), which changes the program's operators; none changes a stored type.
   structural and the typed path, values and messages.
 - `EndToEnd/RecursionAgainstIteratedDuckDbTests`: walk counts past 2^63 and BIGINT sums into a HUGEINT, in
   rounds, under the DuckDB dialect.
+- `EndToEnd/LongDoubleAverageTests` (2026-12-21): the emulation of DuckDB's AVG at 53, 64 and 113 bits against the 30
+  means upstream's CI found differing on Linux x86-64 and AArch64 (DuckDB's value at its width, DbspNet's at 53);
+  DbspNet's AVG of each type with a 128-bit state against the 53-bit emulation over random groups; the calibration
+  (it finds each width, fails where none fits, gives this platform's); the state query of each form of AVG on DuckDB,
+  with DuckDB's means the emulation's at this platform's width; and two of the CI failures accepted at 64 bits and at
+  no other width, a value an ulp off, another cell, a copy fewer and a DECIMAL(4,2)'s mean not.
+  `RecursionAgainstIteratedDuckDbTests.TheIteratedStates_OfTheDecimalMeans_GiveDuckDbsMeans`: the iterated oracle's
+  states of a loop whose groups have 222 to 753 rows, one of them a mean x87's width changes, accepted at 64 bits only.
 - `Arrow/HugeintArrowTests`, `Persistence/HugeintSnapshotTests`: the Arrow mapping, the export check, the
   input of a decimal of scale 0, a connector binding, IPC, and a circuit restored midway continuing as the
   uninterrupted one.

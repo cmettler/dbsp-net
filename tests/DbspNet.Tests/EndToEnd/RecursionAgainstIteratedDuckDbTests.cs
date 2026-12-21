@@ -254,14 +254,68 @@ public class RecursionAgainstIteratedDuckDbTests
                 var expected = oracle.Evaluate(contents);
                 foreach (var (path, rows) in accumulated)
                 {
+                    // Where DuckDB's long double is wider than a double, its AVG over a 128-bit state may differ in
+                    // the last bit (PlatformAverages).
                     var actual = Normalize(rows);
+                    var why = string.Empty;
                     Assert.True(
-                        Same(actual, expected),
-                        $"{name}, {path} path, step {s}: expected {Show(expected)}, got {Show(actual)}\n  " +
+                        Same(actual, expected) || PlatformAverages.Accepts(expected, actual, plan.Schema.Columns.Count, () => oracle.EvaluateStates(contents), out why),
+                        $"{name}, {path} path, step {s}: expected {Show(expected)}, got {Show(actual)}{why}\n  " +
                         string.Join("\n  ", history));
                 }
             }
         }, iter: 8);
+    }
+
+    /// <summary>
+    /// The oracle's states (<see cref="PlatformAverages"/>) of the loop with a grouped AVG of a DECIMAL: run with each
+    /// AVG as its state, each row of the final query has its state at the same place, and DuckDB's mean of each group is
+    /// the emulation's at this platform's width (<see cref="LongDoubleAverage"/>). The groups have 222 to 753 rows, where
+    /// the divisor, the count times 100, passes 2^11; node 3's mean (36799 hundredths over 222 rows) is one whose last bit
+    /// x87's 64 bits change, so a DuckDB of that width is accepted there through these states, and no other.
+    /// </summary>
+    [Fact]
+    public void TheIteratedStates_OfTheDecimalMeans_GiveDuckDbsMeans()
+    {
+        using var oracle = new IteratedDuckDb(Cases["decimal-means-in-rounds"]);
+        var contents = new Dictionary<string, Dictionary<string, (object?[] Row, long Count)>>(StringComparer.Ordinal)
+        {
+            ["starts"] = new(StringComparer.Ordinal) { ["0"] = ([0], 19), ["1"] = ([1], 35), ["2"] = ([2], 16), ["3"] = ([3], 41) },
+            ["edges"] = new(StringComparer.Ordinal)
+            {
+                ["0|2"] = ([0, 2], 3), ["1|0"] = ([1, 0], 2), ["0|1"] = ([0, 1], 4), ["1|1"] = ([1, 1], 2), ["1|3"] = ([1, 3], 1),
+            },
+        };
+        var expected = oracle.Evaluate(contents);
+        var states = oracle.EvaluateStates(contents)!;
+        Assert.Equal(expected.Count, states.Count);
+        var narrow = new Dictionary<string, long>(StringComparer.Ordinal);
+        var wide = new Dictionary<string, long>(StringComparer.Ordinal);
+        foreach (var (key, count) in expected)
+        {
+            var cells = key.Split('|');
+            if (cells[0] != "a")
+            {
+                narrow[key] = count;
+                wide[key] = count;
+                continue;
+            }
+
+            var state = states.Keys.Single(k => k.StartsWith($"a|{cells[1]}|", StringComparison.Ordinal)).Split('|')[2];
+            var parts = state[PlatformAverages.Marker.Length..].Split(':');
+            Assert.Equal("DECIMAL(9,2)", parts[0]);
+            var sum = System.Numerics.BigInteger.Parse(parts[1], CultureInfo.InvariantCulture);
+            var rows = long.Parse(parts[2], CultureInfo.InvariantCulture);
+            Assert.InRange(rows, 222, 753);
+            string Mean(int precision) => LongDoubleAverage.Mean(sum, rows, 2, precision).ToString("R", CultureInfo.InvariantCulture);
+            Assert.Equal(Mean(LongDoubleAverage.PlatformPrecision), cells[2]);
+            Assert.True((cells[1] == "3") == (Mean(53) != Mean(64)), $"node {cells[1]}: {Mean(53)} at 53 bits, {Mean(64)} at 64");
+            narrow[$"a|{cells[1]}|{Mean(53)}|{cells[3]}"] = count;
+            wide[$"a|{cells[1]}|{Mean(64)}|{cells[3]}"] = count;
+        }
+
+        Assert.True(PlatformAverages.Accepts(wide, narrow, states, 4, 64, out var why), why);
+        Assert.False(PlatformAverages.Accepts(wide, narrow, states, 4, 113, out _));
     }
 
     /// <summary>One step's operations on the tables' multisets; returns each table's delta.</summary>
@@ -416,7 +470,62 @@ public class RecursionAgainstIteratedDuckDbTests
         public void Dispose() => _duck.Dispose();
 
         /// <summary>The final query's rows over <paramref name="contents"/>, the loop run from empty bindings.</summary>
-        public Dictionary<string, long> Evaluate(Dictionary<string, Dictionary<string, (object?[] Row, long Count)>> contents)
+        public Dictionary<string, long> Evaluate(Dictionary<string, Dictionary<string, (object?[] Row, long Count)>> contents) =>
+            Evaluate(contents, _case.Bindings, _case.Final);
+
+        /// <summary>
+        /// The rows Evaluate gives with each AVG of the bodies and the final query replaced by its state
+        /// (<see cref="PlatformAverages.StateSql"/>), a binding's column that holds one declared VARCHAR; null where
+        /// the loop has no AVG.
+        /// </summary>
+        public Dictionary<string, long>? EvaluateStates(Dictionary<string, Dictionary<string, (object?[] Row, long Count)>> contents)
+        {
+            var final = PlatformAverages.StateSql(_case.Final);
+            var bodies = _case.Bindings.Select(b => PlatformAverages.StateSql(b.Body)).ToList();
+            if (final is null && bodies.All(b => b is null))
+            {
+                return null;
+            }
+
+            // The declared tables, which the bodies read, so each body can be described.
+            foreach (var b in _case.Bindings)
+            {
+                Execute($"CREATE OR REPLACE TABLE {b.Name} ({b.Columns})");
+            }
+
+            var bindings = _case.Bindings.Select((b, k) => bodies[k] is { } body ? b with { Body = body, Columns = StateColumns(b, body) } : b).ToList();
+            return Evaluate(contents, bindings, final ?? _case.Final);
+        }
+
+        /// <summary>A binding's columns, each that its state body makes a VARCHAR where its body does not declared
+        /// VARCHAR.</summary>
+        private string StateColumns(Binding binding, string stateBody)
+        {
+            var declared = PlatformAverages.TopLevel(binding.Columns);
+            var types = Describe(binding.Body);
+            var stateTypes = Describe(stateBody);
+            return string.Join(", ", declared.Select((column, j) =>
+                stateTypes[j] == "VARCHAR" && types[j] != "VARCHAR" ? column.Trim().Split(' ')[0] + " VARCHAR" : column.Trim()));
+        }
+
+        private List<string> Describe(string sql)
+        {
+            using var cmd = _duck.CreateCommand();
+            cmd.CommandText = "DESCRIBE " + sql;
+            using var reader = cmd.ExecuteReader();
+            var types = new List<string>();
+            while (reader.Read())
+            {
+                types.Add(reader.GetString(1));
+            }
+
+            return types;
+        }
+
+        private Dictionary<string, long> Evaluate(
+            Dictionary<string, Dictionary<string, (object?[] Row, long Count)>> contents,
+            IReadOnlyList<Binding> bindingsInOrder,
+            string final)
         {
             foreach (var (table, bag) in contents)
             {
@@ -428,7 +537,7 @@ public class RecursionAgainstIteratedDuckDbTests
                 }
             }
 
-            foreach (var b in _case.Bindings)
+            foreach (var b in bindingsInOrder)
             {
                 Execute($"CREATE OR REPLACE TABLE {b.Name} ({b.Columns})");
             }
@@ -441,7 +550,7 @@ public class RecursionAgainstIteratedDuckDbTests
                 }
 
                 var changed = false;
-                foreach (var b in _case.Bindings)
+                foreach (var b in bindingsInOrder)
                 {
                     // The body's rows, cast to the binding's declared columns.
                     Execute($"CREATE OR REPLACE TEMP TABLE next_rows AS SELECT * FROM {b.Name} LIMIT 0");
@@ -464,7 +573,7 @@ public class RecursionAgainstIteratedDuckDbTests
             }
 
             using var cmd = _duck.CreateCommand();
-            cmd.CommandText = _case.Final;
+            cmd.CommandText = final;
             using var reader = cmd.ExecuteReader();
             var rows = new Dictionary<string, long>(StringComparer.Ordinal);
             while (reader.Read())
