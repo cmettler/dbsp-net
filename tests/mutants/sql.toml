@@ -992,8 +992,8 @@ expect  = "killed"
 [[mutant]]
 id      = "blockers-cte-walked-per-read"
 file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
-find    = "return Once(c.Cte);"
-replace = "return Walk(c.Cte.Plan);"
+find    = "if (seen.TryGetValue(cte, out var verdict))"
+replace = "if (Environment.ProcessorCount < 0 && seen.TryGetValue(cte, out var verdict))"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests.ParallelBlockers"
 expect  = "killed"
 
