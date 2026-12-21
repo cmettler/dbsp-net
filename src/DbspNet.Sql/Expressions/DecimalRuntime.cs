@@ -433,9 +433,17 @@ internal static class DecimalRuntime
             return new Decimal128(Int128.Zero);
         }
 
-        var rounded = Round(v, scale, digits);
-        return CheckPrecision(new Decimal128(rounded.Mantissa / Pow10[scale - resultScale]), resultPrecision);
+        // Only a DECIMAL(38, 0) rounded to fewer digits can carry past its type, which DuckDB cannot widen: its error.
+        var rounded = Round(v, scale, digits).Mantissa / Pow10[scale - resultScale];
+        return Int128.Abs(rounded) < Pow10[resultPrecision]
+            ? new Decimal128(rounded)
+            : throw new OverflowException($"Overflow in ROUND of DECIMAL({resultPrecision})");
     }
+
+    /// <summary>The integer a DECIMAL of <paramref name="scale"/> rounds to, half away from zero, as DuckDB rounds one it
+    /// casts to an integer (<c>1000.5</c> is 1001).</summary>
+    public static Int128 RoundToInteger(Decimal128 v, int scale) =>
+        scale == 0 ? v.Mantissa : Round(v, (byte)scale, 0).Mantissa / Pow10[scale];
 
     /// <summary>
     /// <c>ROUND</c> to <paramref name="digits"/> decimal places, rounding half

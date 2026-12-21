@@ -15,11 +15,17 @@ namespace DbspNet.Tests.Persistence;
 /// column anywhere, so such snapshots were refused. <c>tests/parallel-fixtures/nested-payload-a6c4eb4</c> is a snapshot
 /// of <see cref="Sql"/> at <see cref="Workers"/> workers after <see cref="Before"/> ticks, written by a6c4eb4 (the
 /// commit before 964d651) from this recipe: NEVER CHANGE THE RECIPE, the bytes were written from it.
+/// <c>tests/parallel-fixtures/nested-payload-55fc1c3</c> is the same snapshot written by 55fc1c3, which recorded the
+/// nested fingerprint for it (<see cref="OlderNestedFingerprint"/>); it restores by the compatibility rule
+/// (<see cref="ParallelSnapshotManifest.PlacedAlike"/>, docs/design-structural-parallel.md §11.2).
 /// </summary>
 public class NestedPayloadSnapshotTests
 {
     /// <summary>The fingerprint every SQL parallel snapshot without a nested key records, a6c4eb4's among them.</summary>
     private const int FlatFingerprint = 1117521462;
+
+    /// <summary>The nested fingerprint 964d651 and 55fc1c3 recorded for every program with a LIST or STRUCT column.</summary>
+    private const int OlderNestedFingerprint = -130195167;
 
     private const int Workers = 2;
 
@@ -64,13 +70,13 @@ public class NestedPayloadSnapshotTests
         return rows;
     }
 
-    private static string Fixture()
+    private static string Fixture(string build)
     {
         for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
         {
             if (File.Exists(Path.Combine(dir.FullName, "global.json")) && Directory.Exists(Path.Combine(dir.FullName, "docs")))
             {
-                return Path.Combine(dir.FullName, "tests", "parallel-fixtures", "nested-payload-a6c4eb4");
+                return Path.Combine(dir.FullName, "tests", "parallel-fixtures", "nested-payload-" + build);
             }
         }
 
@@ -97,18 +103,22 @@ public class NestedPayloadSnapshotTests
         return p!;
     }
 
-    /// <summary>The snapshot a6c4eb4 wrote restores, at its worker count and re-sharded to three, and the program
-    /// continues as an uninterrupted serial run.</summary>
+    /// <summary>The snapshot a6c4eb4 wrote (the flat fingerprint) and the one 55fc1c3 wrote (the nested one, for a
+    /// program whose rows those builds placed by flat keys) restore, at their worker count and re-sharded to three, and
+    /// the program continues as an uninterrupted serial run.</summary>
     [Theory]
-    [InlineData(Workers)]
-    [InlineData(3)]
-    public async Task ASnapshotOfAnOlderBuild_WithNestedPayloads_RestoresAndContinues(int workers)
+    [InlineData("a6c4eb4", FlatFingerprint, Workers)]
+    [InlineData("a6c4eb4", FlatFingerprint, 3)]
+    [InlineData("55fc1c3", OlderNestedFingerprint, Workers)]
+    [InlineData("55fc1c3", OlderNestedFingerprint, 3)]
+    public async Task ASnapshotOfAnOlderBuild_WithNestedPayloads_RestoresAndContinues(string build, int recorded, int workers)
     {
         var copy = Path.Combine(Path.GetTempPath(), "dbspnet-nested-payload-" + Guid.NewGuid().ToString("N"));
         try
         {
-            CopyDirectory(Fixture(), copy);
+            CopyDirectory(Fixture(build), copy);
             var fs = new LocalTableFileSystem(copy);
+            Assert.Equal(recorded, (await ParallelSnapshotManifest.ReadAsync(fs, "snap-3/" + ParallelSnapshot.ParallelManifestFile)).PartitionHash);
             var serial = SqlProgram.Compile(Sql, Outputs, dialect: SqlDialect.DuckDb);
             for (var t = 0; t < Before; t++)
             {
@@ -204,7 +214,9 @@ public class NestedPayloadSnapshotTests
         }
     }
 
-    /// <summary>A refused snapshot's error says what changed: a nested key in one program and not in the other.</summary>
+    /// <summary>A refused snapshot's error says what changed: a nested key in this program, none in the snapshot's (here a
+    /// snapshot whose program recorded the flat fingerprint, as a build before nested hashing did), on restore and on
+    /// re-shard.</summary>
     [Fact]
     public async Task ARefusal_NamesWhatChanged()
     {
@@ -215,14 +227,18 @@ public class NestedPayloadSnapshotTests
         {
             producer.Table("t").Push(Tick(0));
             producer.Step();
+            producer.Circuit.PartitionFingerprint = StablePartitionHash.Fingerprint;
             await ParallelSnapshot.WriteAsync(producer.Circuit, fs);
         }
 
         using var restored = CompileParallel(sql, outputs, 2);
-        restored.Circuit.PartitionFingerprint = StablePartitionHash.Fingerprint;
+        Assert.Equal(StablePartitionHash.FingerprintFor(nested: true), restored.Circuit.PartitionFingerprint);
         var e = await Assert.ThrowsAsync<InvalidDataException>(async () => await ParallelSnapshot.ReadAsync(restored.Circuit, fs));
-        Assert.Contains("the snapshot's program placed rows by the hash of a LIST or STRUCT key, this program places none so", e.Message, StringComparison.Ordinal);
+        Assert.Contains("this program places rows by the hash of a LIST or STRUCT key; the snapshot's program placed none so", e.Message, StringComparison.Ordinal);
         Assert.DoesNotContain("NaN", e.Message, StringComparison.Ordinal);
+        using var resharded = CompileParallel(sql, outputs, 3);
+        e = await Assert.ThrowsAsync<InvalidDataException>(async () => await ParallelReshard.RewriteAsync(fs, resharded));
+        Assert.Contains("this program places rows by the hash of a LIST or STRUCT key", e.Message, StringComparison.Ordinal);
 
         var flat = StablePartitionHash.FingerprintFor(nested: false);
         var nested = StablePartitionHash.FingerprintFor(nested: true);
@@ -230,5 +246,44 @@ public class NestedPayloadSnapshotTests
         Assert.Contains("partition hash differs from this build's", ParallelSnapshotManifest.PartitionHashChange(42, flat), StringComparison.Ordinal);
         Assert.Contains("built by hand", ParallelSnapshotManifest.PartitionHashChange(flat, 42), StringComparison.Ordinal);
         Assert.Contains("records no partition function", ParallelSnapshotManifest.PartitionHashChange(null, flat), StringComparison.Ordinal);
+    }
+
+    /// <summary>The compatibility rule: a program without a nested key reads a snapshot that recorded the nested
+    /// fingerprint (its keys are placed by the flat hash both combine), and nothing else differs that is read.</summary>
+    [Fact]
+    public void TheNestedFingerprint_IsReadByAProgramWithoutANestedKey_Only()
+    {
+        var flat = StablePartitionHash.FingerprintFor(nested: false);
+        var nested = StablePartitionHash.FingerprintFor(nested: true);
+        Assert.Equal(OlderNestedFingerprint, nested);
+        Assert.True(ParallelSnapshotManifest.PlacedAlike(nested, flat));
+        Assert.False(ParallelSnapshotManifest.PlacedAlike(flat, nested));
+        Assert.False(ParallelSnapshotManifest.PlacedAlike(nested, nested));
+        Assert.False(ParallelSnapshotManifest.PlacedAlike(42, flat));
+        Assert.False(ParallelSnapshotManifest.PlacedAlike(nested, 42));
+        Assert.False(ParallelSnapshotManifest.PlacedAlike(null, flat));
+        Assert.False(ParallelSnapshotManifest.PlacedAlike(nested, null));
+    }
+
+    /// <summary>A snapshot that recorded the nested fingerprint because its program has a nested key, read by a program
+    /// without one: the partition check lets it through, the workers' plan fingerprint refuses it.</summary>
+    [Fact]
+    public async Task ASnapshotWithANestedKey_ReadByAnotherProgram_IsRefusedByItsPlan()
+    {
+        string[] sql = ["CREATE TABLE t (k INTEGER, x INTEGER)", "CREATE VIEW v AS SELECT [k] AS l, count(*) AS n FROM t GROUP BY [k]"];
+        string[] other = ["CREATE TABLE t (k INTEGER, x INTEGER)", "CREATE VIEW v AS SELECT k, count(*) AS n FROM t GROUP BY k"];
+        var outputs = new HashSet<string>(["v"]);
+        var fs = new InMemoryTableFileSystem();
+        using (var producer = CompileParallel(sql, outputs, 2))
+        {
+            producer.Table("t").Push(Tick(0));
+            producer.Step();
+            await ParallelSnapshot.WriteAsync(producer.Circuit, fs);
+        }
+
+        using var restored = CompileParallel(other, outputs, 2);
+        Assert.Equal(FlatFingerprint, restored.Circuit.PartitionFingerprint);
+        var e = await Assert.ThrowsAnyAsync<Exception>(async () => await ParallelSnapshot.ReadAsync(restored.Circuit, fs));
+        Assert.DoesNotContain("partitioned by a different hash", e.Message, StringComparison.Ordinal);
     }
 }

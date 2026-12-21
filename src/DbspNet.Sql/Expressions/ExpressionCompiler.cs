@@ -869,6 +869,25 @@ public static class ExpressionCompiler
 
     private static Expression BuildCastValue(ResolvedCast cast, Expression operand)
     {
+        // Under DuckDB's dialect a cast to an integer that fails raises DuckDB's error, which names the value as it was
+        // before the cast (SqlCasts.DuckDbIntegerCastFailure): the operand is read once, outside the handler, so an
+        // error of its own is not renamed.
+        if (SqlCasts.DuckDbIntegerCastBits(cast) is not 0 and var bits)
+        {
+            var input = Expression.Variable(typeof(object), "castOperand");
+            return Expression.Block(
+                typeof(object),
+                [input],
+                Expression.Assign(input, operand),
+                SqlCasts.WithDuckDbIntegerCastError(cast, BuildCheckedCastValue(cast, input), input, bits));
+        }
+
+        return BuildCheckedCastValue(cast, operand);
+    }
+
+    /// <summary><see cref="BuildCastValueCore"/> and the range check of a SMALLINT, TINYINT or UBIGINT.</summary>
+    private static Expression BuildCheckedCastValue(ResolvedCast cast, Expression operand)
+    {
         var value = BuildCastValueCore(cast, operand);
         return cast.NarrowIntegerBits switch
         {
@@ -1433,6 +1452,93 @@ internal static class SqlCasts
                 $"Type {source} with value {value} can't be cast because the value is out of range for the destination type INT8"),
             _ => value,
         };
+
+    /// <summary>
+    /// The width of the integer whose failed cast raises DuckDB's error (<see cref="DuckDbIntegerCastFailure"/>): 8, 16,
+    /// 32 or 64 for a strict cast under <see cref="SqlDialect.DuckDb"/> (<see cref="ResolvedCast.DuckDbText"/>) to a
+    /// TINYINT, SMALLINT, INTEGER or BIGINT from a value that may not fit it (a wider integer, a DOUBLE, a REAL, a DECIMAL,
+    /// a VARCHAR); 0 for every other cast.
+    /// </summary>
+    internal static int DuckDbIntegerCastBits(ResolvedCast cast)
+    {
+        if (!cast.DuckDbText || cast.Safe)
+        {
+            return 0;
+        }
+
+        var bits = (cast.Type, cast.NarrowIntegerBits) switch
+        {
+            (SqlIntegerType, 8 or 16) => cast.NarrowIntegerBits,
+            (SqlIntegerType, 0) => 32,
+            (SqlBigintType, 0) => 64,
+            _ => 0,
+        };
+        return cast.Operand.Type switch
+        {
+            SqlIntegerType => bits is 8 or 16 ? bits : 0,
+            SqlBigintType => bits is 64 ? 0 : bits,
+            SqlHugeintType or SqlDoubleType or SqlRealType or SqlDecimalType or SqlVarcharType => bits,
+            _ => 0,
+        };
+    }
+
+    /// <summary><paramref name="value"/>, the cast of <paramref name="operand"/> (read before it), with an
+    /// <see cref="OverflowException"/> (and from a VARCHAR a <see cref="FormatException"/>) raised as DuckDB's error for
+    /// a cast to the integer of <paramref name="bits"/> bits (<see cref="DuckDbIntegerCastFailure"/>). Both compilers.</summary>
+    internal static Expression WithDuckDbIntegerCastError(ResolvedCast cast, Expression value, Expression operand, int bits)
+    {
+        Expression Rethrow(ParameterExpression error) => Expression.Throw(
+            Expression.Call(
+                typeof(SqlCasts).GetMethod(nameof(DuckDbIntegerCastFailure))!,
+                error, Expression.Convert(operand, typeof(object)), Expression.Constant(UbigintSource(cast.Operand.Type)),
+                Expression.Constant(bits), Expression.Constant(cast.Operand.Type is SqlDecimalType d ? d.Scale : 0)),
+            value.Type);
+
+        var overflow = Expression.Parameter(typeof(OverflowException), "overflow");
+        var format = Expression.Parameter(typeof(FormatException), "format");
+        return cast.Operand.Type is SqlVarcharType
+            ? Expression.TryCatch(value, Expression.Catch(overflow, Rethrow(overflow)), Expression.Catch(format, Rethrow(format)))
+            : Expression.TryCatch(value, Expression.Catch(overflow, Rethrow(overflow)));
+    }
+
+    /// <summary>
+    /// DuckDB 2.0.1's error for a value of <paramref name="source"/> (<see cref="UbigintSource"/>'s name) that does not cast
+    /// to the integer of <paramref name="bits"/> bits, of the kind of <paramref name="error"/> (an overflow, or a VARCHAR
+    /// that is no number): <c>Type INT64 with value 5000000000 can't be cast because the value is out of range for the
+    /// destination type INT16</c>, a DOUBLE or REAL by its text (<c>300.7</c>, <c>3000000000.0</c>, <c>nan</c>), a DECIMAL
+    /// rounded to the integer DuckDB failed to fit (<c>Failed to cast decimal value 1001 to type INT8</c>), a VARCHAR as it
+    /// is (<c>Could not convert string '100000' to INT16</c>). DuckDB adds <c>when casting from source column x</c> where
+    /// the operand is a column; DbspNet's message leaves that out, as its other DuckDB messages do.
+    /// </summary>
+    public static Exception DuckDbIntegerCastFailure(Exception error, object? value, string source, int bits, int scale)
+    {
+        var target = "INT" + bits.ToString(CultureInfo.InvariantCulture);
+        var message = value switch
+        {
+            Utf8String text => $"Could not convert string '{text.ToStringDecoded()}' to {target}",
+            Clast.DatabaseDecimal.Values.Decimal128 d => $"Failed to cast decimal value {DecimalRuntime.RoundToInteger(d, scale).ToString(CultureInfo.InvariantCulture)} to type {target}",
+            double v => OutOfRange(source, DuckDbDoubleText(v), target),
+            float v => OutOfRange(source, DuckDbRealText(v), target),
+            IFormattable v => OutOfRange(source, v.ToString(null, CultureInfo.InvariantCulture), target),
+            _ => error.Message,
+        };
+        return error is FormatException ? new FormatException(message, error) : new OverflowException(message, error);
+
+        static string OutOfRange(string source, string value, string target) =>
+            $"Type {source} with value {value} can't be cast because the value is out of range for the destination type {target}";
+    }
+
+    private static string DuckDbDoubleText(double v)
+    {
+        Span<byte> buffer = stackalloc byte[64];
+        return System.Text.Encoding.ASCII.GetString(buffer[..FloatText.FormatDuckDb(v, buffer)]);
+    }
+
+    private static string DuckDbRealText(float v)
+    {
+        Span<byte> buffer = stackalloc byte[64];
+        return System.Text.Encoding.ASCII.GetString(buffer[..FloatText.FormatDuckDb(v, buffer)]);
+    }
 
     /// <summary><see cref="CheckNarrowDuckDb"/> over a boxed value; NULL passes.</summary>
     public static object? CheckNarrowDuckDbBoxed(object? value, int bits, string source) =>

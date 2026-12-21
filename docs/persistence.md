@@ -304,6 +304,12 @@ stream-layout op files, WAL segments) are covered by the manifest that lists the
   format change. The corpus catches this: such a change either makes the new operator restore the
   old one's state (`IFingerprintAlias` / `IFingerprintIdentity`) or is a deliberate break, with a
   bump. This may be revisited if checkpoints come to store their plans as well as their state.
+- *A change of a value's type counts as a break, and is caught.* The schema fingerprint covers every stored column's
+  type (`SqlType.Display`), so a compiler change that gives a stored value another type (a DECIMAL's precision, a DATE
+  that became a TIMESTAMP, an INTEGER that became a BIGINT, a STRUCT field's name) refuses an older snapshot instead of
+  reading its values as the new type. The changes of 2026-12-20 and 2026-12-21 that did so are listed in
+  design-hugeint.md, "Snapshots across a change of type". A change of a value alone, its type kept (a function now
+  rounding as DuckDB does), is not caught: such a program must start from empty state after the upgrade.
 
 **The corpus.** `tests/checkpoint-corpus/<generation>/` holds one directory per entry, each a store
 as the engine leaves it, and a `generation.json` (its versions and the recipe that wrote it). A
@@ -686,7 +692,9 @@ Serial and parallel restores refuse each other's snapshots and name the worker c
 The hash function is pinned too. `parallel.json` records the circuit's `PartitionFingerprint`,
 and a circuit whose fingerprint differs refuses the snapshot, naming what differs. The SQL compilers set it to
 `StablePartitionHash.Fingerprint`, combined with the nested hash's fingerprint for a program that places rows by
-a LIST or STRUCT key (design-structural-parallel.md §11.2); a hand-built `ParallelCircuit` sets its own or leaves it null. The fingerprint came with manifest
+a LIST or STRUCT key (design-structural-parallel.md §11.2, which also gives the one difference a restore accepts: a
+program without such a key reads a snapshot that recorded the nested fingerprint, as 964d651 and 55fc1c3 recorded it
+for payloads); a hand-built `ParallelCircuit` sets its own or leaves it null. The fingerprint came with manifest
 schema version 3, so a build from before it refuses a new snapshot too instead of ignoring the field. Run files record the row hash of
 `RunFile.FingerprintRow`, and a run from another hash is refused when it is opened. Both
 fingerprints include a NaN whose payload differs from `double.NaN`. The stream layout has no run

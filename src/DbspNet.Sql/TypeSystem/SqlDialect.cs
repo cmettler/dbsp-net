@@ -174,6 +174,21 @@ namespace DbspNet.Sql.TypeSystem;
 /// beside a DECIMAL in a common type counted by its digits (an INTEGER 10, a BIGINT 19); a LIST or a STRUCT cast to
 /// VARCHAR as DuckDB writes it (refused). The resolver decides each by the types it gives and stamps ROUND's on the
 /// call (<c>ResolvedFunctionCall.Dialect</c>).</description></item>
+/// <item><description><b>From the review of d16a480</b> (2026-12-21; docs/design-hugeint.md): <see cref="DuckDb"/>
+/// follows DuckDB 2.0.1 where the others keep DbspNet's: <c>TIMESTAMP - DATE</c> and <c>DATE - TIMESTAMP</c> an INTERVAL,
+/// the DATE cast to a TIMESTAMP, and so in <c>datediff</c> and <c>date_diff</c> (refused), whose weeks are whole weeks of
+/// days (Monday crossings); <c>ROUND</c>'s precision an INTEGER folded as DuckDB folds a constant (<c>1 + 1</c>; a literal
+/// only), a BIGINT, a HUGEINT or a literal past INTEGER refused with DuckDB's binder error (read as an INTEGER); <c>ROUND</c>
+/// of a DOUBLE or REAL as DuckDB rounds it (<c>ROUND(2.675, 2)</c> 2.67; .NET's 2.68), of a SMALLINT or TINYINT
+/// (a cast to one) raising past that type (the INTEGER); DuckDB's messages for a cast to an integer that fails and for a
+/// DATE past its day count; a STRUCT field written as an identifier keeps its case (folded, as every unquoted
+/// identifier); an aggregate's argument written with <c>FILTER</c> computed on every row, as DuckDB computes it in a
+/// projection below the aggregate, so <c>COUNT(i // z) FILTER (WHERE z &lt;&gt; 0)</c> raises where z is 0 (computed only
+/// where the filter holds; <c>Resolver.EvaluatedBeforeTheFilter</c>). In every dialect: <c>strlen</c>,
+/// <c>char_length</c>, <c>character_length</c>, <c>instr</c>, <c>left</c>, <c>right</c>, <c>second</c> and
+/// <c>date_diff</c>, DuckDB's functions, which DbspNet lacked; a ROUND of a DOUBLE or REAL to fewer than 0 or more than 15
+/// digits no longer fails the step; and a cast over a group's keys and aggregates is checked as a row's
+/// is.</description></item>
 /// </list>
 /// <para>The first two were found by the TPC-DI re-validation against Feldera (issue #6), AVG by
 /// the sqllogictest gate, which runs under <see cref="Feldera"/>, and REGEXP_REPLACE beside the
@@ -199,7 +214,8 @@ public enum SqlDialect
     /// <c>/</c> a DOUBLE, <c>//</c> the integer quotient, <c>%</c> and a zero divisor as DuckDB's, a DECIMAL's
     /// <c>+</c>, <c>-</c> and <c>*</c> with DuckDB's types, and DuckDB's types of DATE arithmetic, of a DECIMAL without
     /// precision, of lengths, positions, ROUND, FLOOR, CEIL, SIGN and EXTRACT(SECOND), and the text of a LIST or a
-    /// STRUCT.</summary>
+    /// STRUCT, TIMESTAMP - DATE, ROUND's precision and rounding, cast messages, STRUCT field names as written and an
+    /// aggregate's argument computed before its FILTER.</summary>
     DuckDb,
 }
 

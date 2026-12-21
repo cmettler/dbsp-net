@@ -180,7 +180,8 @@ under `SqlDialect.DuckDb` they are now DuckDB's (`EndToEnd/DuckDbTypesDuckDbTest
 - **Integer results.** `length`, `len` (of a string), `strpos` and `position` are BIGINTs (INTEGERs before);
   `list_position`, `list_indexof`, `array_position` and `array_indexof` INTEGERs (BIGINTs before). `len` of a list,
   `array_length`, `list_unique`, `date_diff` and `EXTRACT` were DuckDB's already (`list_unique` a BIGINT for DuckDB's
-  UBIGINT). DbspNet has no `instr`, `strlen`, `bit_length`, `unicode`, `year`, `trunc` and the like.
+  UBIGINT). `instr`, `strlen`, `char_length` and `character_length` came with the review of d16a480 (below); DbspNet
+  has no `bit_length`, `unicode`, `year`, `trunc` and the like.
 - **ROUND, FLOOR, CEIL, SIGN** (DuckDB's `numeric.cpp`). Of a `DECIMAL(w, s)`: `FLOOR`, `CEIL` and `ROUND(x)` are a
   `DECIMAL(w, 0)`; `ROUND(x, n)` keeps the type for n at or past s, is a `DECIMAL(w, n)` for n from 0 below s, and a
   `DECIMAL(w, 0)` for a negative n, one digit wider where s is 0 and n reaches no further than w digits (the value
@@ -227,6 +228,55 @@ under `SqlDialect.DuckDb` they are now DuckDB's (`EndToEnd/DuckDbTypesDuckDbTest
   DuckDB's `ArithmeticSimplificationRule` drops (`x // 1`, `x * 1`, `x + 0`, `x - 0`): `MOD(i // 1, z)` raises
   `Division by zero in expression mod(i, z).`, as DuckDB does. A COALESCE, CASE and the like take DuckDB's common type
   of DECIMALs (above).
+- **From the review of d16a480** (2026-12-21), under `SqlDialect.DuckDb` (`Sql/DuckDbValuesTests`, and
+  `EndToEnd/DuckDbTypesDuckDbTests` over random histories):
+  - `TIMESTAMP - DATE` and `DATE - TIMESTAMP` are INTERVALs, the DATE cast to a TIMESTAMP at midnight as DuckDB's
+    binder casts it (`(d + INTERVAL '1' DAY) - e` is `32 days`; refused since DATE + INTERVAL became a TIMESTAMP).
+    `datediff` (and `date_diff`, its DuckDB name, now in every dialect) of a DATE and a TIMESTAMP casts the DATE the
+    same way; its weeks are DuckDB's, whole weeks of days, `trunc(days / 7)` (`date_diff('week', DATE '2001-01-01',
+    DATE '2000-12-31')` is 0), where DbspNet counted Monday crossings, as the other dialects still do.
+  - `ROUND(x, n)`: n is DuckDB's INTEGER. DuckDB folds a constant expression before it binds the call, so for a
+    DECIMAL `ROUND(x, 1 + 1)`, `ROUND(x, CAST(1 AS INTEGER))` and `ROUND(x, -2147483648)` take the folded n
+    (`BuiltinScalarFunctions.DuckDbRoundDigits`; only a literal or a negated one before), and one that reads a column is
+    DuckDB's `The "precision" argument in function "round" must be a constant expression`. A BIGINT, a HUGEINT or an
+    integer literal past INTEGER matches no function: `No function matches the given name and argument types
+    'round(INTEGER, INTEGER_LITERAL)'. You might need to add explicit type casts.` (DuckDB lists the candidates after
+    it), where DbspNet cut a BIGINT to an INTEGER (`ROUND(k, 3000000000)` gave 0) and a DECIMAL's raised .NET's
+    `OverflowException`. Of a DOUBLE or REAL, DuckDB's `RoundOperatorPrecision`: to a negative precision `x / 10^-n`
+    rounded half away from zero times `10^-n`, else `x · 10^n` rounded and divided back, a product that lands on a half
+    decided by its exact value (Dekker's product error), so `ROUND(2.675, 2)` is 2.67 (.NET's 2.68), and a precision
+    below 0 or past 15 digits gives DuckDB's value where `Math.Round` failed the step (in every dialect; from 0 to 15
+    digits the other dialects keep `Math.Round`). A REAL rounds as the DOUBLE it widens to, as DuckDB computes it. Of a
+    SMALLINT or TINYINT, written as a cast to one, a result past that type raises `Overflow in ROUND of integer`
+    (`ROUND(CAST(32767 AS SMALLINT), -1)`; 32770 before). A `DECIMAL(38,0)` rounded past 38 digits raises
+    `Overflow in ROUND of DECIMAL(38)` (`The result does not fit NUMERIC(38).` before).
+  - A cast to TINYINT, SMALLINT, INTEGER or BIGINT that fails raises DuckDB's message, which names the value before
+    the cast: `Type INT64 with value 5000000000 can't be cast because the value is out of range for the destination
+    type INT16`, a DOUBLE or REAL by DuckDB's text of it (`300.7`, `3000000000.0`, `inf`; the integer it rounded to
+    before, or .NET's `Arithmetic operation resulted in an overflow.`), `Failed to cast decimal value 1001 to type INT8`
+    (a DECIMAL rounded half away from zero), `Could not convert string '100000' to INT16` (a VARCHAR, also one that is
+    no number), in a list's element and a struct's field too (`SqlCasts.DuckDbIntegerCastFailure`, both compile paths).
+  - `DATE ± INTEGER` past DuckDB's 32-bit day count (`d - (-2147483647 - 1)`, `d + 2147483647`) raises DuckDB's `Date
+    out of range` (.NET's overflow message before).
+  - A STRUCT field written as an identifier keeps its case, as DuckDB keeps it: `struct_pack(Abc := x)`, `{Abc: x}`,
+    `STRUCT(Abc INTEGER)` in a cast or a column. Its text shows it (`{'Abc': 1}`, so a `Fingerprint` of a record whose
+    column is capitalised is DuckDB's), as does its type; lookup stays without regard to case (`s.abc`,
+    `struct_extract(s, 'ABC')`). A cast to the same STRUCT type but for the case of a name casts nothing, as DuckDB's
+    types are equal then, so the value keeps its names (`{'abc': 1}::STRUCT(ABC INTEGER)` is `{'abc': 1}`). The other
+    dialects fold such a name to lower case, as every unquoted identifier. The parser reads the dialect in force while
+    it parses (`Parser.ExpectStructFieldName`); a table's `ROW(…)` column keeps its folded leaf columns.
+  - An aggregate written with `FILTER (WHERE p)` computes its argument on every row, as DuckDB computes the
+    arguments in a projection below the aggregate: `COUNT(i // z) FILTER (WHERE z <> 0)` raises DuckDB's division by
+    zero where z is 0, also SUM, MIN, `COUNT(DISTINCT …)`, `arg_max`, `string_agg` and the quantiles
+    (`Resolver.EvaluatedBeforeTheFilter`: the filter's `CASE WHEN p THEN x END` gets `ELSE $evaluated_null(x)` where x may
+    raise; a column or a constant is left as it was). The other dialects compute x only where p holds.
+  - DuckDB's `strlen` (UTF-8 bytes), `char_length` and `character_length` (`length`), `instr` (`strpos`), `left` and
+    `right` (code points; a negative count all but that many, `left` past 2^32 - 1 DuckDB's `Substring length outside of
+    supported range (> 4294967295)`) and `second` (of a TIMESTAMP, TIME, DATE (0) or INTERVAL) in every dialect, with
+    DuckDB's types under its dialect (`strlen` an INTEGER elsewhere, as `length`).
+  - A cast over a group's keys and aggregates goes through the resolver's checks as a row's cast does: outside DuckDB's
+    dialect `CAST(list(s) AS VARCHAR)` is refused as documented, and `CAST(max(k) AS INTEGER[])` is `cannot cast
+    INTEGER to INTEGER[]` (DuckDB: `Unimplemented type for cast (INTEGER -> INTEGER[])`), not a compile error.
 
 What still differs, and why:
 
@@ -247,6 +297,23 @@ What still differs, and why:
   on the normalized value (DuckDB's `Interval::Normalize`), so that equal intervals stay one value and the partition
   fingerprint does not change; the Arrow codec (Arrow's month-day-nano interval has the field); and a test of each
   against DuckDB, with a snapshot written before restored.
+- **Years past 9999.** DbspNet's DATE and TIMESTAMP hold 0001-01-01 to 9999-12-31; DuckDB's DATE holds about 5.8
+  million years either way (`DATE '2020-01-31' + 3000000` is 10233-10-21, `- 2147483647` a date BC). Past DbspNet's
+  range a value raises `DATE out of range (0001-01-01 to 9999-12-31)` (or TIMESTAMP's) where DuckDB answers; past
+  DuckDB's day count both raise (`Date out of range`). Not built: `Date32` and `Timestamp` parse, format and compute
+  through .NET's `DateOnly` and `DateTime`, whose range this is.
+- **Identifiers.** DuckDB keeps every identifier's case and matches it without regard to case; DbspNet folds an
+  unquoted name to lower case and matches a quoted one by its case. A STRUCT field keeps its case (above), which is
+  where it shows in a value. A column's name does not: an output column is named in lower case unless quoted
+  (`SELECT 1 AS Abc` is `abc`, DuckDB's `Abc`), and a column declared quoted with capitals (`"Def"`) is found only so
+  quoted (DuckDB finds it as `Def` or `def`). A struct of a table's row (`SELECT t FROM t`), where DuckDB would show
+  the columns' names, is not supported.
+- **SMALLINT and TINYINT in ROUND** are checked where ROUND's argument is the cast that makes one; a column so
+  declared is an INTEGER, whose ROUND raises past INTEGER only. `ROUND(x, NULL)` is DuckDB's NULL (of no type) and
+  DbspNet's refusal (`ROUND second argument must be an integer`).
+- **`second` of an INTERVAL** reads its microseconds within a minute, as DuckDB's; DbspNet's INTERVAL holds its days
+  in them (a multiple of a minute), so only an interval whose days and time have opposite signs, which DbspNet cannot
+  write, would differ.
 - **-0.0** is written `0.0` (DuckDB: `-0.0`), and NaN never `-nan`: equal rows give equal text (`FloatText`), so a
   `Fingerprint` of the text of a DOUBLE or REAL -0.0 differs. A hash of the number is DuckDB's.
 - **COUNT of an argument that may raise** is evaluated on every path, as DuckDB evaluates it unless its statistics
@@ -309,8 +376,26 @@ What still differs, and why:
   (above) where DuckDB gives it the precision of its digits, so a negative literal hashes apart (`hash(-1.5)`); a
   column's declared `DECIMAL(p, s)` hashes as DuckDB's.
 - The message of a DOUBLE or VARCHAR cast to UBIGINT out of range names the integer the value became; DuckDB's names
-  the value (`Type DOUBLE with value 1e+20`, `Could not convert string '-1'`). DuckDB adds ` when casting from source
-  column x` to a column's message; DbspNet's casts never add it.
+  the value (`Type DOUBLE with value 1e+20`, `Could not convert string '-1'`), as DbspNet's casts to the signed integers
+  do since 2026-12-21. DuckDB adds ` when casting from source column x` to a column's message; DbspNet's casts never add
+  it.
+
+## Snapshots across a change of type (2026-12-21)
+
+A program whose state holds a value whose type changed (in every dialect where the change is the dialect's) has
+another schema fingerprint than before (`ISnapshotable.SchemaFingerprint`, the columns' names and `SqlType.Display`;
+docs/persistence.md, "Format compatibility"), so a snapshot written before is refused with `InvalidDataException`,
+not misread. The changes of 2026-12-20 and 2026-12-21 that do this: under `SqlDialect.DuckDb` a DECIMAL without
+precision (`DECIMAL(18,3)`, was `DECIMAL(38,0)`), `DATE ± INTERVAL` (a TIMESTAMP, was a DATE), `DATE - DATE` (BIGINT,
+was INTERVAL DAY), `length`, `strpos` and `position` (BIGINT), `list_position` (INTEGER), ROUND, FLOOR and CEIL of a
+DECIMAL, SIGN, `EXTRACT(SECOND)`, DuckDB's common type of DECIMALs in a COALESCE, CASE or UNION, and a STRUCT field
+written with capitals (`STRUCT(Abc …)`, was `STRUCT(abc …)`); in the Default dialect too the common type of two
+DECIMALs (`SELECT DISTINCT COALESCE(CAST(x AS DECIMAL(5,2)), CAST(k AS DECIMAL(4,3)))` holds a `DECIMAL(6,3)`, was
+`DECIMAL(5,3)`). A change of a value that keeps its type is not seen by any fingerprint: a state of `ROUND(f, 2)` of a
+DOUBLE under DuckDB's dialect (2.68 written before, DuckDB's 2.67 now) or of `datediff('week', …)` holds the old values,
+and the program run on from it retracts rows by the new ones, so such a program must start from empty state after the
+upgrade (release notes say which). The partition fingerprint is unchanged by all of them: no partition hash changed
+(docs/design-structural-parallel.md §11.2 for the nested one).
 
 ## Tests
 

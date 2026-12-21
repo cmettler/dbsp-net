@@ -6383,6 +6383,17 @@ public sealed partial class Resolver
                     return Result(new SqlDateType(nullable));
                 }
 
+                // TIMESTAMP - DATE and DATE - TIMESTAMP under DuckDB's dialect: DuckDB casts the DATE to a TIMESTAMP
+                // (midnight) and subtracts the two, an INTERVAL (2026-12-21; (d + INTERVAL '1' DAY) - e is one).
+                if (SqlDialectMode.IsDuckDb && (lt, rt) is (SqlTimestampType, SqlDateType) or (SqlDateType, SqlTimestampType))
+                {
+                    return new ResolvedBinary(
+                        op,
+                        TemporalFunctionSupport.DateAsTimestamp(left),
+                        TemporalFunctionSupport.DateAsTimestamp(right),
+                        new SqlIntervalType(IntervalQualifier.DayToSecond, nullable));
+                }
+
                 if (lTemporal && rTemporal)
                 {
                     if (!SameTemporalKind(lt, rt))
@@ -6493,7 +6504,29 @@ public sealed partial class Resolver
         IReadOnlyDictionary<Expression, ResolvedExpression>? preBound = null)
     {
         var operand = ResolveScalarExpression(cast.Operand, schema, subqueryMap, outer, preBound);
+        return CastOf(cast, operand);
+    }
+
+    /// <summary>
+    /// The cast <paramref name="cast"/> of its resolved <paramref name="operand"/>, with every check of a cast, wherever
+    /// it stands: in a row's expression (<see cref="ResolveCast"/>) or over a group's keys and aggregates
+    /// (<see cref="BuildCastPost"/>, which skipped them before 2026-12-21, so <c>CAST(list(s) AS VARCHAR)</c> outside
+    /// DuckDB's dialect and <c>CAST(max(k) AS INTEGER[])</c> got past the resolver).
+    /// </summary>
+    private static ResolvedExpression CastOf(CastExpression cast, ResolvedExpression operand)
+    {
         var target = TypeInference.FromSpec(cast.TargetType, nullable: cast.Safe || operand.Type.Nullable);
+
+        // A STRUCT (or a LIST of one) cast to its own type but for the case of a field's name: DuckDB's types are equal
+        // (it compares names without regard to case), so it casts nothing and the value keeps its names, which its
+        // text shows ({'abc': 1}::STRUCT(ABC INTEGER) is {'abc': 1}). Not where a SMALLINT or TINYINT inside makes the
+        // types differ in DuckDB, which DbspNet holds as INTEGERs ({'a': 1}::STRUCT(A SMALLINT) is {'A': 1}).
+        if (SqlDialectMode.IsDuckDb && target is SqlStructType or SqlListType
+            && TypeInference.NestedNarrowing(cast.TargetType) is null
+            && operand.Type.WithNullable(true).Equals(target.WithNullable(true)))
+        {
+            target = operand.Type.WithNullable(target.Nullable);
+        }
 
         if (NestedCastError(operand.Type, target) is { } reason)
         {
@@ -6929,7 +6962,7 @@ public sealed partial class Resolver
                         throw new ResolveException($"{name} takes a value, the argument it is chosen by, and an optional count");
                     }
 
-                    var arg = ResolveScalarExpression(call.Arguments[0], schema, rowSubqueries, outer);
+                    var arg = EvaluatedBeforeTheFilter(call, ResolveScalarExpression(call.Arguments[0], schema, rowSubqueries, outer));
                     var by = ResolveScalarExpression(call.Arguments[1], schema, rowSubqueries, outer);
                     if (call.Arguments.Count == 2)
                     {
@@ -6964,7 +6997,7 @@ public sealed partial class Resolver
                     }
 
                     // The value as text, as DuckDB casts it.
-                    var arg = ResolveScalarExpression(call.Arguments[0], schema, rowSubqueries, outer);
+                    var arg = EvaluatedBeforeTheFilter(call, ResolveScalarExpression(call.Arguments[0], schema, rowSubqueries, outer));
                     if (arg.Type is not SqlVarcharType)
                     {
                         arg = new ResolvedCast(arg, new SqlVarcharType(null, arg.Type.Nullable));
@@ -7056,7 +7089,7 @@ public sealed partial class Resolver
         if (kind == AggregateKind.ApproxPercentile)
         {
             var (arg, fraction) = ResolvePercentileArgs(call, schema, outer, rowSubqueries);
-            return (arg, fraction, call.FunctionName == "percentile_disc");
+            return (arg is null ? null : EvaluatedBeforeTheFilter(call, arg), fraction, call.FunctionName == "percentile_disc");
         }
 
         if (call.Arguments.Count != 1)
@@ -7065,8 +7098,23 @@ public sealed partial class Resolver
                 $"{call.FunctionName.ToUpperInvariant()} takes exactly 1 argument");
         }
 
-        return (ResolveScalarExpression(call.Arguments[0], schema, rowSubqueries, outer), null, false);
+        return (EvaluatedBeforeTheFilter(call, ResolveScalarExpression(call.Arguments[0], schema, rowSubqueries, outer)), null, false);
     }
+
+    /// <summary>
+    /// The first argument of an aggregate written with <c>FILTER (WHERE p)</c>, which the parser makes
+    /// <c>CASE WHEN p THEN x END</c>, under <see cref="SqlDialect.DuckDb"/>: DuckDB computes an aggregate's arguments for
+    /// every row, in a projection below the aggregate, before it applies the filter, so <c>COUNT(i // z) FILTER (WHERE
+    /// z &lt;&gt; 0)</c> raises its division by zero where z is 0 (2026-12-21). Where x may raise
+    /// (<see cref="PlanOptimizer.MayRaise"/>), the rows the filter drops compute it too and give NULL
+    /// (<c>ELSE $evaluated_null(x)</c>, <see cref="EvaluatedNullFunction"/>); a column or a constant, which cannot raise, is
+    /// left as it is. The other dialects compute x only where p holds.
+    /// </summary>
+    private static ResolvedExpression EvaluatedBeforeTheFilter(FunctionCallExpression call, ResolvedExpression arg) =>
+        call.Filtered && SqlDialectMode.IsDuckDb
+            && arg is ResolvedCaseWhen { Whens: [var when], ElseResult: null } filtered && PlanOptimizer.MayRaise(when.Result)
+            ? filtered with { ElseResult = EvaluatedNullFunction.Of(when.Result) }
+            : arg;
 
     /// <summary>
     /// Resolve the value expression and constant fraction of an approximate
@@ -7344,16 +7392,7 @@ public sealed partial class Resolver
         IReadOnlyDictionary<SubqueryExpression, SubqueryBinding>? rowSubqueries = null)
     {
         var op = ResolvePostAggregateExpression(cast.Operand, pre, gk, aggs, idx, start, subMap, postSchema, preBound, outer, rowSubqueries);
-        var target = TypeInference.FromSpec(cast.TargetType, nullable: cast.Safe || op.Type.Nullable);
-        if (op is ResolvedLiteral { Kind: LiteralKind.Null })
-        {
-            return new ResolvedLiteral(LiteralKind.Null, null, target.WithNullable(true));
-        }
-        return new ResolvedCast(op, target, cast.Safe)
-        {
-            NarrowIntegerBits = TypeInference.NarrowIntegerBits(cast.TargetType),
-            NestedNarrowing = TypeInference.NestedNarrowing(cast.TargetType),
-        };
+        return CastOf(cast, op);
     }
 
     private static ResolvedExpression BuildBuiltinCallPost(

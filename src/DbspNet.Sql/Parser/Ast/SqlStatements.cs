@@ -53,8 +53,14 @@ public sealed record SqlTypeSpec(
     DbspNet.Sql.TypeSystem.IntervalQualifier? IntervalQualifier = null,
     IReadOnlyList<RowFieldSpec>? Fields = null);
 
-/// <summary>One named field of a <c>ROW(...)</c> type spec.</summary>
-public sealed record RowFieldSpec(string Name, SqlTypeSpec Type, bool Nullable);
+/// <summary>One named field of a <c>ROW(...)</c> or <c>STRUCT(...)</c> type spec.</summary>
+public sealed record RowFieldSpec(string Name, SqlTypeSpec Type, bool Nullable)
+{
+    /// <summary>The name a ROW field takes where the ROW is a STRUCT (a cast, a field of a STRUCT), when it differs
+    /// from <see cref="Name"/>, the folded name its leaf column takes in a table: as written under
+    /// <see cref="DbspNet.Sql.TypeSystem.SqlDialect.DuckDb"/> (the parser's <c>ExpectStructFieldName</c>).</summary>
+    public string? Spelling { get; init; }
+}
 
 public sealed record CreateViewStatement(
     string ViewName,
