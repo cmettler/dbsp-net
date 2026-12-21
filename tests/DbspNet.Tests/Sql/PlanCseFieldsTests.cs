@@ -17,8 +17,11 @@ namespace DbspNet.Tests.Sql;
 /// skipped those fields). For each node kind it shares, each expression kind and the records inside them (an aggregate
 /// call, a sort key), the test builds a sample, then for each field a copy with only that field changed, by reflection,
 /// so a field added later is changed too: CSE must keep the copy apart from the sample, and share two unchanged
-/// copies. A field the test cannot change fails it, naming the field. Left out by design: the output names of a
-/// projection and of a schema's columns, which no row depends on.
+/// copies. A field the test cannot change fails it, naming the field. Then, for each field that carries a type (a type,
+/// a schema, an expression, a list of them, a child plan), a copy whose type differs from the sample's only in the case
+/// of a STRUCT field name inside a LIST inside a STRUCT: equal as types, as DuckDB's are, but a value's text shows the
+/// names, so CSE must keep them apart (2026-12-21: <c>{Abc: i}</c> and <c>{abc: i}</c> in two branches were shared).
+/// Left out by design: the output names of a projection and of a schema's columns, which no row depends on.
 /// </summary>
 public class PlanCseFieldsTests
 {
@@ -108,6 +111,105 @@ public class PlanCseFieldsTests
     {
         var sample = Plans().Single(p => p.GetType().Name == kind);
         AssertEveryFieldCounts(sample, p => (LogicalPlan)p);
+    }
+
+    [Theory]
+    [MemberData(nameof(ExpressionKinds))]
+    public void AnExpression_DiffersInTheCaseOfAFieldName(string kind)
+    {
+        var sample = Expressions().Single(e => e.GetType().Name == kind);
+        AssertEveryTypeIsSpelledExactly(sample, e => new FilterPlan(Scan, (ResolvedExpression)e));
+    }
+
+    [Fact]
+    public void AnAggregateCall_DiffersInTheCaseOfAFieldName() =>
+        AssertEveryTypeIsSpelledExactly(Call, c => new AggregatePlan(Scan, [], [(AggregateCall)c], OneColumn));
+
+    [Fact]
+    public void ASortKey_DiffersInTheCaseOfAFieldName() =>
+        AssertEveryTypeIsSpelledExactly(Key, k => new TopKPlan(Scan, [(SortKey)k], 3, null));
+
+    [Theory]
+    [MemberData(nameof(PlanKinds))]
+    public void ANode_DiffersInTheCaseOfAFieldName(string kind)
+    {
+        var sample = Plans().Single(p => p.GetType().Name == kind);
+        AssertEveryTypeIsSpelledExactly(sample, p => (LogicalPlan)p);
+    }
+
+    /// <summary>The two spellings the test gives a STRUCT's field: <c>STRUCT(o STRUCT(Abc BIGINT)[])</c> and the same
+    /// type with <c>aBC</c>, equal by <see cref="SqlStructType.Equals(SqlStructType?)"/>.</summary>
+    private static SqlStructType Spelled(string name) => new(
+        [new SqlStructField("o", new SqlListType(new SqlStructType([new SqlStructField(name, new SqlBigintType(true))], true), true))],
+        Nullable: false);
+
+    [Fact]
+    public void TheTwoSpellings_AreEqualTypes()
+    {
+        Assert.Equal(Spelled("Abc"), Spelled("aBC"));
+        Assert.True(Spelled("Abc").EqualsExactly(Spelled("Abc")));
+        Assert.False(Spelled("Abc").EqualsExactly(Spelled("aBC")));
+    }
+
+    /// <summary>For each field of <paramref name="sample"/> that carries a type, two copies whose type is spelled alike
+    /// share, and a copy whose type differs only in the case of a field name does not.</summary>
+    private static void AssertEveryTypeIsSpelledExactly(object sample, Func<object, LogicalPlan> node)
+    {
+        foreach (var property in Fields(sample.GetType()))
+        {
+            if (Respelled(property, "Abc") is not { } spelled)
+            {
+                continue;
+            }
+
+            var first = Clone(sample);
+            property.SetValue(first, spelled);
+            var same = Clone(sample);
+            property.SetValue(same, Respelled(property, "Abc"));
+            var other = Clone(sample);
+            property.SetValue(other, Respelled(property, "aBC"));
+            Assert.True(Shared(node(first), node(same)), $"two copies of a {sample.GetType().Name} with its {property.Name} spelled alike are not shared");
+            Assert.False(
+                Shared(node(first), node(other)),
+                $"CSE shares two {sample.GetType().Name}s whose {property.Name} differ only in the case of a STRUCT field name: compare its types with SqlType.EqualsExactly");
+        }
+    }
+
+    /// <summary>A value for <paramref name="property"/> whose type is <see cref="Spelled"/> with <paramref name="name"/>,
+    /// or null where the property carries no type.</summary>
+    private static object? Respelled(PropertyInfo property, string name)
+    {
+        var type = Spelled(name);
+        var column = new ResolvedColumn(0, type);
+        object? One(Type t) => t switch
+        {
+            _ when t == typeof(SqlType) => type,
+            _ when t == typeof(Schema) => new Schema([new SchemaColumn("a", type)]),
+            _ when t == typeof(ResolvedExpression) => column,
+            _ when t == typeof(LogicalPlan) => new ScanPlan("t", new Schema([new SchemaColumn("a", type)])),
+            _ when t == typeof(ResolvedCaseClause) => new ResolvedCaseClause(new ResolvedIsNull(Column, false, new SqlBooleanType(false)), column),
+            _ when t == typeof(SortKey) => new SortKey(column, Descending: false, NullsFirst: false),
+            _ when t == typeof(ProjectionItem) => new ProjectionItem(column, "a"),
+            _ when t == typeof(AggregateCall) => new AggregateCall(AggregateKind.Max, column, type),
+            _ when t == typeof(JoinEquality) => new JoinEquality(0, 0, type),
+            _ => null,
+        };
+
+        var propertyType = property.PropertyType;
+        if (propertyType.IsGenericType && propertyType.GetGenericTypeDefinition() == typeof(IReadOnlyList<>))
+        {
+            var element = propertyType.GetGenericArguments()[0];
+            if (One(element) is not { } item)
+            {
+                return null;
+            }
+
+            var list = (IList)Activator.CreateInstance(typeof(List<>).MakeGenericType(element))!;
+            list.Add(item);
+            return list;
+        }
+
+        return One(propertyType);
     }
 
     /// <summary>Two copies of <paramref name="sample"/>, each in a node made by <paramref name="node"/>, share; a copy

@@ -124,35 +124,6 @@ internal sealed class FloorCeilFunction(string name, bool floor) : IScalarFuncti
         TypedBuiltinScalarFunctions.BuildFloorCeil(t[0], a[0].Type, fn.Type, floor);
 }
 
-/// <summary>
-/// <c>$evaluated_null(x)</c>: <c>x</c> computed, which may raise, and dropped; NULL of its type. The resolver writes it as
-/// the ELSE of a FILTER's <c>CASE</c> under <see cref="SqlDialect.DuckDb"/>, where DuckDB computes an aggregate's argument
-/// on the rows the filter drops too (<c>Resolver.EvaluatedBeforeTheFilter</c>). <c>$</c> starts no identifier, so SQL
-/// cannot name it.
-/// </summary>
-internal sealed class EvaluatedNullFunction : IScalarFunction
-{
-    public const string CallName = "$evaluated_null";
-
-    public string Name => CallName;
-
-    /// <summary>The call over <paramref name="value"/>.</summary>
-    public static ResolvedFunctionCall Of(ResolvedExpression value) =>
-        new(CallName, [value], value.Type.WithNullable(true));
-
-    public ResolvedFunctionCall Resolve(IReadOnlyList<ResolvedExpression> args) =>
-        args.Count == 1 ? Of(args[0]) : throw new ResolveException($"{CallName} takes one argument");
-
-    public Expression BuildStructural(ResolvedFunctionCall fn, Func<ResolvedExpression, Expression> buildArg) =>
-        Expression.Block(typeof(object), buildArg(fn.Arguments[0]), Expression.Constant(null, typeof(object)));
-
-    public Expression? BuildTyped(ResolvedFunctionCall fn, IReadOnlyList<ResolvedExpression> a, Expression[] t)
-    {
-        var clr = fn.Type.ClrType;
-        return Expression.Block(t[0], Expression.Constant(null, clr.IsValueType ? typeof(Nullable<>).MakeGenericType(clr) : clr));
-    }
-}
-
 internal sealed class RoundFunction : IScalarFunction
 {
     public string Name => "round";

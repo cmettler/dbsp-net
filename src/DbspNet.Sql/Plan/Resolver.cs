@@ -24,6 +24,14 @@ public sealed partial class Resolver
 {
     private readonly Catalog _catalog;
 
+    /// <summary>The set operations resolved so far, each with whether each column's type is DuckDB's
+    /// (<see cref="BranchValue"/>, which reads a nested one as a branch).</summary>
+    private readonly Dictionary<LogicalPlan, bool[]> _setOpColumnsAsDuckDbs = new(ReferenceEqualityComparer.Instance);
+
+    /// <summary>Each ordinary CTE resolved so far, with its query as written (<see cref="BranchValue"/> reads a column
+    /// of it through its query).</summary>
+    private readonly Dictionary<CteRef, SqlQuery> _cteQueries = new(ReferenceEqualityComparer.Instance);
+
     public Resolver(Catalog catalog)
     {
         ArgumentNullException.ThrowIfNull(catalog);
@@ -811,10 +819,17 @@ public sealed partial class Resolver
     /// is recursive; one that does not is an ordinary CTE (the keyword marks the clause, not each
     /// CTE, as in standard SQL).
     /// </summary>
-    private CteRef ResolveCte(CteDefinition cte, IReadOnlyDictionary<string, CteRef> scope) =>
-        cte.IsRecursive && QueryReferencesName(cte.Query, cte.Name)
-            ? ResolveRecursiveCte(cte, scope)
-            : new CteRef(cte.Name, ResolveQuery(cte.Query, scope));
+    private CteRef ResolveCte(CteDefinition cte, IReadOnlyDictionary<string, CteRef> scope)
+    {
+        if (cte.IsRecursive && QueryReferencesName(cte.Query, cte.Name))
+        {
+            return ResolveRecursiveCte(cte, scope);
+        }
+
+        var reference = new CteRef(cte.Name, ResolveQuery(cte.Query, scope));
+        _cteQueries[reference] = cte.Query;
+        return reference;
+    }
 
     /// <summary>
     /// Resolve a recursive CTE, <c>r AS (base UNION [ALL] step(r))</c>, as a
@@ -1079,6 +1094,7 @@ public sealed partial class Resolver
         }
 
         var unifiedCols = new List<SchemaColumn>(arity);
+        var asDuckDbs = new bool[arity];
         for (var col = 0; col < arity; col++)
         {
             var common = branches[0].Schema[col].Type;
@@ -1088,11 +1104,16 @@ public sealed partial class Resolver
             }
 
             // DuckDB's common type of DECIMALs, which may cut the scale (DuckDbCommonType), where every branch's column
-            // is a SELECT's item as written.
-            var items = branches.Select((plan, b) => BranchItem(plan, query.Branches[b], col)).ToList();
+            // can be read as DuckDB types it (BranchValue).
+            var items = branches.Select((plan, b) => BranchValue(plan, query.Branches[b], col)).ToList();
             if (items.All(i => i is not null) && DuckDbCommonType(items.Select(i => i!.Value), common) is { } duckDb)
             {
                 common = duckDb;
+                asDuckDbs[col] = true;
+            }
+            else
+            {
+                asDuckDbs[col] = common is not SqlDecimalType;
             }
 
             unifiedCols.Add(new SchemaColumn(branches[0].Schema[col].Name, common, Qualifier: null));
@@ -1105,7 +1126,7 @@ public sealed partial class Resolver
             aligned.Add(AlignBranchToUnion(b, unifiedSchema));
         }
 
-        return query.Kind switch
+        var result = query.Kind switch
         {
             SetOpKind.UnionAll => new UnionAllPlan(aligned, unifiedSchema),
             SetOpKind.Union => new DistinctPlan(new UnionAllPlan(aligned, unifiedSchema)),
@@ -1113,15 +1134,129 @@ public sealed partial class Resolver
             SetOpKind.Except => BuildExcept(aligned, unifiedSchema),
             _ => throw new ResolveException($"unsupported set-op kind {query.Kind}"),
         };
+        _setOpColumnsAsDuckDbs[result] = asDuckDbs;
+        return result;
     }
 
-    /// <summary>A UNION branch's column <paramref name="column"/> as resolved and as written: a SELECT's item, its plan
-    /// a projection of its items; null for a <c>*</c>, a DISTINCT, another set operation and the like.</summary>
-    private static (ResolvedExpression, Expression)? BranchItem(LogicalPlan plan, SqlQuery query, int column) =>
-        query is SelectStatement { Distinct: false } select && plan is ProjectPlan project
-            && select.Items.Count == project.Projections.Count && select.Items[column] is ExpressionSelectItem item
-            ? (project.Projections[column].Expression, item.Expression)
-            : null;
+    /// <summary>
+    /// A set operation's branch's column <paramref name="column"/>, resolved and as written, as
+    /// <see cref="DuckDbCommonType"/> reads DuckDB's type from it (2026-12-21): a SELECT's item, under DISTINCT too; a
+    /// column of its FROM, named by an item or by a <c>*</c>, through a derived table or an ordinary CTE into the query
+    /// that makes it and from VALUES, whose columns take DuckDB's common type where it can be told (<see cref="FromColumn"/>);
+    /// a nested set operation's column where its type is DuckDB's; an <c>ORDER BY … LIMIT</c>'s query's. Null where
+    /// DuckDB's type cannot be told (a <c>*</c> beside other items or over a FROM of another shape, a sort column the
+    /// query does not select): the set operation then keeps DbspNet's type, which holds every value's scale.
+    /// </summary>
+    private (ResolvedExpression, Expression)? BranchValue(LogicalPlan plan, SqlQuery query, int column)
+    {
+        switch (query)
+        {
+            case SetOpQuery:
+                return _setOpColumnsAsDuckDbs.TryGetValue(plan, out var asDuckDbs) && asDuckDbs[column] ? AsTyped(plan.Schema[column].Type) : null;
+            case SelectStatement select:
+                if (select.Distinct && plan is DistinctPlan distinct)
+                {
+                    plan = distinct.Input;
+                }
+
+                if (plan is not ProjectPlan project || column >= project.Projections.Count)
+                {
+                    return null;
+                }
+
+                var resolved = project.Projections[column].Expression;
+                if (select.Items.Count == project.Projections.Count && select.Items.All(i => i is ExpressionSelectItem))
+                {
+                    var item = ((ExpressionSelectItem)select.Items[column]).Expression;
+
+                    // A column of a derived table, VALUES or a CTE (also a join's side), whose type may be DbspNet's
+                    // wider one of a decimal literal inside it; any other column is taken at its type, as
+                    // DuckDbDecimalOf takes one.
+                    if (item is ColumnReference && resolved is ResolvedColumn named)
+                    {
+                        switch (select.From)
+                        {
+                            case DerivedTableReference or ValuesTableReference:
+                            case TableReference when FromIsCte(project.Input):
+                                return FromColumn(select.From, project.Input, named.Index);
+                            case JoinClause:
+                                return FromColumn(select.From, project.Input, named.Index) ?? (resolved, item);
+                        }
+                    }
+
+                    return (resolved, item);
+                }
+
+                return select.Items is [StarSelectItem] && resolved is ResolvedColumn starred
+                    ? FromColumn(select.From, project.Input, starred.Index)
+                    : null;
+            case OrderLimitQuery ordered:
+                // ORDER BY … LIMIT: a TOP-K of the query's rows, under a projection that drops the hidden sort columns.
+                if (plan is ProjectPlan cut && cut.Projections.Select((p, i) => p.Expression is ResolvedColumn c && c.Index == i).All(x => x))
+                {
+                    plan = cut.Input;
+                }
+
+                return BranchValue(plan is TopKPlan top ? top.Input : plan, ordered.Input, column);
+            default:
+                return null;
+        }
+    }
+
+    /// <summary>Whether a SELECT's FROM, below its WHERE, is a CTE read through its query (<see cref="FromColumn"/>).</summary>
+    private bool FromIsCte(LogicalPlan input) => Unfiltered(input) is CteScanPlan scan && _cteQueries.ContainsKey(scan.Cte);
+
+    private static LogicalPlan Unfiltered(LogicalPlan input)
+    {
+        while (input is FilterPlan filter)
+        {
+            input = filter.Input;
+        }
+
+        return input;
+    }
+
+    /// <summary>
+    /// The column <paramref name="index"/> of a SELECT's <paramref name="from"/>, whose plan below the WHERE is
+    /// <paramref name="input"/>, as <see cref="BranchValue"/> reads it: through a derived table or an ordinary CTE, the
+    /// column of the query that makes it; of VALUES, its rows' common type as DuckDB types them; of a table, a view or a
+    /// recursive CTE, its type; of a join, the column of its side. Null where it cannot be told.
+    /// </summary>
+    private (ResolvedExpression, Expression)? FromColumn(FromClause from, LogicalPlan input, int index)
+    {
+        input = Unfiltered(input);
+        if (index < 0 || index >= input.Schema.Count)
+        {
+            return null;
+        }
+
+        switch (from, input)
+        {
+            case (DerivedTableReference derived, ProjectPlan renamed)
+                when renamed.Projections.Count == renamed.Input.Schema.Count && renamed.Projections[index].Expression is ResolvedColumn inner:
+                return BranchValue(renamed.Input, derived.Query, inner.Index);
+            case (ValuesTableReference values, ValuesPlan rows):
+                var type = rows.Schema[index].Type;
+                return type is not SqlDecimalType
+                    || DuckDbCommonType(rows.Rows.Select((row, r) => (row[index], values.Rows[r][index])), type) is not null
+                    ? AsTyped(type)
+                    : null;
+            case (TableReference, CteScanPlan scan) when _cteQueries.TryGetValue(scan.Cte, out var cte):
+                return BranchValue(scan.Cte.Plan, cte, index);
+            case (TableReference, ScanPlan or CteScanPlan):
+                return AsTyped(input.Schema[index].Type);
+            case (JoinClause join, JoinPlan joined) when joined.Left.Schema.Count + joined.Right.Schema.Count == joined.Schema.Count:
+                return index < joined.Left.Schema.Count
+                    ? FromColumn(join.Left, joined.Left, index)
+                    : FromColumn(join.Right, joined.Right, index - joined.Left.Schema.Count);
+            default:
+                return null;
+        }
+    }
+
+    /// <summary>A value whose type DuckDB gives it too: a column, as written without a decimal literal.</summary>
+    private static (ResolvedExpression, Expression) AsTyped(SqlType type) =>
+        (new ResolvedColumn(0, type), new ColumnReference(null, "column"));
 
     /// <summary>A classified <c>ORDER BY</c> term. Exactly one of
     /// <see cref="OutputExpr"/> (resolved against the inner query's output —
@@ -3158,7 +3293,9 @@ public sealed partial class Resolver
     /// single unqualified copy (taken from the preserved side for outer
     /// joins). Output order follows the SQL standard: the merged USING columns
     /// first (in USING order), then the remaining left columns, then the
-    /// remaining right columns.
+    /// remaining right columns. Under <see cref="SqlDialect.DuckDb"/> it is DuckDB's
+    /// (2026-12-21): the left side's columns in their order, each USING column
+    /// merged where the left side has it, then the right side's other columns.
     /// </summary>
     private LogicalPlan ResolveUsingJoin(JoinClause join, LogicalPlan left, LogicalPlan right, int leftCount)
     {
@@ -3227,7 +3364,7 @@ public sealed partial class Resolver
         var mergedLeft = new HashSet<int>(usingLeftIdx);
         var mergedRight = new HashSet<int>(usingRightCombinedIdx);
 
-        var projections = new List<ProjectionItem>();
+        var merged = new List<ProjectionItem>();
         for (var i = 0; i < join.UsingColumns!.Count; i++)
         {
             // The merged column carries the source side's qualifier (the side it
@@ -3250,19 +3387,28 @@ public sealed partial class Resolver
                         new ResolvedColumn(usingRightCombinedIdx[i], rightCol.Type),
                     },
                     mergedType);
-                projections.Add(new ProjectionItem(coalesce, join.UsingColumns[i], leftCol.Qualifier));
+                merged.Add(new ProjectionItem(coalesce, join.UsingColumns[i], leftCol.Qualifier));
                 continue;
             }
 
             var idx = takeLeftForMerged ? usingLeftIdx[i] : usingRightCombinedIdx[i];
             var c = joinOutputSchema[idx];
-            projections.Add(new ProjectionItem(new ResolvedColumn(idx, c.Type), join.UsingColumns[i], c.Qualifier));
+            merged.Add(new ProjectionItem(new ResolvedColumn(idx, c.Type), join.UsingColumns[i], c.Qualifier));
         }
 
+        // DuckDB keeps the left side's order, a merged column where the left side has it; the standard puts the merged
+        // columns first.
+        var duckDbOrder = SqlDialectMode.IsDuckDb;
+        var projections = duckDbOrder ? new List<ProjectionItem>() : [.. merged];
         for (var i = 0; i < leftCount; i++)
         {
             if (mergedLeft.Contains(i))
             {
+                if (duckDbOrder)
+                {
+                    projections.Add(merged[usingLeftIdx.IndexOf(i)]);
+                }
+
                 continue;
             }
 
@@ -5803,15 +5949,16 @@ public sealed partial class Resolver
 
         ResolvedExpression? elseResult = ce.ElseResult is null ? null : resolve(ce.ElseResult);
 
-        var common = results[0].Type;
-        for (var i = 1; i < results.Count; i++)
+        // A common type takes its first value's STRUCT field names. DuckDB's binder folds a CASE's from the ELSE, then
+        // each WHEN in order, so under its dialect the ELSE's names win (the first WHEN's without one, or with an
+        // untyped NULL there); the other dialects fold from the first WHEN.
+        IReadOnlyList<ResolvedExpression> folded = elseResult is null ? results
+            : SqlDialectMode.IsDuckDb ? [elseResult, .. results]
+            : [.. results, elseResult];
+        var common = folded[0].Type;
+        for (var i = 1; i < folded.Count; i++)
         {
-            common = TypeInference.CommonComparableType(common, results[i].Type);
-        }
-
-        if (elseResult is not null)
-        {
-            common = TypeInference.CommonComparableType(common, elseResult.Type);
+            common = TypeInference.CommonComparableType(common, folded[i].Type);
         }
 
         // DuckDB's common type of DECIMALs, which may cut the scale (DuckDbCommonType).
@@ -6159,6 +6306,43 @@ public sealed partial class Resolver
     /// else as it is.</summary>
     private static ResolvedExpression AsDuckDbBigint(ResolvedExpression e) =>
         SqlDialectMode.IsDuckDb && e.Type is SqlNullType ? new ResolvedLiteral(LiteralKind.Null, null, new SqlBigintType(true)) : e;
+
+    /// <summary>
+    /// Under <see cref="SqlDialect.DuckDb"/>, an untyped NULL among <paramref name="args"/> of a call of <paramref name="name"/>
+    /// taken as DuckDB binds it, so the call gives NULL as DuckDB's does (2026-12-21): of <c>left</c> and <c>right</c> a
+    /// VARCHAR and a BIGINT, of <c>instr</c>, <c>strpos</c> and <c>position</c> two VARCHARs (each typed in
+    /// <paramref name="args"/>); <c>ROUND</c>'s value a BIGINT, and a NULL precision the NULL ROUND gives, which is the
+    /// returned value: of the value's type, of no type for a DECIMAL, whose ROUND DuckDB folds when it binds
+    /// (<c>ROUND(2.5, NULL)</c>'s type is DuckDB's <c>"NULL"</c>). Null where the call is resolved as written.
+    /// </summary>
+    private static ResolvedExpression? DuckDbUntypedNullArguments(string name, List<ResolvedExpression> args)
+    {
+        static ResolvedExpression Typed(ResolvedExpression e, SqlType type) =>
+            e.Type is SqlNullType ? new ResolvedLiteral(LiteralKind.Null, null, type) : e;
+
+        switch (name)
+        {
+            case "left" or "right" when args.Count == 2:
+                args[0] = Typed(args[0], new SqlVarcharType(null, true));
+                args[1] = Typed(args[1], new SqlBigintType(true));
+                return null;
+            case "instr" or "strpos" or "position" when args.Count == 2:
+                args[0] = Typed(args[0], new SqlVarcharType(null, true));
+                args[1] = Typed(args[1], new SqlVarcharType(null, true));
+                return null;
+            case "round" when args.Count is 1 or 2:
+                args[0] = AsDuckDbBigint(args[0]);
+                if (args is not [var value, { Type: SqlNullType }])
+                {
+                    return null;
+                }
+
+                BuiltinScalarFunctions.RequireNumeric(name, value);
+                return new ResolvedLiteral(LiteralKind.Null, null, value.Type is SqlDecimalType ? SqlNullType.Instance : value.Type.WithNullable(true));
+            default:
+                return null;
+        }
+    }
 
     /// <summary>An untyped NULL as a NULL BOOLEAN under <see cref="SqlDialect.DuckDb"/>, as DuckDB binds one in AND and
     /// OR (<c>x &gt; 0 OR NULL</c>, 2026-12-21); anything else as it is.</summary>
@@ -6560,11 +6744,42 @@ public sealed partial class Resolver
             return new ResolvedLiteral(LiteralKind.Null, null, target.WithNullable(true));
         }
 
+        // A cast DuckDB has no function for (an INTEGER to a DATE, a DATE to an INTEGER, a number to a TIMESTAMP, which
+        // DbspNet builds in the other dialects), or one DbspNet cannot build: refused here, over a row or a group's
+        // aggregates alike, rather than when compiled (2026-12-21), with DuckDB's message under its dialect, where its
+        // TRY_CAST gives NULL. DuckDB raises its error only for a value that is not NULL (a NULL, or no row, gives NULL);
+        // DbspNet refuses the query, as it does a cast to BOOLEAN above.
+        if (UnbuiltCast(operand.Type, target, TypeInference.NarrowIntegerBits(cast.TargetType)) is { } refusal)
+        {
+            return cast.Safe && SqlDialectMode.IsDuckDb
+                ? new ResolvedLiteral(LiteralKind.Null, null, target.WithNullable(true))
+                : throw new ResolveException(refusal);
+        }
+
         return new ResolvedCast(operand, target, cast.Safe)
         {
             NarrowIntegerBits = TypeInference.NarrowIntegerBits(cast.TargetType),
             NestedNarrowing = TypeInference.NestedNarrowing(cast.TargetType),
         };
+    }
+
+    /// <summary>Why a scalar cast of <paramref name="from"/> to <paramref name="to"/> is refused (<see cref="CastOf"/>):
+    /// DuckDB's message where DuckDB has no such cast, under its dialect (<see cref="TypeInference.DuckDbCasts"/>); else
+    /// <c>cannot cast X to Y</c> where DbspNet cannot build it; null where it builds. A LIST, a STRUCT and an untyped NULL
+    /// are decided elsewhere.</summary>
+    private static string? UnbuiltCast(SqlType from, SqlType to, int narrowBits)
+    {
+        if (from is SqlNullType or SqlListType or SqlStructType || to is SqlListType or SqlStructType)
+        {
+            return null;
+        }
+
+        if (SqlDialectMode.IsDuckDb && !TypeInference.DuckDbCasts(from, to))
+        {
+            return TypeInference.NoCast(from, to, narrowBits);
+        }
+
+        return ExpressionCompiler.CastBuilds(from, to) ? null : $"cannot cast {from.Display} to {to.Display}";
     }
 
     /// <summary>
@@ -6718,6 +6933,11 @@ public sealed partial class Resolver
         if (fn.FunctionName == "abs" && args is [var absolute])
         {
             args[0] = AsDuckDbBigint(absolute);
+        }
+
+        if (SqlDialectMode.IsDuckDb && DuckDbUntypedNullArguments(fn.FunctionName, args) is { } atNull)
+        {
+            return atNull;
         }
 
         var call = ScalarFunctionRegistry.Resolve(fn.FunctionName, args);
@@ -6962,7 +7182,7 @@ public sealed partial class Resolver
                         throw new ResolveException($"{name} takes a value, the argument it is chosen by, and an optional count");
                     }
 
-                    var arg = EvaluatedBeforeTheFilter(call, ResolveScalarExpression(call.Arguments[0], schema, rowSubqueries, outer));
+                    var arg = ResolveScalarExpression(call.Arguments[0], schema, rowSubqueries, outer);
                     var by = ResolveScalarExpression(call.Arguments[1], schema, rowSubqueries, outer);
                     if (call.Arguments.Count == 2)
                     {
@@ -6997,7 +7217,7 @@ public sealed partial class Resolver
                     }
 
                     // The value as text, as DuckDB casts it.
-                    var arg = EvaluatedBeforeTheFilter(call, ResolveScalarExpression(call.Arguments[0], schema, rowSubqueries, outer));
+                    var arg = ResolveScalarExpression(call.Arguments[0], schema, rowSubqueries, outer);
                     if (arg.Type is not SqlVarcharType)
                     {
                         arg = new ResolvedCast(arg, new SqlVarcharType(null, arg.Type.Nullable));
@@ -7089,7 +7309,7 @@ public sealed partial class Resolver
         if (kind == AggregateKind.ApproxPercentile)
         {
             var (arg, fraction) = ResolvePercentileArgs(call, schema, outer, rowSubqueries);
-            return (arg is null ? null : EvaluatedBeforeTheFilter(call, arg), fraction, call.FunctionName == "percentile_disc");
+            return (arg, fraction, call.FunctionName == "percentile_disc");
         }
 
         if (call.Arguments.Count != 1)
@@ -7098,23 +7318,8 @@ public sealed partial class Resolver
                 $"{call.FunctionName.ToUpperInvariant()} takes exactly 1 argument");
         }
 
-        return (EvaluatedBeforeTheFilter(call, ResolveScalarExpression(call.Arguments[0], schema, rowSubqueries, outer)), null, false);
+        return (ResolveScalarExpression(call.Arguments[0], schema, rowSubqueries, outer), null, false);
     }
-
-    /// <summary>
-    /// The first argument of an aggregate written with <c>FILTER (WHERE p)</c>, which the parser makes
-    /// <c>CASE WHEN p THEN x END</c>, under <see cref="SqlDialect.DuckDb"/>: DuckDB computes an aggregate's arguments for
-    /// every row, in a projection below the aggregate, before it applies the filter, so <c>COUNT(i // z) FILTER (WHERE
-    /// z &lt;&gt; 0)</c> raises its division by zero where z is 0 (2026-12-21). Where x may raise
-    /// (<see cref="PlanOptimizer.MayRaise"/>), the rows the filter drops compute it too and give NULL
-    /// (<c>ELSE $evaluated_null(x)</c>, <see cref="EvaluatedNullFunction"/>); a column or a constant, which cannot raise, is
-    /// left as it is. The other dialects compute x only where p holds.
-    /// </summary>
-    private static ResolvedExpression EvaluatedBeforeTheFilter(FunctionCallExpression call, ResolvedExpression arg) =>
-        call.Filtered && SqlDialectMode.IsDuckDb
-            && arg is ResolvedCaseWhen { Whens: [var when], ElseResult: null } filtered && PlanOptimizer.MayRaise(when.Result)
-            ? filtered with { ElseResult = EvaluatedNullFunction.Of(when.Result) }
-            : arg;
 
     /// <summary>
     /// Resolve the value expression and constant fraction of an approximate
@@ -7868,10 +8073,11 @@ public sealed partial class Resolver
         }
 
         // Only a scalar subquery's (a select list's) join: an EXISTS's or IN's in a WHERE has DuckDB's filter on its mark
-        // between, which nothing is pushed through.
-        var outerColumns = plan is CorrelatedScalarSubqueryJoinPlan { DuckDbDelim: DuckDbDelim.KeptIfSelected } scalar
-            ? scalar.Input.Schema.Count
-            : -1;
+        // between, which nothing is pushed through. DuckDB pushes the filter before it decides whether to keep the delim
+        // join, so it is pushed into one kept anyway too (DuckDbDelim.Kept), where it proves nothing (2026-12-21).
+        var (outerColumns, kept) = plan is CorrelatedScalarSubqueryJoinPlan { DuckDbDelim: DuckDbDelim.KeptIfSelected or DuckDbDelim.Kept } scalar
+            ? (scalar.Input.Schema.Count, scalar.DuckDbDelim == DuckDbDelim.Kept)
+            : (-1, false);
         if (outerColumns < 0)
         {
             return null;
@@ -7894,7 +8100,7 @@ public sealed partial class Resolver
             }
         }
 
-        return selects ? remaining : null;
+        return selects || kept ? remaining : null;
     }
 
     /// <summary>Whether every correlation reference of <paramref name="subquery"/> is one side of an equality conjunct
@@ -8493,7 +8699,10 @@ public sealed partial class Resolver
     // ResolvedInList.Values), which compare their lists by reference. Hence an
     // explicit recursive walk; leaf nodes (Column/Literal/CorrelationRef) and any
     // unlisted node fall back to record equality, which is correct for them and a
-    // safe — merely non-deduping — default for anything else.
+    // safe — merely non-deduping — default for anything else. Types are compared
+    // with their STRUCT field names as written (SqlType.EqualsExactly): a value's
+    // text shows them, so string_agg(CAST({Abc: i} AS VARCHAR)) is not
+    // string_agg(CAST({abc: i} AS VARCHAR)) (2026-12-21).
     private static bool ResolvedExprEqual(ResolvedExpression? a, ResolvedExpression? b)
     {
         if (ReferenceEquals(a, b))
@@ -8501,7 +8710,7 @@ public sealed partial class Resolver
             return true;
         }
 
-        if (a is null || b is null || !a.Type.Equals(b.Type))
+        if (a is null || b is null || !a.Type.EqualsExactly(b.Type))
         {
             return false;
         }
@@ -8538,7 +8747,9 @@ public sealed partial class Resolver
                     && ResolvedExprEqual(x.Probe, y.Probe)
                     && ResolvedListEqual(x.Values, y.Values);
             case (ResolvedLambda x, ResolvedLambda y):
-                return x.Parameters.SequenceEqual(y.Parameters) && ResolvedExprEqual(x.Body, y.Body);
+                return x.Parameters.Count == y.Parameters.Count
+                    && x.Parameters.Zip(y.Parameters).All(p => p.First.EqualsExactly(p.Second))
+                    && ResolvedExprEqual(x.Body, y.Body);
             case (ResolvedCaseWhen x, ResolvedCaseWhen y):
                 if (x.Whens.Count != y.Whens.Count)
                 {

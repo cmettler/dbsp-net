@@ -766,6 +766,21 @@ public static class ExpressionCompiler
                 Expression.Catch(typeof(ArgumentException), NullObject)));
     }
 
+    /// <summary>Whether a cast of a value of <paramref name="from"/> to <paramref name="to"/> builds: the resolver refuses
+    /// one that does not where it is written (<c>Resolver.CastOf</c>, 2026-12-21), rather than the compile failing.</summary>
+    internal static bool CastBuilds(SqlType from, SqlType to)
+    {
+        try
+        {
+            _ = CastValue(new ResolvedCast(new ResolvedColumn(0, from), to), Expression.Parameter(typeof(object), "value"));
+            return true;
+        }
+        catch (InvalidOperationException)
+        {
+            return false;
+        }
+    }
+
     /// <summary><paramref name="cast"/> applied to an already-built operand (only the cast's
     /// operand <em>type</em> is read).</summary>
     internal static Expression CastValue(ResolvedCast cast, Expression operand) =>

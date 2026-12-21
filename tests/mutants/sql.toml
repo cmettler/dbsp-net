@@ -2802,8 +2802,11 @@ expect  = "killed"
 [[mutant]]
 id      = "lambda-aggregates-merged-by-parameters"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = 'return x.Parameters.SequenceEqual(y.Parameters) && ResolvedExprEqual(x.Body, y.Body);'
-replace = 'return x.Parameters.SequenceEqual(y.Parameters);'
+find    = '''
+                    && x.Parameters.Zip(y.Parameters).All(p => p.First.EqualsExactly(p.Second))
+                    && ResolvedExprEqual(x.Body, y.Body);'''
+replace = '''
+                    && x.Parameters.Zip(y.Parameters).All(p => p.First.EqualsExactly(p.Second));'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
 expect  = "killed"
 
@@ -2811,8 +2814,11 @@ expect  = "killed"
 [[mutant]]
 id      = "lambda-cse-merges-by-parameters"
 file    = "src/DbspNet.Sql/Optimizer/PlanCse.cs"
-find    = 'return x.Parameters.SequenceEqual(y.Parameters) && ExprEqual(x.Body, y.Body);'
-replace = 'return x.Parameters.SequenceEqual(y.Parameters);'
+find    = '''
+                    && x.Parameters.Zip(y.Parameters).All(p => p.First.EqualsExactly(p.Second))
+                    && ExprEqual(x.Body, y.Body);'''
+replace = '''
+                    && x.Parameters.Zip(y.Parameters).All(p => p.First.EqualsExactly(p.Second));'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
 expect  = "killed"
 
@@ -2820,8 +2826,12 @@ expect  = "killed"
 [[mutant]]
 id      = "lambda-cse-never-shares"
 file    = "src/DbspNet.Sql/Optimizer/PlanCse.cs"
-find    = 'return x.Parameters.SequenceEqual(y.Parameters) && ExprEqual(x.Body, y.Body);'
-replace = 'return false;'
+find    = '''
+                return x.Parameters.Count == y.Parameters.Count
+                    && x.Parameters.Zip(y.Parameters).All(p => p.First.EqualsExactly(p.Second))
+                    && ExprEqual(x.Body, y.Body);'''
+replace = '''
+                return false;'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
 expect  = "killed"
 
@@ -3085,8 +3095,14 @@ expect  = "killed"
 [[mutant]]
 id      = "try-cast-to-boolean-refused"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = 'return cast.Safe'
-replace = 'return !cast.Safe'
+find    = '''
+            return cast.Safe
+                ? new ResolvedLiteral(LiteralKind.Null, null, target.WithNullable(true))
+                : throw new ResolveException(TypeInference.NoCastToBoolean(operand.Type));'''
+replace = '''
+            return !cast.Safe
+                ? new ResolvedLiteral(LiteralKind.Null, null, target.WithNullable(true))
+                : throw new ResolveException(TypeInference.NoCastToBoolean(operand.Type));'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
 expect  = "killed"
 
@@ -5614,8 +5630,8 @@ expect  = "killed"
 [[mutant]]
 id      = "avg-delim-filter-above-pushed-under-a-mark-filter"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = 'var outerColumns = plan is CorrelatedScalarSubqueryJoinPlan { DuckDbDelim: DuckDbDelim.KeptIfSelected } scalar'
-replace = 'var outerColumns = plan is SemiJoinPlan { DuckDbDelim: DuckDbDelim.KeptIfSelected } semi ? semi.Input.Schema.Count : plan is CorrelatedScalarSubqueryJoinPlan { DuckDbDelim: DuckDbDelim.KeptIfSelected } scalar'
+find    = 'var (outerColumns, kept) = plan is CorrelatedScalarSubqueryJoinPlan { DuckDbDelim: DuckDbDelim.KeptIfSelected or DuckDbDelim.Kept } scalar'
+replace = 'var (outerColumns, kept) = plan is SemiJoinPlan { DuckDbDelim: DuckDbDelim.KeptIfSelected } semi ? (semi.Input.Schema.Count, false) : plan is CorrelatedScalarSubqueryJoinPlan { DuckDbDelim: DuckDbDelim.KeptIfSelected or DuckDbDelim.Kept } scalar'
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
 expect  = "killed"
 
@@ -5970,40 +5986,16 @@ replace = "return new ResolvedCast(op, TypeInference.FromSpec(cast.TargetType, n
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests"
 expect  = "killed"
 
-# An aggregate's argument is computed before its FILTER under DuckDB's dialect...
+# A filtered aggregate's argument is computed only for the rows that pass its FILTER, in every dialect (2026-12-21:
+# DuckDB computes it for the rows that reach its projection, which DbspNet cannot mirror; DuckDbValuesTests)
 [[mutant]]
-id      = "filter-argument-not-computed-first"
-file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = "call.Filtered && SqlDialectMode.IsDuckDb"
-replace = "call.Filtered && SqlDialectMode.IsFeldera"
-tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbTypesDuckDbTests"
-expect  = "killed"
-
-# ...where it may raise only...
-[[mutant]]
-id      = "filter-argument-of-a-column-computed-too"
-file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = "&& arg is ResolvedCaseWhen { Whens: [var when], ElseResult: null } filtered && PlanOptimizer.MayRaise(when.Result)"
-replace = "&& arg is ResolvedCaseWhen { Whens: [var when], ElseResult: null } filtered && when.Result is not null"
+id      = "filter-argument-computed-on-every-row"
+file    = "src/DbspNet.Sql/Parser/Parser.cs"
+find    = """                var arm = new CaseExpression(
+                    new[] { new CaseWhenClause(filter, args[0]) }, ElseResult: null);"""
+replace = """                var arm = new CaseExpression(
+                    new[] { new CaseWhenClause(filter, args[0]) }, ElseResult: new FunctionCallExpression("nullif", new Expression[] { args[0], args[0] }, IsStar: false));"""
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests"
-expect  = "killed"
-
-# ...on the structural path...
-[[mutant]]
-id      = "evaluated-null-structural-not-computed"
-file    = "src/DbspNet.Sql/Expressions/ScalarFunctionLibrary.cs"
-find    = "Expression.Block(typeof(object), buildArg(fn.Arguments[0]), Expression.Constant(null, typeof(object)));"
-replace = "Expression.Constant(null, typeof(object));"
-tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbTypesDuckDbTests"
-expect  = "killed"
-
-# ...and on the typed one
-[[mutant]]
-id      = "evaluated-null-typed-not-computed"
-file    = "src/DbspNet.Sql/Expressions/ScalarFunctionLibrary.cs"
-find    = "return Expression.Block(t[0], Expression.Constant(null, clr.IsValueType ? typeof(Nullable<>).MakeGenericType(clr) : clr));"
-replace = "return Expression.Block(Expression.Constant(null, clr.IsValueType ? typeof(Nullable<>).MakeGenericType(clr) : clr));"
-tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbTypesDuckDbTests"
 expect  = "killed"
 
 # DuckDB's string functions: strlen counts bytes...
@@ -6068,3 +6060,338 @@ find    = "case TokenKind.Left or TokenKind.Right when PeekAt(1).Kind == TokenKi
 replace = "case TokenKind.Left or TokenKind.Right when PeekAt(1).Kind == TokenKind.RParen:"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbTypesDuckDbTests"
 expect  = "killed"
+
+# The review of de325f2 (2026-12-21). Plan sharing compares types with STRUCT field names as written: an expression's...
+[[mutant]]
+id      = "cse-expression-type-ignores-name-case"
+file    = "src/DbspNet.Sql/Optimizer/PlanCse.cs"
+find    = 'if (a is null || b is null || !a.Type.EqualsExactly(b.Type))'
+replace = 'if (a is null || b is null || !a.Type.Equals(b.Type))'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.PlanCseFieldsTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbTypesDuckDbTests"
+expect  = "killed"
+
+# ...a schema's...
+[[mutant]]
+id      = "cse-schema-type-ignores-name-case"
+file    = "src/DbspNet.Sql/Optimizer/PlanCse.cs"
+find    = 'if (!a[i].Type.EqualsExactly(b[i].Type) || a[i].Lateness != b[i].Lateness)'
+replace = 'if (!a[i].Type.Equals(b[i].Type) || a[i].Lateness != b[i].Lateness)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.PlanCseFieldsTests"
+expect  = "killed"
+
+# ...a join key's...
+[[mutant]]
+id      = "cse-join-key-type-ignores-name-case"
+file    = "src/DbspNet.Sql/Optimizer/PlanCse.cs"
+find    = '|| !a[i].KeyType.EqualsExactly(b[i].KeyType))'
+replace = '|| !a[i].KeyType.Equals(b[i].KeyType))'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.PlanCseFieldsTests"
+expect  = "killed"
+
+# ...an aggregate's result...
+[[mutant]]
+id      = "cse-aggregate-type-ignores-name-case"
+file    = "src/DbspNet.Sql/Optimizer/PlanCse.cs"
+find    = '&& a.ResultType.EqualsExactly(b.ResultType)'
+replace = '&& a.ResultType.Equals(b.ResultType)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.PlanCseFieldsTests"
+expect  = "killed"
+
+# ...a lambda's parameters...
+[[mutant]]
+id      = "cse-lambda-parameters-ignore-name-case"
+file    = "src/DbspNet.Sql/Optimizer/PlanCse.cs"
+find    = '''
+&& x.Parameters.Zip(y.Parameters).All(p => p.First.EqualsExactly(p.Second))
+                    && ExprEqual(x.Body, y.Body);'''
+replace = '''
+&& x.Parameters.Zip(y.Parameters).All(p => p.First.Equals(p.Second))
+                    && ExprEqual(x.Body, y.Body);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.PlanCseFieldsTests"
+expect  = "killed"
+
+# ...the comparison itself, by case...
+[[mutant]]
+id      = "type-spelled-alike-ignores-case"
+file    = "src/DbspNet.Sql/TypeSystem/SqlType.cs"
+find    = 'x.Fields.Zip(y.Fields).All(f => string.Equals(f.First.Name, f.Second.Name, StringComparison.Ordinal)'
+replace = 'x.Fields.Zip(y.Fields).All(f => string.Equals(f.First.Name, f.Second.Name, StringComparison.OrdinalIgnoreCase)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.PlanCseFieldsTests"
+expect  = "killed"
+
+# ...and inside a LIST...
+[[mutant]]
+id      = "type-spelled-alike-not-inside-a-list"
+file    = "src/DbspNet.Sql/TypeSystem/SqlType.cs"
+find    = '(SqlListType x, SqlListType y) => SpelledAlike(x.Element, y.Element),'
+replace = '(SqlListType x, SqlListType y) => true,'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.PlanCseFieldsTests"
+expect  = "killed"
+
+# ...and the resolver's aggregates of one SELECT
+[[mutant]]
+id      = "resolver-aggregate-dedupe-ignores-name-case"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'if (a is null || b is null || !a.Type.EqualsExactly(b.Type))'
+replace = 'if (a is null || b is null || !a.Type.Equals(b.Type))'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests"
+expect  = "killed"
+
+# DuckDB's common DECIMAL type of a set operation, whatever its branches: a SELECT DISTINCT...
+[[mutant]]
+id      = "set-op-branch-distinct-not-read"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '''
+if (select.Distinct && plan is DistinctPlan distinct)
+                {
+                    plan = distinct.Input;
+                }'''
+replace = '''
+if (select.Distinct && plan is DistinctPlan distinct)
+                {
+                    return null;
+                }'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbTypesDuckDbTests"
+expect  = "killed"
+
+# ...a star...
+[[mutant]]
+id      = "set-op-branch-star-not-read"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '''
+return select.Items is [StarSelectItem] && resolved is ResolvedColumn starred
+                    ? FromColumn(select.From, project.Input, starred.Index)
+                    : null;'''
+replace = 'return null;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbTypesDuckDbTests"
+expect  = "killed"
+
+# ...a derived table's column...
+[[mutant]]
+id      = "set-op-branch-derived-column-taken-at-its-type"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '''
+                            case DerivedTableReference or ValuesTableReference:
+                            case TableReference when FromIsCte(project.Input):
+                                return FromColumn(select.From, project.Input, named.Index);'''
+replace = '''
+                            case TableReference when FromIsCte(project.Input):
+                                return FromColumn(select.From, project.Input, named.Index);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbTypesDuckDbTests"
+expect  = "killed"
+
+# ...VALUES...
+[[mutant]]
+id      = "set-op-branch-values-not-read"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '''
+            case (ValuesTableReference values, ValuesPlan rows):
+                var type = rows.Schema[index].Type;'''
+replace = '''
+            case (ValuesTableReference values, ValuesPlan rows) when values.Rows.Count < 0:
+                var type = rows.Schema[index].Type;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbTypesDuckDbTests"
+expect  = "killed"
+
+# ...a CTE's column...
+[[mutant]]
+id      = "set-op-branch-cte-taken-at-its-type"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '            case (TableReference, CteScanPlan scan) when _cteQueries.TryGetValue(scan.Cte, out var cte):'
+replace = '            case (TableReference, CteScanPlan scan) when _cteQueries.TryGetValue(scan.Cte, out var cte) && index < 0:'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests"
+expect  = "killed"
+
+# ...a join's side...
+[[mutant]]
+id      = "set-op-branch-join-side-taken-at-its-type"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '''
+                            case JoinClause:
+                                return FromColumn(select.From, project.Input, named.Index) ?? (resolved, item);'''
+replace = '''
+                            case JoinClause:
+                                return (resolved, item);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests"
+expect  = "killed"
+
+# ...a nested set operation...
+[[mutant]]
+id      = "set-op-nested-not-recorded"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '''
+        _setOpColumnsAsDuckDbs[result] = asDuckDbs;
+'''
+replace = ''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbTypesDuckDbTests"
+expect  = "killed"
+
+# ...and an ORDER BY ... LIMIT's query
+[[mutant]]
+id      = "set-op-branch-order-limit-not-read"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '                return BranchValue(plan is TopKPlan top ? top.Input : plan, ordered.Input, column);'
+replace = '                return null;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests"
+expect  = "killed"
+
+# A CASE takes its ELSE's STRUCT names under DuckDB's dialect
+[[mutant]]
+id      = "case-names-from-the-first-when"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '            : SqlDialectMode.IsDuckDb ? [elseResult, .. results]'
+replace = '            : SqlDialectMode.IsFeldera ? [elseResult, .. results]'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbTypesDuckDbTests"
+expect  = "killed"
+
+# A filter pushed into a delim join DuckDB keeps anyway proves nothing
+[[mutant]]
+id      = "kept-delim-filter-proves"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '        return selects || kept ? remaining : null;'
+replace = '        return selects ? remaining : null;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+# Untyped NULL arguments under DuckDB's dialect: ROUND's precision...
+[[mutant]]
+id      = "round-null-precision-refused"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '            case "round" when args.Count is 1 or 2:'
+replace = '            case "round" when args.Count is 3:'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests"
+expect  = "killed"
+
+# ...a DECIMAL's ROUND a NULL of no type...
+[[mutant]]
+id      = "round-null-precision-of-a-decimal-typed"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'return new ResolvedLiteral(LiteralKind.Null, null, value.Type is SqlDecimalType ? SqlNullType.Instance : value.Type.WithNullable(true));'
+replace = 'return new ResolvedLiteral(LiteralKind.Null, null, value.Type.WithNullable(true));'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests"
+expect  = "killed"
+
+# ...left and right...
+[[mutant]]
+id      = "left-right-null-untyped"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '''
+                args[1] = Typed(args[1], new SqlBigintType(true));
+                return null;'''
+replace = '                return null;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests"
+expect  = "killed"
+
+# ...instr and strpos
+[[mutant]]
+id      = "instr-null-untyped"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '            case "instr" or "strpos" or "position" when args.Count == 2:'
+replace = '            case "instr" or "strpos" or "position" when args.Count == 3:'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests"
+expect  = "killed"
+
+# A string literal as ROUND's precision is cast to an INTEGER...
+[[mutant]]
+id      = "round-string-precision-refused"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = 'args = [args[0], DuckDbStringLiteralAsInteger(text)];'
+replace = 'args = [args[0], text];'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests"
+expect  = "killed"
+
+# ...with DuckDB's message where it is no number
+[[mutant]]
+id      = "round-string-precision-message"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = 'throw new ResolveException("Failed to cast value: " + e.Message, e);'
+replace = 'throw new ResolveException(e.Message, e);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests"
+expect  = "killed"
+
+# 5.e1 is DuckDB's DOUBLE...
+[[mutant]]
+id      = "lexer-dot-exponent-a-field"
+file    = "src/DbspNet.Sql/Parser/Lexer.cs"
+find    = '                    || IsExponentAt(_pos + 1)))'
+replace = '                    ))'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests"
+expect  = "killed"
+
+# ...also with a sign
+[[mutant]]
+id      = "lexer-dot-exponent-sign-unread"
+file    = "src/DbspNet.Sql/Parser/Lexer.cs"
+find    = "var digit = i + 1 < _source.Length && _source[i + 1] is '+' or '-' ? i + 2 : i + 1;"
+replace = 'var digit = i + 1;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests"
+expect  = "killed"
+
+# A cast DuckDB has no function for is the resolver's refusal with DuckDB's message...
+[[mutant]]
+id      = "cast-duckdb-has-every-cast"
+file    = "src/DbspNet.Sql/Plan/TypeInference.cs"
+find    = 'return f < 0 || g < 0 || f == g || (f, g) is (0, 1) or (1, 0) or (2, 4) or (4, 2) or (4, 3);'
+replace = 'return true;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests"
+expect  = "killed"
+
+# ...a TIMESTAMP to a DATE among its casts...
+[[mutant]]
+id      = "cast-duckdb-lacks-timestamp-to-date"
+file    = "src/DbspNet.Sql/Plan/TypeInference.cs"
+find    = 'return f < 0 || g < 0 || f == g || (f, g) is (0, 1) or (1, 0) or (2, 4) or (4, 2) or (4, 3);'
+replace = 'return f < 0 || g < 0 || f == g || (f, g) is (0, 1) or (1, 0) or (2, 4) or (4, 3);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbTypesDuckDbTests"
+expect  = "killed"
+
+# ...under TRY_CAST a NULL...
+[[mutant]]
+id      = "try-cast-unimplemented-raises"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '''
+            return cast.Safe && SqlDialectMode.IsDuckDb
+                ? new ResolvedLiteral(LiteralKind.Null, null, target.WithNullable(true))
+                : throw new ResolveException(refusal);'''
+replace = '            throw new ResolveException(refusal);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests"
+expect  = "killed"
+
+# ...naming a SMALLINT as written...
+[[mutant]]
+id      = "cast-message-smallint-as-integer"
+file    = "src/DbspNet.Sql/Plan/TypeInference.cs"
+find    = '''
+        (SqlIntegerType, 16) => "SMALLINT",
+'''
+replace = ''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests"
+expect  = "killed"
+
+# ...and in every dialect a cast DbspNet cannot build is refused when resolved
+[[mutant]]
+id      = "cast-unbuilt-left-to-the-compiler"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'return ExpressionCompiler.CastBuilds(from, to) ? null : $"cannot cast {from.Display} to {to.Display}";'
+replace = 'return null;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests"
+expect  = "killed"
+
+# JOIN ... USING's SELECT * in DuckDB's order under its dialect...
+[[mutant]]
+id      = "using-duckdb-order-off"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'var duckDbOrder = SqlDialectMode.IsDuckDb;'
+replace = 'var duckDbOrder = false;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.JoinUsingTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.OuterJoinFiltersDuckDbTests"
+expect  = "killed"
+
+# ...and the merged columns first in the others
+[[mutant]]
+id      = "using-duckdb-order-everywhere"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'var duckDbOrder = SqlDialectMode.IsDuckDb;'
+replace = 'var duckDbOrder = true;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.JoinUsingTests"
+expect  = "killed"
+

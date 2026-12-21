@@ -18,7 +18,8 @@ namespace DbspNet.Tests.Sql;
 /// folded or refused as DuckDB's binder does, its rounding of a DOUBLE, a REAL, a SMALLINT and a TINYINT, its DECIMAL(38)
 /// overflow; the messages of a cast to an integer; TIMESTAMP - DATE, a DATE beside a TIMESTAMP in <c>date_diff</c>,
 /// DuckDB's weeks, a DATE past DuckDB's day count; <c>strlen</c>, <c>char_length</c>, <c>instr</c>, <c>left</c>,
-/// <c>right</c> and <c>second</c>; an aggregate's argument computed before its FILTER; and the cast checks of an
+/// <c>right</c> and <c>second</c>; an aggregate's argument computed only where its FILTER holds (2026-12-21, DuckDB's rows
+/// where it does not compute the argument for a row the filter drops); and the cast checks of an
 /// aggregate query's SELECT list in every dialect. The other dialects keep their behaviour. Every result is computed on
 /// six engines (the typed-first query, the structural, spine and optimized ones, the batch oracle, and a program), which
 /// must agree. Random histories against DuckDB are in <c>EndToEnd/DuckDbTypesDuckDbTests</c>.
@@ -46,21 +47,22 @@ public class DuckDbValuesTests
         Date32.Parse("2020-01-31"), Timestamp.Parse("2020-01-31 10:20:30.75"),
     ];
 
-    private static LogicalPlan Plan(string sql, SqlDialect dialect) =>
-        SqlProgram.Resolve([Ddl, "CREATE VIEW v AS " + sql], new HashSet<string>(["v"]), dialect: dialect)
+    private static LogicalPlan Plan(string sql, SqlDialect dialect, string ddl = Ddl) =>
+        SqlProgram.Resolve([ddl, "CREATE VIEW v AS " + sql], new HashSet<string>(["v"]), dialect: dialect)
             .Views.Single(v => v.ViewName == "v").Query;
 
-    /// <summary>The rows of <paramref name="sql"/> over <see cref="OneRow"/>, each as its cells joined by <c>|</c>,
-    /// after every engine gave the same; or the one exception every engine raised.</summary>
-    private static string[] Rows(string sql, SqlDialect dialect = SqlDialect.DuckDb)
+    /// <summary>The rows of <paramref name="sql"/> over <see cref="OneRow"/> (or the rows of <paramref name="table"/>,
+    /// <c>t</c> as <paramref name="ddl"/> declares it), each as its cells joined by <c>|</c>, after every engine gave the
+    /// same; or the one exception every engine raised.</summary>
+    private static string[] Rows(string sql, SqlDialect dialect = SqlDialect.DuckDb, object?[][]? table = null, string ddl = Ddl)
     {
-        var plan = Plan(sql, dialect);
+        var plan = Plan(sql, dialect, ddl);
         var results = new Dictionary<Engine, (string[]? Rows, Exception? Error)>();
         foreach (var engine in Enum.GetValues<Engine>())
         {
             try
             {
-                results[engine] = (Text(Run(sql, dialect, plan, engine), plan.Schema), null);
+                results[engine] = (Text(Run(sql, dialect, plan, engine, table ?? [OneRow], ddl), plan.Schema), null);
             }
             catch (Exception e) when (Unwrap(e) is ArithmeticException or FormatException)
             {
@@ -91,15 +93,19 @@ public class DuckDbValuesTests
 
     private static string Show(string[]? rows) => rows is null ? "an error" : "[" + string.Join(", ", rows) + "]";
 
-    private static ZSet<StructuralRow, Z64> Run(string sql, SqlDialect dialect, LogicalPlan plan, Engine engine)
+    private static ZSet<StructuralRow, Z64> Run(string sql, SqlDialect dialect, LogicalPlan plan, Engine engine, object?[][] table, string ddl)
     {
-        List<(object?[] Row, long Weight)> deltas = [(OneRow, 1)];
+        List<(object?[] Row, long Weight)> deltas = [.. table.Select(row => (row, 1L))];
         switch (engine)
         {
             case Engine.Batch:
                 {
                     var input = new ZSetBuilder<StructuralRow, Z64>();
-                    input.Add(new StructuralRow(OneRow), new Z64(1));
+                    foreach (var row in table)
+                    {
+                        input.Add(new StructuralRow(row), new Z64(1));
+                    }
+
                     return BatchPlanEvaluator.Evaluate(plan, new BatchEvalContext(
                         new Dictionary<string, ZSet<StructuralRow, Z64>>(StringComparer.Ordinal) { ["t"] = input.Build() },
                         new Dictionary<CteRef, ZSet<StructuralRow, Z64>>()));
@@ -107,7 +113,7 @@ public class DuckDbValuesTests
 
             case Engine.Program:
                 {
-                    var program = SqlProgram.Compile([Ddl, "CREATE VIEW v AS " + sql], new HashSet<string>(["v"]), dialect: dialect);
+                    var program = SqlProgram.Compile([ddl, "CREATE VIEW v AS " + sql], new HashSet<string>(["v"]), dialect: dialect);
                     program.Table("t").Push(deltas);
                     program.Step();
                     return program.Outputs["v"].CurrentView;
@@ -206,6 +212,32 @@ public class DuckDbValuesTests
         program.Table("r").Push([([5], 1)]);
         program.Step();
         Assert.Equal(5, Assert.Single(program.Outputs["v"].CurrentView).Key[0]);
+    }
+
+    /// <summary>Two aggregates of one SELECT that differ only in the case of a STRUCT field name inside their arguments
+    /// are two (2026-12-21: the resolver kept one, whose text both printed); likewise two expressions. DuckDB's binder
+    /// and optimizer share them there, so it prints the first's names twice (documented, not followed).</summary>
+    [Fact]
+    public void ExpressionsThatDifferInANamesCase_AreNotShared()
+    {
+        Assert.Equal(["{'Abc': 1}|{'abc': 1}"], Rows("SELECT string_agg(CAST({Abc: k} AS VARCHAR), ','), string_agg(CAST({abc: k} AS VARCHAR), ',') FROM t"));
+        Assert.Equal(["{'Abc': 1}|{'abc': 1}"], Rows("SELECT CAST({Abc: k} AS VARCHAR), CAST({abc: k} AS VARCHAR) FROM t"));
+    }
+
+    /// <summary>A CASE's type takes its STRUCT field names as DuckDB's binder folds it, from the ELSE, then each WHEN in
+    /// order (before 2026-12-21 from the first WHEN); without an ELSE, or with an untyped NULL there, the first WHEN's.
+    /// The other dialects fold from the first WHEN.</summary>
+    [Theory]
+    [InlineData("CAST(CASE WHEN k = 1 THEN {abc: i} ELSE {Abc: k} END AS VARCHAR)", "{'Abc': 7}")]
+    [InlineData("CAST(CASE WHEN k = 1 THEN {abc: i} WHEN k = 2 THEN {aBc: k} ELSE {ABC: k} END AS VARCHAR)", "{'ABC': 7}")]
+    [InlineData("CAST(CASE WHEN k = 2 THEN {abc: i} WHEN k = 1 THEN {aBc: k} END AS VARCHAR)", "{'abc': 1}")]
+    [InlineData("CAST(CASE WHEN k = 2 THEN {abc: i} WHEN k = 1 THEN {aBc: k} ELSE NULL END AS VARCHAR)", "{'abc': 1}")]
+    [InlineData("CAST(CASE WHEN k = 1 THEN [{abc: i}] ELSE [{Abc: k}] END AS VARCHAR)", "[{'Abc': 7}]")]
+    [InlineData("CAST(CASE WHEN k = 1 THEN {o: {abc: i}} ELSE {O: {Abc: k}} END AS VARCHAR)", "{'O': {'Abc': 7}}")]
+    public void ACase_TakesTheElsesNames(string expression, string expected)
+    {
+        Assert.Equal(expected, One(expression));
+        Assert.Equal("STRUCT(abc INTEGER)", TypeOf("CASE WHEN k = 1 THEN {'abc': i} ELSE {'Abc': k} END", SqlDialect.Default));
     }
 
     // ---- ROUND ----
@@ -443,9 +475,11 @@ public class DuckDbValuesTests
 
     // ---- FILTER ----
 
-    /// <summary>DuckDB computes an aggregate's argument on every row, before its FILTER, so a division by zero the
-    /// filter would drop raises; the other dialects compute it only where the filter holds (their integer quotient is
-    /// <c>/</c>).</summary>
+    /// <summary>DbspNet computes a filtered aggregate's argument only for the rows that pass its FILTER, in every dialect
+    /// (the parser's <c>CASE WHEN p THEN x END</c>), so a division by zero the filter drops does not raise. DuckDB 2.0.1
+    /// computes the argument in a projection below the aggregate and raises here; but which rows reach that projection
+    /// depends on its pushdowns and on the aggregates it drops (<see cref="AFilteredAggregate_GivesDuckDbsRows"/>), which
+    /// DbspNet cannot mirror, so it never raises for a row the FILTER drops (SqlDialect's remarks).</summary>
     [Theory]
     [InlineData("COUNT(i {0} z) FILTER (WHERE z <> 0)")]
     [InlineData("SUM(i % z) FILTER (WHERE z > 0)")]
@@ -454,26 +488,180 @@ public class DuckDbValuesTests
     [InlineData("arg_max(i {0} z, i) FILTER (WHERE z <> 0)")]
     [InlineData("string_agg(CAST(i {0} z AS VARCHAR), ',') FILTER (WHERE z <> 0)")]
     [InlineData("median(i {0} z) FILTER (WHERE z <> 0)")]
-    public void AFilteredAggregate_ComputesItsArgumentFirst(string aggregate)
+    public void AFilteredAggregate_ComputesItsArgumentOnlyWhereTheFilterHolds(string aggregate)
     {
-        var e = Fails($"SELECT k, {string.Format(CultureInfo.InvariantCulture, aggregate, "//")} FROM t GROUP BY k");
-        Assert.Equal("Division by zero in expression (i // z).", e.Message.Replace("(i % z)", "(i // z)", StringComparison.Ordinal));
+        var duckDb = Rows($"SELECT k, {string.Format(CultureInfo.InvariantCulture, aggregate, "//")} FROM t GROUP BY k");
+        Assert.Equal(["1|0"], duckDb.Select(r => r.Replace("|NULL", "|0", StringComparison.Ordinal)));
         var other = Rows($"SELECT k, {string.Format(CultureInfo.InvariantCulture, aggregate, "/")} FROM t GROUP BY k", SqlDialect.Default);
         Assert.Equal(["1|0"], other.Select(r => r.Replace("|NULL", "|0", StringComparison.Ordinal)));
     }
 
-    /// <summary>A column or a constant, which cannot raise, keeps the FILTER's CASE as it was.</summary>
+    /// <summary>The rows <see cref="AFilteredAggregate_GivesDuckDbsRows"/> reads: k, i and z of (1, 5, 0), (1, 6, 2),
+    /// (2, 7, 1) and (3, 8, NULL).</summary>
+    private static readonly object?[][] FilterRows =
+    [
+        .. new (int K, int I, int? Z)[] { (1, 5, 0), (1, 6, 2), (2, 7, 1), (3, 8, null) }
+            .Select(r => new object?[] { r.K, r.I, r.Z, null, null, null, null, null, null, null, null, null }),
+    ];
+
+    /// <summary>Where DuckDB 2.0.1 never computes the argument for the row the FILTER drops (z = 0 in group 1: a filter
+    /// on the group's key pushed below the aggregate, an aggregate nobody reads dropped, a LIMIT 0), it returns rows, and
+    /// so does DbspNet: before 2026-12-21 the argument was computed on every row under DuckDB's dialect and these
+    /// failed the step.</summary>
+    [Theory]
+    [InlineData("SELECT k, SUM(i // z) FILTER (WHERE z <> 0) AS a FROM t GROUP BY k HAVING k > 1", "2|7,3|NULL")]
+    [InlineData("SELECT * FROM (SELECT k, COUNT(i // z) FILTER (WHERE z <> 0) AS a FROM t GROUP BY k) q WHERE k = 2", "2|1")]
+    [InlineData("SELECT q.* FROM (SELECT k, COUNT(i // z) FILTER (WHERE z <> 0) AS a FROM t GROUP BY k) q JOIN (SELECT 2 AS kk) w ON q.k = w.kk", "2|1")]
+    [InlineData("SELECT k FROM (SELECT k, SUM(i // z) FILTER (WHERE z <> 0) AS a FROM t GROUP BY k) q", "1,2,3")]
+    [InlineData("SELECT COUNT(*) FROM (SELECT k, SUM(i // z) FILTER (WHERE z <> 0) AS a FROM t GROUP BY k) q", "3")]
+    [InlineData("SELECT k, SUM(i // z) FILTER (WHERE z <> 0) AS a FROM t GROUP BY k LIMIT 0", "")]
+    public void AFilteredAggregate_GivesDuckDbsRows(string sql, string expected) =>
+        Assert.Equal(expected.Length == 0 ? [] : expected.Split(','), Rows(sql, table: FilterRows));
+
+    /// <summary>Where DuckDB computes the argument for a row its FILTER drops (here every group is read), it raises; DbspNet
+    /// gives the rows the filter leaves (documented).</summary>
     [Fact]
-    public void AFilteredColumn_KeepsTheCase()
+    public void AFilteredAggregate_DoesNotRaiseForARowTheFilterDrops() =>
+        Assert.Equal(["1|1", "2|1", "3|0"], Rows("SELECT k, COUNT(i // z) FILTER (WHERE z <> 0) AS a FROM t GROUP BY k", table: FilterRows));
+
+    // ---- DuckDB's common DECIMAL type of a set operation ----
+
+    private const string DecimalDdl = "CREATE TABLE t (k INT NOT NULL, z DECIMAL(38,0), d DECIMAL(5,2))";
+
+    /// <summary>The rows of <see cref="DecimalDdl"/>: (1, 7, 1.25) and (2, a 38-digit z, -1.25).</summary>
+    private static readonly object?[][] DecimalRows =
+    [
+        [1, new Decimal128(7), new Decimal128(125)],
+        [2, new Decimal128(Int128.Parse("12345678901234567890123456789012345678", CultureInfo.InvariantCulture)), new Decimal128(-125)],
+    ];
+
+    /// <summary>A set operation's column takes DuckDB's common type of its branches' DECIMALs, which cuts the scale past 38
+    /// digits, whatever form a branch has: a SELECT DISTINCT, a <c>*</c> over a derived table, VALUES, a derived table's
+    /// or a CTE's column holding a decimal literal (DbspNet's type of one is wider), a join's, a nested set operation, an
+    /// ORDER BY … LIMIT. Before 2026-12-21 only a plain SELECT list was read, and the others kept DbspNet's type: the
+    /// 38-digit z did not fit DECIMAL(38,1), and <c>0.5</c> beside a DECIMAL(5,2) cut its values to one digit.</summary>
+    [Theory]
+    [InlineData("SELECT DISTINCT z AS c FROM t UNION ALL SELECT 0.5", "DECIMAL(38,0)", "1,12345678901234567890123456789012345678,7")]
+    [InlineData("SELECT * FROM (SELECT z FROM t) q UNION ALL SELECT 0.5", "DECIMAL(38,0)", "1,12345678901234567890123456789012345678,7")]
+    [InlineData("SELECT z AS c FROM t UNION ALL VALUES (0.5)", "DECIMAL(38,0)", "1,12345678901234567890123456789012345678,7")]
+    [InlineData("SELECT z FROM t EXCEPT SELECT 0.5 UNION ALL SELECT 0.5", "DECIMAL(38,0)", "1,12345678901234567890123456789012345678,7")]
+    [InlineData("SELECT q.c FROM (SELECT 0.5 AS c) q UNION ALL SELECT d FROM t", "DECIMAL(5,2)", "-1.25,0.50,1.25")]
+    [InlineData("WITH q AS (SELECT 0.5 AS c) SELECT c FROM q UNION ALL SELECT d FROM t", "DECIMAL(5,2)", "-1.25,0.50,1.25")]
+    [InlineData("SELECT d FROM t UNION ALL SELECT 0.125 INTERSECT SELECT 0.125", "DECIMAL(6,3)", "-1.250,0.125,1.250")]
+    [InlineData("SELECT b.e FROM t a JOIN (SELECT 1 AS k, 0.125 AS e) b ON a.k = b.k UNION ALL SELECT d FROM t", "DECIMAL(6,3)", "-1.250,0.125,1.250")]
+    [InlineData("SELECT d FROM t UNION ALL SELECT * FROM (SELECT 0.125 ORDER BY 1 LIMIT 1) q", "DECIMAL(6,3)", "-1.250,0.125,1.250")]
+    public void ASetOperation_TakesDuckDbsCommonDecimal(string sql, string type, string expected)
     {
-        var plan = Plan("SELECT k, COUNT(i) FILTER (WHERE z <> 0) AS c, COUNT(i + 1) FILTER (WHERE z <> 0) AS d FROM t GROUP BY k", SqlDialect.DuckDb);
-        var aggregate = Assert.IsType<AggregatePlan>(Descend(plan));
-        Assert.Null(Assert.IsType<ResolvedCaseWhen>(aggregate.Aggregates[0].Argument).ElseResult);
-        Assert.Equal(EvaluatedNullFunction.CallName, Assert.IsType<ResolvedFunctionCall>(Assert.IsType<ResolvedCaseWhen>(aggregate.Aggregates[1].Argument).ElseResult).FunctionName);
-        Assert.Equal(["1|0|0"], Rows("SELECT k, COUNT(i) FILTER (WHERE z <> 0), COUNT(i + 1) FILTER (WHERE z <> 0) FROM t GROUP BY k"));
+        Assert.Equal(type, Plan(sql, SqlDialect.DuckDb, DecimalDdl).Schema[0].Type.Name);
+        Assert.Equal(expected.Split(','), Rows(sql, table: DecimalRows, ddl: DecimalDdl));
     }
 
-    private static LogicalPlan Descend(LogicalPlan plan) => plan is ProjectPlan p ? Descend(p.Input) : plan;
+    // ---- untyped NULL arguments, a string precision, an exponent after "5." ----
+
+    /// <summary>An untyped NULL argument is taken as DuckDB binds it, so the call gives NULL of DuckDB's type (2026-12-21;
+    /// refused before): a DECIMAL's ROUND with a NULL precision a NULL of no type, DuckDB's <c>"NULL"</c>; a SMALLINT's
+    /// an INTEGER, as DbspNet holds one.</summary>
+    [Theory]
+    [InlineData("ROUND(i, NULL)", "INTEGER")]
+    [InlineData("ROUND(b, NULL)", "BIGINT")]
+    [InlineData("ROUND(h, NULL)", "HUGEINT")]
+    [InlineData("ROUND(e, NULL)", "NULL")]
+    [InlineData("ROUND(m, NULL)", "NULL")]
+    [InlineData("ROUND(f, NULL)", "DOUBLE PRECISION")]
+    [InlineData("ROUND(r, NULL)", "REAL")]
+    [InlineData("ROUND(CAST(i AS SMALLINT), NULL)", "INTEGER")]
+    [InlineData("ROUND(1.5, NULL)", "NULL")]
+    [InlineData("ROUND(e, NULL) + 1", "INTEGER")]
+    [InlineData("ROUND(NULL, 2)", "BIGINT")]
+    [InlineData("ROUND(NULL, NULL)", "BIGINT")]
+    [InlineData("left(s, NULL)", "VARCHAR")]
+    [InlineData("right(NULL, 2)", "VARCHAR")]
+    [InlineData("left(NULL, NULL)", "VARCHAR")]
+    [InlineData("instr(s, NULL)", "BIGINT")]
+    [InlineData("instr(NULL, s)", "BIGINT")]
+    [InlineData("strpos(s, NULL)", "BIGINT")]
+    [InlineData("position(NULL IN s)", "BIGINT")]
+    public void AnUntypedNullArgument_GivesNull(string expression, string type)
+    {
+        Assert.Equal(type, TypeOf(expression));
+        Assert.Equal("NULL", One(expression));
+    }
+
+    [Fact]
+    public void AnUntypedNullArgument_InTheOtherDialects_IsRefusedAsBefore() =>
+        Assert.Equal("LEFT requires integer position/length arguments", Refusal("SELECT left(s, NULL) FROM t", SqlDialect.Default));
+
+    /// <summary>A string literal as ROUND's precision is cast to an INTEGER as DuckDB casts its STRING_LITERAL where it
+    /// binds the call ('2.5' is 3); text that is no number is DuckDB's cast error, a VARCHAR column DuckDB's binder
+    /// error.</summary>
+    [Theory]
+    [InlineData("ROUND(e, '1')", "DECIMAL(4,1)", "2.5")]
+    [InlineData("ROUND(m, '2.5')", "DECIMAL(6,1)", "1000.5")]
+    [InlineData("ROUND(f, '1')", "DOUBLE PRECISION", "2.7")]
+    [InlineData("ROUND(i, '-1')", "INTEGER", "10")]
+    public void AStringPrecision_IsCastToAnInteger(string expression, string type, string value)
+    {
+        Assert.Equal(type, TypeOf(expression));
+        Assert.Equal(value, One(expression));
+        Assert.Equal("Failed to cast value: Could not convert string 'x' to INT32", Refusal("SELECT ROUND(e, 'x') FROM t"));
+        Assert.StartsWith("No function matches the given name and argument types 'round(DECIMAL(4,2), VARCHAR)'", Refusal("SELECT ROUND(e, s) FROM t"), StringComparison.Ordinal);
+    }
+
+    /// <summary>"5." followed by an exponent is DuckDB's DOUBLE (2026-12-21: "5.e1" was 5 and a field e1); a letter after
+    /// the dot without digits after it stays a field.</summary>
+    [Theory]
+    [InlineData("5.e1", "50")]
+    [InlineData("5.E1", "50")]
+    [InlineData("5.e-1", "0.5")]
+    [InlineData("5.e+1", "50")]
+    [InlineData("k * 5.e1", "50")]
+    public void ANumberWithADotAndAnExponent_IsADouble(string expression, string value)
+    {
+        Assert.Equal("DOUBLE PRECISION", TypeOf(expression));
+        Assert.Equal(value, One(expression));
+        Assert.Contains("STRUCT_EXTRACT", Refusal("SELECT 5.e FROM t"), StringComparison.Ordinal);
+    }
+
+    /// <summary>A cast DuckDB has no function for is refused when resolved, with DuckDB's message, over a row and over a
+    /// group's aggregates alike (2026-12-21: a compile error before; a number to a TIMESTAMP gave a value, which DbspNet
+    /// still gives in the other dialects); DuckDB's TRY_CAST gives NULL. DuckDB raises it only for a value that is not
+    /// NULL.</summary>
+    [Theory]
+    [InlineData("SELECT CAST(max(i) AS DATE) FROM t", "Unimplemented type for cast (INTEGER -> DATE)")]
+    [InlineData("SELECT CAST(i AS DATE) FROM t", "Unimplemented type for cast (INTEGER -> DATE)")]
+    [InlineData("SELECT k, CAST(max(d) AS INTEGER) FROM t GROUP BY k", "Unimplemented type for cast (DATE -> INTEGER)")]
+    [InlineData("SELECT CAST(max(d) AS SMALLINT) FROM t", "Unimplemented type for cast (DATE -> SMALLINT)")]
+    [InlineData("SELECT CAST(sum(f) AS DATE) FROM t", "Unimplemented type for cast (DOUBLE -> DATE)")]
+    [InlineData("SELECT CAST(count(*) AS TIMESTAMP) FROM t", "Unimplemented type for cast (BIGINT -> TIMESTAMP)")]
+    [InlineData("SELECT CAST(max(e) AS TIMESTAMP) FROM t", "Unimplemented type for cast (DECIMAL(4,2) -> TIMESTAMP)")]
+    [InlineData("SELECT CAST(max(d) AS TIME) FROM t", "Unimplemented type for cast (DATE -> TIME)")]
+    [InlineData("SELECT CAST(max(ts) AS DECIMAL(10,2)) FROM t", "Unimplemented type for cast (TIMESTAMP -> DECIMAL(10,2))")]
+    [InlineData("SELECT CAST(max(ts - ts) AS INTEGER) FROM t", "Unimplemented type for cast (INTERVAL -> INTEGER)")]
+    public void ACastDuckDbHasNot_IsRefused(string sql, string message)
+    {
+        Assert.Equal(message, Refusal(sql));
+        Assert.Equal("NULL", Assert.Single(Rows(sql.Replace("CAST(", "TRY_CAST(", StringComparison.Ordinal))).Split('|')[^1]);
+    }
+
+    /// <summary>The casts DuckDB has between those types are built (each DuckDB 2.0.1's value); one DbspNet cannot build,
+    /// a TIMESTAMP to a TIME, is refused with DbspNet's message (DuckDB's is 10:20:30.75 here).</summary>
+    [Theory]
+    [InlineData("CAST(CAST(ts AS DATE) AS VARCHAR)", "2020-01-31")]
+    [InlineData("CAST(CAST(d AS TIMESTAMP) AS VARCHAR)", "2020-01-31 00:00:00")]
+    [InlineData("CAST(CAST(i AS BOOLEAN) AS VARCHAR)", "true")]
+    [InlineData("CAST(z = 0 AS DECIMAL(4,1))", "1.0")]
+    public void ACastDuckDbHas_IsBuilt(string expression, string expected)
+    {
+        Assert.Equal(expected, One(expression));
+        Assert.Equal("cannot cast TIMESTAMP to TIME", Refusal("SELECT CAST(ts AS TIME) FROM t"));
+    }
+
+    [Fact]
+    public void ACastOfANumberToATimestamp_InTheOtherDialects_GivesItsValue()
+    {
+        Assert.Equal("1970-01-01 00:00:00.000007", One("CAST(i AS TIMESTAMP)", SqlDialect.Default));
+        Assert.Equal("cannot cast INTEGER to DATE", Refusal("SELECT CAST(max(i) AS DATE) FROM t", SqlDialect.Default));
+    }
 
     // ---- casts in an aggregate query's SELECT list ----
 

@@ -591,6 +591,13 @@ internal static class BuiltinScalarFunctions
 
         RequireNumeric(name, args[0]);
 
+        // A string literal as the precision is cast to DuckDB's INTEGER when DuckDB binds the call, as its STRING_LITERAL
+        // casts implicitly ('2' is 2, '2.5' 3; 'x' DuckDB's cast error); a VARCHAR column matches no function (below).
+        if (args.Count == 2 && SqlDialectMode.IsDuckDb && args[1] is ResolvedLiteral { Kind: DbspNet.Sql.Parser.Ast.LiteralKind.String } text)
+        {
+            args = [args[0], DuckDbStringLiteralAsInteger(text)];
+        }
+
         // DuckDB's ROUND takes an INTEGER precision only (round(x T, "precision" INTEGER)): a SMALLINT or TINYINT widens
         // to it, which DbspNet holds as one, and so does an integer literal within INTEGER (-2147483648 too, which DuckDB
         // reads as one literal); a BIGINT, a HUGEINT or a literal past INTEGER matches no function.
@@ -640,6 +647,22 @@ internal static class BuiltinScalarFunctions
             Arguments = [args[0], new ResolvedLiteral(DbspNet.Sql.Parser.Ast.LiteralKind.Integer, digits, new SqlIntegerType(false))],
             Type = DuckDbRoundType(dec, digits),
         };
+    }
+
+    /// <summary>A string literal cast to an INTEGER literal as DuckDB casts it where it binds a call (its implicit cast of a
+    /// STRING_LITERAL); one that is no integer is DuckDB's error, <c>Failed to cast value: Could not convert string 'x' to
+    /// INT32</c>.</summary>
+    private static ResolvedLiteral DuckDbStringLiteralAsInteger(ResolvedLiteral text)
+    {
+        try
+        {
+            var value = ExpressionCompiler.CompileScalar(new ResolvedCast(text, new SqlIntegerType(false)))([]);
+            return new ResolvedLiteral(DbspNet.Sql.Parser.Ast.LiteralKind.Integer, (int)value!, new SqlIntegerType(false));
+        }
+        catch (Exception e) when (e is FormatException or OverflowException)
+        {
+            throw new ResolveException("Failed to cast value: " + e.Message, e);
+        }
     }
 
     /// <summary>DuckDB's name of a type in a binder error (<c>DOUBLE</c>, <c>FLOAT</c>, <c>DECIMAL(5,2)</c>).</summary>

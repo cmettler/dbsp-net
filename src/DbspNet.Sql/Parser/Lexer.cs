@@ -326,6 +326,18 @@ public sealed class Lexer
         && _pos + 1 < _source.Length && char.IsDigit(_source[_pos + 1])
         && (_pos == 0 || !(char.IsLetterOrDigit(_source[_pos - 1]) || _source[_pos - 1] is '_' or ')' or ']' or '"' or '$'));
 
+    /// <summary>Whether an exponent starts at <paramref name="i"/>: <c>e</c> or <c>E</c>, an optional sign, a digit.</summary>
+    private bool IsExponentAt(int i)
+    {
+        if (i >= _source.Length || _source[i] is not ('e' or 'E'))
+        {
+            return false;
+        }
+
+        var digit = i + 1 < _source.Length && _source[i + 1] is '+' or '-' ? i + 2 : i + 1;
+        return digit < _source.Length && char.IsAsciiDigit(_source[digit]);
+    }
+
     private Token LexNumber(SourcePosition start)
     {
         var begin = _pos;
@@ -352,8 +364,11 @@ public sealed class Lexer
                 }
             }
             else if (SqlDialectMode.IsDuckDb && _pos > begin
-                && (_pos + 1 >= _source.Length || !(IsIdentStart(_source[_pos + 1]) || _source[_pos + 1] is '.' or '"')))
+                && (_pos + 1 >= _source.Length || !(IsIdentStart(_source[_pos + 1]) || _source[_pos + 1] is '.' or '"')
+                    || IsExponentAt(_pos + 1)))
             {
+                // "5." and "5.e1" (DuckDB's 50.0, 2026-12-21): a letter after the dot is an exponent only where digits
+                // follow it, so "5.e" and "5.x" stay a number and a name.
                 hasDot = true;
                 _pos++;
             }

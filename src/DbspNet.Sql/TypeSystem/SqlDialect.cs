@@ -109,7 +109,16 @@ namespace DbspNet.Sql.TypeSystem;
 /// scalar ones last, and an uncorrelated subquery's cross product above a correlated one's delim join, above which
 /// DuckDB keeps the WHERE's other conjuncts (<c>x &gt; 0 AND NOT EXISTS (…) AND i &gt; (SELECT MIN(j) FROM u)</c>: no proof
 /// here, DuckDB's proof). An EXISTS in a select list counts as a NOT EXISTS above where it is correlated by one
-/// equality, as DuckDB preserves its evidence side.</description></item>
+/// equality, as DuckDB preserves its evidence side. DuckDB's planner pushes a filter of the outer columns above a select
+/// list's subquery into the delim join's outer side before it decides whether to keep the join, so where it keeps it
+/// anyway (a count, a selection already below) the filter proves nothing either (2026-12-21; it proved before). Still
+/// not followed (the review of de325f2, 2026-12-21), each with the shape found: a CTE's filter beside a correlated
+/// count or a subquery correlated other than by an equality (<c>WITH c AS (SELECT * FROM t WHERE x &gt; 0) … FROM c t
+/// WHERE (SELECT COUNT(*) FROM u WHERE u.k = t.k) &gt;= 0</c>, and <c>i &gt;= (SELECT MAX(j + t.i) FROM u WHERE u.k =
+/// t.k) - 100</c>: DuckDB's proof, none here); an IN or NOT IN in a select list whose mark a filter above reads
+/// (<c>(s.i IN (SELECT …)) AS m … WHERE x &gt; 0 AND m IS NOT NULL</c>), a <c>NOT (s.i IN (SELECT …))</c> and a NOT IN
+/// under an OR (<c>(s.i NOT IN (SELECT …) OR s.i &gt; 100) AND s.x &gt; 0</c>) beside a selection, whose mark DuckDB
+/// preserves, so it keeps their delim joins (no proof there, a proof here).</description></item>
 /// </list>
 /// DuckDB also takes a nullable column of a table whose statistics show no NULL as not NULL, which depends on the data
 /// and which DbspNet does not follow: a grouped <c>AVG</c> of such a column beside a <c>COUNT(*)</c>, or beside a
@@ -182,13 +191,32 @@ namespace DbspNet.Sql.TypeSystem;
 /// of a DOUBLE or REAL as DuckDB rounds it (<c>ROUND(2.675, 2)</c> 2.67; .NET's 2.68), of a SMALLINT or TINYINT
 /// (a cast to one) raising past that type (the INTEGER); DuckDB's messages for a cast to an integer that fails and for a
 /// DATE past its day count; a STRUCT field written as an identifier keeps its case (folded, as every unquoted
-/// identifier); an aggregate's argument written with <c>FILTER</c> computed on every row, as DuckDB computes it in a
-/// projection below the aggregate, so <c>COUNT(i // z) FILTER (WHERE z &lt;&gt; 0)</c> raises where z is 0 (computed only
-/// where the filter holds; <c>Resolver.EvaluatedBeforeTheFilter</c>). In every dialect: <c>strlen</c>,
+/// identifier). Not followed, in any dialect: DuckDB computes an aggregate's argument written with <c>FILTER</c> for the
+/// rows that reach its projection below the aggregate, after its pushdowns and after it drops the aggregates nobody
+/// reads, so it may raise for a row the filter drops (<c>COUNT(i // z) FILTER (WHERE z &lt;&gt; 0)</c> where z is 0)
+/// and in other shapes does not (<c>HAVING k &gt; 1</c>, the aggregate unread); DbspNet computes the argument only where
+/// the filter holds and does not raise there (2026-12-21). In every dialect: <c>strlen</c>,
 /// <c>char_length</c>, <c>character_length</c>, <c>instr</c>, <c>left</c>, <c>right</c>, <c>second</c> and
 /// <c>date_diff</c>, DuckDB's functions, which DbspNet lacked; a ROUND of a DOUBLE or REAL to fewer than 0 or more than 15
 /// digits no longer fails the step; and a cast over a group's keys and aggregates is checked as a row's
 /// is.</description></item>
+/// <item><description><b>From the review of de325f2</b> (2026-12-21; docs/design-hugeint.md, docs/design-nested-types.md):
+/// <see cref="DuckDb"/> follows DuckDB 2.0.1 where the others keep DbspNet's: a set operation's column takes DuckDB's
+/// common DECIMAL type whatever form its branches have (a SELECT DISTINCT, a <c>*</c>, VALUES, a derived table's or a
+/// CTE's column, a join's, a nested set operation, an ORDER BY … LIMIT; a plain SELECT list only before); a CASE takes
+/// its ELSE's STRUCT field names, as DuckDB's binder folds its type from the ELSE; an untyped NULL argument of
+/// <c>ROUND</c>, <c>left</c>, <c>right</c>, <c>instr</c>, <c>strpos</c> and <c>position</c> as DuckDB binds it, so the
+/// call is NULL (refused); a string literal as ROUND's precision cast to an INTEGER (refused); <c>5.e1</c> DuckDB's
+/// 50.0 (5 and a field before); a cast DuckDB has no function for (an INTEGER to a DATE, a DATE to an INTEGER, a number
+/// to a TIMESTAMP, which DbspNet builds in the others) refused when resolved with DuckDB's message, which DuckDB raises
+/// only for a value that is not NULL, and under TRY_CAST a NULL; a <c>JOIN … USING</c>'s <c>SELECT *</c> in DuckDB's
+/// order, the left side's columns with each USING column merged where the left side has it, then the right side's
+/// others (the merged columns first). In every dialect: a cast DbspNet cannot build is refused when resolved, not when
+/// compiled; and two plan nodes or aggregates are one only where their types are equal with every STRUCT field name
+/// spelled alike (<see cref="SqlType.EqualsExactly"/>; a branch printed another's names). Not followed (documented):
+/// DuckDB's optimizer shares expressions of one SELECT that differ only in a name's case; a UNION's branch keeps its own
+/// names below the top in DuckDB; <c>t.*</c> and <c>t.k</c> of a USING join's other side, which DbspNet does not keep;
+/// and an aggregate's argument written with <c>FILTER</c> (above).</description></item>
 /// </list>
 /// <para>The first two were found by the TPC-DI re-validation against Feldera (issue #6), AVG by
 /// the sqllogictest gate, which runs under <see cref="Feldera"/>, and REGEXP_REPLACE beside the
@@ -214,8 +242,8 @@ public enum SqlDialect
     /// <c>/</c> a DOUBLE, <c>//</c> the integer quotient, <c>%</c> and a zero divisor as DuckDB's, a DECIMAL's
     /// <c>+</c>, <c>-</c> and <c>*</c> with DuckDB's types, and DuckDB's types of DATE arithmetic, of a DECIMAL without
     /// precision, of lengths, positions, ROUND, FLOOR, CEIL, SIGN and EXTRACT(SECOND), and the text of a LIST or a
-    /// STRUCT, TIMESTAMP - DATE, ROUND's precision and rounding, cast messages, STRUCT field names as written and an
-    /// aggregate's argument computed before its FILTER.</summary>
+    /// STRUCT, TIMESTAMP - DATE, ROUND's precision and rounding, cast messages, STRUCT field names as written, a set
+    /// operation's common DECIMAL type, a CASE's STRUCT names, untyped NULL arguments and a JOIN USING's columns.</summary>
     DuckDb,
 }
 

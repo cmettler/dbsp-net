@@ -33,8 +33,16 @@ namespace DbspNet.Sql.Optimizer;
 /// Every field of an expression, an aggregate call and a sort key is compared, markers
 /// and dialect flags included, since one that is skipped shares nodes that compute other
 /// values (2026-12-21: an <c>AVG</c>'s DuckDB decision, a <c>STRING_AGG</c>'s separator and
-/// order were skipped); <c>PlanCseFieldsTests</c> changes each field in turn and fails on
-/// one a comparison misses, a new one included.
+/// order were skipped). Types are compared with their STRUCT field names as written
+/// (<see cref="DbspNet.Sql.TypeSystem.SqlType.EqualsExactly"/>), inside LISTs and STRUCTs
+/// too: a type's own equality ignores their case, as DuckDB's does, but a value's text
+/// shows them, so <c>{Abc: i}</c> and <c>{abc: i}</c> in two branches were shared and the
+/// second printed the first's names (2026-12-21). <c>PlanCseFieldsTests</c> changes each
+/// field of every node kind, expression kind, aggregate call and sort key it has a
+/// sample of, by reflection, and the case of a field name in each type they carry, and
+/// fails where CSE still shares; a field of a kind the test cannot change fails it. It
+/// does not see a value a field holds deeper than that (a type inside an expression it
+/// does not build, a node kind added without a sample).
 /// Column <em>names/qualifiers</em> are deliberately ignored (downstream references
 /// are positional <see cref="ResolvedColumn"/> indices, so two subplans differing
 /// only by alias — q5's <c>B1</c> vs <c>B2</c> — are genuinely interchangeable);
@@ -346,7 +354,7 @@ public static class PlanCse
 
         for (var i = 0; i < a.Count; i++)
         {
-            if (!a[i].Type.Equals(b[i].Type) || a[i].Lateness != b[i].Lateness)
+            if (!a[i].Type.EqualsExactly(b[i].Type) || a[i].Lateness != b[i].Lateness)
             {
                 return false;
             }
@@ -409,7 +417,7 @@ public static class PlanCse
         for (var i = 0; i < a.Count; i++)
         {
             if (a[i].LeftIndex != b[i].LeftIndex || a[i].RightIndex != b[i].RightIndex
-                || !a[i].KeyType.Equals(b[i].KeyType))
+                || !a[i].KeyType.EqualsExactly(b[i].KeyType))
             {
                 return false;
             }
@@ -453,7 +461,7 @@ public static class PlanCse
         && a.Filtered == b.Filtered
         && a.Dialect == b.Dialect
         && a.SumOverCount == b.SumOverCount
-        && a.ResultType.Equals(b.ResultType)
+        && a.ResultType.EqualsExactly(b.ResultType)
         && ExprEqual(a.Argument, b.Argument)
         && ExprEqual(a.Argument2, b.Argument2)
         && (a.OrderBy is null || a.OrderBy.Count == 0
@@ -473,7 +481,7 @@ public static class PlanCse
             return true;
         }
 
-        if (a is null || b is null || !a.Type.Equals(b.Type))
+        if (a is null || b is null || !a.Type.EqualsExactly(b.Type))
         {
             return false;
         }
@@ -514,7 +522,9 @@ public static class PlanCse
                     && ExprEqual(x.Probe, y.Probe) && ExprListEqual(x.Values, y.Values);
             case (ResolvedLambda x, ResolvedLambda y):
                 // A parameter is numbered from the lambdas around it, so equal bodies mean the same wherever they stand.
-                return x.Parameters.SequenceEqual(y.Parameters) && ExprEqual(x.Body, y.Body);
+                return x.Parameters.Count == y.Parameters.Count
+                    && x.Parameters.Zip(y.Parameters).All(p => p.First.EqualsExactly(p.Second))
+                    && ExprEqual(x.Body, y.Body);
             case (ResolvedCaseWhen x, ResolvedCaseWhen y):
                 if (x.Whens.Count != y.Whens.Count)
                 {

@@ -117,7 +117,49 @@ internal static class TypeInference
 
     /// <summary>DuckDB's message for a value of <paramref name="t"/> cast to BOOLEAN where <see cref="CastsToBoolean"/>
     /// says it does not.</summary>
-    public static string NoCastToBoolean(SqlType t) => $"Unimplemented type for cast ({t.Name} -> BOOLEAN)";
+    public static string NoCastToBoolean(SqlType t) => NoCast(t, new SqlBooleanType(true));
+
+    /// <summary>
+    /// Whether DuckDB 2.0.1 has a cast of a value of <paramref name="from"/> to <paramref name="to"/>, among numbers,
+    /// BOOLEAN, DATE, TIME, TIMESTAMP and INTERVAL: within each; a number and a BOOLEAN either way; a DATE and a
+    /// TIMESTAMP either way; a TIMESTAMP to a TIME. Any other pair of them is DuckDB's "Unimplemented type for cast"
+    /// (<see cref="NoCast"/>; an INTEGER to a DATE, a DATE to an INTEGER, a number to a TIMESTAMP, a DATE to a TIME), which
+    /// it raises for a value that is not NULL. Text, an untyped NULL, a LIST and a STRUCT are not decided here (true).
+    /// </summary>
+    public static bool DuckDbCasts(SqlType from, SqlType to)
+    {
+        static int Family(SqlType t) => t switch
+        {
+            _ when IsNumeric(t) => 0,
+            SqlBooleanType => 1,
+            SqlDateType => 2,
+            SqlTimeType => 3,
+            SqlTimestampType => 4,
+            SqlIntervalType => 5,
+            _ => -1,
+        };
+
+        var (f, g) = (Family(from), Family(to));
+        return f < 0 || g < 0 || f == g || (f, g) is (0, 1) or (1, 0) or (2, 4) or (4, 2) or (4, 3);
+    }
+
+    /// <summary>DuckDB's message for a cast it has no function for (<see cref="DuckDbCasts"/>), without the
+    /// <c>when casting from source column x</c> DuckDB adds: <c>Unimplemented type for cast (INTEGER -&gt; DATE)</c>, each
+    /// type by DuckDB's name, a target written SMALLINT, TINYINT or UBIGINT as written
+    /// (<paramref name="narrowBits"/>, <see cref="NarrowIntegerBits(SqlTypeSpec)"/>).</summary>
+    public static string NoCast(SqlType from, SqlType to, int narrowBits = 0) =>
+        $"Unimplemented type for cast ({DuckDbCastName(from, 0)} -> {DuckDbCastName(to, narrowBits)})";
+
+    private static string DuckDbCastName(SqlType t, int narrowBits) => (t, narrowBits) switch
+    {
+        (SqlIntegerType, 8) => "TINYINT",
+        (SqlIntegerType, 16) => "SMALLINT",
+        (SqlHugeintType, 64) => "UBIGINT",
+        (SqlDoubleType, _) => "DOUBLE",
+        (SqlRealType, _) => "FLOAT",
+        (SqlIntervalType, _) => "INTERVAL",
+        _ => t.Name,
+    };
 
     /// <summary>
     /// True for date/time/timestamp types. Temporal types are comparable and
