@@ -104,6 +104,15 @@ public class DivisionDuckDbTests
             "CAST(b * 0.1234567 AS DECIMAL(38,7)), CAST(i * 0.1234567 AS DECIMAL(38,7)), CAST(d + 0.0000001 AS DECIMAL(38,7)), " +
             "CAST(e - 0.12345678901 AS DECIMAL(38,11)), CAST(e + 0.000000005 AS DECIMAL(38,9)) FROM t", false },
 
+        // DuckDB's common type of DECIMALs (2026-12-21): past 38 digits the scale cut, the values rounded half away from
+        // zero; a decimal literal by its digits.
+        { "common-decimal-types", "SELECT g, COALESCE(CAST(d AS DECIMAL(20,10)), CAST(e AS DECIMAL(30,1))), " +
+            "CASE WHEN g > 0 THEN CAST(d AS DECIMAL(20,10)) ELSE CAST(e AS DECIMAL(30,1)) END, " +
+            "GREATEST(CAST(d AS DECIMAL(20,10)), CAST(e AS DECIMAL(30,1))), COALESCE(CAST(e AS DECIMAL(38,0)), 0.5), " +
+            "COALESCE(CAST(d AS DECIMAL(20,10)), CAST(e AS DECIMAL(30,1))) * 2, COALESCE(d, 0.125), NULLIF(d, 1.25) * 2.5 FROM t", false },
+        { "a-union-of-decimals", "SELECT g, CAST(d AS DECIMAL(20,10)) FROM t UNION ALL SELECT g, CAST(e AS DECIMAL(30,1)) FROM t " +
+            "UNION ALL SELECT g, 0.5 FROM t", false },
+
         // On the typed path.
         { "typed-quotients", "SELECT g, i / j, b / c, d / e, f / i, i / d, w / e, i / 3 FROM u", false },
         { "typed-integer-quotients-and-remainders", "SELECT g, i // NZ(j), b // NZ(c), d // NZ(e), f // NZ(i), i % NZ(j), b % NZ(c), d % NZ(e), " +

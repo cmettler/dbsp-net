@@ -174,7 +174,13 @@ public sealed record FunctionCallExpression(
     bool Distinct = false,
     bool All = false,
     IReadOnlyList<SortItem>? OrderBy = null,
-    bool Filtered = false) : Expression;
+    bool Filtered = false) : Expression
+{
+    /// <summary>The <c>COALESCE(b, …)</c> the parser writes for <c>b IS TRUE</c> and <c>b IS FALSE</c> (2026-12-21), which
+    /// DuckDB binds as <c>b IS NOT DISTINCT FROM true</c> and reads as <c>b</c> or its negation at a filter's root; the
+    /// resolver carries it to <c>ResolvedFunctionCall.DuckDbTruthTest</c>.</summary>
+    public bool TruthTest { get; init; }
+}
 
 /// <summary>The framing mode of a window <see cref="WindowFrame"/>. Only
 /// <see cref="Range"/> is supported by the resolver in v1; <see cref="Rows"/> /

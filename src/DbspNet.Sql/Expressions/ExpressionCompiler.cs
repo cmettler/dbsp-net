@@ -997,7 +997,7 @@ public static class ExpressionCompiler
         {
             // Parsed from the UTF-8 bytes (SqlCasts.Parse*Utf8), with no .NET string in between.
             var unboxed = Expression.Convert(operand, typeof(Utf8String));
-            var method = SqlCasts.Utf8ToNumericParser(dstClr, cast.StrictIntegerText)
+            var method = SqlCasts.Utf8ToNumericParser(dstClr, cast.StrictIntegerText, cast.DuckDbText)
                 ?? throw new InvalidOperationException($"no string-to-{dstClr} parser");
             converted = Expression.Convert(Expression.Call(method, unboxed), typeof(object));
         }
@@ -1016,7 +1016,8 @@ public static class ExpressionCompiler
             {
                 var t when t == typeof(Date32) => typeof(Date32).GetMethod(nameof(Date32.Parse), [typeof(string)])!,
                 var t when t == typeof(Time64) => typeof(Time64).GetMethod(nameof(Time64.Parse), [typeof(string)])!,
-                var t when t == typeof(Timestamp) => typeof(Timestamp).GetMethod(nameof(Timestamp.Parse), [typeof(string)])!,
+                var t when t == typeof(Timestamp) => typeof(Timestamp).GetMethod(
+                    cast.DuckDbText ? nameof(Timestamp.ParseDuckDb) : nameof(Timestamp.Parse), [typeof(string)])!,
                 _ => throw new InvalidOperationException($"no string-to-{dstClr} parser"),
             };
             converted = Expression.Convert(Expression.Call(method, asString), typeof(object));
@@ -1392,14 +1393,14 @@ internal static class SqlCasts
     /// <summary>The VARCHAR-to-<paramref name="dstClr"/> parser: <c>Parse*Utf8</c>, or for an
     /// integer under <see cref="ResolvedCast.StrictIntegerText"/> the strict one. Null when there
     /// is none.</summary>
-    internal static System.Reflection.MethodInfo? Utf8ToNumericParser(Type dstClr, bool strictInteger) => dstClr switch
+    internal static System.Reflection.MethodInfo? Utf8ToNumericParser(Type dstClr, bool strictInteger, bool duckDb = false) => dstClr switch
     {
         var t when t == typeof(int) => typeof(SqlCasts).GetMethod(
             strictInteger ? nameof(ParseInt32Utf8Strict) : nameof(ParseInt32Utf8))!,
         var t when t == typeof(long) => typeof(SqlCasts).GetMethod(
             strictInteger ? nameof(ParseInt64Utf8Strict) : nameof(ParseInt64Utf8))!,
-        var t when t == typeof(float) => typeof(SqlCasts).GetMethod(nameof(ParseSingleUtf8))!,
-        var t when t == typeof(double) => typeof(SqlCasts).GetMethod(nameof(ParseDoubleUtf8))!,
+        var t when t == typeof(float) => typeof(SqlCasts).GetMethod(duckDb ? nameof(ParseSingleUtf8DuckDb) : nameof(ParseSingleUtf8))!,
+        var t when t == typeof(double) => typeof(SqlCasts).GetMethod(duckDb ? nameof(ParseDoubleUtf8DuckDb) : nameof(ParseDoubleUtf8))!,
         _ => null,
     };
 
@@ -1599,6 +1600,33 @@ internal static class SqlCasts
     public static double ParseDoubleUtf8(Utf8String s) =>
         double.TryParse(s.Span, NumberStyles.Float | NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out var value)
             ? value : ParseDouble(s.ToStringDecoded());
+
+    /// <summary>A DOUBLE's text as DuckDB reads it (<see cref="SqlDialect.DuckDb"/>, 2026-12-21): also <c>inf</c>,
+    /// <c>infinity</c> and <c>nan</c>, signed or not, in any case, with white space around.</summary>
+    public static double ParseDoubleUtf8DuckDb(Utf8String s) =>
+        DuckDbSpecialFloat(s) ?? ParseDoubleUtf8(s);
+
+    /// <inheritdoc cref="ParseDoubleUtf8DuckDb"/>
+    public static float ParseSingleUtf8DuckDb(Utf8String s) =>
+        DuckDbSpecialFloat(s) is { } special ? (float)special : ParseSingleUtf8(s);
+
+    private static double? DuckDbSpecialFloat(Utf8String s)
+    {
+        var text = s.ToStringDecoded().Trim();
+        var negative = text.StartsWith('-');
+        var word = text.TrimStart('+', '-');
+        if (text.Length - word.Length > 1)
+        {
+            return null;
+        }
+
+        return word.ToLowerInvariant() switch
+        {
+            "inf" or "infinity" => negative ? double.NegativeInfinity : double.PositiveInfinity,
+            "nan" => double.NaN,
+            _ => null,
+        };
+    }
 
     /// <summary>CAST(varchar AS DECIMAL) straight from the UTF-8 bytes. Since Clast.DatabaseDecimal 0.4.0
     /// the library's UTF-8 overload decodes (not byte-widens) into a bounded buffer, which is what this

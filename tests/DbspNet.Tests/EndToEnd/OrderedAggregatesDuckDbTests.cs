@@ -43,6 +43,16 @@ public class OrderedAggregatesDuckDbTests
             "arg_min(s, (v, s)) FILTER (WHERE v IS NOT NULL) FROM t GROUP BY g"
         },
         {
+            // Two aggregates that differ only in their separator or order are two (PlanCse shared them, 2026-12-21).
+            "separators-and-orders-in-a-union",
+            "SELECT 1 AS w, g, STRING_AGG(s, ',' ORDER BY s), STRING_AGG(s, ',' ORDER BY v NULLS LAST, s) FROM t GROUP BY g " +
+            "UNION ALL SELECT 2, g, STRING_AGG(s, ';' ORDER BY s), STRING_AGG(s, ',' ORDER BY v DESC NULLS LAST, s) FROM t GROUP BY g " +
+            "UNION ALL SELECT 3, g, STRING_AGG(s, ',' ORDER BY s DESC), STRING_AGG(s, ',' ORDER BY v NULLS FIRST, s) FROM t GROUP BY g",
+            "SELECT 1 AS w, g, string_agg(s, ',' ORDER BY s), string_agg(s, ',' ORDER BY v NULLS LAST, s) FROM t GROUP BY g " +
+            "UNION ALL SELECT 2, g, string_agg(s, ';' ORDER BY s), string_agg(s, ',' ORDER BY v DESC NULLS LAST, s) FROM t GROUP BY g " +
+            "UNION ALL SELECT 3, g, string_agg(s, ',' ORDER BY s DESC), string_agg(s, ',' ORDER BY v NULLS FIRST, s) FROM t GROUP BY g"
+        },
+        {
             "global-arg-min",
             "SELECT ARGMIN(g, a) FROM t",
             "SELECT arg_min(g, (a, g)) FILTER (WHERE a IS NOT NULL) FROM t"

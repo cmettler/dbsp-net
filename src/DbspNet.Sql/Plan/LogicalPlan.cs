@@ -482,7 +482,40 @@ public sealed record SemiJoinPlan(
     LogicalPlan Input,
     LogicalPlan Subquery,
     IReadOnlyList<SemiJoinEqui> EquiKeys,
-    bool IsAnti = false) : LogicalPlan(Input.Schema);
+    bool IsAnti = false) : LogicalPlan(Input.Schema)
+{
+    /// <summary>How DuckDB plans this join of a correlated <c>EXISTS</c> or <c>IN</c> (<see cref="DuckDbDelim"/>), which
+    /// the resolver's mirror of DuckDB's AVG decision reads; <see cref="DuckDbDelim.None"/> for an uncorrelated one.
+    /// Read only there, during resolve; a rewriter may drop it.</summary>
+    public DuckDbDelim DuckDbDelim { get; init; }
+}
+
+/// <summary>
+/// How DuckDB 2.0.1 plans the join of a correlated subquery, as its <c>AvgRewriteRule</c> sees the plan
+/// (<c>Resolver.MarkDuckDbAverages</c>): DuckDB decorrelates it with a delim join, which its planner then rewrites
+/// (<c>DelimJoinCTERewriter</c>, <c>delim_join_cte_rewriter.cpp</c>): it removes the join to the duplicate-eliminated
+/// outer values where it can, leaving a comparison join its <c>NotNullExpressionAnalyzer</c> reads through
+/// (<see cref="Eliminated"/>); it keeps them as a materialized CTE, which the analyzer reads nothing through
+/// (<see cref="Kept"/>), where the outer side has a selection and the join is a <c>NOT EXISTS</c>'s or a
+/// <c>NOT IN</c>'s or under an aggregate of the subquery, or where the subquery is correlated other than by equalities of
+/// columns. <see cref="None"/>: not a subquery DuckDB decorrelates so (uncorrelated, or a join DbspNet adds).
+/// </summary>
+public enum DuckDbDelim
+{
+    /// <summary>Not a delim join of DuckDB's; the resolver reads the node by its keys.</summary>
+    None,
+
+    /// <summary>DuckDB removes the delim: the outer side is read through.</summary>
+    Eliminated,
+
+    /// <summary>DuckDB keeps the delim as a materialized CTE: nothing is read through.</summary>
+    Kept,
+
+    /// <summary>DuckDB removes the delim unless a filter above, of the outer columns alone, selects: it pushes such a
+    /// filter into the outer side, and then keeps the delim (<c>Resolver.PushedIntoKeptDelim</c>; a select list's subquery,
+    /// as an EXISTS or IN in a WHERE has DuckDB's filter on its mark above it, which stops the push).</summary>
+    KeptIfSelected,
+}
 
 /// <summary>
 /// Correlated scalar-subquery LEFT JOIN: appends one nullable column to
@@ -517,7 +550,14 @@ public sealed record CorrelatedScalarSubqueryJoinPlan(
     IReadOnlyList<SemiJoinEqui> CorrelationKeys,
     int ScalarColumnIndex,
     Schema Schema,
-    ResolvedExpression? EmptyValue = null) : LogicalPlan(Schema);
+    ResolvedExpression? EmptyValue = null) : LogicalPlan(Schema)
+{
+    /// <summary>How DuckDB plans this join of a correlated scalar subquery (<see cref="DuckDbDelim"/>), which the
+    /// resolver's mirror of DuckDB's AVG decision reads; <see cref="DuckDbDelim.None"/> for a join DbspNet adds (the
+    /// counts of a <c>NOT IN</c> or of an <c>EXISTS</c> in a select list). Read only there, during resolve; a rewriter
+    /// may drop it.</summary>
+    public DuckDbDelim DuckDbDelim { get; init; }
+}
 
 /// <summary>
 /// DuckDB's <c>UNNEST</c> of a list: each row of <see cref="Input"/> once per element of

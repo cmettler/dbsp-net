@@ -30,6 +30,11 @@ namespace DbspNet.Sql.Optimizer;
 /// subtrees are already the same instance), then the node's own non-child fields
 /// structurally (expressions via <see cref="ExprEqual"/>, which itself falls back to
 /// record equality for any node it doesn't special-case — never a false positive).
+/// Every field of an expression, an aggregate call and a sort key is compared, markers
+/// and dialect flags included, since one that is skipped shares nodes that compute other
+/// values (2026-12-21: an <c>AVG</c>'s DuckDB decision, a <c>STRING_AGG</c>'s separator and
+/// order were skipped); <c>PlanCseFieldsTests</c> changes each field in turn and fails on
+/// one a comparison misses, a new one included.
 /// Column <em>names/qualifiers</em> are deliberately ignored (downstream references
 /// are positional <see cref="ResolvedColumn"/> indices, so two subplans differing
 /// only by alias — q5's <c>B1</c> vs <c>B2</c> — are genuinely interchangeable);
@@ -182,6 +187,8 @@ public static class PlanCse
             {
                 (ScanPlan x, ScanPlan y) =>
                     string.Equals(x.TableName, y.TableName, StringComparison.Ordinal)
+                    && x.AppendOnly == y.AppendOnly
+                    && LatenessEqual(x.ColumnLateness, y.ColumnLateness)
                     && SchemaTypesEqual(x.Schema, y.Schema),
                 (FilterPlan x, FilterPlan y) =>
                     ReferenceEquals(x.Input, y.Input) && ExprEqual(x.Predicate, y.Predicate),
@@ -198,7 +205,8 @@ public static class PlanCse
                     ReferenceEquals(x.Left, y.Left) && ReferenceEquals(x.Right, y.Right)
                     && x.JoinType == y.JoinType && x.AllowNullKeys == y.AllowNullKeys
                     && EquiKeysEqual(x.EquiKeys, y.EquiKeys)
-                    && ExprEqual(x.Residual, y.Residual),
+                    && ExprEqual(x.Residual, y.Residual)
+                    && SchemaTypesEqual(x.Schema, y.Schema),
                 (UnionAllPlan x, UnionAllPlan y) =>
                     ChildrenRefEqual(x.Branches, y.Branches) && SchemaTypesEqual(x.Schema, y.Schema),
                 (DistinctPlan x, DistinctPlan y) => ReferenceEquals(x.Input, y.Input),
@@ -410,6 +418,11 @@ public static class PlanCse
         return true;
     }
 
+    private static bool LatenessEqual(IReadOnlyDictionary<int, long>? a, IReadOnlyDictionary<int, long>? b) =>
+        (a is null || a.Count == 0)
+            ? b is null || b.Count == 0
+            : b is not null && a.Count == b.Count && a.All(kv => b.TryGetValue(kv.Key, out var v) && v == kv.Value);
+
     private static bool AggListEqual(IReadOnlyList<AggregateCall> a, IReadOnlyList<AggregateCall> b)
     {
         if (a.Count != b.Count)
@@ -419,11 +432,7 @@ public static class PlanCse
 
         for (var i = 0; i < a.Count; i++)
         {
-            if (a[i].Kind != b[i].Kind
-                || a[i].Fraction != b[i].Fraction
-                || a[i].Discrete != b[i].Discrete
-                || !a[i].ResultType.Equals(b[i].ResultType)
-                || !ExprEqual(a[i].Argument, b[i].Argument))
+            if (!AggEqual(a[i], b[i]))
             {
                 return false;
             }
@@ -431,6 +440,25 @@ public static class PlanCse
 
         return true;
     }
+
+    // Every field of the call: its DISTINCT, FILTER, order, separator, top-n, dialect and AVG decision change
+    // its value as much as its kind and argument do.
+    private static bool AggEqual(AggregateCall a, AggregateCall b) =>
+        a.Kind == b.Kind
+        && Nullable.Equals(a.Fraction, b.Fraction)
+        && a.Discrete == b.Discrete
+        && a.Distinct == b.Distinct
+        && string.Equals(a.Separator, b.Separator, StringComparison.Ordinal)
+        && a.TopN == b.TopN
+        && a.Filtered == b.Filtered
+        && a.Dialect == b.Dialect
+        && a.SumOverCount == b.SumOverCount
+        && a.ResultType.Equals(b.ResultType)
+        && ExprEqual(a.Argument, b.Argument)
+        && ExprEqual(a.Argument2, b.Argument2)
+        && (a.OrderBy is null || a.OrderBy.Count == 0
+            ? b.OrderBy is null || b.OrderBy.Count == 0
+            : b.OrderBy is not null && SortKeysEqual(a.OrderBy, b.OrderBy));
 
     // ---- structural equality / hash over ResolvedExpression -------------------
     // Mirrors Resolver.ResolvedExprEqual: record auto-equality is unusable for
@@ -457,6 +485,8 @@ public static class PlanCse
                 // their text, which a shared node must keep.
                 return x.Operator == y.Operator
                     && x.NullOnArithmeticError == y.NullOnArithmeticError
+                    && x.DecimalDivisionTowardZero == y.DecimalDivisionTowardZero
+                    && x.DuckDbBetween == y.DuckDbBetween
                     && string.Equals(x.DuckDbDivision, y.DuckDbDivision, StringComparison.Ordinal)
                     && ExprEqual(x.Left, y.Left) && ExprEqual(x.Right, y.Right);
             case (ResolvedUnary x, ResolvedUnary y):
@@ -471,10 +501,13 @@ public static class PlanCse
                     && x.NestedNarrowing == y.NestedNarrowing
                     && x.StrictIntegerText == y.StrictIntegerText
                     && x.DuckDbText == y.DuckDbText
+                    && x.NumericEpochMillis == y.NumericEpochMillis
+                    && x.Coercion == y.Coercion
                     && ExprEqual(x.Operand, y.Operand);
             case (ResolvedFunctionCall x, ResolvedFunctionCall y):
                 return string.Equals(x.FunctionName, y.FunctionName, StringComparison.Ordinal)
                     && x.Dialect == y.Dialect
+                    && x.DuckDbTruthTest == y.DuckDbTruthTest
                     && ExprListEqual(x.Arguments, y.Arguments);
             case (ResolvedInList x, ResolvedInList y):
                 return x.IsNegated == y.IsNegated

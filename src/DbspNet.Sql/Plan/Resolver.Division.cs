@@ -171,7 +171,7 @@ public sealed partial class Resolver
                 return remainderWidth > 38
                     ? new DuckDbDecimal(38, remainderScale, false)
                     : new DuckDbDecimal(remainderWidth, remainderScale, l.DuckDbs && r.DuckDbs);
-            case (FunctionCallExpression { FunctionName: "coalesce" } call, ResolvedFunctionCall { FunctionName: "coalesce" } resolved)
+            case (FunctionCallExpression { FunctionName: "coalesce" or "greatest" or "least" } call, ResolvedFunctionCall { FunctionName: "coalesce" or "greatest" or "least" } resolved)
                 when operand.Type is SqlDecimalType && call.Arguments.Count == resolved.Arguments.Count:
                 return DuckDbCommonDecimal(resolved.Arguments.Zip(call.Arguments));
             case (CaseExpression c, ResolvedCaseWhen resolved)
@@ -179,6 +179,10 @@ public sealed partial class Resolver
                     && (c.ElseResult is null) == (resolved.ElseResult is null):
                 return DuckDbCommonDecimal(resolved.Whens.Select(w => w.Result).Zip(c.Whens.Select(w => w.Result))
                     .Concat(c.ElseResult is null ? [] : [(resolved.ElseResult!, c.ElseResult)]));
+            case (FunctionCallExpression { FunctionName: "nullif", Arguments: [var first, _] }, ResolvedFunctionCall { FunctionName: "nullif", Arguments: [var value, _] })
+                when operand.Type is SqlDecimalType:
+                // NULLIF is its first argument's type, as in DuckDB.
+                return DuckDbDecimalOf(value, first);
             case (CastExpression, ResolvedCast { NarrowIntegerBits: 16 }):
                 return new DuckDbDecimal(5, 0, true);
             case (CastExpression, ResolvedCast { NarrowIntegerBits: 8 }):
@@ -236,6 +240,30 @@ public sealed partial class Resolver
         }
 
         return common;
+    }
+
+    /// <summary>
+    /// Under <see cref="SqlDialect.DuckDb"/>, DuckDB 2.0.1's common type of <paramref name="values"/> where DbspNet's,
+    /// <paramref name="common"/>, is a DECIMAL (2026-12-21): its <c>LogicalType::MaxLogicalType</c>, which a COALESCE, a
+    /// CASE, GREATEST and LEAST, a UNION's column and a list's elements take, read from the values as DuckDB types them
+    /// (<see cref="DuckDbDecimalOf"/>, a decimal literal by its digits): the most digits before the point and the largest
+    /// scale, past 38 digits the scale cut (<c>CombineEqualDecimal</c>: a <c>DECIMAL(20,10)</c> and a <c>DECIMAL(30,1)</c>
+    /// make a <c>DECIMAL(38,9)</c>, a <c>DECIMAL(38,0)</c> and <c>0.5</c> a <c>DECIMAL(38,0)</c>), an integer widening the
+    /// whole part only (<c>DecimalSizeCheck</c>). The values are then cast to it, rounding half away from zero as DuckDB's
+    /// cast does. Null in the other dialects, where DbspNet's is not a DECIMAL, and where DuckDB's type of a value cannot
+    /// be told (it holds a decimal literal DbspNet types wider, inside something other than <c>+</c>, <c>-</c>,
+    /// <c>*</c>, <c>%</c>, COALESCE, GREATEST, LEAST, NULLIF and CASE): DbspNet's then keeps every value's scale.
+    /// </summary>
+    internal static SqlDecimalType? DuckDbCommonType(IEnumerable<(ResolvedExpression Resolved, Expression Ast)> values, SqlType common)
+    {
+        if (!SqlDialectMode.IsDuckDb || common is not SqlDecimalType)
+        {
+            return null;
+        }
+
+        return DuckDbCommonDecimal(values) is { DuckDbs: true } duckDb
+            ? new SqlDecimalType(duckDb.Width, duckDb.Scale, common.Nullable)
+            : null;
     }
 
     private static ResolvedExpression StripAddedCasts(ResolvedExpression operand, Expression ast)
@@ -306,6 +334,7 @@ public sealed partial class Resolver
 
     private static string DuckDbOperandText(Expression ast, ResolvedExpression operand, SqlType? cast)
     {
+        (ast, operand) = DuckDbSimplified(ast, operand);
         var target = cast is null || SameTypeIgnoringNullable(operand.Type, cast) || operand.Type is SqlNullType ? null : cast;
         if (DuckDbConstant(ast) is { } constant)
         {
@@ -314,6 +343,39 @@ public sealed partial class Resolver
 
         var text = DuckDbText(ast);
         return target is null ? text : $"CAST({text} AS {DuckDbTypeName(target)})";
+    }
+
+    /// <summary>
+    /// An integer operand as DuckDB's <c>ArithmeticSimplificationRule</c> leaves it before its error prints it: <c>x + 0</c>,
+    /// <c>0 + x</c>, <c>x - 0</c>, <c>x * 1</c>, <c>1 * x</c> and <c>x // 1</c> of an integer result are <c>x</c>, so
+    /// <c>mod(i // 1, z)</c> prints <c>mod(i, z)</c> (2026-12-21); where <c>x</c> has another type than the result,
+    /// DuckDB casts it, and this leaves the operand as it is.
+    /// </summary>
+    private static (Expression Ast, ResolvedExpression Operand) DuckDbSimplified(Expression ast, ResolvedExpression operand)
+    {
+        while (ast is BinaryExpression { WrittenAsMod: false } b
+            && operand is ResolvedBinary { Type: SqlIntegerType or SqlBigintType or SqlHugeintType } rb
+            && (rb.Operator == b.Operator || (b.Operator, rb.Operator) is (BinaryOperator.IntegerDivide, BinaryOperator.Divide)))
+        {
+            var right = DuckDbConstant(b.Right) is { Float: null, Scale: 0 } r ? r.Mantissa : (Int128?)null;
+            var left = DuckDbConstant(b.Left) is { Float: null, Scale: 0 } l ? l.Mantissa : (Int128?)null;
+            (Expression, ResolvedExpression)? kept = (b.Operator, left, right) switch
+            {
+                (BinaryOperator.Add or BinaryOperator.Subtract, _, { } c) when c == 0 => (b.Left, rb.Left),
+                (BinaryOperator.Multiply or BinaryOperator.IntegerDivide, _, { } c) when c == 1 => (b.Left, rb.Left),
+                (BinaryOperator.Add, { } c, _) when c == 0 => (b.Right, rb.Right),
+                (BinaryOperator.Multiply, { } c, _) when c == 1 => (b.Right, rb.Right),
+                _ => null,
+            };
+            if (kept is not { } k || !SameTypeIgnoringNullable(k.Item2.Type, rb.Type))
+            {
+                break;
+            }
+
+            (ast, operand) = k;
+        }
+
+        return (ast, operand);
     }
 
     /// <summary>A numeric constant, negated or not: its mantissa and scale, or its DOUBLE for a float literal.</summary>

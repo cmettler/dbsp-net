@@ -2,6 +2,7 @@
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using System.Globalization;
 using System.Text;
+using DbspNet.Sql.TypeSystem;
 
 namespace DbspNet.Sql.Parser;
 
@@ -157,7 +158,7 @@ public sealed class Lexer
             return LexQuotedIdentifier(start);
         }
 
-        if (char.IsDigit(c))
+        if (char.IsDigit(c) || (c == '.' && StartsDuckDbFraction()))
         {
             return LexNumber(start);
         }
@@ -317,6 +318,14 @@ public sealed class Lexer
         throw new LexException("unterminated string literal", start);
     }
 
+    /// <summary>Whether the dot at the current position begins a number DuckDB reads (<c>.5</c>, a DECIMAL(1,1), under
+    /// <see cref="SqlDialect.DuckDb"/>, 2026-12-21): a digit follows, and no name, closing bracket or quote stands right
+    /// before it, after which it would be a member access.</summary>
+    private bool StartsDuckDbFraction() =>
+        SqlDialectMode.IsDuckDb
+        && _pos + 1 < _source.Length && char.IsDigit(_source[_pos + 1])
+        && (_pos == 0 || !(char.IsLetterOrDigit(_source[_pos - 1]) || _source[_pos - 1] is '_' or ')' or ']' or '"' or '$'));
+
     private Token LexNumber(SourcePosition start)
     {
         var begin = _pos;
@@ -332,6 +341,7 @@ public sealed class Lexer
         {
             // Only consume the dot if followed by digits (else it could be "1.foo" membership
             // syntax — but SQL doesn't have that; still guard to avoid swallowing a stray dot).
+            // Under SqlDialect.DuckDb "5." is DuckDB's DECIMAL(1,0) 5 (2026-12-21).
             if (_pos + 1 < _source.Length && char.IsDigit(_source[_pos + 1]))
             {
                 hasDot = true;
@@ -340,6 +350,12 @@ public sealed class Lexer
                 {
                     _pos++;
                 }
+            }
+            else if (SqlDialectMode.IsDuckDb && _pos > begin
+                && (_pos + 1 >= _source.Length || !(IsIdentStart(_source[_pos + 1]) || _source[_pos + 1] is '.' or '"')))
+            {
+                hasDot = true;
+                _pos++;
             }
         }
 
@@ -372,6 +388,13 @@ public sealed class Lexer
         {
             var dv = double.Parse(text, NumberStyles.Float, CultureInfo.InvariantCulture);
             return new Token(TokenKind.FloatLiteral, text, start) { FloatValue = dv };
+        }
+
+        // Under SqlDialect.DuckDb a decimal literal of more than 38 digits is a DOUBLE, as DuckDB types it (2026-12-21).
+        if (hasDot && SqlDialectMode.IsDuckDb && text.Count(char.IsAsciiDigit) > 38)
+        {
+            var wide = double.Parse(text, NumberStyles.Float, CultureInfo.InvariantCulture);
+            return new Token(TokenKind.FloatLiteral, text, start) { FloatValue = wide };
         }
 
         if (hasDot)

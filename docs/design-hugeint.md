@@ -197,6 +197,36 @@ under `SqlDialect.DuckDb` they are now DuckDB's (`EndToEnd/DuckDbTypesDuckDbTest
   `DECIMAL(5,2)`, overflowed the `DECIMAL(5,3)` that `m > CAST(0 AS DECIMAL(4,3))` cast it to; in every dialect.
   Under `SqlDialect.DuckDb` an integer counts as DuckDB counts it (INTEGER 10 digits, BIGINT 19, HUGEINT 38), so
   `COALESCE(m, i)` of a `DECIMAL(5,2)` and an INTEGER is a `DECIMAL(12,2)`; the other dialects count 38.
+- **DuckDB's common type of values** (2026-12-21, from the reviews of 55fc1c3 and d16a480): under `SqlDialect.DuckDb`
+  a COALESCE, a CASE, GREATEST and LEAST, a list's elements, a UNION's (INTERSECT's, EXCEPT's) column and a VALUES
+  column of DECIMALs take DuckDB's `LogicalType::MaxLogicalType`, its values read as DuckDB types them (a decimal
+  literal by its digits, `Resolver.DuckDbCommonType`): the most digits before the point and the largest scale, and
+  where the two need more than 38 digits, 38 with the scale cut (`CombineEqualDecimal`), the values cast to it,
+  rounded half away from zero as DuckDB's cast rounds. `COALESCE(f, g)` of a `DECIMAL(20,10)` and a `DECIMAL(30,1)` is
+  a `DECIMAL(38,9)` (1.1234567896 becomes 1.123456790, so `COALESCE(f, g) * 2` is 2.246913580 and `COALESCE(f, g) - f`
+  0.0000000004, as DuckDB's); `COALESCE(z, 0.5)` and `SELECT z … UNION ALL SELECT 0.5` of a `DECIMAL(38,0)` are a
+  `DECIMAL(38,0)` and 1 (DbspNet kept the scale, gave 0.5, and failed with `The result does not fit NUMERIC(38,1).` for
+  a 38-digit `z`); `COALESCE(SUM(y), 0.125)` of a `DECIMAL(10,2)` is a `DECIMAL(38,2)` and 0.13; `COALESCE(d, 0.5)` of a
+  `DECIMAL(5,2)` is a `DECIMAL(5,2)` (a `DECIMAL(38,2)` before); `[0.5]` a `DECIMAL(2,1)[]`. NULLIF is its first
+  argument's type, also as an operand of `+`, `-` and `*`. Where a value's DuckDB type cannot be told (a decimal literal
+  inside something other than `+`, `-`, `*`, `%`, COALESCE, GREATEST, LEAST, NULLIF and CASE: a scalar subquery's, a
+  view's or a CTE's column of one, a lambda's accumulator, a UNION branch that is a `*`, a DISTINCT or another set
+  operation) DbspNet's type stays, which keeps every value's scale. The other dialects keep it in every case (SQL
+  Server's rule). A state of such a type (a UNION's column in a view, a COALESCE grouped by) has another type than
+  before, so a program's schema fingerprint changes and a snapshot written before is refused, as for any change of a
+  type (docs/persistence.md). A comparison keeps the larger scale at 38 digits (DuckDB's `TryBindComparison`).
+- **What DuckDB accepts** (the review of 55fc1c3, 2026-12-21), under `SqlDialect.DuckDb`, which DbspNet refused:
+  `SUM`, `AVG`, `ABS` and a unary minus of an untyped NULL, a NULL of DuckDB's type (HUGEINT, DOUBLE, BIGINT,
+  BIGINT); an untyped NULL in AND and OR (`x > 0 OR NULL`); the literals `.5` and `5.` (DuckDB's `DECIMAL(1,1)` and
+  `DECIMAL(1,0)`, DbspNet's `DECIMAL(38, s)` as any decimal literal; not right after a name, a closing bracket or a
+  quote, where the dot is a member access); a decimal literal of more than 38 digits, a DOUBLE as DuckDB types it (an
+  integer literal past HUGEINT stays an error, as above); a TIMESTAMP's text of a date alone (its midnight) or with
+  one-digit hours, minutes and seconds, white space around (`Timestamp.ParseDuckDb`); a DOUBLE's or REAL's text `inf`,
+  `infinity` and `nan`, signed or not, in any case; NULLIF of LISTs and STRUCTs (in every dialect, compared as `=`
+  compares them, a NULL inside equal to a NULL). The text of a division-by-zero error drops the integer operands
+  DuckDB's `ArithmeticSimplificationRule` drops (`x // 1`, `x * 1`, `x + 0`, `x - 0`): `MOD(i // 1, z)` raises
+  `Division by zero in expression mod(i, z).`, as DuckDB does. A COALESCE, CASE and the like take DuckDB's common type
+  of DECIMALs (above).
 
 What still differs, and why:
 
@@ -262,7 +292,8 @@ What still differs, and why:
   is `0.3703701`, a `DECIMAL(38,7)`, and `(d + 0.5) % 0.0001` of a `DECIMAL(9,3)` a `DECIMAL(11,4)`, as DuckDB's. What
   remains of the wider literal: the literal itself, and a value computed from one by anything but `+`, `-` and `*`
   (`GREATEST(d, 0.5)`, `COALESCE(d, 0.5)`, a CASE, a view's or a CTE's column of one, a lambda's accumulator started at
-  `0.5`), keep DbspNet's wider type. Where that alone makes a remainder pass 38 digits, the remainder stays exact as a
+  `0.5`), keep DbspNet's wider type (a COALESCE, a CASE, GREATEST, LEAST, NULLIF, a list and a UNION of them take DuckDB's
+  common type since 2026-12-21, above). Where that alone makes a remainder pass 38 digits, the remainder stays exact as a
   `DECIMAL(38, s)` (DuckDB's narrower type holds the same value); where such a column of a view is a remainder's
   operand, DbspNet's remainder can be a DOUBLE where DuckDB's is exact. A SMALLINT or TINYINT column is an INTEGER here, 10 digits where DuckDB counts 5 or 3: its
   remainder by a DECIMAL of scale 29 to 35 is a DOUBLE where DuckDB's is exact (a `CAST(x AS SMALLINT)` counts 5).
@@ -304,4 +335,10 @@ What still differs, and why:
 - `Arrow/HugeintArrowTests`, `Persistence/HugeintSnapshotTests`: the Arrow mapping, the export check, the
   input of a decimal of scale 0, a connector binding, IPC, and a circuit restored midway continuing as the
   uninterrupted one.
-- Mutants: the `hugeint-*` entries of `tests/mutants/sql.toml` and `tests/mutants/core.toml`.
+- `Sql/DuckDbDivisionTests` (2026-12-21): DuckDB's common type of DECIMALs in COALESCE, CASE, GREATEST, LEAST,
+  NULLIF, a list, VALUES and a UNION, with the values rounded to it, and the other dialects' larger scale; what DuckDB
+  accepts (above); the integer operands an error's text drops. `EndToEnd/DivisionDuckDbTests`: the common types over
+  random histories against DuckDB 2.0.1.
+- Mutants: the `hugeint-*` entries of `tests/mutants/sql.toml` and `tests/mutants/core.toml`; for the common types and
+  what DuckDB accepts, the `common-decimal-type-*`, `nullif-*`, `untyped-null-*`, `lexer-*`, `timestamp-duckdb-*`,
+  `double-text-inf-refused` and `duckdb-text-times-one-kept` entries.
