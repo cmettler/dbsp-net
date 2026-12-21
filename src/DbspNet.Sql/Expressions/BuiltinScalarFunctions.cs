@@ -590,6 +590,24 @@ internal static class BuiltinScalarFunctions
         }
 
         RequireNumeric(name, args[0]);
+
+        // DuckDB's ROUND takes an INTEGER precision only (round(x T, "precision" INTEGER)): a SMALLINT or TINYINT widens
+        // to it, which DbspNet holds as one, and so does an integer literal within INTEGER (-2147483648 too, which DuckDB
+        // reads as one literal); a BIGINT, a HUGEINT or a literal past INTEGER matches no function.
+        if (args.Count == 2 && SqlDialectMode.IsDuckDb && args[1].Type is not SqlIntegerType and not SqlNullType)
+        {
+            if (IntegerLiteralValue(args[1]) is { } v && v >= int.MinValue && v <= int.MaxValue)
+            {
+                args = [args[0], new ResolvedLiteral(DbspNet.Sql.Parser.Ast.LiteralKind.Integer, (int)v, new SqlIntegerType(false))];
+            }
+            else
+            {
+                throw new ResolveException(
+                    $"No function matches the given name and argument types '{name}({DuckDbTypeName(args[0].Type)}, " +
+                    $"{(IntegerLiteralValue(args[1]) is null ? DuckDbTypeName(args[1].Type) : "INTEGER_LITERAL")})'. You might need to add explicit type casts.");
+            }
+        }
+
         if (args.Count == 2 && !(args[1].Type is SqlIntegerType or SqlBigintType))
         {
             throw new ResolveException("ROUND second argument must be an integer");
@@ -601,7 +619,8 @@ internal static class BuiltinScalarFunctions
         }
 
         // DuckDB's ROUND (SqlDialect.DuckDb, stamped on the call): an integer rounds to a negative number of digits
-        // (ROUND(15, -1) is 20), and a DECIMAL(w, s) gets the scale it is rounded to (RoundFun in DuckDB's numeric.cpp).
+        // (ROUND(15, -1) is 20), a DOUBLE or REAL as DuckDB's RoundOperatorPrecision, and a DECIMAL(w, s) gets the scale
+        // it is rounded to (RoundFun in DuckDB's numeric.cpp).
         var call = new ResolvedFunctionCall(name, args, args[0].Type) { Dialect = SqlDialect.DuckDb };
         if (args[0].Type is not SqlDecimalType dec)
         {
@@ -613,18 +632,81 @@ internal static class BuiltinScalarFunctions
             return call with { Type = new SqlDecimalType(dec.Precision, 0, dec.Nullable) };
         }
 
+        // The precision of a DECIMAL's ROUND decides its type, so DuckDB folds it to a constant when it binds the call:
+        // the call keeps the folded value.
         var digits = DuckDbRoundDigits(args[1]);
-        return call with { Type = DuckDbRoundType(dec, digits) };
+        return call with
+        {
+            Arguments = [args[0], new ResolvedLiteral(DbspNet.Sql.Parser.Ast.LiteralKind.Integer, digits, new SqlIntegerType(false))],
+            Type = DuckDbRoundType(dec, digits),
+        };
     }
 
-    /// <summary>The constant number of digits of DuckDB's <c>ROUND(DECIMAL, n)</c>, which must be a constant.</summary>
-    internal static int DuckDbRoundDigits(ResolvedExpression digits) => digits switch
+    /// <summary>DuckDB's name of a type in a binder error (<c>DOUBLE</c>, <c>FLOAT</c>, <c>DECIMAL(5,2)</c>).</summary>
+    internal static string DuckDbTypeName(SqlType type) => type switch
+    {
+        SqlRealType => "FLOAT",
+        SqlDoubleType => "DOUBLE",
+        _ => type.Name,
+    };
+
+    /// <summary>The value of <paramref name="e"/> if it is an integer literal, negated or not (DuckDB's
+    /// <c>INTEGER_LITERAL</c>), else null.</summary>
+    private static Int128? IntegerLiteralValue(ResolvedExpression e) => e switch
     {
         ResolvedLiteral { Value: int i } => i,
-        ResolvedLiteral { Value: long l } => checked((int)l),
-        ResolvedUnary { Operator: DbspNet.Sql.Parser.Ast.UnaryOperator.Negate, Operand: ResolvedLiteral { Value: int i } } => -i,
-        ResolvedUnary { Operator: DbspNet.Sql.Parser.Ast.UnaryOperator.Negate, Operand: ResolvedLiteral { Value: long l } } => checked((int)-l),
-        _ => throw new ResolveException("The \"precision\" argument in function \"round\" must be a constant expression"),
+        ResolvedLiteral { Value: long l } => l,
+        ResolvedLiteral { Value: Int128 h } => h,
+        ResolvedUnary { Operator: DbspNet.Sql.Parser.Ast.UnaryOperator.Negate, Operand: var o } => -IntegerLiteralValue(o),
+        _ => null,
+    };
+
+    /// <summary>DuckDB's message for a DECIMAL's ROUND whose precision is no constant.</summary>
+    internal const string RoundPrecisionNotConstant = "The \"precision\" argument in function \"round\" must be a constant expression";
+
+    /// <summary>
+    /// The number of digits of DuckDB's <c>ROUND(DECIMAL, n)</c>, an INTEGER expression of no column, folded as DuckDB
+    /// folds it before it binds the call (<c>1 + 1</c>, <c>CAST(1 AS INTEGER)</c>, <c>-(1)</c>, <c>-2147483647 - 1</c>); one
+    /// that reads a column or a volatile function is no constant. A literal is read as it is.
+    /// </summary>
+    internal static int DuckDbRoundDigits(ResolvedExpression digits)
+    {
+        switch (digits)
+        {
+            case ResolvedLiteral { Value: int i }:
+                return i;
+            case ResolvedLiteral { Value: long l }:
+                return checked((int)l);
+        }
+
+        if (!IsFoldable(digits))
+        {
+            throw new ResolveException(RoundPrecisionNotConstant);
+        }
+
+        return ExpressionCompiler.CompileScalar(digits)([]) switch
+        {
+            int i => i,
+            long l => checked((int)l),
+            _ => throw new ResolveException(RoundPrecisionNotConstant),
+        };
+    }
+
+    /// <summary>Whether DuckDB folds <paramref name="e"/> into a constant: literals combined by operators, casts and
+    /// functions that are not volatile. A column, an enclosing query's column, a subquery or a lambda is no constant.</summary>
+    private static bool IsFoldable(ResolvedExpression e) => e switch
+    {
+        ResolvedLiteral => true,
+        ResolvedFunctionCall { FunctionName: "random" or "rand" or "uuid" or "gen_random_uuid" or "nextval" } => false,
+        ResolvedFunctionCall f => f.Arguments.All(IsFoldable),
+        ResolvedBinary b => IsFoldable(b.Left) && IsFoldable(b.Right),
+        ResolvedUnary u => IsFoldable(u.Operand),
+        ResolvedCast c => IsFoldable(c.Operand),
+        ResolvedCaseWhen w => w.Whens.All(c => IsFoldable(c.Condition) && IsFoldable(c.Result))
+            && (w.ElseResult is null || IsFoldable(w.ElseResult)),
+        ResolvedIsNull n => IsFoldable(n.Operand),
+        ResolvedInList l => IsFoldable(l.Probe) && l.Values.All(IsFoldable),
+        _ => false, // a column, an outer column, a subquery, a lambda
     };
 
     /// <summary>
@@ -1103,7 +1185,9 @@ internal static class BuiltinScalarFunctions
 
     /// <summary>
     /// DuckDB's <c>ROUND</c> of an unboxed value (both compilers; <c>fn.Dialect</c> is <see cref="SqlDialect.DuckDb"/>):
-    /// an integer by <see cref="SqlBuiltinRuntime.DuckDbRound(int, int)"/>, a DECIMAL by
+    /// an integer by <see cref="SqlBuiltinRuntime.DuckDbRound(int, int)"/> (a SMALLINT or TINYINT, which DbspNet holds as an
+    /// INTEGER, by <see cref="SqlBuiltinRuntime.DuckDbRoundNarrow"/> where the argument is the cast that makes it one), a
+    /// DOUBLE or REAL by <see cref="SqlBuiltinRuntime.DuckDbRound(double, int)"/>, a DECIMAL by
     /// <see cref="DecimalRuntime.DuckDbRound"/> into the call's type; null for any other type.
     /// </summary>
     internal static Expression? DuckDbRound(Expression value, Expression? digits, ResolvedFunctionCall fn)
@@ -1111,9 +1195,22 @@ internal static class BuiltinScalarFunctions
         var argType = fn.Arguments[0].Type;
         if (argType is SqlIntegerType or SqlBigintType or SqlHugeintType)
         {
-            return digits is null
-                ? value
+            if (digits is null)
+            {
+                return value;
+            }
+
+            // DuckDB's ROUND of a SMALLINT or TINYINT is one, so a result past its range raises (2026-12-21).
+            return fn.Arguments[0] is ResolvedCast { NarrowIntegerBits: 16 or 8 } narrow && value.Type == typeof(int)
+                ? Expression.Call(typeof(SqlBuiltinRuntime).GetMethod(nameof(SqlBuiltinRuntime.DuckDbRoundNarrow))!, value, digits, Expression.Constant(narrow.NarrowIntegerBits))
                 : Expression.Call(typeof(SqlBuiltinRuntime).GetMethod(nameof(SqlBuiltinRuntime.DuckDbRound), [value.Type, typeof(int)])!, value, digits);
+        }
+
+        if (argType is SqlDoubleType or SqlRealType)
+        {
+            return Expression.Call(
+                typeof(SqlBuiltinRuntime).GetMethod(nameof(SqlBuiltinRuntime.DuckDbRound), [value.Type, typeof(int)])!,
+                value, digits ?? Expression.Constant(0));
         }
 
         if (argType is not SqlDecimalType dec || fn.Type is not SqlDecimalType result)
@@ -1132,7 +1229,7 @@ internal static class BuiltinScalarFunctions
     {
         var argTypes = fn.Arguments;
         var argType = argTypes[0].Type;
-        if (fn.Dialect == SqlDialect.DuckDb && argType is not (SqlDoubleType or SqlRealType))
+        if (fn.Dialect == SqlDialect.DuckDb)
         {
             var valueClr = ClrOf(argType);
             if (args.Length == 1)
@@ -2250,9 +2347,77 @@ internal static class SqlBuiltinRuntime
     // the de-facto convention shared by Calcite, PostgreSQL (on numeric), SQL
     // Server, Oracle, DuckDB and Spark. .NET's Math.Round defaults to banker's
     // (ToEven), so the midpoint mode must be set explicitly.
+    // Math.Round takes 0 to 15 digits; past them (a negative number of digits, or more than a DOUBLE holds) DuckDB's
+    // rounding, which never raises (2026-12-21: such a ROUND failed the step).
     public static decimal Round(decimal x, int digits) => Math.Round(x, digits, MidpointRounding.AwayFromZero);
-    public static double Round(double x, int digits) => Math.Round(x, digits, MidpointRounding.AwayFromZero);
-    public static float Round(float x, int digits) => (float)Math.Round((double)x, digits, MidpointRounding.AwayFromZero);
+    public static double Round(double x, int digits) =>
+        digits is >= 0 and <= 15 ? Math.Round(x, digits, MidpointRounding.AwayFromZero) : DuckDbRound(x, digits);
+    public static float Round(float x, int digits) =>
+        digits is >= 0 and <= 15 ? (float)Math.Round((double)x, digits, MidpointRounding.AwayFromZero) : DuckDbRound(x, digits);
+
+    /// <summary>
+    /// DuckDB's <c>ROUND(x, precision)</c> of a DOUBLE (<see cref="SqlDialect.DuckDb"/>; <c>RoundOperatorPrecision</c> in
+    /// DuckDB 2.0.1's numeric.cpp): to a negative precision, <c>x / 10^-p</c> rounded half away from zero, times
+    /// <c>10^-p</c> (0 where <c>10^-p</c> is infinite); else <c>x · 10^p</c> rounded and divided by <c>10^p</c>, where a
+    /// product that lands on a half is decided by its exact value (Dekker's error of the product), so
+    /// <c>ROUND(2.675, 2)</c> is 2.67 as the DOUBLE 2.675 lies below 2.675. A result that is not finite is
+    /// <paramref name="x"/> itself.
+    /// </summary>
+    public static double DuckDbRound(double x, int digits)
+    {
+        double rounded;
+        if (digits < 0)
+        {
+            var modifier = Math.Pow(10, -(double)digits);
+            if (double.IsInfinity(modifier))
+            {
+                return double.IsFinite(x) ? 0 : x;
+            }
+
+            rounded = NearestAwayFromZero(x / modifier) * modifier;
+        }
+        else
+        {
+            var modifier = Math.Pow(10, digits);
+            var scaled = x * modifier;
+            var error = digits is > 0 and <= 22 && Math.Abs(scaled - Math.Truncate(scaled)) == 0.5
+                ? ProductError(x, modifier, scaled)
+                : 0;
+            var nearest = error == 0 ? NearestAwayFromZero(scaled) : error < 0 ? Math.Floor(scaled) : Math.Ceiling(scaled);
+            rounded = nearest / modifier;
+        }
+
+        return double.IsInfinity(rounded) || double.IsNaN(rounded) ? x : rounded;
+    }
+
+    /// <summary>DuckDB's <c>ROUND</c> of a REAL: the DOUBLE's (DuckDB computes it in DOUBLE), as a REAL.</summary>
+    public static float DuckDbRound(float x, int digits) => (float)DuckDbRound((double)x, digits);
+
+    /// <summary>DuckDB's <c>RoundToNearestAwayFromZero</c>: halves away from zero, the fraction compared exactly.</summary>
+    private static double NearestAwayFromZero(double v)
+    {
+        if (!double.IsFinite(v))
+        {
+            return v;
+        }
+
+        var truncated = Math.Truncate(v);
+        return Math.Abs(v - truncated) < 0.5 ? truncated : v < 0 ? truncated - 1 : truncated + 1;
+    }
+
+    /// <summary>The error of the rounded product <paramref name="product"/> of <paramref name="a"/> and
+    /// <paramref name="b"/>, by Dekker's algorithm, as DuckDB's <c>ProductError</c> computes it.</summary>
+    private static double ProductError(double a, double b, double product)
+    {
+        const double Splitter = 134217729.0; // 2^27 + 1
+        var aScaled = Splitter * a;
+        var aHigh = aScaled - (aScaled - a);
+        var aLow = a - aHigh;
+        var bScaled = Splitter * b;
+        var bHigh = bScaled - (bScaled - b);
+        var bLow = b - bHigh;
+        return ((aHigh * bHigh - product) + (aHigh * bLow) + (aLow * bHigh)) + (aLow * bLow);
+    }
 
     /// <summary>
     /// DuckDB's <c>ROUND</c> of an integer to <paramref name="digits"/> (<see cref="SqlDialect.DuckDb"/>,
@@ -2297,6 +2462,13 @@ internal static class SqlBuiltinRuntime
     }
 
     public static int DuckDbRound(int x, int digits) => (int)DuckDbRoundInteger(x, digits, int.MinValue, int.MaxValue);
+
+    /// <summary>DuckDB's <c>ROUND</c> of a SMALLINT (<paramref name="bits"/> 16) or TINYINT (8), which DbspNet holds as an
+    /// INTEGER: a result past that type raises <c>Overflow in ROUND of integer</c>, as DuckDB's does.</summary>
+    public static int DuckDbRoundNarrow(int x, int digits, int bits) =>
+        bits == 8
+            ? (int)DuckDbRoundInteger(x, digits, sbyte.MinValue, sbyte.MaxValue)
+            : (int)DuckDbRoundInteger(x, digits, short.MinValue, short.MaxValue);
 
     public static long DuckDbRound(long x, int digits) => (long)DuckDbRoundInteger(x, digits, long.MinValue, long.MaxValue);
 

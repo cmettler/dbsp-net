@@ -89,4 +89,11 @@ public sealed record Token(
     /// long (<see cref="DecimalMantissa"/> holds it, scale 0).</summary>
     public bool IntegerText { get; init; }
     public bool QuotedIdentifier { get; init; }
+
+    /// <summary>An unquoted identifier or a keyword as written, its case kept (<see cref="Text"/> is lower-cased); null
+    /// for every other token. DuckDB keeps the case of a STRUCT field's name written so (2026-12-21).</summary>
+    public string? Spelling { get; init; }
+
+    /// <summary>The token as written: <see cref="Spelling"/>, else <see cref="Text"/>.</summary>
+    public string AsWritten => Spelling ?? Text;
 }

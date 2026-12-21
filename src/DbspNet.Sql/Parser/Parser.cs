@@ -339,7 +339,7 @@ public sealed class Parser
                 Advance(); // ,
             }
 
-            var name = ExpectFieldName("STRUCT field name");
+            var name = ExpectStructFieldName("STRUCT field name");
             fields.Add(new RowFieldSpec(name, ParseTypeSpec(), Nullable: true));
         }
         while (Peek().Kind == TokenKind.Comma);
@@ -361,6 +361,9 @@ public sealed class Parser
         var fields = new List<RowFieldSpec>();
         while (true)
         {
+            // The leaf column a table's ROW column is flattened into takes the folded name; a ROW type anywhere else is
+            // a STRUCT, whose field takes the name as DuckDB keeps it (Spelling).
+            var spelling = StructFieldName(Peek());
             var fieldName = ExpectFieldName("ROW field name");
             var fieldType = ParseTypeSpec();
 
@@ -378,7 +381,7 @@ public sealed class Parser
                 Advance();
             }
 
-            fields.Add(new RowFieldSpec(fieldName, fieldType, nullable));
+            fields.Add(new RowFieldSpec(fieldName, fieldType, nullable) { Spelling = spelling });
 
             if (Peek().Kind == TokenKind.Comma)
             {
@@ -2094,7 +2097,7 @@ public sealed class Parser
                     Advance(); // ,
                 }
 
-                var key = Peek().Kind == TokenKind.StringLiteral ? Advance().Text : ExpectFieldName("struct field name");
+                var key = Peek().Kind == TokenKind.StringLiteral ? Advance().Text : ExpectStructFieldName("struct field name");
                 Expect(TokenKind.Colon);
                 args.Add(new LiteralExpression(LiteralKind.String, key));
                 args.Add(ParseExpression());
@@ -2189,6 +2192,11 @@ public sealed class Parser
             case TokenKind.Identifier when IsContextualKeyword("lambda") && PeekAt(1).Kind == TokenKind.Identifier:
                 return ParseLambda();
             case TokenKind.Identifier:
+                return ParseIdentifierExpression();
+
+            // LEFT(s, n) and RIGHT(s, n), DuckDB's string functions: LEFT and RIGHT are keywords of joins, which never
+            // stand where an expression does.
+            case TokenKind.Left or TokenKind.Right when PeekAt(1).Kind == TokenKind.LParen:
                 return ParseIdentifierExpression();
             default:
                 throw Error(t, $"expected expression, got {Describe(t)}");
@@ -2706,7 +2714,7 @@ public sealed class Parser
                         Advance(); // ,
                     }
 
-                    var name = ExpectFieldName("STRUCT_PACK field name");
+                    var name = ExpectStructFieldName("STRUCT_PACK field name");
                     Expect(TokenKind.ColonEquals);
                     fields.Add(new LiteralExpression(LiteralKind.String, name));
                     fields.Add(ParseExpression());
@@ -3199,6 +3207,23 @@ public sealed class Parser
 
         return Advance().Text;
     }
+
+    /// <summary>
+    /// The name of a STRUCT field written as an identifier (<c>struct_pack(Abc := x)</c>, <c>{Abc: x}</c>,
+    /// <c>STRUCT(Abc INT)</c>): under <see cref="SqlDialect.DuckDb"/>, read from the dialect in force while the
+    /// statement is parsed (<see cref="SqlDialectMode"/>, as the resolver reads it), as written, since DuckDB keeps
+    /// an unquoted name's case (<c>{'Abc': 1}</c>; it matches the name without regard to case, as
+    /// <see cref="SqlStructType.IndexOf"/> does); else folded to lower case like every unquoted identifier.
+    /// </summary>
+    private string ExpectStructFieldName(string what)
+    {
+        var name = StructFieldName(Peek());
+        ExpectFieldName(what);
+        return name;
+    }
+
+    /// <summary>A STRUCT field's name from the identifier <paramref name="t"/> (<see cref="ExpectStructFieldName"/>).</summary>
+    private static string StructFieldName(Token t) => SqlDialectMode.IsDuckDb ? t.AsWritten : t.Text;
 
     private string ExpectStringLiteral(string what)
     {

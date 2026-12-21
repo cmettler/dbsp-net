@@ -22,7 +22,10 @@ namespace DbspNet.Tests.EndToEnd;
 /// (a hash is bit for bit DuckDB's, so it differs where the type or the value does), and every column's type is
 /// DuckDB's (<c>DESCRIBE</c>; DuckDB's TINYINT, SMALLINT and UBIGINT are DbspNet's INTEGER and HUGEINT). A step DuckDB
 /// refuses must be refused by every path, its message holding the path's; that ends the history. Table <c>u</c> holds
-/// <c>t</c>'s columns the typed compiler's rows hold, so its queries run on the typed path.
+/// <c>t</c>'s columns the typed compiler's rows hold, so its queries run on the typed path. The review of d16a480
+/// (2026-12-21) added TIMESTAMP - DATE and DuckDB's <c>date_diff</c>, ROUND's folded precision and its rounding of a
+/// DOUBLE, a REAL and a SMALLINT or TINYINT, the messages of a cast to an integer, STRUCT field names as written, the
+/// string functions and <c>second</c>, and an aggregate's argument computed before its FILTER.
 /// </summary>
 public class DuckDbTypesDuckDbTests
 {
@@ -94,6 +97,38 @@ public class DuckDbTypesDuckDbTests
         { "count-of-a-raising-literal", "SELECT count(1 // 0) FROM u" },
         { "count-of-a-raising-argument-beside-a-min", "SELECT g, count(g // z), min(i) FROM u GROUP BY g" },
         { "count-of-a-guarded-argument", "SELECT g, count(i // CASE WHEN z <> 0 THEN z END), count(z // 1), count(m) FROM u GROUP BY g" },
+
+        // The review of d16a480 (2026-12-21). TIMESTAMP - DATE an INTERVAL, a DATE beside a TIMESTAMP in date_diff
+        // (DuckDB's weeks: whole weeks of days).
+        { "timestamp-minus-date", "SELECT g, (d + INTERVAL '1' DAY) - e, e - (d + INTERVAL '36' HOUR), CAST(d AS TIMESTAMP) + INTERVAL '90' SECOND - e, " +
+            "date_diff('day', d + INTERVAL '1' DAY, e), datediff('hour', e, d + INTERVAL '36' HOUR), date_diff('week', d, e), datediff('week', e + INTERVAL '1' DAY, d) FROM t" },
+        // ROUND's precision folded as DuckDB folds it; of a DOUBLE and a REAL as DuckDB rounds them.
+        { "round-precision-folded", "SELECT g, round(m, 1 + 1), round(m, CAST(1 AS INTEGER)), round(m, -(1)), round(w, 2 - 4), round(m, -2147483648), round(m, 2147483647) FROM t" },
+        { "round-of-a-double", "SELECT g, round(CAST(m AS DOUBLE) / 7, 2), round(CAST(m AS DOUBLE), -1), round(CAST(m AS DOUBLE) * 1000, -5), round(CAST(m AS DOUBLE) / 3, 16), " +
+            "round(CAST(m AS DOUBLE) / 3, 400), round(CAST(m AS DOUBLE), -400), round(CAST(m AS DOUBLE) + 0.005, 2), round(CAST(m AS REAL) / 7, 2), round(CAST(m AS REAL), -1), round(CAST(i AS DOUBLE) + 0.5) FROM t" },
+        { "typed-round-of-a-double", "SELECT g, round(CAST(m AS DOUBLE) / 7, 2), round(CAST(m AS DOUBLE), -1), round(CAST(m AS DOUBLE) / 3, 16), round(CAST(m AS DOUBLE) + 0.005, 2) FROM u" },
+        { "round-of-a-tinyint", "SELECT g, round(CAST(i % 100 AS TINYINT), -1), round(CAST(i % 100 AS SMALLINT), -2), round(CAST(i % 100 AS TINYINT), -3) FROM t" },
+        { "round-of-a-tinyint-raises", "SELECT g, round(CAST(CASE WHEN i BETWEEN -3 AND 2 THEN i + 125 END AS TINYINT), -1) FROM t" },
+        { "round-of-a-decimal-38-raises", "SELECT g, round(CAST(99999999999999999999999999999999999999 AS DECIMAL(38,0)) - CAST(abs(i) AS DECIMAL(38,0)), -1) FROM t" },
+        // A cast to an integer that fails raises DuckDB's message, which names the value before the cast.
+        { "bigint-to-smallint-raises", "SELECT g, CAST(CAST(i AS BIGINT) * 100000 AS SMALLINT) FROM t" },
+        { "double-to-tinyint-raises", "SELECT g, CAST(CAST(i AS DOUBLE) * 1.5 AS TINYINT) FROM t" },
+        { "decimal-to-tinyint-raises", "SELECT g, CAST(m AS TINYINT) FROM t" },
+        { "text-to-smallint-raises", "SELECT g, CAST(CASE WHEN s = 'abc' THEN s END AS SMALLINT) FROM t" },
+        { "double-to-integer-raises", "SELECT g, CAST(CAST(i AS DOUBLE) * 100000 AS INTEGER) FROM t" },
+        { "typed-bigint-to-smallint-raises", "SELECT g, CAST(CAST(i AS BIGINT) * 100000 AS SMALLINT) FROM u" },
+        { "date-minus-least-integer-raises", "SELECT g, d - (-2147483647 - 1) FROM t" },
+        // STRUCT field names keep their case (the text shows them, DESCRIBE too) and are matched without regard to it.
+        { "struct-field-names", "SELECT g, CAST(struct_pack(Abc := i, dEf := s) AS VARCHAR), CAST({Xy: i, 'Zw': s} AS VARCHAR), CAST(CAST(ROW(i) AS STRUCT(Abc INTEGER)) AS VARCHAR), " +
+            "struct_pack(Abc := i).aBC, CAST([struct_pack(Abc := i), struct_pack(abc := g)] AS VARCHAR), struct_pack(Abc := i, Q := g) FROM t" },
+        // DuckDB's string functions and second().
+        { "string-functions", "SELECT g, char_length(s), character_length(s), strlen(s), instr(s, 'b'), left(s, i), right(s, i), left(s, -2), right(s, 2), " +
+            "second(CAST(d AS TIMESTAMP) + INTERVAL '75' SECOND), second(d), second(INTERVAL '90' SECOND * i) FROM t" },
+        { "typed-string-functions", "SELECT g, strlen(s), char_length(s), character_length(s) - 1 FROM u" },
+        // An aggregate's argument is computed on every row, before the FILTER (DuckDB computes it in a projection).
+        { "aggregate-filter", "SELECT g, count(i // 2) FILTER (WHERE z > 0), min(abs(i)) FILTER (WHERE i > 0), count(i) FILTER (WHERE i > 0) FROM u GROUP BY g" },
+        { "aggregate-filter-structural", "SELECT g, sum(i * 2) FILTER (WHERE z <> 0), max(i // 3) FILTER (WHERE z > 0), count(DISTINCT i % 7) FILTER (WHERE z < 2) FROM t GROUP BY g" },
+        { "aggregate-filter-raises", "SELECT g, count(g // z) FILTER (WHERE z <> 0) FROM u GROUP BY g" },
     };
 
     [Theory]
@@ -345,6 +380,7 @@ public class DuckDbTypesDuckDbTests
     {
         SqlDoubleType => "DOUBLE",
         SqlRealType => "FLOAT",
+        SqlIntervalType => "INTERVAL",
         SqlListType l => DuckDbName(l.Element) + "[]",
         SqlStructType s => s.IsTuple ? "STRUCT(" + string.Join(",", s.Fields.Select(f => DuckDbName(f.Type))) + ")" : "STRUCT(" + string.Join(",", s.Fields.Select(f => $"{f.Name}{DuckDbName(f.Type)}")) + ")",
         _ => type.Name,

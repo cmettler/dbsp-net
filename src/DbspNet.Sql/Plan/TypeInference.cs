@@ -53,9 +53,10 @@ internal static class TypeInference
         var fields = new List<SqlStructField>(spec.Fields!.Count);
         foreach (var f in spec.Fields)
         {
-            if (fields.Any(g => string.Equals(g.Name, f.Name, StringComparison.OrdinalIgnoreCase)))
+            var name = f.Spelling ?? f.Name;
+            if (fields.Any(g => string.Equals(g.Name, name, StringComparison.OrdinalIgnoreCase)))
             {
-                throw new ResolveException($"duplicate field '{f.Name}' in a STRUCT");
+                throw new ResolveException($"duplicate field '{name}' in a STRUCT");
             }
 
             if (!f.Nullable)
@@ -64,7 +65,7 @@ internal static class TypeInference
                     $"field '{f.Name}' of a ROW type outside a table's columns is a STRUCT field, which cannot be NOT NULL");
             }
 
-            fields.Add(new SqlStructField(f.Name, FromSpec(f.Type, nullable: true)));
+            fields.Add(new SqlStructField(name, FromSpec(f.Type, nullable: true)));
         }
 
         return new SqlStructType(fields, nullable);

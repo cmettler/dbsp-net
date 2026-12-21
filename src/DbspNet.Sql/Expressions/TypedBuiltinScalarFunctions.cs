@@ -412,7 +412,7 @@ internal static class TypedBuiltinScalarFunctions
     {
         var astArgs = fn.Arguments;
         var argType = astArgs[0].Type;
-        if (fn.Dialect == SqlDialect.DuckDb && argType is not (SqlDoubleType or SqlRealType))
+        if (fn.Dialect == SqlDialect.DuckDb)
         {
             return args.Length == 1
                 ? TypedExpressionCompiler.PropagateUnary(args[0], v => BuiltinScalarFunctions.DuckDbRound(v, null, fn)!)

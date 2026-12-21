@@ -80,7 +80,11 @@ DuckDB's `STRUCT(name type, …)` is one column holding one value (Logica's reco
 Logicanet prints as DuckDB structs):
 
 - **Type.** `SqlStructType` (field names as written, matched without regard to case; every field
-  nullable). Its value is a `StructuralRow` of the field values, so equality and hashing are a
+  nullable). Under `SqlDialect.DuckDb` a name written as an identifier keeps its case too (`struct_pack(Abc := x)`,
+  `{Abc: x}`, `STRUCT(Abc INT)`), as DuckDB keeps it, which its text shows (`{'Abc': 1}`); the other dialects fold
+  it to lower case, as every unquoted identifier (2026-12-21, design-hugeint.md). Two struct types that differ only
+  in a name's case are equal, as in DuckDB: a cast between them casts nothing and keeps the value's names, and a
+  common type takes the first one's. Its value is a `StructuralRow` of the field values, so equality and hashing are a
   row's, by content: a NULL field equals a NULL field, as in DuckDB, for join keys, `GROUP BY`,
   `DISTINCT`. Ordering (`SqlValueOrder`): field by field, a NULL field above every value, as in
   DuckDB; the spine traces' storage order (`StructuralRowComparer`) recurses into a struct.

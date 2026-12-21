@@ -812,6 +812,24 @@ public static class TypedExpressionCompiler
 
     private static Expression BuildStrictCast(ResolvedCast cast, Expression operand)
     {
+        // DuckDB's error for a failed cast to an integer, as on the structural path (ExpressionCompiler.BuildCastValue).
+        if (SqlCasts.DuckDbIntegerCastBits(cast) is not 0 and var bits)
+        {
+            var input = Expression.Variable(operand.Type, "castOperand");
+            var checkedValue = BuildCheckedStrictCast(cast, input);
+            return Expression.Block(
+                checkedValue.Type,
+                [input],
+                Expression.Assign(input, operand),
+                SqlCasts.WithDuckDbIntegerCastError(cast, checkedValue, input, bits));
+        }
+
+        return BuildCheckedStrictCast(cast, operand);
+    }
+
+    /// <summary><see cref="BuildStrictCastCore"/> and the range check of a SMALLINT or TINYINT.</summary>
+    private static Expression BuildCheckedStrictCast(ResolvedCast cast, Expression operand)
+    {
         var value = BuildStrictCastCore(cast, operand);
         return cast.NarrowIntegerBits switch
         {

@@ -570,8 +570,22 @@ a GROUP BY, join key, DISTINCT or partition over one was a blocker.
   program compiled in parallel before nested values could be hashed, and keeps its fingerprint, so its snapshots
   still restore and re-shard. (964d651 counted a nested column anywhere, and refused those snapshots; fixed
   2026-12-21.) A later change of the nested hash refuses the snapshots of the programs it placed rows for, instead
-  of putting their keys on other workers. A refusal names what differs: a nested key in one program and not in the
-  other, or another partition hash (`ParallelSnapshotManifest.PartitionHashChange`).
+  of putting their keys on other workers. A refusal names what differs: a nested key in this program and none in
+  the snapshot's (or a snapshot of a build that could not hash one), or another partition hash
+  (`ParallelSnapshotManifest.PartitionHashChange`).
+- **The compatibility rule** (2026-12-21, `ParallelSnapshotManifest.PlacedAlike`). A restore and
+  `ParallelReshard.RewriteAsync` accept a snapshot whose fingerprint is the circuit's, and one more: a program that
+  records the flat fingerprint (no nested key) accepts a snapshot that recorded the nested one. Such a program never
+  computes a nested hash, and the flat hash it places every key by is the one the nested fingerprint combines, so
+  its keys are where the snapshot's program put them. That covers the snapshots 964d651 and 55fc1c3 wrote of programs
+  whose LIST and STRUCT values are only payloads: those builds labelled such a program nested, but placed its rows
+  by flat keys, by the same hashes as this build. A program with a nested key under this build was one under those
+  builds too, so it records the nested fingerprint and restores their snapshots as before. A snapshot that recorded
+  the nested fingerprint because its program has a nested key, read by a program without one, is another program:
+  the workers' plan and schema fingerprints refuse it. The other way round stays refused: a program with a nested
+  key does not read a snapshot that recorded the flat fingerprint, since a build before 964d651 could not hash a
+  nested key and this build records the flat one only for a program without one. A re-shard writes the restoring
+  program's fingerprint.
 - **Tests.** `NestedPartitionHashTests` runs a program over two tables with INTEGER, BIGINT and HUGEINT lists,
   a struct of a list and a struct, at two and three workers, against the serial program after every step of
   random inserts and deletes: the tables themselves, GROUP BY a list and a struct, DISTINCT, joins on a list,
@@ -583,7 +597,9 @@ a GROUP BY, join key, DISTINCT or partition over one was a blocker.
   no key, checks that five with a nested key record the nested one, and restores a snapshot written by a6c4eb4 (the
   build before nested values could be hashed; `tests/parallel-fixtures/nested-payload-a6c4eb4`, bytes, never
   edited) of a program with lists and structs as aggregates, projections, a view's struct and a join's payload, at
-  its two workers and re-sharded to three, continuing as an uninterrupted serial run.
+  its two workers and re-sharded to three, continuing as an uninterrupted serial run. The same program's snapshot
+  written by 55fc1c3 (`tests/parallel-fixtures/nested-payload-55fc1c3`, recorded -130195167, the nested
+  fingerprint) restores and re-shards the same way under the compatibility rule.
 
 ### 11.3 A failed step raises the serial error
 

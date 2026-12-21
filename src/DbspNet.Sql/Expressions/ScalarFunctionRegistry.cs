@@ -125,6 +125,7 @@ internal static class ScalarFunctionRegistry
             new StrptimeFunction("try_strptime", safe: true),
             new JsonExtractStringFunction(),
             new WindowStartFunction(),
+            new SecondFunction(),
 
             // General.
             new DbspNet.Sql.Plan.AssertSingleRowFunction(),
@@ -133,6 +134,7 @@ internal static class ScalarFunctionRegistry
             new GreatestLeastFunction("greatest", greatest: true),
             new GreatestLeastFunction("least", greatest: false),
             new HashFunction(),
+            new EvaluatedNullFunction(),
 
             // String.
             new UpperLowerFunction("upper", isUpper: true),
@@ -158,6 +160,9 @@ internal static class ScalarFunctionRegistry
             new RegexpReplaceFunction(),
             new RegexpSubstrFunction(),
             new PrintfFunction(),
+            new StrlenFunction(),
+            new LeftRightFunction("left", left: true),
+            new LeftRightFunction("right", left: false),
 
             // Numeric.
             new AbsFunction(),
@@ -192,6 +197,10 @@ internal static class ScalarFunctionRegistry
         map["substr"] = map["substring"];
         map["ceiling"] = map["ceil"];
         map["pow"] = map["power"]; // DuckDB's other name
+        map["char_length"] = map["length"]; // DuckDB's (and the standard's) other names of LENGTH
+        map["character_length"] = map["length"];
+        map["instr"] = map["strpos"]; // DuckDB's instr(s, sub) is strpos(s, sub)
+        map["date_diff"] = map["datediff"]; // DuckDB's other name
         return map;
     }
 }

@@ -246,10 +246,10 @@ public sealed class Lexer
         var folded = raw.ToLowerInvariant();
         if (Keywords.TryGetValue(folded, out var kw))
         {
-            return new Token(kw, folded, start);
+            return new Token(kw, folded, start) { Spelling = raw };
         }
 
-        return new Token(TokenKind.Identifier, folded, start);
+        return new Token(TokenKind.Identifier, folded, start) { Spelling = raw };
     }
 
     private Token LexQuotedIdentifier(SourcePosition start)
