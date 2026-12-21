@@ -104,6 +104,14 @@ public partial class DbspNetSettingsTests
     }
 
     [Fact]
+    public void TheRecursionLimit_ParsesAndDefaultsTo10000()
+    {
+        Assert.Equal(10_000, new DbspNetSettings().RecursionLimit);
+        Assert.Equal(500, Parse(("DBSPNET_RECURSION_LIMIT", "500")).RecursionLimit);
+        Assert.Null(Parse(("DBSPNET_RECURSION_LIMIT", "off")).RecursionLimit);
+    }
+
+    [Fact]
     public void TheIvmBenchServerEnvironment_Parses()
     {
         // ivm-bench docker/docker-compose.benchmark.dbspnet.yml: the server container's environment.
@@ -199,6 +207,8 @@ public partial class DbspNetSettingsTests
     [InlineData("DBSPNET_STALL_TIMEOUT_SECS", "ten minutes")]
     [InlineData("DBSPNET_STALL_TIMEOUT_SECS", "31536001")]
     [InlineData("DBSPNET_STALL_TIMEOUT_SECS", "9223372036854775807")]
+    [InlineData("DBSPNET_RECURSION_LIMIT", "0")]
+    [InlineData("DBSPNET_RECURSION_LIMIT", "unbounded")]
     public void AnOutOfRangeValue_Fails(string name, string value)
     {
         var problem = Assert.Single(Problems((name, value)));

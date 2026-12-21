@@ -5204,7 +5204,7 @@ public static partial class PlanToCircuit
         CompileContext ctx) =>
         CompileRecursiveCteFixpoint(
             builder, plan, LoopInputs(builder, plan, ctx), ctx.TableSchemas, ctx.Codec, ctx.SnapshotCodecs,
-            RecursiveSpineConfig(ctx.Options));
+            ctx.Options.ResolvedRecursionLimit, RecursiveSpineConfig(ctx.Options));
 
     /// <summary>
     /// The streams a recursive CTE's loop imports, by name: the tables and views of
@@ -5263,6 +5263,7 @@ public static partial class PlanToCircuit
         IReadOnlyDictionary<string, Schema> tableSchemas,
         IRowCodec<StructuralRow> codec,
         ISqlSnapshotCodecs? snapshotCodecs,
+        int maxIterations,
         SpineImportConfig<StructuralRow>? spineConfig = null)
     {
         var bodyCtx = new RecursiveBodyCtx(scans, tableSchemas, codec, snapshotCodecs);
@@ -5284,7 +5285,8 @@ public static partial class PlanToCircuit
                 return (baseStream, stepStream);
             },
             resultCodec,
-            spineConfig);
+            spineConfig,
+            maxIterations);
     }
 
     /// <summary>Inputs the recursive-body compiler threads through its recursion.</summary>

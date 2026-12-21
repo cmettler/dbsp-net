@@ -175,8 +175,12 @@ reflect that shape, not a backlog.
   - no nested recursion (recursive CTE inside recursive CTE)
   - set semantics (duplicates collapsed per iteration) — deliberate
     deviation from strict `UNION ALL` bag semantics to guarantee termination
-    on finite inputs; a 10,000-iteration safety cap throws if a query
-    diverges regardless
+    on finite inputs. A limit of 10,000 iterations per step fails the step if
+    a query diverges regardless, or if a derivation is longer than that (a
+    chain of more edges, for a transitive closure); `DBSPNET_RECURSION_LIMIT`
+    or `CompileOptions.RecursionLimit` sets it, and `off`
+    (`CompileOptions.NoRecursionLimit`) lifts it, as Feldera and DuckDB have
+    none
 - `CROSS JOIN` and non-equi `INNER JOIN` — **implemented**. A join with no
   equi-key conjunct (`ON a.x > b.y`, `ON TRUE`, or the `CROSS JOIN` keyword,
   which desugars to `INNER JOIN ... ON TRUE` at parse time) builds a

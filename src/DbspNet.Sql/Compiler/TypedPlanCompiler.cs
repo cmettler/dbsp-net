@@ -1307,6 +1307,7 @@ public static partial class TypedPlanCompiler
             externalSchemas,
             StructuralRowCodec.Instance,
             ctx.SnapshotCodecs,
+            ctx.Options.ResolvedRecursionLimit,
             PlanToCircuit.RecursiveSpineConfig(ctx.Options));
 
         // Lift the structural output to typed via MapRows. Cost is
