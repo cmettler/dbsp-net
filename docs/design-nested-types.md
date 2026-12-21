@@ -84,7 +84,22 @@ Logicanet prints as DuckDB structs):
   `{Abc: x}`, `STRUCT(Abc INT)`), as DuckDB keeps it, which its text shows (`{'Abc': 1}`); the other dialects fold
   it to lower case, as every unquoted identifier (2026-12-21, design-hugeint.md). Two struct types that differ only
   in a name's case are equal, as in DuckDB: a cast between them casts nothing and keeps the value's names, and a
-  common type takes the first one's. Its value is a `StructuralRow` of the field values, so equality and hashing are a
+  common type takes the names of the first type folded into it, as DuckDB's (`CombineStructTypes`, the left one's):
+  COALESCE, GREATEST, LEAST and a list's elements fold from their first value, a UNION's columns from its first
+  branch, and a CASE, under `SqlDialect.DuckDb`, from its ELSE, then each WHEN in order, as DuckDB's binder does
+  (`CASE WHEN k > 1 THEN {abc: i} ELSE {Abc: k} END` is `{'Abc': …}`; without an ELSE, or with an untyped NULL
+  there, the first WHEN's; the other dialects fold from the first WHEN). The names live in the type, not in the
+  value, so a plan node or an expression stands for another only where their types are equal with every name spelled
+  alike (`SqlType.EqualsExactly`, which `PlanCse` and the resolver's aggregate dedupe use: two branches `{Abc: i}` and
+  `{abc: i}` were shared and the second printed the first's names; 2026-12-21). Where DuckDB differs, not followed
+  (documented 2026-12-21): a UNION's branch keeps its own names below its top level in DuckDB, a struct inside a LIST
+  or a STRUCT (`[{Abc: i}] UNION ALL [{abc: k}]` prints `[{'abc': …}]` for the second branch, `{o: {Abc: i}}` and
+  `{O: {abc: k}}` `{'o': {'abc': …}}`; at the top level the union's names), where DbspNet gives every row the union's
+  names, as the names live in the column's type; a join on struct equality (`ON a.x = b.y`, x `{abc}`, y `{Abc}`) prints b.y with a.x's names in
+  DuckDB, its own here; and within one SELECT DuckDB's optimizer shares expressions that are equal but for a name's
+  case (its common-subexpression pass in a projection, its binder's one aggregate for equal aggregates), so
+  `CAST({Abc: i} AS VARCHAR), CAST({abc: i} AS VARCHAR)` prints `{'Abc': …}` twice there, and each its own here.
+  Its value is a `StructuralRow` of the field values, so equality and hashing are a
   row's, by content: a NULL field equals a NULL field, as in DuckDB, for join keys, `GROUP BY`,
   `DISTINCT`. Ordering (`SqlValueOrder`): field by field, a NULL field above every value, as in
   DuckDB; the spine traces' storage order (`StructuralRowComparer`) recurses into a struct.

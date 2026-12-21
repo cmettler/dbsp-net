@@ -107,6 +107,12 @@ public class DecimalAggregatesDuckDbTests
             "WHERE NOT EXISTS (SELECT 1 FROM t i WHERE i.g = o.g AND i.c > 99999999) GROUP BY o.g" },
         { "a-correlated-max-beside-a-selection", "SELECT o.g, AVG(o.f) AS af, COUNT(*) AS n FROM t o WHERE o.a > -100 " +
             "AND COALESCE((SELECT MAX(i.a) FROM t i WHERE i.g = o.g), 0) > -1000 GROUP BY o.g" },
+        // After the review of de325f2 (2026-12-21): a filter above a select list's correlated subquery whose delim join
+        // DuckDB keeps anyway is pushed into it first, and proves nothing.
+        { "a-filter-above-a-select-lists-exists", "SELECT g, AVG(f) AS af, COUNT(*) AS n FROM (SELECT o.*, (EXISTS (SELECT 1 FROM t i WHERE i.g = o.g)) AS m " +
+            "FROM t o WHERE o.a > -100) s WHERE f > -100000 GROUP BY g" },
+        { "a-filter-above-a-select-lists-count", "SELECT g, AVG(f) AS af, COUNT(*) AS n FROM (SELECT o.*, ((SELECT COUNT(*) FROM t i WHERE i.g = o.g) >= 0) AS m " +
+            "FROM t o) s WHERE f > -100000 GROUP BY g" },
         { "rewritten-filters", "SELECT g, AVG(b) AS ab, AVG(c) AS ac, COUNT(*) AS n FROM t WHERE (-b < 100000 OR false) AND c IS DISTINCT FROM NULL GROUP BY g" },
 
         // A correlated subquery's aggregate is grouped by the outer value (the function); an uncorrelated one is not.

@@ -265,11 +265,16 @@ under `SqlDialect.DuckDb` they are now DuckDB's (`EndToEnd/DuckDbTypesDuckDbTest
     types are equal then, so the value keeps its names (`{'abc': 1}::STRUCT(ABC INTEGER)` is `{'abc': 1}`). The other
     dialects fold such a name to lower case, as every unquoted identifier. The parser reads the dialect in force while
     it parses (`Parser.ExpectStructFieldName`); a table's `ROW(…)` column keeps its folded leaf columns.
-  - An aggregate written with `FILTER (WHERE p)` computes its argument on every row, as DuckDB computes the
-    arguments in a projection below the aggregate: `COUNT(i // z) FILTER (WHERE z <> 0)` raises DuckDB's division by
-    zero where z is 0, also SUM, MIN, `COUNT(DISTINCT …)`, `arg_max`, `string_agg` and the quantiles
-    (`Resolver.EvaluatedBeforeTheFilter`: the filter's `CASE WHEN p THEN x END` gets `ELSE $evaluated_null(x)` where x may
-    raise; a column or a constant is left as it was). The other dialects compute x only where p holds.
+  - An aggregate written with `FILTER (WHERE p)` computes its argument only for the rows that pass the filter, in
+    every dialect (the parser's `CASE WHEN p THEN x END`). DuckDB computes an aggregate's arguments in a projection
+    below the aggregate, but only for the rows that reach that projection after its optimizer has pushed filters on the
+    group's keys below the aggregate (`HAVING k > 1`, a `WHERE` on the key of a derived table, a join on it) and has
+    dropped the aggregates nobody reads (`SELECT k FROM (… SUM(i // z) FILTER (WHERE z <> 0) …)`, `COUNT(*)` over it,
+    `LIMIT 0`). So DuckDB may raise for a row the FILTER drops, `COUNT(i // z) FILTER (WHERE z <> 0)` read for every
+    group raising its division by zero where z is 0, and in those other shapes it does not. DbspNet cannot mirror which
+    rows reach DuckDB's projection, and a step that fails where DuckDB returns rows is worse than one that returns rows
+    where DuckDB raises, so it does not raise for a row the filter drops (decided 2026-12-21; de325f2 computed the
+    argument on every row under DuckDB's dialect, which failed the step in the shapes above).
   - DuckDB's `strlen` (UTF-8 bytes), `char_length` and `character_length` (`length`), `instr` (`strpos`), `left` and
     `right` (code points; a negative count all but that many, `left` past 2^32 - 1 DuckDB's `Substring length outside of
     supported range (> 4294967295)`) and `second` (of a TIMESTAMP, TIME, DATE (0) or INTERVAL) in every dialect, with
@@ -277,6 +282,38 @@ under `SqlDialect.DuckDb` they are now DuckDB's (`EndToEnd/DuckDbTypesDuckDbTest
   - A cast over a group's keys and aggregates goes through the resolver's checks as a row's cast does: outside DuckDB's
     dialect `CAST(list(s) AS VARCHAR)` is refused as documented, and `CAST(max(k) AS INTEGER[])` is `cannot cast
     INTEGER to INTEGER[]` (DuckDB: `Unimplemented type for cast (INTEGER -> INTEGER[])`), not a compile error.
+
+- **From the review of de325f2** (2026-12-21), under `SqlDialect.DuckDb` unless said otherwise (`Sql/DuckDbValuesTests`,
+  `Sql/JoinUsingTests`, `Sql/DecimalAggregateTests`; over random histories `EndToEnd/DuckDbTypesDuckDbTests`, now on a
+  program and a parallel program too, `EndToEnd/OuterJoinFiltersDuckDbTests` and `EndToEnd/DecimalAggregatesDuckDbTests`):
+  - An aggregate written with `FILTER` computes its argument only where the filter holds again, in every dialect
+    (above; de325f2 failed the step where DuckDB returns rows).
+  - DuckDB's common DECIMAL type of a set operation's column reads every form of branch, not only a plain SELECT list:
+    a SELECT DISTINCT, a `*` over a table, a derived table or VALUES, a column of a derived table or of an ordinary CTE
+    read through the query that makes it (so `SELECT q.c FROM (SELECT 0.5 AS c) q UNION ALL SELECT d FROM t` of a
+    `DECIMAL(5,2)` d is DuckDB's `DECIMAL(5,2)` 0.50, where DbspNet took the literal's `DECIMAL(38,1)` and cut d to one
+    digit), a join's side, a nested set operation and an `ORDER BY … LIMIT`'s query (`Resolver.BranchValue`). A
+    `DECIMAL(38,0)` beside `0.5` is a `DECIMAL(38,0)` in each, so a 38-digit value fits. A view's column is taken at its
+    type, as a column is everywhere in this analysis (a decimal literal inside a view stays DbspNet's width).
+  - A CASE's STRUCT field names are its ELSE's (design-nested-types.md).
+  - An untyped NULL argument is bound as DuckDB binds it: `ROUND(x, NULL)` is a NULL of x's type, of no type for a
+    DECIMAL (DuckDB's `"NULL"`; a SMALLINT's or TINYINT's an INTEGER here, as DbspNet holds them); `ROUND(NULL, n)` a
+    BIGINT; `left`, `right`, `instr`, `strpos` and `position` a VARCHAR and a BIGINT or two VARCHARs, so NULL. The
+    other dialects refuse them as before. A string literal as ROUND's precision is cast to an INTEGER as DuckDB casts its
+    STRING_LITERAL (`ROUND(d, '2.5')` rounds to 3 digits; `'x'` is `Failed to cast value: Could not convert string 'x'
+    to INT32`; a VARCHAR column stays DuckDB's binder error).
+  - `5.e1`, `5.E1`, `5.e-1` and `5.e+1` are DOUBLEs, as DuckDB lexes them; a letter after `5.` without digits after it
+    is still a field (`5.e`).
+  - A cast DuckDB has no function for, between numbers, BOOLEAN, DATE, TIME, TIMESTAMP and INTERVAL (an INTEGER to a
+    DATE, a DATE to an INTEGER or a TIME, a number to a TIMESTAMP or an INTERVAL, a TIMESTAMP to a DECIMAL, an INTERVAL
+    to a number), is the resolver's refusal with DuckDB's message (`Unimplemented type for cast (INTEGER -> DATE)`),
+    over a row and over a group's aggregates alike (`CAST(max(i) AS DATE)` was a compile-time
+    `InvalidOperationException`), and under `TRY_CAST` a NULL. DuckDB raises it only for a value that is not NULL (a
+    NULL, or no row, gives NULL); DbspNet refuses the query, as for a cast to BOOLEAN. A number to a TIMESTAMP, which
+    DuckDB refuses, stays DbspNet's microseconds (Feldera's milliseconds) in the other dialects. In every dialect a cast
+    DbspNet's compilers cannot build is refused when resolved (`cannot cast INTEGER to DATE`), not when compiled; so is
+    a TIMESTAMP to a TIME, which DuckDB has and DbspNet lacks (not built).
+  - `JOIN … USING`'s `SELECT *` has DuckDB's columns in DuckDB's order (docs/skipped.md).
 
 What still differs, and why:
 
@@ -395,7 +432,13 @@ DECIMALs (`SELECT DISTINCT COALESCE(CAST(x AS DECIMAL(5,2)), CAST(k AS DECIMAL(4
 DOUBLE under DuckDB's dialect (2.68 written before, DuckDB's 2.67 now) or of `datediff('week', …)` holds the old values,
 and the program run on from it retracts rows by the new ones, so such a program must start from empty state after the
 upgrade (release notes say which). The partition fingerprint is unchanged by all of them: no partition hash changed
-(docs/design-structural-parallel.md §11.2 for the nested one).
+(docs/design-structural-parallel.md §11.2 for the nested one). The review of de325f2 (2026-12-21) adds, under
+`SqlDialect.DuckDb`: a set operation's DECIMAL column whose branch is not a plain SELECT list (DuckDB's common type
+now), a CASE's STRUCT field names (the ELSE's now), and the columns of a `JOIN … USING`'s `SELECT *` (DuckDB's order:
+another column at a position, so another name and type there); a state of a program that held one has another
+schema fingerprint, and its snapshot is refused as above. Its other changes give a value where DbspNet refused the
+query or failed the step, refuse a query DbspNet compiled, or share fewer plan nodes (two branches that differ in a
+name's case), which changes the program's operators; none changes a stored type.
 
 ## Tests
 

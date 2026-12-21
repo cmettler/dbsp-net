@@ -7,6 +7,7 @@ using DbspNet.Core.Collections;
 using DbspNet.Sql.Compiler;
 using DbspNet.Sql.Optimizer;
 using DbspNet.Sql.Plan;
+using DbspNet.Sql.TypeSystem;
 using DuckDB.NET.Data;
 
 namespace DbspNet.Tests.EndToEnd;
@@ -17,7 +18,8 @@ namespace DbspNet.Tests.EndToEnd;
 /// typed, structural and spine; the optimized plan; a serial and a parallel program, which optimize) and the
 /// batch oracle equal DuckDB's rows. A conjunct on a NULL-padded side must stay above the join: below it, it
 /// keeps the side's rows from matching, and the join pads them instead of dropping them. The values are few and
-/// often NULL, so rows match, miss and pad.
+/// often NULL, so rows match, miss and pad. The same, under DuckDB's dialect, for <c>JOIN … USING</c>'s columns and
+/// their order (2026-12-21).
 /// </summary>
 public class OuterJoinFiltersDuckDbTests
 {
@@ -61,12 +63,34 @@ public class OuterJoinFiltersDuckDbTests
         { "full-under-an-aggregate", "SELECT b.g, COUNT(*) AS n FROM a FULL JOIN b ON a.g = b.g WHERE a.v = 1 GROUP BY b.g" },
     };
 
+    /// <summary>
+    /// <c>JOIN … USING</c> under <see cref="SqlDialect.DuckDb"/>, whose <c>SELECT *</c> has DuckDB's columns in DuckDB's
+    /// order (2026-12-21): the left side's in their order, the USING column merged where the left side has it (here not
+    /// first), then the right side's others; RIGHT takes the right side's value, FULL the first that is not NULL.
+    /// </summary>
+    public static TheoryData<string, string> UsingQueries => new()
+    {
+        { "using-inner", "SELECT * FROM a JOIN b USING (v)" },
+        { "using-left", "SELECT * FROM a LEFT JOIN b USING (v)" },
+        { "using-right", "SELECT * FROM a RIGHT JOIN b USING (v)" },
+        { "using-full", "SELECT * FROM a FULL JOIN b USING (v)" },
+        { "using-two-columns-out-of-order", "SELECT * FROM a FULL JOIN b USING (v, g)" },
+        { "using-left-star", "SELECT a.* FROM a LEFT JOIN b USING (v)" },
+        { "using-filtered", "SELECT * FROM a RIGHT JOIN b USING (v) WHERE a.g IS NOT NULL OR v > 0" },
+    };
+
     [Theory]
     [MemberData(nameof(Queries))]
-    public void EveryStep_EqualsDuckDb(string name, string sql)
+    public void EveryStep_EqualsDuckDb(string name, string sql) => EveryStep(name, sql, SqlDialect.Default);
+
+    [Theory]
+    [MemberData(nameof(UsingQueries))]
+    public void EveryStep_UnderDuckDbsDialect_EqualsDuckDb(string name, string sql) => EveryStep(name, sql, SqlDialect.DuckDb);
+
+    private static void EveryStep(string name, string sql, SqlDialect dialect)
     {
         string[] program = [TableA, TableB, "CREATE VIEW v AS " + sql];
-        var plan = SqlProgram.Resolve(program, new HashSet<string>(["v"])).Views.Single(v => v.ViewName == "v").Query;
+        var plan = SqlProgram.Resolve(program, new HashSet<string>(["v"]), dialect: dialect).Views.Single(v => v.ViewName == "v").Query;
 
         // A row: its table, and g and v each NULL (-1) or 0 to 2.
         var genRow = Gen.Select(Gen.Bool, Gen.Int[-1, 2], Gen.Int[-1, 2]);
@@ -77,7 +101,7 @@ public class OuterJoinFiltersDuckDbTests
             duck.Open();
             Execute(duck, TableA);
             Execute(duck, TableB);
-            var engines = Enum.GetValues<CompilePath>().ToDictionary(p => p, p => Engine.Of(p, plan, program));
+            var engines = Enum.GetValues<CompilePath>().ToDictionary(p => p, p => Engine.Of(p, plan, program, dialect));
             try
             {
                 var bags = new Dictionary<string, Dictionary<string, (object?[] Row, long Count)>>
@@ -205,15 +229,15 @@ public class OuterJoinFiltersDuckDbTests
             _parallel = parallel;
         }
 
-        public static Engine Of(CompilePath path, LogicalPlan plan, string[] program)
+        public static Engine Of(CompilePath path, LogicalPlan plan, string[] program, SqlDialect dialect)
         {
             var outputs = new HashSet<string>(["v"]);
             switch (path)
             {
                 case CompilePath.Program:
-                    return new Engine(null, SqlProgram.Compile(program, outputs), null);
+                    return new Engine(null, SqlProgram.Compile(program, outputs, dialect: dialect), null);
                 case CompilePath.ParallelProgram:
-                    Assert.True(SqlProgram.TryCompileParallel(program, outputs, 2, out var parallel));
+                    Assert.True(SqlProgram.TryCompileParallel(program, outputs, 2, out var parallel, dialect: dialect));
                     return new Engine(null, null, parallel);
             }
 

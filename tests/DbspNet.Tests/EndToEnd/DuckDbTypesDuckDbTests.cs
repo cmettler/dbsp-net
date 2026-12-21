@@ -18,14 +18,15 @@ namespace DbspNet.Tests.EndToEnd;
 /// DATE arithmetic, a DECIMAL without precision, the integer types of the string and list positions and lengths,
 /// ROUND, FLOOR, CEIL and SIGN, EXTRACT(SECOND), the common type of two DECIMALs, COUNT of an argument that raises, the
 /// range checks inside a cast to a LIST or a STRUCT, and a LIST or a STRUCT cast to VARCHAR. After every step of random
-/// multiset inserts and deletes, every compile path's accumulated rows of <c>hash()</c> of each column equal DuckDB's
+/// multiset inserts and deletes, every compile path's (the plan typed, structural, spine and optimized; a program and a
+/// parallel program on two workers, which optimize) accumulated rows of <c>hash()</c> of each column equal DuckDB's
 /// (a hash is bit for bit DuckDB's, so it differs where the type or the value does), and every column's type is
 /// DuckDB's (<c>DESCRIBE</c>; DuckDB's TINYINT, SMALLINT and UBIGINT are DbspNet's INTEGER and HUGEINT). A step DuckDB
 /// refuses must be refused by every path, its message holding the path's; that ends the history. Table <c>u</c> holds
 /// <c>t</c>'s columns the typed compiler's rows hold, so its queries run on the typed path. The review of d16a480
 /// (2026-12-21) added TIMESTAMP - DATE and DuckDB's <c>date_diff</c>, ROUND's folded precision and its rounding of a
 /// DOUBLE, a REAL and a SMALLINT or TINYINT, the messages of a cast to an integer, STRUCT field names as written, the
-/// string functions and <c>second</c>, and an aggregate's argument computed before its FILTER.
+/// string functions and <c>second</c>, and aggregates written with FILTER.
 /// </summary>
 public class DuckDbTypesDuckDbTests
 {
@@ -35,6 +36,8 @@ public class DuckDbTypesDuckDbTests
         Structural,
         Spine,
         Optimized,
+        Program,
+        ParallelProgram,
     }
 
     private const string Ddl =
@@ -125,10 +128,30 @@ public class DuckDbTypesDuckDbTests
         { "string-functions", "SELECT g, char_length(s), character_length(s), strlen(s), instr(s, 'b'), left(s, i), right(s, i), left(s, -2), right(s, 2), " +
             "second(CAST(d AS TIMESTAMP) + INTERVAL '75' SECOND), second(d), second(INTERVAL '90' SECOND * i) FROM t" },
         { "typed-string-functions", "SELECT g, strlen(s), char_length(s), character_length(s) - 1 FROM u" },
-        // An aggregate's argument is computed on every row, before the FILTER (DuckDB computes it in a projection).
+        // Aggregates written with FILTER, whose arguments cannot raise (DbspNet computes one only where the filter holds,
+        // DuckDB may compute it for the rows the filter drops: DuckDbValuesTests).
         { "aggregate-filter", "SELECT g, count(i // 2) FILTER (WHERE z > 0), min(abs(i)) FILTER (WHERE i > 0), count(i) FILTER (WHERE i > 0) FROM u GROUP BY g" },
         { "aggregate-filter-structural", "SELECT g, sum(i * 2) FILTER (WHERE z <> 0), max(i // 3) FILTER (WHERE z > 0), count(DISTINCT i % 7) FILTER (WHERE z < 2) FROM t GROUP BY g" },
-        { "aggregate-filter-raises", "SELECT g, count(g // z) FILTER (WHERE z <> 0) FROM u GROUP BY g" },
+
+        // The review of de325f2 (2026-12-21). Two branches that differ only in the case of a STRUCT field name are not
+        // one: each shows its own names (the optimizer shared them, and the second printed the first's names).
+        { "struct-names-in-two-branches", "SELECT g, s FROM (SELECT g, CAST({Abc: i} AS VARCHAR) AS s FROM t UNION ALL SELECT g, CAST({abc: i} AS VARCHAR) FROM t) q" },
+        { "struct-names-in-two-derived-tables", "SELECT g, s FROM (SELECT g, CAST(x AS VARCHAR) AS s FROM (SELECT g, CAST(ROW(i) AS STRUCT(Abc INTEGER)) AS x FROM t) a " +
+            "UNION ALL SELECT g, CAST(y AS VARCHAR) FROM (SELECT g, CAST(ROW(i) AS STRUCT(aBC INTEGER)) AS y FROM t) b) q" },
+        { "struct-names-in-two-aggregates", "SELECT g, s FROM (SELECT g, CAST(max(x) AS VARCHAR) AS s FROM (SELECT g, {Abc: i} AS x FROM t) a GROUP BY g " +
+            "UNION ALL SELECT g, CAST(max(y) AS VARCHAR) FROM (SELECT g, {abc: i} AS y FROM t) b GROUP BY g) q" },
+        { "struct-names-in-two-distincts", "SELECT g, s FROM (SELECT g, CAST(x AS VARCHAR) AS s FROM (SELECT DISTINCT g, [{Abc: i}] AS x FROM t) a " +
+            "UNION ALL SELECT g, CAST(y AS VARCHAR) FROM (SELECT DISTINCT g, [{abc: i}] AS y FROM t) b) q" },
+        // A CASE's STRUCT names are its ELSE's, as DuckDB's binder folds its type from the ELSE.
+        { "struct-names-of-a-case", "SELECT g, CAST(CASE WHEN z > 0 THEN {abc: i} WHEN z < 0 THEN {aBc: g} ELSE {Abc: z} END AS VARCHAR), " +
+            "CAST(CASE WHEN z > 0 THEN [{abc: i}] ELSE [{Abc: g}] END AS VARCHAR), CAST(CASE WHEN z > 0 THEN {abc: i} END AS VARCHAR) FROM t" },
+        // DuckDB's common DECIMAL type of a set operation, whatever form its branches have (DbspNet types a decimal
+        // literal wider, so a hash, DESCRIBE and a cut scale show where it is not read through).
+        { "set-op-decimal-distinct-branch", "SELECT g, c FROM (SELECT DISTINCT g, w AS c FROM t UNION ALL SELECT g, 0.5 FROM t) q" },
+        { "set-op-decimal-star-branch", "SELECT g, c FROM (SELECT * FROM (SELECT g, w AS c FROM t) a UNION ALL SELECT g, 0.125 FROM t) q" },
+        { "set-op-decimal-derived-literal", "SELECT g, c FROM (SELECT x.g, x.c FROM (SELECT g, 0.5 AS c FROM t) x UNION ALL SELECT g, m FROM t) q" },
+        { "set-op-decimal-nested", "SELECT g, c FROM (SELECT g, m AS c FROM t UNION ALL SELECT g, 0.125 FROM t INTERSECT SELECT g, 0.125 FROM t) q" },
+        { "set-op-decimal-values-branch", "SELECT g, c FROM (SELECT g, w AS c FROM t UNION ALL VALUES (1, 0.5)) q" },
     };
 
     [Theory]
@@ -152,7 +175,10 @@ public class DuckDbTypesDuckDbTests
             Execute(duck, Ddl);
             Execute(duck, TypedDdl);
             Assert.Equal(DescribeTypes(duck, sql), types);
-            var queries = Enum.GetValues<CompilePath>().ToDictionary(p => p, p => Compile(hashed.Plan, p));
+            // A constant relation (VALUES) keeps a program off the parallel compile, which refuses it.
+            var engines = Enum.GetValues<CompilePath>()
+                .Where(p => p != CompilePath.ParallelProgram || !sql.Contains("VALUES", StringComparison.Ordinal))
+                .ToDictionary(p => p, p => Engine.Of(p, hashed.Plan, hashed.DuckDb));
 
             // hash() compiles structurally only, so over u the query itself also runs on the typed path, where it must
             // give the structural path's rows (whose hashes are DuckDB's) and raise where DuckDB raises.
@@ -160,132 +186,204 @@ public class DuckDbTypesDuckDbTests
                 ? new[] { Compile(plan, CompilePath.Typed), Compile(plan, CompilePath.Structural) }
                 : [];
             var plainAccumulated = plain.Select(_ => ZSet<StructuralRow, Z64>.Empty).ToArray();
-            var accumulated = queries.Keys.ToDictionary(p => p, _ => ZSet<StructuralRow, Z64>.Empty);
             var bag = new Dictionary<string, (object?[] Row, long Count)>(StringComparer.Ordinal);
             var history = new List<string>();
-            for (var s = 0; s < steps.Length; s++)
+            try
             {
-                var delta = new Dictionary<string, (object?[] Row, long Weight)>(StringComparer.Ordinal);
-                foreach (var ((g, picks), kind, pick) in steps[s])
+                for (var s = 0; s < steps.Length; s++)
                 {
-                    object?[] row;
-                    long weight;
-                    if (kind < 6 || bag.Count == 0)
+                    var delta = new Dictionary<string, (object?[] Row, long Weight)>(StringComparer.Ordinal);
+                    foreach (var ((g, picks), kind, pick) in steps[s])
                     {
-                        row = kind < 2 && bag.Count > 0 ? bag.Values.ElementAt(pick % bag.Count).Row : NewRow(g, picks);
-                        weight = 1;
-                    }
-                    else
-                    {
-                        var e = bag.Values.ElementAt(pick % bag.Count);
-                        row = e.Row;
-                        weight = kind == 9 ? -e.Count : -1;
-                    }
+                        object?[] row;
+                        long weight;
+                        if (kind < 6 || bag.Count == 0)
+                        {
+                            row = kind < 2 && bag.Count > 0 ? bag.Values.ElementAt(pick % bag.Count).Row : NewRow(g, picks);
+                            weight = 1;
+                        }
+                        else
+                        {
+                            var e = bag.Values.ElementAt(pick % bag.Count);
+                            row = e.Row;
+                            weight = kind == 9 ? -e.Count : -1;
+                        }
 
-                    var key = string.Join("|", row.Select((v, c) => Literal(v, c)));
-                    var count = (bag.TryGetValue(key, out var have) ? have.Count : 0) + weight;
-                    if (count == 0)
-                    {
-                        bag.Remove(key);
-                    }
-                    else
-                    {
-                        bag[key] = (row, count);
-                    }
+                        var key = string.Join("|", row.Select((v, c) => Literal(v, c)));
+                        var count = (bag.TryGetValue(key, out var have) ? have.Count : 0) + weight;
+                        if (count == 0)
+                        {
+                            bag.Remove(key);
+                        }
+                        else
+                        {
+                            bag[key] = (row, count);
+                        }
 
-                    delta[key] = (row, (delta.TryGetValue(key, out var d) ? d.Weight : 0) + weight);
-                }
-
-                history.Add($"step {s}: " + string.Join(", ", delta.Where(x => x.Value.Weight != 0).Select(x => $"({x.Key}) {x.Value.Weight:+#;-#}")));
-                var changes = delta.Values.Where(x => x.Weight != 0).Select(x => (x.Row, x.Weight)).ToList();
-
-                Execute(duck, "DELETE FROM t");
-                Execute(duck, "DELETE FROM u");
-                var values = bag.Values.SelectMany(e => Enumerable.Repeat("(" + string.Join(", ", e.Row.Select((v, c) => Literal(v, c))) + ")", (int)e.Count)).ToList();
-                var typedValues = bag.Values.SelectMany(e => Enumerable.Repeat("(" + string.Join(", ", TypedColumns.Select(c => Literal(e.Row[c], c))) + ")", (int)e.Count)).ToList();
-                if (values.Count > 0)
-                {
-                    Execute(duck, "INSERT INTO t VALUES " + string.Join(", ", values));
-                    Execute(duck, "INSERT INTO u VALUES " + string.Join(", ", typedValues));
-                }
-
-                Dictionary<string, long>? expected;
-                string? duckError = null;
-                try
-                {
-                    expected = Query(duck, hashed.DuckDb);
-                }
-                catch (DuckDBException e)
-                {
-                    expected = null;
-                    duckError = e.Message;
-                }
-
-                foreach (var (path, q) in queries)
-                {
-                    if (changes.Count > 0 && q.Inputs.ContainsKey("t"))
-                    {
-                        q.Table("t").Push(changes);
+                        delta[key] = (row, (delta.TryGetValue(key, out var d) ? d.Weight : 0) + weight);
                     }
 
-                    if (changes.Count > 0 && q.Inputs.ContainsKey("u"))
+                    history.Add($"step {s}: " + string.Join(", ", delta.Where(x => x.Value.Weight != 0).Select(x => $"({x.Key}) {x.Value.Weight:+#;-#}")));
+                    var changes = delta.Values.Where(x => x.Weight != 0).Select(x => (x.Row, x.Weight)).ToList();
+
+                    Execute(duck, "DELETE FROM t");
+                    Execute(duck, "DELETE FROM u");
+                    var values = bag.Values.SelectMany(e => Enumerable.Repeat("(" + string.Join(", ", e.Row.Select((v, c) => Literal(v, c))) + ")", (int)e.Count)).ToList();
+                    var typedValues = bag.Values.SelectMany(e => Enumerable.Repeat("(" + string.Join(", ", TypedColumns.Select(c => Literal(e.Row[c], c))) + ")", (int)e.Count)).ToList();
+                    if (values.Count > 0)
                     {
-                        q.Table("u").Push([.. changes.Select(x => ((object?[])[.. TypedColumns.Select(c => x.Row[c])], x.Weight))]);
+                        Execute(duck, "INSERT INTO t VALUES " + string.Join(", ", values));
+                        Execute(duck, "INSERT INTO u VALUES " + string.Join(", ", typedValues));
                     }
 
-                    var where = $"{name}, {path} path, step {s}";
+                    Dictionary<string, long>? expected;
+                    string? duckError = null;
                     try
                     {
-                        q.Step();
+                        expected = Query(duck, hashed.DuckDb);
                     }
-                    catch (Exception e) when (duckError is not null && e is ArithmeticException or InvalidCastException or FormatException)
+                    catch (DuckDBException e)
                     {
-                        // The same error: DuckDB's message holds the path's, but for the value, which may be another failing
-                        // row's (the two engines read the rows in other orders).
+                        expected = null;
+                        duckError = e.Message;
+                    }
+
+                    foreach (var (path, engine) in engines)
+                    {
+                        var where = $"{name}, {path} path, step {s}";
+                        try
+                        {
+                            engine.Step(changes);
+                        }
+                        catch (Exception e) when (duckError is not null && Unwrap(e) is ArithmeticException or InvalidCastException or FormatException)
+                        {
+                            // The same error: DuckDB's message holds the path's, but for the value, which may be another failing
+                            // row's (the two engines read the rows in other orders).
+                            Assert.True(
+                                Numberless(duckError).Contains(Numberless(Unwrap(e).Message), StringComparison.Ordinal),
+                                $"{where}: DuckDB raised {duckError}, the path {Unwrap(e).Message}\n  " + string.Join("\n  ", history));
+                            continue;
+                        }
+
+                        Assert.True(expected is not null, $"{where}: DuckDB raised {duckError}, the path gave rows\n  " + string.Join("\n  ", history));
+                        var actual = Normalize(engine.View);
+                        Assert.True(Same(actual, expected!), $"{where}: expected {Show(expected!)}, got {Show(actual)}\n  " + string.Join("\n  ", history));
+                    }
+
+                    for (var i = 0; i < plain.Length; i++)
+                    {
+                        if (changes.Count > 0)
+                        {
+                            plain[i].Table("u").Push([.. changes.Select(x => ((object?[])[.. TypedColumns.Select(c => x.Row[c])], x.Weight))]);
+                        }
+
+                        var where = $"{name}, the query on the {(i == 0 ? "typed" : "structural")} path, step {s}";
+                        var failed = Record.Exception(() => plain[i].Step());
                         Assert.True(
-                            Numberless(duckError).Contains(Numberless(e.Message), StringComparison.Ordinal),
-                            $"{where}: DuckDB raised {duckError}, the path {e.Message}\n  " + string.Join("\n  ", history));
-                        continue;
+                            (failed is null) == (duckError is null),
+                            $"{where}: DuckDB raised {duckError ?? "nothing"}, the path {failed?.Message ?? "nothing"}\n  " + string.Join("\n  ", history));
+                        if (failed is null)
+                        {
+                            plainAccumulated[i] += plain[i].Current;
+                        }
                     }
 
-                    Assert.True(expected is not null, $"{where}: DuckDB raised {duckError}, the path gave rows\n  " + string.Join("\n  ", history));
-                    accumulated[path] += q.Current;
-                    var actual = Normalize(accumulated[path]);
-                    Assert.True(Same(actual, expected!), $"{where}: expected {Show(expected!)}, got {Show(actual)}\n  " + string.Join("\n  ", history));
-                }
-
-                for (var i = 0; i < plain.Length; i++)
-                {
-                    if (changes.Count > 0)
+                    if (plain.Length > 0 && expected is not null)
                     {
-                        plain[i].Table("u").Push([.. changes.Select(x => ((object?[])[.. TypedColumns.Select(c => x.Row[c])], x.Weight))]);
+                        Assert.True(
+                            plainAccumulated[0].Equals(plainAccumulated[1]),
+                            $"{name}, step {s}: the typed path's rows are not the structural path's\n  " + string.Join("\n  ", history));
                     }
 
-                    var where = $"{name}, the query on the {(i == 0 ? "typed" : "structural")} path, step {s}";
-                    var failed = Record.Exception(() => plain[i].Step());
-                    Assert.True(
-                        (failed is null) == (duckError is null),
-                        $"{where}: DuckDB raised {duckError ?? "nothing"}, the path {failed?.Message ?? "nothing"}\n  " + string.Join("\n  ", history));
-                    if (failed is null)
+                    if (expected is null)
                     {
-                        plainAccumulated[i] += plain[i].Current;
+                        // Every path raised as DuckDB did; a failed step leaves a circuit poisoned, so the history ends.
+                        break;
                     }
                 }
-
-                if (plain.Length > 0 && expected is not null)
+            }
+            finally
+            {
+                foreach (var engine in engines.Values)
                 {
-                    Assert.True(
-                        plainAccumulated[0].Equals(plainAccumulated[1]),
-                        $"{name}, step {s}: the typed path's rows are not the structural path's\n  " + string.Join("\n  ", history));
-                }
-
-                if (expected is null)
-                {
-                    // Every path raised as DuckDB did; a failed step leaves a circuit poisoned, so the history ends.
-                    return;
+                    engine.Dispose();
                 }
             }
         }, iter: 20);
+    }
+
+    private static Exception Unwrap(Exception e) => e is AggregateException { InnerExceptions: [var inner] } ? Unwrap(inner) : e;
+
+    /// <summary>One compile path of the hashed query: the plan compiled four ways, or the program of its SQL text
+    /// (<see cref="SqlProgram.Compile"/>, which optimizes, and <see cref="SqlProgram.TryCompileParallel"/> on two
+    /// workers); its rows so far.</summary>
+    private sealed class Engine : IDisposable
+    {
+        private readonly CompiledQuery? _query;
+        private readonly CompiledProgram? _program;
+        private readonly ParallelCompiledProgram? _parallel;
+        private ZSet<StructuralRow, Z64> _accumulated = ZSet<StructuralRow, Z64>.Empty;
+
+        private Engine(CompiledQuery? query, CompiledProgram? program, ParallelCompiledProgram? parallel)
+        {
+            _query = query;
+            _program = program;
+            _parallel = parallel;
+        }
+
+        public static Engine Of(CompilePath path, LogicalPlan plan, string sql)
+        {
+            string[] program = [Ddl, TypedDdl, "CREATE VIEW v AS " + sql];
+            var outputs = new HashSet<string>(["v"]);
+            switch (path)
+            {
+                case CompilePath.Program:
+                    return new Engine(null, SqlProgram.Compile(program, outputs, dialect: SqlDialect.DuckDb), null);
+                case CompilePath.ParallelProgram:
+                    Assert.True(SqlProgram.TryCompileParallel(program, outputs, 2, out var parallel, dialect: SqlDialect.DuckDb), $"not parallel: {sql}");
+                    return new Engine(null, null, parallel);
+            }
+
+            return new Engine(Compile(plan, path), null, null);
+        }
+
+        public ZSet<StructuralRow, Z64> View =>
+            _program?.Outputs["v"].CurrentView ?? _parallel?.Outputs["v"].CurrentView ?? _accumulated;
+
+        /// <summary>One step of <paramref name="changes"/> to <c>t</c>, and to <c>u</c> its columns.</summary>
+        public void Step(List<(object?[] Row, long Weight)> changes)
+        {
+            List<(object?[] Row, long Weight)> typed = [.. changes.Select(x => ((object?[])[.. TypedColumns.Select(c => x.Row[c])], x.Weight))];
+            if (changes.Count > 0)
+            {
+                foreach (var (table, rows) in new[] { ("t", changes), ("u", typed) })
+                {
+                    if (_query is not null && _query.Inputs.ContainsKey(table))
+                    {
+                        _query.Table(table).Push(rows);
+                    }
+                    else if (_program is not null && _program.Inputs.ContainsKey(table))
+                    {
+                        _program.Inputs[table].Push(rows);
+                    }
+                    else if (_parallel is not null && _parallel.Inputs.ContainsKey(table))
+                    {
+                        _parallel.Table(table).Push(rows);
+                    }
+                }
+            }
+
+            if (_query is not null)
+            {
+                _query.Step();
+                _accumulated += _query.Current;
+            }
+
+            _program?.Step();
+            _parallel?.Step();
+        }
+
+        public void Dispose() => _parallel?.Dispose();
     }
 
     /// <summary>The query with every column after the first hashed (all of them where it has one), for both sides:

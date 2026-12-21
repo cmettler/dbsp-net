@@ -426,7 +426,13 @@ reflect that shape, not a backlog.
   `select s1.* … using (symbol)` (a null qualifier was silently dropped by
   `t1.*`). Bare-name access is unaffected (an unqualified reference ignores the
   qualifier). Output order is SQL-standard: merged USING columns, then remaining
-  left, then remaining right. Supported for INNER / LEFT / RIGHT / FULL.
+  left, then remaining right. Supported for INNER / LEFT / RIGHT / FULL. Under
+  `SqlDialect.DuckDb` the order is DuckDB's (2026-12-21): the left side's columns in
+  their order, each USING column merged where the left side has it, then the right
+  side's others (`a(x, k, y) JOIN b(j, k, w) USING (k)` is `x, k, y, j, w`). Not
+  followed: DuckDB keeps both sides' own copies of a USING column for a qualified
+  star and name (`b.*` is `j, k, w`, `a.k` of an unmatched right row NULL), where
+  DbspNet has only the merged one, under the qualifier of the side it is taken from.
 - `VALUES (...), (...)` — **implemented** as a query (a statement, a view's
   body, a set operation's branch) and as `(VALUES ...) [AS] t[(a, b)]` in
   FROM: a constant relation (`ValuesPlan`), each column of the rows' common

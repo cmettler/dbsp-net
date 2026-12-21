@@ -487,6 +487,33 @@ public class DecimalAggregateTests
     public void AnAverage_IsDecidedAsDuckDbDecidesIt_AfterTheReviewOf55fc1c3(string sql, string expected) =>
         Assert.Equal(expected.Split(';'), Rows(sql, Groups));
 
+    /// <summary>
+    /// The review of de325f2 (2026-12-21), each expected row DuckDB 2.0.1's on <see cref="Groups"/>: a filter of the outer
+    /// columns above a select list's correlated subquery whose delim join DuckDB keeps anyway (an EXISTS beside a selection
+    /// of the outer rows, a count) is pushed into the join's outer side by DuckDB's planner before it decides, so it proves
+    /// nothing (it proved the column before).
+    /// </summary>
+    [Theory]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM (SELECT a.*, (EXISTS (SELECT 1 FROM t b WHERE b.g = a.g)) AS m FROM t a WHERE a.x > 0) s WHERE y > 0 GROUP BY g")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM (SELECT a.*, (NOT EXISTS (SELECT 1 FROM t b WHERE b.g = a.g)) AS m FROM t a WHERE a.x > 0) s WHERE y > 0 GROUP BY g")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM (SELECT a.*, ((SELECT COUNT(*) FROM t b WHERE b.g = a.g) >= 0) AS m FROM t a) s WHERE y > 0 GROUP BY g")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM (SELECT a.*, ((SELECT COUNT(*) FROM t b WHERE b.g = a.g) >= 0) AS m FROM t a WHERE a.x > 0) s WHERE y > 0 GROUP BY g")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM (SELECT a.*, ((SELECT COUNT(*) FROM t b WHERE b.g = a.g) >= 0) AS m FROM t a) s WHERE y > 0 AND m IS NOT NULL GROUP BY g")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM (SELECT a.*, (a.y >= (SELECT MAX(b.y) FROM t b WHERE b.g = a.g)) AS m FROM t a WHERE a.x > 0) s WHERE y > 0 GROUP BY g")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM (SELECT a.*, (EXISTS (SELECT 1 FROM t b WHERE b.g = a.g)) AS m FROM t a) s WHERE y > 0 GROUP BY g")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM (SELECT a.*, ((SELECT COUNT(*) FROM t b WHERE b.g = a.g) >= 0) AS m FROM t a) s WHERE y > 0 AND g = g GROUP BY g")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM (SELECT a.*, ((SELECT COUNT(*) FROM t b WHERE b.g = a.g) >= 0) AS m FROM t a) s WHERE y = x GROUP BY g")]
+    public void AFilterPushedIntoAKeptDelimJoin_ProvesNothing(string sql) =>
+        Assert.Equal(["1|" + Native + "|3"], Rows(sql, Groups));
+
+    /// <summary>An equality of two columns pushed into a delim join DuckDB keeps only where it is selected does not
+    /// select, so DuckDB removes the join and the equality proves (DuckDB 2.0.1's row on <see cref="Groups"/>).</summary>
+    [Fact]
+    public void AnEqualityPushedIntoADelimJoinKeptIfSelected_Proves() =>
+        Assert.Equal(
+            ["1|" + SumOverCount + "|3"],
+            Rows("SELECT g, AVG(y), COUNT(*) FROM (SELECT a.*, (SELECT MAX(b.y) FROM t b WHERE b.g = a.g) AS m FROM t a) s WHERE y = x GROUP BY g", Groups));
+
     /// <summary>At 38 digits the comparison's type narrows the digits before the point, as DuckDB's does, so its cast of
     /// the column does not move onto the constant: <c>z &gt; 1.000</c> of a <c>DECIMAL(38,2)</c> proves nothing, <c>z &gt;
     /// 1.00</c> does (2026-12-21, each DuckDB 2.0.1's).</summary>

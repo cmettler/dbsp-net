@@ -18,6 +18,25 @@ public abstract record SqlType(bool Nullable)
     public abstract SqlType WithNullable(bool nullable);
 
     public string Display => Nullable ? Name : Name + " NOT NULL";
+
+    /// <summary>
+    /// Whether <paramref name="other"/> is this type with every STRUCT field name spelled the same, byte for byte, inside
+    /// LISTs and STRUCTs too. <see cref="SqlStructType.Equals(SqlStructType?)"/> matches field names without regard to
+    /// case, as DuckDB's types do, which unification and casts follow; but a value's text shows its type's names as
+    /// written (and so a hash of the text), so a plan node or an expression may stand for another only where their types
+    /// are equal so
+    /// (<c>PlanCse</c>, 2026-12-21).
+    /// </summary>
+    public bool EqualsExactly(SqlType? other) => Equals(other) && SpelledAlike(this, other!);
+
+    private static bool SpelledAlike(SqlType a, SqlType b) => (a, b) switch
+    {
+        (SqlStructType x, SqlStructType y) => x.Fields.Count == y.Fields.Count
+            && x.Fields.Zip(y.Fields).All(f => string.Equals(f.First.Name, f.Second.Name, StringComparison.Ordinal)
+                && SpelledAlike(f.First.Type, f.Second.Type)),
+        (SqlListType x, SqlListType y) => SpelledAlike(x.Element, y.Element),
+        _ => true,
+    };
 }
 
 /// <summary>
