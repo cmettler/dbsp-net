@@ -1809,6 +1809,14 @@ public sealed class Parser
             throw Error(Peek(), "a scalar subquery is not supported as an IS [NOT] DISTINCT FROM operand");
         }
 
+        // A column against NULL is IS [NOT] NULL of it, as DuckDB's ComparisonSimplificationRule writes it (the same
+        // value; DuckDB's AVG proof reads x IS DISTINCT FROM NULL as x IS NOT NULL, 2026-12-21).
+        if ((a, b) is (ColumnReference, LiteralExpression { Kind: LiteralKind.Null })
+            or (LiteralExpression { Kind: LiteralKind.Null }, ColumnReference))
+        {
+            return new IsNullExpression(a is ColumnReference ? a : b, Negated: !isNotDistinct);
+        }
+
         var bothNull = new BinaryExpression(
             BinaryOperator.And,
             new IsNullExpression(a, Negated: false),
@@ -1843,7 +1851,7 @@ public sealed class Parser
         // IS TRUE falls back to FALSE; IS FALSE falls back to TRUE.
         var fallback = new LiteralExpression(LiteralKind.Boolean, !wantTrue);
         var coalesce = new FunctionCallExpression(
-            "coalesce", new Expression[] { b, fallback }, IsStar: false);
+            "coalesce", new Expression[] { b, fallback }, IsStar: false) { TruthTest = true };
         var baseExpr = wantTrue
             ? (Expression)coalesce
             : new UnaryExpression(UnaryOperator.Not, coalesce);

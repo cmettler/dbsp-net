@@ -896,12 +896,12 @@ public static class TypedExpressionCompiler
 
         if (srcClr == typeof(Utf8String) && IsNumericNonDecimal(dstClr))
         {
-            return PropagateUnary(operand, op => BuildUtf8ToNumeric(op, dstClr, cast.StrictIntegerText));
+            return PropagateUnary(operand, op => BuildUtf8ToNumeric(op, dstClr, cast.StrictIntegerText, cast.DuckDbText));
         }
 
         if (srcClr == typeof(Utf8String) && IsTemporal(dstClr))
         {
-            return PropagateUnary(operand, op => BuildUtf8ToTemporal(op, dstClr));
+            return PropagateUnary(operand, op => BuildUtf8ToTemporal(op, dstClr, cast.DuckDbText));
         }
 
         if (IsTemporal(srcClr) && dstClr == typeof(Utf8String))
@@ -970,13 +970,13 @@ public static class TypedExpressionCompiler
             Expression.Call(method, operand));
     }
 
-    private static Expression BuildUtf8ToNumeric(Expression operand, Type dstClr, bool strictInteger)
+    private static Expression BuildUtf8ToNumeric(Expression operand, Type dstClr, bool strictInteger, bool duckDb)
     {
-        var method = SqlCasts.Utf8ToNumericParser(dstClr, strictInteger) ?? throw Unsupported();
+        var method = SqlCasts.Utf8ToNumericParser(dstClr, strictInteger, duckDb) ?? throw Unsupported();
         return Expression.Call(method, operand);
     }
 
-    private static Expression BuildUtf8ToTemporal(Expression operand, Type dstClr)
+    private static Expression BuildUtf8ToTemporal(Expression operand, Type dstClr, bool duckDb)
     {
         if (dstClr == typeof(Date32))
         {
@@ -992,7 +992,7 @@ public static class TypedExpressionCompiler
             var t when t == typeof(Time64) =>
                 typeof(Time64).GetMethod(nameof(Time64.Parse), [typeof(string)])!,
             var t when t == typeof(Timestamp) =>
-                typeof(Timestamp).GetMethod(nameof(Timestamp.Parse), [typeof(string)])!,
+                typeof(Timestamp).GetMethod(duckDb ? nameof(Timestamp.ParseDuckDb) : nameof(Timestamp.Parse), [typeof(string)])!,
             _ => throw Unsupported(),
         };
         return Expression.Call(method, asString);

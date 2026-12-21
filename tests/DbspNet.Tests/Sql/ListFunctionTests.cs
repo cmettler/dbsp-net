@@ -320,6 +320,9 @@ public class ListFunctionTests
         { "list_median(s)", "b" },
         { "list_median([1, 2])", "1.5" },
         { "list_median([-1, -2])", "-1.5" },
+
+        // A list literal's elements are DuckDB's DECIMAL(2,1) (2026-12-21), so the median interpolates in it.
+        { "list_median([-1.1, -1.2])", "-1.1" },
         { "list_median([1, 2, 3])", "2" },
         { "list_median(n)", "[1, 2]" },
         { "list_median([true, false, true])", "true" },
@@ -434,8 +437,6 @@ public class ListFunctionTests
     [InlineData("list_avg([0.1::DOUBLE, 0.2, 0.3])", "0.19999999999999998")]
     // The variance from exact moments, rounded once (DuckDB's Welford update: 2.333333333333333).
     [InlineData("list_var_samp([1, 2, 4])", "2.3333333333333335")]
-    // A decimal literal is a DECIMAL(38, s) here, so its median interpolates in 128 bits (DuckDB's DECIMAL(2,1): -1.1).
-    [InlineData("list_median([-1.1, -1.2])", "-1.2")]
     // MIN and MAX of 0.0 and -0.0 keep the first (DuckDB the last: -0.0), as DbspNet's MIN and MAX.
     [InlineData("list_min([0.0::DOUBLE, -0.0::DOUBLE])", "0")]
     // An INTERVAL's whole days are written as days (DuckDB keeps an hour literal's hours: 25:00:00).
@@ -697,7 +698,7 @@ public class ListFunctionTests
     [InlineData("SELECT list_sum(l, 2) FROM t", "No function matches the given name and argument types 'list_sum(INTEGER[], INTEGER)'")]
     [InlineData("SELECT list_bool_and(l) FROM t", "'bool_and(INTEGER)'")]
     [InlineData("SELECT list_bit_and(d) FROM t", "'bit_and(DOUBLE PRECISION)'")]
-    [InlineData("SELECT list_bit_and([1.5]) FROM t", "'bit_and(DECIMAL(38,1))'")]
+    [InlineData("SELECT list_bit_and([1.5]) FROM t", "'bit_and(DECIMAL(2,1))'")]
     [InlineData("SELECT list_sum(s) FROM t", "'sum(VARCHAR)'")]
     [InlineData("SELECT list_avg(b) FROM t", "'avg(BOOLEAN)'")]
     [InlineData("SELECT list_product(b) FROM t", "'product(BOOLEAN)'")]
@@ -715,7 +716,7 @@ public class ListFunctionTests
     [InlineData("SELECT {'a': 1, 'b': 2}[2] FROM t", "struct_extract with an integer key can only be used on unnamed structs, use a string key instead")]
     [InlineData("SELECT row(1, 'x')[3] FROM t", "Key index 3 for struct_extract out of range - expected an index between 1 and 2")]
     [InlineData("SELECT list_zip(l)[1][0] FROM t", "Key index 0 for struct_extract out of range - expected an index between 1 and 1")]
-    [InlineData("SELECT list_select(l, [1.5]) FROM t", "'list_select(INTEGER[], DECIMAL(38,1)[])'")]
+    [InlineData("SELECT list_select(l, [1.5]) FROM t", "'list_select(INTEGER[], DECIMAL(2,1)[])'")]
     [InlineData("SELECT list_select(l, [1::HUGEINT]) FROM t", "'list_select(INTEGER[], HUGEINT[])'")]
     [InlineData("SELECT list_where(l, [1, 0]) FROM t", "'list_where(INTEGER[], INTEGER[])'")]
     [InlineData("SELECT list_grade_up(l, 'UP') FROM t", "Enum value: unrecognized value \"UP\" for enum \"OrderType\"")]

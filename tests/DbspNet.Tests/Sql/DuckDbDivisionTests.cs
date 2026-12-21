@@ -292,14 +292,16 @@ public class DuckDbDivisionTests
     [InlineData("e * NULL", "NULL")]
     public void Values_AreDuckDbs(string expression, string value) => Assert.Equal(value, One(expression));
 
-    /// <summary>A remainder past 38 digits only by DbspNet's wider types (a literal in a function, which DbspNet does not
-    /// type as DuckDB does) stays exact, in 38 digits, where DuckDB's narrower type holds it exactly too (DuckDB:
-    /// DECIMAL(35,33)).</summary>
-    [Fact]
-    public void ARemainderWideOnlyByDbspNetsTypes_StaysExact()
+    /// <summary>A remainder past 38 digits only by DbspNet's wider types (a literal DbspNet does not type as DuckDB does, a
+    /// scalar subquery's) stays exact, in 38 digits, where DuckDB's narrower type holds it exactly too. GREATEST's
+    /// literal is DuckDB's since 2026-12-21, so its remainder is DuckDB's DECIMAL(35,33).</summary>
+    [Theory]
+    [InlineData("GREATEST(e, 0.5) % 0.000000000000000000000000000000001", "DECIMAL(35,33)")]
+    [InlineData("(SELECT 0.5) % 0.000000000000000000000000000000001", "DECIMAL(38,33)")]
+    public void ARemainderWideOnlyByDbspNetsTypes_StaysExact(string expression, string type)
     {
-        Assert.Equal("DECIMAL(38,33)", TypeOf("GREATEST(e, 0.5) % 0.000000000000000000000000000000001"));
-        Assert.Equal("0.000000000000000000000000000000000", One("GREATEST(e, 0.5) % 0.000000000000000000000000000000001"));
+        Assert.Equal(type, TypeOf(expression));
+        Assert.Equal("0.000000000000000000000000000000000", One(expression));
     }
 
     /// <summary>A DECIMAL's <c>+</c>, <c>-</c> and <c>*</c> keep DuckDB's scale (the sum of the scales for a product, the
@@ -316,7 +318,8 @@ public class DuckDbDivisionTests
     [InlineData("i + 0.0000001", "7.0000001", "DECIMAL(18,7)")]
     [InlineData("h + 0.5", "7.5", "DECIMAL(38,1)")]
     [InlineData("(e * 2.5 + 0.001) * 0.5", "2.5005", "DECIMAL(9,4)")]
-    [InlineData("GREATEST(e, 0.5) * 3.141592653589793", "6.28318530717958600", "DECIMAL(38,17)")] // DuckDB: DECIMAL(18,17)
+    [InlineData("GREATEST(e, 0.5) * 3.141592653589793", "6.28318530717958600", "DECIMAL(18,17)")]
+    [InlineData("COALESCE(e, 0.5) * 3.141592653589793", "6.28318530717958600", "DECIMAL(18,17)")]
     [InlineData("d * e", "15.00000", "DECIMAL(18,5)")]
     [InlineData("e * e", "4.0000", "DECIMAL(8,4)")]
     [InlineData("d * d", "56.250000", "DECIMAL(18,6)")]
@@ -394,11 +397,109 @@ public class DuckDbDivisionTests
     [InlineData("MOD(d, ez)", "mod(d, CAST(ez AS DECIMAL(18,3)))")]
     [InlineData("MOD(e, 0.0)", "mod(e, 0.00)")]
     [InlineData("abs(MOD(i, z))", "mod(i, z)")]
+    [InlineData("MOD(i // 1, z)", "mod(i, z)")]
+    [InlineData("MOD(i * 1, z)", "mod(i, z)")]
+    [InlineData("MOD(1 * i, z)", "mod(i, z)")]
+    [InlineData("MOD(i + 0, z)", "mod(i, z)")]
+    [InlineData("MOD(0 + i, z)", "mod(i, z)")]
+    [InlineData("MOD(i - 0, z)", "mod(i, z)")]
+    [InlineData("MOD(i + 1, z)", "mod((i + 1), z)")]
+    [InlineData("MOD(i // 2, z)", "mod((i // 2), z)")]
+    [InlineData("MOD(0 - i, z)", "mod((0 - i), z)")]
+    [InlineData("(i // 1) % z", "(i % z)")]
+    [InlineData("(i * 1) // z", "(i // z)")]
     public void ZeroDivisors_RaiseDuckDbsError(string expression, string text)
     {
         var e = Fails($"SELECT {expression} FROM t");
         Assert.IsType<DivideByZeroException>(e);
         Assert.Equal($"Division by zero in expression {text}.", e.Message);
+    }
+
+    /// <summary>
+    /// DuckDB's common type of DECIMALs in a COALESCE, a CASE, GREATEST and LEAST, NULLIF, a list and a UNION
+    /// (2026-12-21): its <c>MaxLogicalType</c>, a decimal literal by its digits, the scale cut where the whole part and
+    /// the scale need more than 38 digits, the values rounded half away from zero to it (each DuckDB 2.0.1's).
+    /// </summary>
+    [Theory]
+    [InlineData("COALESCE(CAST(e AS DECIMAL(20,10)), CAST(d AS DECIMAL(30,1)))", "DECIMAL(38,9)", "2.000000000")]
+    [InlineData("COALESCE(CAST(1.1234567885 AS DECIMAL(20,10)), CAST(d AS DECIMAL(30,1)))", "DECIMAL(38,9)", "1.123456789")]
+    [InlineData("COALESCE(CAST(-1.1234567885 AS DECIMAL(20,10)), CAST(d AS DECIMAL(30,1)))", "DECIMAL(38,9)", "-1.123456789")]
+    [InlineData("COALESCE(CAST(1.1234567896 AS DECIMAL(20,10)), CAST(d AS DECIMAL(30,1))) * 2", "DECIMAL(38,9)", "2.246913580")]
+    [InlineData("COALESCE(CAST(1.1234567896 AS DECIMAL(20,10)), CAST(d AS DECIMAL(30,1))) - CAST(1.1234567896 AS DECIMAL(20,10))", "DECIMAL(38,10)", "0.0000000004")]
+    [InlineData("COALESCE(CAST(NULL AS DECIMAL(38,0)), 0.5)", "DECIMAL(38,0)", "1")]
+    [InlineData("COALESCE(CAST(NULL AS DECIMAL(38,0)), 0.5) * 2.0", "DECIMAL(38,1)", "2.0")]
+    [InlineData("COALESCE(CAST(99999999999999999999999999999999999999 AS DECIMAL(38,0)), 0.5)", "DECIMAL(38,0)", "99999999999999999999999999999999999999")]
+    [InlineData("COALESCE(e, 0.5)", "DECIMAL(4,2)", "2.00")]
+    [InlineData("COALESCE(e, 0.125)", "DECIMAL(5,3)", "2.000")]
+    [InlineData("COALESCE(e, 1)", "DECIMAL(12,2)", "2.00")]
+    [InlineData("CASE WHEN k > 5 THEN CAST(NULL AS DECIMAL(38,0)) ELSE 0.5 END", "DECIMAL(38,0)", "1")]
+    [InlineData("CASE WHEN k > 5 THEN e ELSE 0.125 END", "DECIMAL(5,3)", "0.125")]
+    [InlineData("GREATEST(CAST(1.1234567885 AS DECIMAL(20,10)), CAST(d AS DECIMAL(30,1)))", "DECIMAL(38,9)", "7.500000000")]
+    [InlineData("LEAST(CAST(NULL AS DECIMAL(38,0)), 0.5)", "DECIMAL(38,0)", "1")]
+    [InlineData("NULLIF(e, 1.25) * 2.5", "DECIMAL(6,3)", "5.000")]
+    public void CommonDecimalTypes_AreDuckDbs(string expression, string type, string value)
+    {
+        Assert.Equal(type, TypeOf(expression));
+        Assert.Equal(value, One(expression));
+    }
+
+    /// <summary>A UNION's column of DECIMALs takes DuckDB's common type too, its scale cut past 38 digits, the branches'
+    /// values rounded to it (2026-12-21); a list's elements and a VALUES column likewise.</summary>
+    [Fact]
+    public void AUnionAndAList_TakeDuckDbsCommonDecimalType()
+    {
+        var plan = SqlProgram.Resolve(
+            [Ddl, "CREATE VIEW v AS SELECT CAST(d AS DECIMAL(38,0)) AS x FROM t UNION ALL SELECT 0.5"],
+            new HashSet<string>(["v"]), dialect: SqlDialect.DuckDb).Views.Single(v => v.ViewName == "v").Query;
+        Assert.Equal("DECIMAL(38,0)", plan.Schema[0].Type.Name);
+        Assert.Equal("DECIMAL(38,9)", TypeOf("[CAST(e AS DECIMAL(20,10)), CAST(d AS DECIMAL(30,1))][1]"));
+        Assert.Equal("1.123456789", One("[CAST(1.1234567885 AS DECIMAL(20,10)), CAST(d AS DECIMAL(30,1))][1]"));
+        Assert.Equal("DECIMAL(2,1)", TypeOf("[0.5][1]"));
+        var values = SqlProgram.Resolve(
+            [Ddl, "CREATE VIEW v AS SELECT x FROM (VALUES (0.5), (CAST(NULL AS DECIMAL(38,0)))) AS r(x)"],
+            new HashSet<string>(["v"]), dialect: SqlDialect.DuckDb).Views.Single(v => v.ViewName == "v").Query;
+        Assert.Equal("DECIMAL(38,0)", values.Schema[0].Type.Name);
+    }
+
+    /// <summary>The other dialects keep the larger scale (SQL Server's rule): <c>COALESCE</c> of a <c>DECIMAL(38,0)</c> and
+    /// 0.5 is a <c>DECIMAL(38,1)</c>, 0.5.</summary>
+    [Fact]
+    public void CommonDecimalTypes_KeepTheScale_InTheOtherDialects()
+    {
+        Assert.Equal("DECIMAL(38,1)", TypeOf("COALESCE(CAST(NULL AS DECIMAL(38,0)), 0.5)", SqlDialect.Default));
+        Assert.Equal("0.5", One("COALESCE(CAST(NULL AS DECIMAL(38,0)), 0.5)", SqlDialect.Default));
+        Assert.Equal("DECIMAL(38,10)", TypeOf("COALESCE(CAST(e AS DECIMAL(20,10)), CAST(d AS DECIMAL(30,1)))", SqlDialect.Feldera));
+    }
+
+    /// <summary>What DuckDB 2.0.1 accepts and DbspNet refused before 2026-12-21, under its dialect: SUM, AVG, ABS and a
+    /// unary minus of an untyped NULL (a HUGEINT, a DOUBLE, a BIGINT and a BIGINT NULL), an untyped NULL in AND and OR,
+    /// <c>.5</c> and <c>5.</c>, a decimal literal of more than 38 digits (a DOUBLE), a date alone and one-digit hours cast to
+    /// TIMESTAMP, <c>inf</c> and <c>nan</c> cast to DOUBLE and REAL, NULLIF of LISTs and STRUCTs.</summary>
+    [Theory]
+    [InlineData("SUM(NULL)", "HUGEINT", "NULL")]
+    [InlineData("AVG(NULL)", "DOUBLE PRECISION", "NULL")]
+    [InlineData("ABS(NULL)", "BIGINT", "NULL")]
+    [InlineData("-NULL", "BIGINT", "NULL")]
+    [InlineData("k > 0 OR NULL", "BOOLEAN", "True")]
+    [InlineData("k > 0 AND NULL", "BOOLEAN", "NULL")]
+    [InlineData(".5", "DECIMAL(38,1)", "0.5")]
+    [InlineData("-.5 + 5.", "DECIMAL(3,1)", "4.5")]
+    [InlineData(".5e1", "DOUBLE PRECISION", "5")]
+    [InlineData("0.123456789012345678901234567890123456789", "DOUBLE PRECISION", "0.12345678901234568")]
+    [InlineData("12345678901234567890123456789012345678.5", "DOUBLE PRECISION", "1.2345678901234568E+37")]
+    [InlineData("CAST('2020-01-01' AS TIMESTAMP)", "TIMESTAMP", "2020-01-01 00:00:00")]
+    [InlineData("CAST(' 2020-01-01 1:2:3 ' AS TIMESTAMP)", "TIMESTAMP", "2020-01-01 01:02:03")]
+    [InlineData("CAST(CONCAT('2020-01-0', CAST(k AS VARCHAR)) AS TIMESTAMP)", "TIMESTAMP", "2020-01-01 00:00:00")]
+    [InlineData("CAST(SUBSTRING(CONCAT('inf', CAST(k AS VARCHAR)), 1, 3) AS DOUBLE)", "DOUBLE PRECISION", "Infinity")]
+    [InlineData("CAST('inf' AS DOUBLE)", "DOUBLE PRECISION", "Infinity")]
+    [InlineData("CAST('-Infinity' AS DOUBLE)", "DOUBLE PRECISION", "-Infinity")]
+    [InlineData("CAST(' NaN ' AS REAL)", "REAL", "NaN")]
+    [InlineData("NULLIF([k, NULL], [1, NULL]) IS NULL", "BOOLEAN", "True")]
+    [InlineData("NULLIF({'a': k}, {'a': 2}) IS NULL", "BOOLEAN", "False")]
+    public void WhatDuckDbAccepts_IsAccepted(string expression, string type, string value)
+    {
+        Assert.Equal(type, TypeOf(expression));
+        Assert.Equal(value, One(expression));
     }
 
     [Fact]
@@ -583,6 +684,14 @@ public class DuckDbDivisionTests
     [InlineData("CAST(-2147483648 AS INT) % CAST(-1 AS INT)", "0")]
     [InlineData("CAST(-9223372036854775808 AS BIGINT) % -1", "0")]
     public void TheTypedCompiler_DividesAsDuckDb(string expression, string value) => Assert.Equal(value, Typed(expression));
+
+    /// <summary>The typed compiler reads a TIMESTAMP's and a DOUBLE's text as DuckDB does too (2026-12-21).</summary>
+    [Theory]
+    [InlineData("CAST(CONCAT('2020-01-0', CAST(k AS VARCHAR)) AS TIMESTAMP)", "2020-01-01 00:00:00")]
+    [InlineData("CAST(CONCAT('2020-01-01 ', CAST(k AS VARCHAR), ':2:3') AS TIMESTAMP)", "2020-01-01 01:02:03")]
+    [InlineData("CAST(CONCAT('-in', 'f') AS DOUBLE)", "-Infinity")]
+    [InlineData("CAST(CONCAT(' NaN', '') AS REAL)", "NaN")]
+    public void TheTypedCompiler_ReadsTextAsDuckDb(string expression, string value) => Assert.Equal(value, Typed(expression));
 
     [Theory]
     [InlineData("i // z", "(i // z)")]

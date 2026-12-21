@@ -110,9 +110,10 @@ internal static class TypedBuiltinScalarFunctions
     {
         var a = fn.Arguments[0];
         var b = fn.Arguments[1];
-        if (a.Type is SqlNullType || b.Type is SqlNullType)
+        if (a.Type is SqlNullType || b.Type is SqlNullType
+            || BuiltinScalarFunctions.NullIfComparisonType(a.Type, b.Type) is SqlStructType or SqlListType)
         {
-            return null; // the structural compiler handles untyped NULLs
+            return null; // the structural compiler handles untyped NULLs, LISTs and STRUCTs
         }
 
         // Evaluate each argument once, compare in the common type, and return x as written

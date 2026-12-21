@@ -1254,6 +1254,22 @@ internal static class BuiltinScalarFunctions
         var argType = NullIfComparisonType(a.Type, b.Type);
         var xCommon = ExpressionCompiler.CastValue(new ResolvedCast(a, argType), x);
         var yCommon = ExpressionCompiler.CastValue(new ResolvedCast(b, argType), y);
+        if (argType is SqlStructType or SqlListType)
+        {
+            // A LIST or STRUCT compares in DuckDB's order of values (2026-12-21): element by element, a NULL inside equal
+            // to a NULL, so NULLIF([1, NULL], [1, NULL]) is NULL.
+            var same = Expression.Equal(
+                Expression.Call(
+                    typeof(DbspNet.Core.Collections.SqlValueOrder).GetMethod(
+                        nameof(DbspNet.Core.Collections.SqlValueOrder.Compare), [typeof(object), typeof(object)])!,
+                    xCommon,
+                    yCommon),
+                Expression.Constant(0));
+            return Expression.Condition(
+                Expression.Equal(x, NullObject),
+                NullObject,
+                Expression.Condition(Expression.Equal(y, NullObject), x, Expression.Condition(same, NullObject, x)));
+        }
 
         // Semantics (matches PG):
         //   x IS NULL            → NULL

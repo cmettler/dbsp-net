@@ -74,16 +74,42 @@ namespace DbspNet.Sql.TypeSystem;
 /// it on the plan its rewrite sees, its expressions rewritten first: a constant it folds to a value (<c>-0.1</c>,
 /// <c>1 + 1</c>); a column that a NOT NULL table column reaches through projections, views, CTEs, comparison joins (an
 /// equality or another comparison of the two sides; not a cross join with a WHERE, not a join on other conditions)
-/// from a side the join keeps, IN and NOT IN, and EXISTS and scalar subqueries correlated by equalities of columns;
-/// or a value a filter rejects NULL in: a comparison with it as one side after DuckDB moves a cast onto a constant
-/// (<c>x &gt; 0.5</c> of a <c>DECIMAL(5,2)</c>, not <c>x &gt; 0.001</c>, <c>x &gt; 0.5e0</c> or <c>CAST(x AS INTEGER) &gt;
-/// 0</c>), <c>IS NOT NULL</c>, a NOT of a comparison, an AND with such a conjunct, an OR of such disjuncts, an inner
-/// join's condition on one side; not a BETWEEN, which DuckDB keeps whole. The resolver decides it so
-/// (<c>Resolver.MarkDuckDbAverages</c>) and stamps it on the call (<c>AggregateCall.SumOverCount</c>). Shapes it does not
-/// follow: an EXISTS or IN under an OR or a NOT, which DuckDB decorrelates without a delim join where its correlation
-/// is an equality of columns and DbspNet always over the domain of the outer values (no proof here, DuckDB's proof);
-/// a comparison of a DECIMAL column with an integer column it holds (<c>x &gt; k</c> of a <c>DECIMAL(18,2)</c>), which
-/// DbspNet casts to <c>DECIMAL(38, 2)</c> and DuckDB keeps as it is (no proof here, DuckDB's proof).</description></item>
+/// from a side the join keeps, an uncorrelated IN and NOT IN, and the joins of correlated subqueries whose delim join
+/// DuckDB's planner removes; or a value a filter rejects NULL in: a comparison with it as one side after DuckDB moves a
+/// cast onto a constant (<c>x &gt; 0.5</c> of a <c>DECIMAL(5,2)</c>, not <c>x &gt; 0.001</c>, <c>x &gt; 0.5e0</c> or
+/// <c>CAST(x AS INTEGER) &gt; 0</c>; a cast written on the other side stays, so <c>x &gt; CAST(i AS DECIMAL(5,2))</c>
+/// proves <c>x</c>, and one of another type family on <c>x</c>'s side, <c>CAST(x AS VARCHAR) &gt; '0'</c>, proves
+/// nothing) or a negation onto it (<c>MoveUnaryMinusRule</c>: <c>-x &lt; 0</c>), <c>IS NOT NULL</c> (also <c>x IS DISTINCT
+/// FROM NULL</c> of a column), a NOT of a comparison, an AND with such a conjunct, an OR of such disjuncts after DuckDB
+/// drops its FALSE ones (and its NULL ones at the filter's root; so a NOT of an AND with a NULL), <c>cmp IS TRUE</c>,
+/// <c>cmp IS FALSE</c> at the root (not a <c>COALESCE(cmp, false)</c> written) and <c>cmp = false</c>, a CASE whose WHENs
+/// fold, <c>GREATEST(x, x)</c>, an inner join's condition on one side; not a BETWEEN, which DuckDB keeps whole; and a
+/// cast that is <c>x</c> itself and DuckDB moves onto the constant makes the filter compare its operand, not <c>x</c>
+/// (<c>CAST(y AS DECIMAL(38,2)) &gt; 1.00</c> proves <c>y</c>); at 38 digits a comparison's type narrows the digits
+/// before the point and its cast does not move (<c>z &gt; 1.000</c> of a <c>DECIMAL(38,2)</c>), as DuckDB's comparison
+/// type keeps the larger scale (<c>TryBindComparison</c>). A correlated EXISTS, IN, NOT EXISTS, NOT IN or scalar subquery DuckDB decorrelates with a delim join,
+/// which its planner (<c>DelimJoinCTERewriter</c>, before the rewrite) removes unless the outer side has a selection (a
+/// WHERE conjunct of the outer columns, which DuckDB pushes into it as DbspNet filters before it lifts, a filter of a
+/// derived table or a view, an inner join's condition on one side, a filter of the outer columns over a select list's
+/// subquery, which DuckDB pushes into it; not a CTE's, nor an equality of two columns) and the
+/// subquery is a NOT EXISTS or NOT IN (with no other subquery's join below it unless that one is correlated by other
+/// columns and this one by one equality) or has an aggregate over the outer values, or the subquery is correlated
+/// other than by equalities of columns or is a count; a delim join it keeps is a materialized CTE, which the analyzer
+/// reads nothing through, so the filters below it prove nothing, not even a NOT NULL column
+/// (<c>SemiJoinPlan.DuckDbDelim</c>). The resolver decides it so (<c>Resolver.MarkDuckDbAverages</c>) and stamps it on the
+/// call (<c>AggregateCall.SumOverCount</c>); the analysis never fails a query (what it cannot read it does not prove).
+/// Shapes it does not follow (2026-12-21): an EXISTS or IN under an OR or a NOT, which DuckDB decorrelates without a
+/// delim join where its correlation is an equality of columns and DbspNet always over the domain of the outer values
+/// (no proof here, DuckDB's proof); a comparison of a DECIMAL column with an integer column it holds (<c>x &gt; k</c> of
+/// a <c>DECIMAL(18,2)</c>), which DbspNet casts to <c>DECIMAL(38, 2)</c> and DuckDB keeps as it is (no proof here, DuckDB's
+/// proof); a comparison with a column computed from a decimal literal (<c>x &gt; (SELECT 0.5)</c>, a joined <c>(SELECT 0.5
+/// AS h)</c>), which DbspNet types <c>DECIMAL(38, 1)</c> and so casts <c>x</c> (no proof here, DuckDB's proof); an
+/// <c>ORDER BY COUNT(*)</c>, whose count DuckDB's aggregate holds beside the <c>AVG</c>; the order in which DuckDB nests
+/// several subqueries of one WHERE (as written) where DbspNet lifts the IN ones first, the EXISTS ones next and the
+/// scalar ones last, and an uncorrelated subquery's cross product above a correlated one's delim join, above which
+/// DuckDB keeps the WHERE's other conjuncts (<c>x &gt; 0 AND NOT EXISTS (…) AND i &gt; (SELECT MIN(j) FROM u)</c>: no proof
+/// here, DuckDB's proof). An EXISTS in a select list counts as a NOT EXISTS above where it is correlated by one
+/// equality, as DuckDB preserves its evidence side.</description></item>
 /// </list>
 /// DuckDB also takes a nullable column of a table whose statistics show no NULL as not NULL, which depends on the data
 /// and which DbspNet does not follow: a grouped <c>AVG</c> of such a column beside a <c>COUNT(*)</c>, or beside a

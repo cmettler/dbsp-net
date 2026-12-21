@@ -146,6 +146,14 @@ public sealed record ResolvedCast(ResolvedExpression Operand, SqlType Type, bool
     /// dialect in force during resolve, like <see cref="NumericEpochMillis"/>.
     /// </summary>
     public bool DuckDbText { get; init; } = SqlDialectMode.IsDuckDb;
+
+    /// <summary>
+    /// A cast the resolver put in to a comparison's common type, not one written (2026-12-21). It changes no value:
+    /// only the resolver's mirror of DuckDB's AVG decision (<c>Resolver.MarkDuckDbAverages</c>) reads it, to tell its
+    /// own common type, which DuckDB's binder may choose otherwise, from a user's cast, which DuckDB keeps. Read only
+    /// there, during resolve; a rewriter may drop it.
+    /// </summary>
+    public bool Coercion { get; init; }
 }
 
 /// <summary>
@@ -166,6 +174,14 @@ public sealed record ResolvedFunctionCall(
     /// to keep it.
     /// </summary>
     public SqlDialect Dialect { get; init; }
+
+    /// <summary>
+    /// A <c>COALESCE(b, false)</c> or <c>COALESCE(b, true)</c> the parser wrote for <c>b IS TRUE</c> or, under NOT, for
+    /// <c>b IS FALSE</c> (<c>FunctionCallExpression.TruthTest</c>), not one written: DuckDB reads such a test of a
+    /// comparison at a filter's root as the comparison or its negation, which the resolver's mirror of DuckDB's AVG
+    /// decision follows (<c>Resolver.MarkDuckDbAverages</c>). The same value either way; read only there, during resolve.
+    /// </summary>
+    public bool DuckDbTruthTest { get; init; }
 }
 
 /// <summary>

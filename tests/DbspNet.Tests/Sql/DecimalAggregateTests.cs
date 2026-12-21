@@ -422,6 +422,90 @@ public class DecimalAggregateTests
     public void AnAverage_IsProvedAsDuckDbProvesIt(string sql, string expected) =>
         Assert.Equal(expected.Split(';'), Rows(sql, Groups));
 
+    /// <summary>
+    /// The review of 55fc1c3 (2026-12-21), each expected row DuckDB 2.0.1's on <see cref="Groups"/>: a cast of another
+    /// type family on a filter's side fails nothing and proves nothing; a cast written on the other side keeps the
+    /// proof; a correlated NOT EXISTS, NOT IN, or a subquery whose aggregate reads the outer values, beside a selection
+    /// of the outer rows, proves nothing (DuckDB keeps its delim join as a CTE), and without one passes the proof on, as
+    /// an EXISTS does; two aggregates that differ in their AVG decision, separator or order are not shared; the rewriter
+    /// shapes of DuckDB's that move a negation, fold constants and CASE, read IS TRUE, GREATEST of one value and IS
+    /// DISTINCT FROM NULL; the WHERE's other conjuncts beside an uncorrelated subquery.
+    /// </summary>
+    [Theory]
+    [InlineData("SELECT g, AVG(x), COUNT(*) FROM t WHERE CAST(y AS VARCHAR) > '0' GROUP BY g", "1|" + SumOverCount + "|3")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM t WHERE CAST(y AS VARCHAR) > '0' GROUP BY g", "1|" + Native + "|3")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM t WHERE y > 0 AND CAST(g AS VARCHAR) <> 'z' GROUP BY g", "1|" + SumOverCount + "|3")]
+    [InlineData("SELECT g, AVG(x), COUNT(*) FROM t GROUP BY g HAVING CAST(g AS VARCHAR) > '0'", "1|" + SumOverCount + "|3;2|1|1")]
+    [InlineData("SELECT a.g, AVG(a.y), COUNT(*) FROM t a JOIN t b ON a.g = b.g AND CAST(a.y AS VARCHAR) > '0' GROUP BY a.g", "1|" + Native + "|9")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM t WHERE y > CAST(g AS DECIMAL(9,2)) GROUP BY g", "1|" + SumOverCount + "|3")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM t WHERE CAST(x + 1 AS DECIMAL(9,2)) > y GROUP BY g", "1|" + SumOverCount + "|3")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM t WHERE y <> CAST(g AS DECIMAL(9,2)) GROUP BY g", "1|" + SumOverCount + "|3")]
+    [InlineData("SELECT g, AVG(CAST(y AS DECIMAL(38,10))), COUNT(*) FROM t WHERE CAST(y AS DECIMAL(38,10)) > CAST(g AS DECIMAL(38,0)) GROUP BY g", "1|" + SumOverCount + "|3")]
+    [InlineData("SELECT g, AVG(CAST(y AS DECIMAL(38,10))), COUNT(*) FROM t WHERE CAST(y AS DECIMAL(38,10)) > CAST(g AS DECIMAL(30,0)) GROUP BY g", "1|" + SumOverCount + "|3")]
+    [InlineData("SELECT g, AVG(CAST(y AS DECIMAL(38,2))), COUNT(*) FROM t WHERE CAST(y AS DECIMAL(38,2)) > 1.00 GROUP BY g", "1|" + Native + "|3")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM t WHERE CAST(y AS DECIMAL(38,2)) > 1.00 GROUP BY g", "1|" + SumOverCount + "|3")]
+    [InlineData("SELECT a.g, AVG(a.x), COUNT(*) FROM t a WHERE NOT EXISTS (SELECT 1 FROM t b WHERE b.g = a.g AND b.y < 0) AND a.x > 0 GROUP BY a.g", "1|" + Native + "|3;2|1|1")]
+    [InlineData("SELECT a.g, AVG(a.x), COUNT(*) FROM t a WHERE a.g = a.g AND NOT EXISTS (SELECT 1 FROM t b WHERE b.g = a.g AND b.y < 0) GROUP BY a.g", "1|" + SumOverCount + "|3;2|1|1")]
+    [InlineData("SELECT a.g, AVG(a.x), COUNT(*) FROM t a WHERE a.x > 0 AND a.g NOT IN (SELECT b.g + 5 FROM t b WHERE b.x = a.x) GROUP BY a.g", "1|" + Native + "|3;2|1|1")]
+    [InlineData("SELECT a.g, AVG(a.x), COUNT(*) FROM t a WHERE a.g NOT IN (SELECT b.g + 5 FROM t b WHERE b.x = a.x) GROUP BY a.g", "1|" + SumOverCount + "|3;2|1|1")]
+    [InlineData("SELECT a.g, AVG(a.x), COUNT(*) FROM t a WHERE a.x > 0 AND COALESCE((SELECT MAX(b.y) FROM t b WHERE b.g = a.g), 0) >= 0 GROUP BY a.g", "1|" + Native + "|3;2|1|1")]
+    [InlineData("SELECT g, AVG(x), COUNT(*) FROM (SELECT a.*, (SELECT MAX(b.y) FROM t b WHERE b.g = a.g) AS m FROM t a WHERE a.x > 0) s GROUP BY g", "1|" + Native + "|3;2|1|1")]
+    [InlineData("SELECT g, AVG(x), COUNT(*) FROM (SELECT a.*, (SELECT MAX(b.y) FROM t b WHERE b.g = a.g) AS m FROM t a) s GROUP BY g", "1|" + SumOverCount + "|3;2|1|1")]
+    [InlineData("SELECT a.g, AVG(a.x), COUNT(*) FROM t a WHERE a.x > 0 AND a.g >= COALESCE((SELECT b.g FROM t b WHERE b.g = a.g AND b.y IS NULL), 0) GROUP BY a.g", "1|" + SumOverCount + "|3;2|1|1")]
+    [InlineData("SELECT a.g, AVG(a.x), COUNT(*) FROM t a WHERE EXISTS (SELECT 1 FROM t b WHERE b.g = a.g AND b.y > 0) AND a.x > 0 GROUP BY a.g", "1|" + SumOverCount + "|3")]
+    [InlineData("SELECT a.g, AVG(a.x), COUNT(*) FROM t a WHERE a.x > 0 AND EXISTS (SELECT 1 FROM t b WHERE b.g = a.g GROUP BY b.y) GROUP BY a.g", "1|" + Native + "|3;2|1|1")]
+    [InlineData("SELECT 1 AS w, g, AVG(y), COUNT(*) FROM t WHERE y BETWEEN 0 AND 1000 GROUP BY g UNION ALL SELECT 2, g, AVG(y), COUNT(*) FROM t WHERE y >= 0 AND y <= 1000 GROUP BY g", "1|1|" + Native + "|3;2|1|" + SumOverCount + "|3")]
+    [InlineData("SELECT 1 AS w, g, STRING_AGG(CAST(x AS VARCHAR), ',' ORDER BY x) FROM t GROUP BY g UNION ALL SELECT 2, g, STRING_AGG(CAST(x AS VARCHAR), '-' ORDER BY x) FROM t GROUP BY g", "1|1|20.66,693.55,817.74;1|2|1.00;2|1|20.66-693.55-817.74;2|2|1.00")]
+    [InlineData("SELECT 1 AS w, g, STRING_AGG(CAST(x AS VARCHAR), ',' ORDER BY x) FROM t GROUP BY g UNION ALL SELECT 2, g, STRING_AGG(CAST(x AS VARCHAR), ',' ORDER BY x DESC) FROM t GROUP BY g", "1|1|20.66,693.55,817.74;1|2|1.00;2|1|817.74,693.55,20.66;2|2|1.00")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM t WHERE -y < 0 GROUP BY g", "1|" + SumOverCount + "|3")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM t WHERE -(-y) > 1 GROUP BY g", "1|" + SumOverCount + "|3")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM t WHERE 0 > -y GROUP BY g", "1|" + SumOverCount + "|3")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM t WHERE -y < 0.001 GROUP BY g", "1|" + Native + "|3")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM t WHERE y IS DISTINCT FROM NULL GROUP BY g", "1|" + SumOverCount + "|3")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM t WHERE y + 0 IS DISTINCT FROM NULL GROUP BY g", "1|" + Native + "|3")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM t WHERE (y > 0) IS TRUE GROUP BY g", "1|" + SumOverCount + "|3")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM t WHERE (y > 0) IS NOT FALSE GROUP BY g", "1|" + Native + "|3;2|NULL|1")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM t WHERE (y <= 0) IS FALSE GROUP BY g", "1|" + SumOverCount + "|3")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM t WHERE COALESCE(y > 0, false) GROUP BY g", "1|" + Native + "|3")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM t WHERE NOT (y <= 0 AND NULL) GROUP BY g", "1|" + SumOverCount + "|3")]
+    [InlineData("SELECT g, AVG(x), COUNT(*) FROM (SELECT a.*, (SELECT MAX(b.y) FROM t b WHERE b.g = a.g) AS m FROM t a) s WHERE x > 0 GROUP BY g", "1|" + Native + "|3;2|1|1")]
+    [InlineData("SELECT g, AVG(x), COUNT(*) FROM (SELECT a.*, (SELECT MAX(b.y) FROM t b WHERE b.g = a.g) AS m FROM t a) s WHERE g = g GROUP BY g", "1|" + SumOverCount + "|3;2|1|1")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM (SELECT a.*, (SELECT MAX(b.y) FROM t b WHERE b.g = a.g) AS m FROM t a) s WHERE y > 0 AND m > 0 GROUP BY g", "1|" + Native + "|3")]
+    [InlineData("SELECT a.g, AVG(a.x), COUNT(*) FROM (SELECT * FROM t WHERE NOT EXISTS (SELECT 1 FROM t b WHERE b.g = t.g AND b.y < 0)) a WHERE a.x > 0 GROUP BY a.g", "1|" + SumOverCount + "|3;2|1|1")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM t WHERE false = (y <= 0) GROUP BY g", "1|" + SumOverCount + "|3")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM t WHERE y > 0 OR false GROUP BY g", "1|" + SumOverCount + "|3")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM t WHERE y > 0 OR NULL GROUP BY g", "1|" + SumOverCount + "|3")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM t WHERE (y > 0 OR NULL) OR g = 5 GROUP BY g", "1|" + Native + "|3")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM t WHERE CASE WHEN true THEN y > 0 END GROUP BY g", "1|" + SumOverCount + "|3")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM t WHERE CASE WHEN g > 0 THEN y > 0 END GROUP BY g", "1|" + Native + "|3")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM t WHERE GREATEST(y, y) > 0 GROUP BY g", "1|" + SumOverCount + "|3")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM t WHERE GREATEST(y, x) > 0 GROUP BY g", "1|" + Native + "|3;2|NULL|1")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM t WHERE NOT (y <= 0.5 OR g IS NULL) GROUP BY g", "1|" + SumOverCount + "|3")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM t WHERE y > 0 AND EXISTS (SELECT 1 FROM t) GROUP BY g", "1|" + SumOverCount + "|3")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM t WHERE y > 0 AND g > (SELECT MIN(g) - 1 FROM t) GROUP BY g", "1|" + SumOverCount + "|3")]
+    [InlineData("SELECT g, AVG(y), COUNT(*) FROM (SELECT * FROM t WHERE y > 0) s WHERE g > (SELECT MIN(g) - 1 FROM t) GROUP BY g", "1|" + Native + "|3")]
+    public void AnAverage_IsDecidedAsDuckDbDecidesIt_AfterTheReviewOf55fc1c3(string sql, string expected) =>
+        Assert.Equal(expected.Split(';'), Rows(sql, Groups));
+
+    /// <summary>At 38 digits the comparison's type narrows the digits before the point, as DuckDB's does, so its cast of
+    /// the column does not move onto the constant: <c>z &gt; 1.000</c> of a <c>DECIMAL(38,2)</c> proves nothing, <c>z &gt;
+    /// 1.00</c> does (2026-12-21, each DuckDB 2.0.1's).</summary>
+    [Theory]
+    [InlineData("SELECT g, AVG(z), COUNT(*) FROM w WHERE z > 1.000 GROUP BY g", "1|" + Native + "|3")]
+    [InlineData("SELECT g, AVG(z), COUNT(*) FROM w WHERE z > 1.00 GROUP BY g", "1|" + SumOverCount + "|3")]
+    [InlineData("SELECT g, AVG(z), COUNT(*) FROM w WHERE z > 1 GROUP BY g", "1|" + SumOverCount + "|3")]
+    public void ADecimalOf38Digits_IsProvedAsDuckDbProvesIt(string sql, string expected)
+    {
+        string[] program = ["CREATE TABLE w (g INT NOT NULL, z DECIMAL(38,2))", "CREATE VIEW v AS " + sql];
+        var serial = SqlProgram.Compile(program, new HashSet<string>(["v"]), dialect: SqlDialect.DuckDb);
+        serial.Table("w").Push(
+        [
+            ([1, Dec("817.74", 38, 2)], 1L), ([1, Dec("20.66", 38, 2)], 1L), ([1, Dec("693.55", 38, 2)], 1L), ([2, null], 1L),
+        ]);
+        serial.Step();
+        Assert.Equal([expected], Text(serial.Outputs["v"].CurrentView, serial.Outputs["v"].Schema));
+    }
+
     /// <summary>The typed compile takes a DECIMAL's DOUBLE mean and DECIMAL(38, s) sum itself, with the linear aggregate
     /// and without it, in a GROUP BY and in a window, rather than leaving them to the structural one.</summary>
     [Theory]

@@ -4094,8 +4094,8 @@ expect  = "killed"
 [[mutant]]
 id      = "decimal-agg-not-null-or-of-any"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = 'RejectsNull(or_.Left, e) && RejectsNull(or_.Right, e)'
-replace = 'RejectsNull(or_.Left, e) || RejectsNull(or_.Right, e)'
+find    = 'left.Count > 0 && left.All(d => RejectsNull(d, e, atRoot: false))'
+replace = 'left.Count > 0 && left.Any(d => RejectsNull(d, e, atRoot: false))'
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
 expect  = "killed"
 
@@ -4103,8 +4103,8 @@ expect  = "killed"
 [[mutant]]
 id      = "decimal-agg-not-null-and-of-all"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = 'RejectsNull(and_.Left, e) || RejectsNull(and_.Right, e)'
-replace = 'RejectsNull(and_.Left, e) && RejectsNull(and_.Right, e)'
+find    = '&& (RejectsNull(and_.Left, e, atRoot) || RejectsNull(and_.Right, e, atRoot)),'
+replace = '&& (RejectsNull(and_.Left, e, atRoot) && RejectsNull(and_.Right, e, atRoot)),'
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
 expect  = "killed"
 
@@ -4112,8 +4112,8 @@ expect  = "killed"
 [[mutant]]
 id      = "decimal-agg-not-null-cast-column-ignored"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = 'if (side is not ResolvedCast { Safe: false } || constant is null)'
-replace = 'if (side is not ResolvedCast { Safe: false } || constant is null || side.Type is not null)'
+find    = 'case ResolvedCast { Safe: false } cast when CastMovesToConstant('
+replace = 'case ResolvedCast { Safe: true } cast when CastMovesToConstant('
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
 expect  = "killed"
 
@@ -4121,10 +4121,11 @@ expect  = "killed"
 [[mutant]]
 id      = "decimal-agg-not-null-cast-against-a-column"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = ': DuckDbKeepsSide(e.Type, OperandTypeBeforeCast(other, side.Type));'
-replace = ': true;'
+find    = 'return ResolvedExprEqual(side, e) && DuckDbKeepsSide(e.Type, OperandTypeBeforeCast(other));'
+replace = 'return ResolvedExprEqual(side, e);'
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
-expect  = "killed"
+expect  = "equivalent"
+reason  = "Since the resolver marks its own casts (ResolvedCast.Coercion, 2026-12-21) and its comparison type of numbers is DuckDB's TryBindComparison type (TypeInference.CombineDecimal), a value it leaves uncast DuckDB leaves uncast too, so the check holds wherever it is reached; it stays as a guard for a type pair where the two rules part"
 
 # A join keeps a side's NOT NULL only where it pads no row of it...
 [[mutant]]
@@ -4149,6 +4150,7 @@ id      = "decimal-agg-not-null-view-by-type"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
 find    = 'case ScanPlan scan when _resolving?.TryGetView(scan.TableName, out var view) == true:'
 replace = 'case ScanPlan scan when _resolving?.TryGetView(scan.TableName, out var view) == false:'
+count   = 2
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
 expect  = "killed"
 
@@ -4208,22 +4210,23 @@ id      = "decimal-agg-not-null-left-join-condition-on-one-side"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
 find    = 'if (join.JoinType == JoinType.Inner && join.Residual is { } residual'
 replace = 'if (join.Residual is { } residual'
+count   = 2
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
 expect  = "killed"
 
 [[mutant]]
 id      = "decimal-agg-not-null-semi-join-unproved"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = 'case SemiJoinPlan semi when semi.EquiKeys.Count > 0 && semi.EquiKeys.All(k => !k.NullSafe):'
-replace = 'case SemiJoinPlan semi when semi.EquiKeys.Count < 0:'
+find    = '|| (semi.DuckDbDelim == DuckDbDelim.None && semi.EquiKeys.Count > 0 && semi.EquiKeys.All(k => !k.NullSafe)):'
+replace = '&& semi.EquiKeys.Count < 0:'
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
 expect  = "killed"
 
 [[mutant]]
 id      = "decimal-agg-not-null-semi-join-over-the-domain"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = 'case SemiJoinPlan semi when semi.EquiKeys.Count > 0 && semi.EquiKeys.All(k => !k.NullSafe):'
-replace = 'case SemiJoinPlan semi when semi.EquiKeys.Count > 0:'
+find    = 'if (countValued || !CorrelatedByColumnEqualities(subquery))'
+replace = 'if (countValued)'
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
 expect  = "killed"
 
@@ -4238,16 +4241,16 @@ expect  = "killed"
 [[mutant]]
 id      = "decimal-agg-not-null-scalar-subquery-unproved"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = 'when column.Index < scalar.Input.Schema.Count && scalar.CorrelationKeys.Count > 0'
-replace = 'when column.Index < scalar.Input.Schema.Count && scalar.CorrelationKeys.Count < 0'
+find    = '&& (scalar.DuckDbDelim is DuckDbDelim.Eliminated or DuckDbDelim.KeptIfSelected'
+replace = '&& (scalar.DuckDbDelim is DuckDbDelim.Kept'
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
 expect  = "killed"
 
 [[mutant]]
 id      = "decimal-agg-not-null-scalar-subquery-of-a-count"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = '&& scalar.EmptyValue is null or ResolvedLiteral { Kind: LiteralKind.Null }:'
-replace = ':'
+find    = 'plan, subPlan, negated: false, countValued: emptyValue is not (null or ResolvedLiteral { Kind: LiteralKind.Null })),'
+replace = 'plan, subPlan, negated: false, countValued: false),'
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
 expect  = "killed"
 
@@ -4287,8 +4290,8 @@ expect  = "killed"
 [[mutant]]
 id      = "decimal-agg-not-null-cast-moved-whatever-the-constant"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = 't.Scale >= s.Scale && (coercion || t.Precision - t.Scale >= s.Precision - s.Scale) && SameValueIn(value, valueType, source),'
-replace = 't.Scale >= s.Scale && (coercion || t.Precision - t.Scale >= s.Precision - s.Scale),'
+find    = 't.Scale >= s.Scale && t.Precision - t.Scale >= s.Precision - s.Scale && SameValueIn(value, valueType, source),'
+replace = 't.Scale >= s.Scale && t.Precision - t.Scale >= s.Precision - s.Scale,'
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
 expect  = "killed"
 
@@ -4306,19 +4309,11 @@ replace = '''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
 expect  = "killed"
 
-[[mutant]]
-id      = "decimal-agg-not-null-coercion-read-as-written"
-file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = '(coercion || t.Precision - t.Scale >= s.Precision - s.Scale)'
-replace = '(t.Precision - t.Scale >= s.Precision - s.Scale)'
-tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
-expect  = "killed"
-
 # ...a NOT of a comparison is the negated comparison, a NOT of an AND De Morgan's OR...
 [[mutant]]
 id      = "decimal-agg-not-null-negation-ignored"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = 'ResolvedUnary { Operator: UnaryOperator.Not } not => NegationRejectsNull(not.Operand, e),'
+find    = 'ResolvedUnary { Operator: UnaryOperator.Not } not => NegationRejectsNull(not.Operand, e, atRoot),'
 replace = 'ResolvedUnary { Operator: UnaryOperator.Not } not => not.Operand is null,'
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
 expect  = "killed"
@@ -4442,8 +4437,8 @@ expect  = "killed"
 [[mutant]]
 id      = "division-duckdb-remainder-coalesce-not-followed"
 file    = "src/DbspNet.Sql/Plan/Resolver.Division.cs"
-find    = 'case (FunctionCallExpression { FunctionName: "coalesce" } call, ResolvedFunctionCall { FunctionName: "coalesce" } resolved)'
-replace = 'case (FunctionCallExpression { FunctionName: "nvl" } call, ResolvedFunctionCall { FunctionName: "coalesce" } resolved)'
+find    = 'case (FunctionCallExpression { FunctionName: "coalesce" or "greatest" or "least" } call, ResolvedFunctionCall { FunctionName: "coalesce" or "greatest" or "least" } resolved)'
+replace = 'case (FunctionCallExpression { FunctionName: "nvl" } call, ResolvedFunctionCall { FunctionName: "coalesce" or "greatest" or "least" } resolved)'
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbDivisionTests"
 expect  = "killed"
 
@@ -5288,4 +5283,394 @@ file    = "src/DbspNet.Sql/Plan/Resolver.cs"
 find    = "if (to is SqlVarcharType && from is SqlStructType or SqlListType && SqlDialectMode.IsDuckDb)"
 replace = "if (to is SqlVarcharType && from is SqlStructType or SqlListType && SqlDialectMode.IsFeldera)"
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbTypesDuckDbTests"
+expect  = "killed"
+
+# The review of 55fc1c3 (2026-12-21). A cast of another type family on a filter's side neither fails nor proves...
+[[mutant]]
+id      = "avg-proof-cast-comparison-type-throws"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'case ResolvedCast { Safe: false } cast when CastMovesToConstant(cast.Operand.Type, cast.Type, value, other.Type):'
+replace = 'case ResolvedCast { Safe: false } cast when CastMovesToConstant(cast.Operand.Type, ComparisonType(cast.Operand.Type, other.Type), value, other.Type):'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+
+# ...a cast written on the other side is DuckDB's operand, the resolver's own coercion is not...
+[[mutant]]
+id      = "avg-proof-written-cast-as-coercion"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'other is ResolvedCast { Safe: false, Coercion: true } cast ? cast.Operand.Type : other.Type;'
+replace = 'other is ResolvedCast { Safe: false } cast ? cast.Operand.Type : other.Type;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "comparison-coercion-unmarked"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'return cast is ResolvedCast added && !ReferenceEquals(cast, e) ? added with { Coercion = true } : cast;'
+replace = 'return cast;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "equivalent"
+reason  = "The mark is read only where a comparison's other side is no constant (OperandTypeBeforeCast), and there, as the resolver's comparison type of numbers is DuckDB's TryBindComparison type, the value it leaves uncast DuckDB leaves uncast whatever the other side's type before the cast; against a constant every movable cast moves, marked or not"
+
+
+# ...DuckDB keeps a delim join as a CTE, which proves nothing, beside a selection of the outer rows...
+[[mutant]]
+id      = "avg-delim-kept-read-through"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'case SemiJoinPlan semi when semi.DuckDbDelim is DuckDbDelim.Eliminated or DuckDbDelim.KeptIfSelected'
+replace = 'case SemiJoinPlan semi when semi.DuckDbDelim != DuckDbDelim.None'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "avg-delim-negation-not-evidence"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'var evidence = negated || (markInProjection && singleEquality);'
+replace = 'var evidence = markInProjection && singleEquality;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "avg-delim-aggregate-not-kept"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'if (CorrelatedUnderAggregate(subquery))'
+replace = 'if (CorrelatedUnderAggregate(subquery) && subquery is null)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "avg-delim-selection-ignores-filters"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'return !Conjuncts(filter.Predicate).All(c =>'
+replace = 'return false && !Conjuncts(filter.Predicate).All(c =>'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "avg-delim-column-equality-selective"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'c is ResolvedBinary { Operator: BinaryOperator.Equal, Left: ResolvedColumn, Right: ResolvedColumn })'
+replace = 'c is ResolvedBinary { Operator: BinaryOperator.NotEqual, Left: ResolvedColumn, Right: ResolvedColumn })'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+
+# ...CSE shares only nodes that are equal in every field...
+[[mutant]]
+id      = "cse-avg-decision-ignored"
+file    = "src/DbspNet.Sql/Optimizer/PlanCse.cs"
+find    = '&& a.SumOverCount == b.SumOverCount'
+replace = '&& a.SumOverCount == a.SumOverCount'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.PlanCseFieldsTests|FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "cse-separator-ignored"
+file    = "src/DbspNet.Sql/Optimizer/PlanCse.cs"
+find    = '&& string.Equals(a.Separator, b.Separator, StringComparison.Ordinal)'
+replace = '&& string.Equals(a.Separator, a.Separator, StringComparison.Ordinal)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.PlanCseFieldsTests|FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "cse-order-ignored"
+file    = "src/DbspNet.Sql/Optimizer/PlanCse.cs"
+find    = ': b.OrderBy is not null && SortKeysEqual(a.OrderBy, b.OrderBy));'
+replace = ': b.OrderBy is not null);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.PlanCseFieldsTests|FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "cse-between-ignored"
+file    = "src/DbspNet.Sql/Optimizer/PlanCse.cs"
+find    = '&& x.DuckDbBetween == y.DuckDbBetween'
+replace = '&& x.DuckDbBetween == x.DuckDbBetween'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.PlanCseFieldsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "cse-scan-append-only-ignored"
+file    = "src/DbspNet.Sql/Optimizer/PlanCse.cs"
+find    = '&& x.AppendOnly == y.AppendOnly'
+replace = '&& x.AppendOnly == x.AppendOnly'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.PlanCseFieldsTests"
+expect  = "killed"
+
+
+# ...DuckDB's common type of DECIMALs cuts the scale past 38 digits...
+[[mutant]]
+id      = "common-decimal-type-not-duckdbs"
+file    = "src/DbspNet.Sql/Plan/Resolver.Division.cs"
+find    = 'return DuckDbCommonDecimal(values) is { DuckDbs: true } duckDb'
+replace = 'return DuckDbCommonDecimal(values) is { DuckDbs: true, Scale: < 0 } duckDb'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbDivisionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "common-decimal-type-case-not-duckdbs"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'if (DuckDbCommonType(elseResult is null ? values : values.Append((elseResult, ce.ElseResult!)), common) is { } duckDb)'
+replace = 'if (DuckDbCommonType(elseResult is null ? values : values.Append((elseResult, ce.ElseResult!)), common) is { Scale: < 0 } duckDb)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbDivisionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "common-decimal-type-union-not-duckdbs"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'if (items.All(i => i is not null) && DuckDbCommonType(items.Select(i => i!.Value), common) is { } duckDb)'
+replace = 'if (items.All(i => i is null) && DuckDbCommonType(items.Select(i => i!.Value), common) is { } duckDb)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbDivisionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "common-decimal-type-values-not-duckdbs"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'if (DuckDbCommonType(rows.Select((row, r) => (row[column], values.Rows[r][column])), type) is { } duckDb)'
+replace = 'if (DuckDbCommonType(rows.Select((row, r) => (row[column], values.Rows[r][column])), type) is { Scale: < 0 } duckDb)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbDivisionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "common-decimal-type-call-not-duckdbs"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'if (DuckDbCommonType(args.Zip(fn.Arguments), element) is not { } duckDb || duckDb.Equals(element))'
+replace = 'if (DuckDbCommonType(args.Zip(fn.Arguments), element) is not { } duckDb || !duckDb.Equals(element))'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbDivisionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "nullif-operand-type-not-followed"
+file    = "src/DbspNet.Sql/Plan/Resolver.Division.cs"
+find    = 'return DuckDbDecimalOf(value, first);'
+replace = 'break;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbDivisionTests"
+expect  = "killed"
+
+
+# ...DuckDB's rewriter: a negation onto the constant, FALSE and NULL out of an OR, IS TRUE, CASE, GREATEST of one value...
+[[mutant]]
+id      = "avg-proof-negation-not-moved"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'case ResolvedUnary { Operator: UnaryOperator.Negate, Type: SqlDecimalType or SqlIntegerType or SqlBigintType or SqlHugeintType } negation'
+replace = 'case ResolvedUnary { Operator: UnaryOperator.Not, Type: SqlDecimalType or SqlIntegerType or SqlBigintType or SqlHugeintType } negation'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "avg-proof-or-null-kept"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'if (value is false || atRoot)'
+replace = 'if (value is false)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "avg-proof-is-true-unread"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'when atRoot && IsDuckDbComparison(comparison) => ComparisonRejectsNull(comparison, e),'
+replace = 'when !atRoot && IsDuckDbComparison(comparison) => ComparisonRejectsNull(comparison, e),'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "avg-proof-case-unfolded"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '            if (holds is true)'
+replace = '            if (holds is false)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "avg-proof-greatest-unread"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '&& SameTypeIgnoringNullable(a.Type, e.Type) && !IsVolatile(a)'
+replace = '&& !SameTypeIgnoringNullable(a.Type, e.Type) && !IsVolatile(a)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "avg-proof-constant-cast-raises"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '_ when IsClosed(e) && TryEvaluateClosed(e, out _) => false,'
+replace = '_ when IsClosed(e) && !TryEvaluateClosed(e, out _) => false,'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "avg-proof-false-on-the-left-unread"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '&& (comparison.Right, leftConstant?.Value) is (ResolvedBinary innerRight, bool) && IsDuckDbComparison(innerRight))'
+replace = '&& (comparison.Right, leftConstant?.Value) is (ResolvedBinary innerRight, string) && IsDuckDbComparison(innerRight))'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "avg-proof-where-beside-cross-product-unread"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'return RejectsNull(where.Predicate, column);'
+replace = 'return false;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "distinct-from-null-negated"
+file    = "src/DbspNet.Sql/Parser/Parser.cs"
+find    = 'return new IsNullExpression(a is ColumnReference ? a : b, Negated: !isNotDistinct);'
+replace = 'return new IsNullExpression(a is ColumnReference ? a : b, Negated: isNotDistinct);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+
+# ...and what DuckDB accepts that DbspNet refused: integer operands DuckDB's rewriter drops in an error's text, untyped NULLs, .5, wide literals, timestamps, inf, NULLIF of LISTs.
+[[mutant]]
+id      = "duckdb-text-times-one-kept"
+file    = "src/DbspNet.Sql/Plan/Resolver.Division.cs"
+find    = '(BinaryOperator.Multiply or BinaryOperator.IntegerDivide, _, { } c) when c == 1 => (b.Left, rb.Left),'
+replace = '(BinaryOperator.Multiply or BinaryOperator.IntegerDivide, _, { } c) when c == 2 => (b.Left, rb.Left),'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbDivisionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "untyped-null-as-integer"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'SqlDialectMode.IsDuckDb && e.Type is SqlNullType ? new ResolvedLiteral(LiteralKind.Null, null, new SqlBigintType(true)) : e;'
+replace = 'SqlDialectMode.IsDuckDb && e.Type is SqlNullType ? new ResolvedLiteral(LiteralKind.Null, null, new SqlIntegerType(true)) : e;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbDivisionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "untyped-null-boolean-refused"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'SqlDialectMode.IsDuckDb && e.Type is SqlNullType ? new ResolvedLiteral(LiteralKind.Null, null, new SqlBooleanType(true)) : e;'
+replace = 'SqlDialectMode.IsFeldera && e.Type is SqlNullType ? new ResolvedLiteral(LiteralKind.Null, null, new SqlBooleanType(true)) : e;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbDivisionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "lexer-leading-dot-refused"
+file    = "src/DbspNet.Sql/Parser/Lexer.cs"
+find    = "if (char.IsDigit(c) || (c == '.' && StartsDuckDbFraction()))"
+replace = 'if (char.IsDigit(c))'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbDivisionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "lexer-wide-decimal-refused"
+file    = "src/DbspNet.Sql/Parser/Lexer.cs"
+find    = 'if (hasDot && SqlDialectMode.IsDuckDb && text.Count(char.IsAsciiDigit) > 38)'
+replace = 'if (hasDot && SqlDialectMode.IsDuckDb && text.Count(char.IsAsciiDigit) > 40)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbDivisionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "timestamp-duckdb-text-strict"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = 'cast.DuckDbText ? nameof(Timestamp.ParseDuckDb) : nameof(Timestamp.Parse), [typeof(string)])!,'
+replace = 'nameof(Timestamp.Parse), [typeof(string)])!,'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbDivisionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "timestamp-duckdb-text-strict-typed"
+file    = "src/DbspNet.Sql/Expressions/TypedExpressionCompiler.cs"
+find    = 'typeof(Timestamp).GetMethod(duckDb ? nameof(Timestamp.ParseDuckDb) : nameof(Timestamp.Parse), [typeof(string)])!,'
+replace = 'typeof(Timestamp).GetMethod(nameof(Timestamp.Parse), [typeof(string)])!,'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbDivisionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "double-text-inf-refused"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = '"inf" or "infinity" => negative ? double.NegativeInfinity : double.PositiveInfinity,'
+replace = '"infinity" => negative ? double.NegativeInfinity : double.PositiveInfinity,'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbDivisionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "nullif-nested-unbuilt"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = 'if (argType is SqlStructType or SqlListType)'
+replace = 'if (argType is SqlStructType or SqlListType && argType.Nullable && !argType.Nullable)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbDivisionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "avg-proof-comparison-type-cuts-scale"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'return new SqlDecimalType(Math.Min(digits + scale, 38), scale, true);'
+replace = 'return digits + scale > 38 ? new SqlDecimalType(38, 38 - digits, true) : new SqlDecimalType(digits + scale, scale, true);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "avg-delim-filter-above-not-pushed"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'if (PushedIntoKeptDelim(filter) is { } remaining)'
+replace = 'if (PushedIntoKeptDelim(filter) is { } remaining && remaining.Count < 0)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "avg-delim-filter-above-pushed-under-a-mark-filter"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'var outerColumns = plan is CorrelatedScalarSubqueryJoinPlan { DuckDbDelim: DuckDbDelim.KeptIfSelected } scalar'
+replace = 'var outerColumns = plan is SemiJoinPlan { DuckDbDelim: DuckDbDelim.KeptIfSelected } semi ? semi.Input.Schema.Count : plan is CorrelatedScalarSubqueryJoinPlan { DuckDbDelim: DuckDbDelim.KeptIfSelected } scalar'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "avg-proof-written-coalesce-as-is-true"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'ResolvedFunctionCall { DuckDbTruthTest: true, Arguments: [ResolvedBinary comparison, ResolvedLiteral { Value: false }] }'
+replace = 'ResolvedFunctionCall { FunctionName: "coalesce", Arguments: [ResolvedBinary comparison, ResolvedLiteral { Value: false }] }'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "avg-proof-is-false-unread"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'when atRoot && IsDuckDbComparison(negated) => ComparisonRejectsNull(negated, e),'
+replace = 'when !atRoot && IsDuckDbComparison(negated) => ComparisonRejectsNull(negated, e),'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "avg-proof-negated-and-null-kept"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'return value is true || (value is null && atRoot) ? NegationRejectsNull(rest, e) : false;'
+replace = 'return value is true ? NegationRejectsNull(rest, e) : false;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "cse-truth-test-ignored"
+file    = "src/DbspNet.Sql/Optimizer/PlanCse.cs"
+find    = '&& x.DuckDbTruthTest == y.DuckDbTruthTest'
+replace = '&& x.DuckDbTruthTest == x.DuckDbTruthTest'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.PlanCseFieldsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "avg-proof-cast-of-the-value-not-moved"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'case ResolvedCast { Safe: false } cast when CastMovesToConstant('
+replace = 'case ResolvedCast { Safe: false } cast when !ResolvedExprEqual(side, e) && CastMovesToConstant('
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "avg-proof-narrowing-cast-moves"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 't.Scale >= s.Scale && t.Precision - t.Scale >= s.Precision - s.Scale && SameValueIn(value, valueType, source),'
+replace = 't.Scale >= s.Scale && SameValueIn(value, valueType, source),'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "double-text-duckdb-typed-not-used"
+file    = "src/DbspNet.Sql/Expressions/TypedExpressionCompiler.cs"
+find    = 'BuildUtf8ToNumeric(op, dstClr, cast.StrictIntegerText, cast.DuckDbText)'
+replace = 'BuildUtf8ToNumeric(op, dstClr, cast.StrictIntegerText, false)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbDivisionTests"
 expect  = "killed"

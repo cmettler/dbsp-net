@@ -94,6 +94,21 @@ public class DecimalAggregatesDuckDbTests
         { "negated-comparisons", "SELECT g, AVG(b) AS ab, AVG(c) AS ac, COUNT(*) AS n FROM t WHERE NOT (b <= 0 OR c <= 0) GROUP BY g" },
         { "folded-constants", "SELECT g, AVG(-0.1) AS m, AVG(CAST(0.1 AS DECIMAL(10,2))) AS p, COUNT(*) AS n FROM t GROUP BY g" },
 
+        // After the review of 55fc1c3 (2026-12-21): a cast of another type family on a filter's side fails nothing; a cast
+        // written on the other side keeps the proof; a correlated NOT EXISTS or a subquery's aggregate of the outer values
+        // beside a selection of the outer rows proves nothing (DuckDB keeps its delim join), alone it passes the proof on;
+        // DuckDB's rewriter moves a negation and folds a FALSE. (Two AVGs DuckDB decides otherwise in a UNION depend on a
+        // nullable column, which DuckDB's statistics may prove: in Sql/DecimalAggregateTests over fixed rows.)
+        { "a-cast-to-text", "SELECT g, AVG(f) AS af, COUNT(*) AS n FROM t WHERE CAST(b AS VARCHAR) <> 'z' GROUP BY g" },
+        { "a-written-cast-on-the-other-side", "SELECT g, AVG(b) AS ab, COUNT(*) AS n FROM t WHERE b <> CAST(g AS DECIMAL(9,3)) GROUP BY g" },
+        { "not-exists-beside-a-selection", "SELECT o.g, AVG(o.f) AS af, COUNT(*) AS n FROM t o WHERE o.a > -100 " +
+            "AND NOT EXISTS (SELECT 1 FROM t i WHERE i.g = o.g AND i.c > 99999999) GROUP BY o.g" },
+        { "not-exists-alone", "SELECT o.g, AVG(o.f) AS af, COUNT(*) AS n FROM t o " +
+            "WHERE NOT EXISTS (SELECT 1 FROM t i WHERE i.g = o.g AND i.c > 99999999) GROUP BY o.g" },
+        { "a-correlated-max-beside-a-selection", "SELECT o.g, AVG(o.f) AS af, COUNT(*) AS n FROM t o WHERE o.a > -100 " +
+            "AND COALESCE((SELECT MAX(i.a) FROM t i WHERE i.g = o.g), 0) > -1000 GROUP BY o.g" },
+        { "rewritten-filters", "SELECT g, AVG(b) AS ab, AVG(c) AS ac, COUNT(*) AS n FROM t WHERE (-b < 100000 OR false) AND c IS DISTINCT FROM NULL GROUP BY g" },
+
         // A correlated subquery's aggregate is grouped by the outer value (the function); an uncorrelated one is not.
         { "correlated-subquery", "SELECT o.g, (SELECT AVG(i.c) FROM t i WHERE i.g = o.g) AS ac FROM (SELECT DISTINCT g FROM t) o" },
         { "uncorrelated-subquery", "SELECT (SELECT AVG(b) FROM t) AS ab, COUNT(*) AS n FROM t" },
