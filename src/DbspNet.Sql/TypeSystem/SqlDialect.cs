@@ -21,7 +21,8 @@ namespace DbspNet.Sql.TypeSystem;
 /// a scale-6 quotient gives 0.0585. Feldera, and the exact value, give 0.0584.</description></item>
 /// <item><description><b><c>AVG</c> of an INTEGER or BIGINT:</b> its type.
 /// <see cref="Default"/> makes it DOUBLE, as DuckDB does (the sum still kept exactly, in Int128,
-/// and divided once, so it doesn't depend on row order). <see cref="Feldera"/> gives it the
+/// and divided once, so it doesn't depend on row order; in a double, as DuckDB where its <c>long double</c> is one, see
+/// AVG of a DECIMAL below). <see cref="Feldera"/> gives it the
 /// argument's type, as Calcite does: the sum, kept in a wider integer so it cannot overflow,
 /// divided by the count and truncated toward zero, so <c>AVG</c> of 1 and 2 is 1 and of
 /// −1 and −2 is −1. (PostgreSQL's is NUMERIC, which neither dialect follows.) AVG of a
@@ -61,9 +62,13 @@ namespace DbspNet.Sql.TypeSystem;
 /// <list type="bullet">
 /// <item><description>DuckDB's <c>avg</c> function divides the sum of the mantissas, which must be within the 128-bit
 /// range, as the nearest DOUBLE, by the count times <c>10^s</c>, each a DOUBLE, their product rounded:
-/// <c>double(Σ) / (double(n) · double(10^s))</c>. (DuckDB divides in <c>long double</c>, which is a DOUBLE in its
-/// Windows build, where the reference runs; a build whose <c>long double</c> is wider, as GCC's on x86-64 Linux, can
-/// give another last digit.)</description></item>
+/// <c>double(Σ) / (double(n) · double(10^s))</c>. DuckDB computes these steps in C++'s <c>long double</c>, which is a
+/// DOUBLE in its builds for Windows (MSVC) and macOS on arm64, so there its value is this one; on Linux it is wider
+/// (x87's 64-bit mantissa on x86-64, IEEE quad's 113 bits on AArch64), and DuckDB's own value there can differ in the
+/// last bit (its mean of 964851007360079.90968 and itself is 964851007360079.9 on Linux, 964851007360080 on Windows).
+/// DbspNet computes the double's steps on every platform, so a program gives the same DOUBLEs wherever it runs and its
+/// snapshots carry the same values from one platform to another; the AVG of an INTEGER, a BIGINT and a HUGEINT, which
+/// DuckDB finalizes the same way, likewise (docs/design-hugeint.md, "AVG's last bit across platforms").</description></item>
 /// <item><description>Where DuckDB's optimizer rewrites the <c>AVG</c> to <c>SUM(x) / COUNT(x)</c> (its
 /// <c>AvgRewriteRule</c>), the sum is <c>SUM</c>'s <c>DECIMAL(38, s)</c>, with its checks, cast to the nearest DOUBLE and
 /// divided by the count. It does so without GROUP BY; with GROUP BY where a <c>SUM(x)</c> or <c>COUNT(x)</c> of the same

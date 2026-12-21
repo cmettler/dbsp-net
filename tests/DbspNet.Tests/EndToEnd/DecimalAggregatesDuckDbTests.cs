@@ -20,7 +20,8 @@ namespace DbspNet.Tests.EndToEnd;
 /// decimals are random, of every width from one digit to the column's precision and at its end, in columns of
 /// DuckDB's four storage widths (DECIMAL(4,2) to DECIMAL(38,10)). The queries put an AVG where DuckDB computes it with
 /// its <c>avg</c> function and where its optimizer rewrites it to <c>SUM(x) / COUNT(x)</c>, whose DOUBLEs differ in
-/// their last digits; DOUBLEs are compared bit for bit. Column <c>d</c> holds non-negative values near 10^38, whose sums
+/// their last digits; DOUBLEs are compared bit for bit (where DuckDB's <c>long double</c> is wider than a double, its
+/// function's mean is accepted as that platform's, <see cref="PlatformAverages"/>). Column <c>d</c> holds non-negative values near 10^38, whose sums
 /// pass 39 digits and the 128-bit range: a step DuckDB refuses with an overflow must be refused by every path with
 /// the same error, which ends the history (its values have one sign, so DuckDB's running sum raises exactly where the
 /// total does).
@@ -229,9 +230,13 @@ public class DecimalAggregatesDuckDbTests
                     Assert.True(expected is not null, $"{name}, {path} path, step {s}: DuckDB raised {duckError}, the path gave rows\n  " + string.Join("\n  ", history));
                     accumulated[path] += q.Current;
                     var actual = Normalize(accumulated[path], plan.Schema);
+
+                    // Where DuckDB's long double is wider than a double, its AVG over a 128-bit state may differ in
+                    // the last bit (PlatformAverages).
+                    var why = string.Empty;
                     Assert.True(
-                        Same(actual, expected!),
-                        $"{name}, {path} path, step {s}: expected {Show(expected!)}, got {Show(actual)}\n  " + string.Join("\n  ", history));
+                        Same(actual, expected!) || PlatformAverages.Accepts(expected!, actual, plan.Schema.Columns.Count, sql, states => Query(duck, states, types), out why),
+                        $"{name}, {path} path, step {s}: expected {Show(expected!)}, got {Show(actual)}{why}\n  " + string.Join("\n  ", history));
                 }
 
                 if (expected is null)
@@ -379,7 +384,8 @@ public class DecimalAggregatesDuckDbTests
     }
 
     /// <summary>DuckDB's rows, each column read as text (DuckDB.NET reads no DECIMAL past 28 digits); a DOUBLE's text
-    /// parsed back to its double, which DuckDB writes as its shortest round trip.</summary>
+    /// parsed back to its double, which DuckDB writes as its shortest round trip; an AVG's state
+    /// (<see cref="PlatformAverages.StateSql"/>) as its text.</summary>
     private static Dictionary<string, long> Query(DuckDBConnection duck, string sql, List<string> types)
     {
         using var cmd = duck.CreateCommand();
@@ -390,7 +396,8 @@ public class DecimalAggregatesDuckDbTests
         {
             var key = string.Join("|", Enumerable.Range(0, reader.FieldCount).Select(i =>
                 reader.IsDBNull(i) ? "NULL"
-                : types[i] == "DOUBLE" ? double.Parse(reader.GetString(i), CultureInfo.InvariantCulture).ToString("R", CultureInfo.InvariantCulture)
+                : types[i] == "DOUBLE" && !PlatformAverages.IsState(reader.GetString(i))
+                    ? double.Parse(reader.GetString(i), CultureInfo.InvariantCulture).ToString("R", CultureInfo.InvariantCulture)
                 : reader.GetString(i)));
             rows[key] = rows.GetValueOrDefault(key) + 1;
         }
