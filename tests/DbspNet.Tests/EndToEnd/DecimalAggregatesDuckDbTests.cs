@@ -221,8 +221,15 @@ public class DecimalAggregatesDuckDbTests
                     catch (OverflowException e) when (duckError is not null)
                     {
                         // The same error: DuckDB's message starts as ours does (its HUGEINT one names its operands).
+                        // DuckDB adds a group's values into its HUGEINT state in the order it reads them, so two
+                        // large ones in a row can overflow the 128 bits before its 38-digit check: then it names the
+                        // HUGEINT addition where DbspNet names the SUM. Which one depends on DuckDB's order (threads,
+                        // platform); both are the sum's overflow.
                         var kind = e.Message.Split(':')[0];
-                        Assert.True(duckError.Contains(kind, StringComparison.Ordinal),
+                        bool sameOverflow = duckError.Contains(kind, StringComparison.Ordinal)
+                            || (kind.StartsWith("Overflow in SUM", StringComparison.Ordinal)
+                                && duckError.Contains("Overflow in HUGEINT addition", StringComparison.Ordinal));
+                        Assert.True(sameOverflow,
                             $"{name}, {path} path, step {s}: DuckDB raised {duckError}, the path {e.Message}\n  " + string.Join("\n  ", history));
                         continue;
                     }
