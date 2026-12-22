@@ -26,8 +26,9 @@ internal static class SltDialect
 
     /// <summary>
     /// <c>from-less-select</c>: a SELECT without FROM reads one row with no columns (SQL's reading, and
-    /// Feldera's, as Calcite's single-row VALUES). The engine has no FROM-less SELECT (docs/skipped.md), so
-    /// each such SELECT arm reads <see cref="OneRow"/>, a table holding one row that nothing else reads.
+    /// Feldera's, as Calcite's single-row VALUES). The rewrite predates the engine's own (a constant relation,
+    /// docs/skipped.md) and is kept: each such SELECT arm reads <see cref="OneRow"/>, a table holding one row
+    /// that nothing else reads.
     /// The row goes through the change stream like any other, so it is inserted, retracted and reinserted.
     /// </summary>
     internal static string FromOneRow(string sql)

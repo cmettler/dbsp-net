@@ -220,13 +220,23 @@ public class InputContractTests
         Assert.Throws<InputContractException>(q.Step);
     }
 
-    [Fact]
-    public void CorrelatedScalarSubquery_WithoutAnAggregate_IsRefusedAtCompile()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CorrelatedScalarSubquery_WithoutAnAggregate_GuardsEachKey(bool structural)
     {
-        // A correlated scalar subquery must already aggregate per correlation key, so it is
-        // single-row by construction; only the uncorrelated form needs the runtime guard.
-        Assert.Throws<ResolveException>(
-            () => CompileSub("SELECT o.k, (SELECT p.v FROM p WHERE p.k = o.k) AS v FROM o", structural: false));
+        // Without an aggregate a correlated scalar subquery may return several rows for an outer row:
+        // guarded per correlation key, one row is the value, none is NULL, a second fails the step.
+        var q = CompileSub("SELECT o.k, (SELECT p.v FROM p WHERE p.k = o.k) AS v FROM o", structural);
+        q.Table("o").Push([([1], 1), ([2], 1)]);
+        q.Table("p").Push([([1, 10], 1)]);
+        q.Step();
+        Assert.Equal(1L, q.WeightOf(1, 10).Value);
+        Assert.Equal(1L, q.WeightOf(2, null).Value);
+
+        q.Table("p").Push([([1, 11], 1)]);
+        var e = Assert.Throws<InputContractException>(q.Step);
+        Assert.Contains("more than one row", e.Message);
     }
 
     [Fact]

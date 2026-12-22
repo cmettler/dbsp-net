@@ -53,8 +53,14 @@ public sealed record SqlTypeSpec(
     DbspNet.Sql.TypeSystem.IntervalQualifier? IntervalQualifier = null,
     IReadOnlyList<RowFieldSpec>? Fields = null);
 
-/// <summary>One named field of a <c>ROW(...)</c> type spec.</summary>
-public sealed record RowFieldSpec(string Name, SqlTypeSpec Type, bool Nullable);
+/// <summary>One named field of a <c>ROW(...)</c> or <c>STRUCT(...)</c> type spec.</summary>
+public sealed record RowFieldSpec(string Name, SqlTypeSpec Type, bool Nullable)
+{
+    /// <summary>The name a ROW field takes where the ROW is a STRUCT (a cast, a field of a STRUCT), when it differs
+    /// from <see cref="Name"/>, the folded name its leaf column takes in a table: as written under
+    /// <see cref="DbspNet.Sql.TypeSystem.SqlDialect.DuckDb"/> (the parser's <c>ExpectStructFieldName</c>).</summary>
+    public string? Spelling { get; init; }
+}
 
 public sealed record CreateViewStatement(
     string ViewName,
@@ -152,12 +158,53 @@ public sealed record SetOpQuery(
 /// <summary>
 /// A single CTE. When <see cref="IsRecursive"/> is true, the CTE body may
 /// reference itself by <see cref="Name"/>; the resolver partitions the
-/// query's UNION ALL branches into base cases (non-self-referencing) and
-/// recursive cases and produces a <c>RecursiveCtePlan</c>. A
-/// <c>WITH RECURSIVE</c> clause sets this flag on every CTE in the clause
-/// (self-reference is then allowed but not required for each).
+/// query's UNION [ALL] branches into base cases (non-self-referencing) and
+/// recursive cases and produces a recursive loop (<c>RecursivePlan</c>). A
+/// <c>WITH RECURSIVE</c> clause sets this flag on every CTE in the clause; a
+/// CTE that does not reference itself resolves as an ordinary CTE.
 /// </summary>
-public sealed record CteDefinition(string Name, SqlQuery Query, bool IsRecursive = false);
+/// <param name="Name">The CTE's name.</param>
+/// <param name="Query">Its body.</param>
+/// <param name="IsRecursive">Declared in a <c>WITH RECURSIVE</c> clause.</param>
+/// <param name="Columns">
+/// The declared columns of a <c>WITH MUTUALLY RECURSIVE</c> binding, with their types; null for
+/// every other CTE.
+/// </param>
+/// <param name="Mutual">
+/// The <c>WITH MUTUALLY RECURSIVE</c> clause the binding belongs to, the same for every binding of
+/// the clause; null for every other CTE.
+/// </param>
+public sealed record CteDefinition(
+    string Name,
+    SqlQuery Query,
+    bool IsRecursive = false,
+    IReadOnlyList<CteColumn>? Columns = null,
+    MutuallyRecursiveClause? Mutual = null);
+
+/// <summary>One declared column of a <c>WITH MUTUALLY RECURSIVE</c> binding: a name and a type.</summary>
+public sealed record CteColumn(string Name, SqlTypeSpec Type);
+
+/// <summary>
+/// A <c>WITH MUTUALLY RECURSIVE</c> clause (Materialize's syntax): its bindings may read one
+/// another, before or after them, and themselves. <see cref="Limit"/> is the clause's option, if
+/// any.
+/// </summary>
+public sealed record MutuallyRecursiveClause(RecursionLimitOption? Limit);
+
+/// <summary>What a <c>WITH MUTUALLY RECURSIVE</c> clause does at its recursion limit.</summary>
+public enum RecursionLimitAction
+{
+    /// <summary><c>ERROR AT RECURSION LIMIT n</c>, or <c>RECURSION LIMIT n</c>: the step fails when the
+    /// n-th iteration still changes a binding.</summary>
+    Error,
+
+    /// <summary><c>RETURN AT RECURSION LIMIT n</c>: the bindings' values after n iterations are the
+    /// result.</summary>
+    Return,
+}
+
+/// <summary>The recursion limit option of a <c>WITH MUTUALLY RECURSIVE</c> clause.</summary>
+public sealed record RecursionLimitOption(RecursionLimitAction Action, int Limit);
 
 public abstract record SelectItem;
 
@@ -174,12 +221,33 @@ public abstract record FromClause;
 public sealed record TableReference(string TableName, string? Alias) : FromClause;
 
 /// <summary>
+/// <c>UNNEST(list) [AS] alias [(column)]</c> in FROM: a row per element of the list, read over the FROM items
+/// before it (lateral). The element column is <see cref="Column"/>, else the alias, else <c>unnest</c>.
+/// </summary>
+public sealed record UnnestTableReference(Expression List, string? Alias, string? Column) : FromClause;
+
+/// <summary>A SELECT without FROM: it reads one row of no column.</summary>
+public sealed record NoFromClause : FromClause
+{
+    public static readonly NoFromClause Instance = new();
+}
+
+/// <summary>
 /// A subquery appearing in <c>FROM</c>: <c>FROM (SELECT …) AS t</c>. The
 /// alias is required (SQL standard — without it the inner columns have no
 /// referenceable qualifier). Inside the query body every column of the
 /// subquery is exposed qualified by <see cref="Alias"/>.
 /// </summary>
 public sealed record DerivedTableReference(SqlQuery Query, string Alias) : FromClause;
+
+/// <summary>
+/// Constant rows: <c>(VALUES (…), …) [AS] alias [(column, …)]</c> in FROM, and the FROM of a <c>VALUES</c>
+/// query. A column the alias does not name is DuckDB's <c>col0</c>, <c>col1</c>, ….
+/// </summary>
+public sealed record ValuesTableReference(
+    IReadOnlyList<IReadOnlyList<Expression>> Rows,
+    string? Alias,
+    IReadOnlyList<string>? Columns) : FromClause;
 
 /// <summary>
 /// A windowing table-valued function in <c>FROM</c> position —

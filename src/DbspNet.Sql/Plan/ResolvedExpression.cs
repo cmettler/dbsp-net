@@ -35,6 +35,24 @@ public sealed record ResolvedColumn(int Index, SqlType Type) : ResolvedExpressio
 public sealed record ResolvedCorrelationRef(int OuterIndex, SqlType Type)
     : ResolvedExpression(Type);
 
+/// <summary>
+/// DuckDB's lambda (docs/design-lambdas.md), as an argument of a lambda function (<c>list_transform</c>,
+/// <c>list_filter</c>, <c>list_reduce</c>, <c>invoke</c>, a list comprehension), never a value of its own: its
+/// parameters' types and its <see cref="Body"/>, whose <see cref="ResolvedExpression.Type"/> is its own. The body reads
+/// the row's columns as any expression does (<see cref="ResolvedColumn"/>, <see cref="ResolvedCorrelationRef"/>), so
+/// whatever renumbers, collects or substitutes the columns of an expression does so inside it too; it reads its
+/// parameters and those of the lambdas around it as <see cref="ResolvedLambdaParameter"/>s, which are never columns.
+/// </summary>
+public sealed record ResolvedLambda(IReadOnlyList<SqlType> Parameters, ResolvedExpression Body, SqlType Type)
+    : ResolvedExpression(Type);
+
+/// <summary>
+/// A lambda's parameter in its body: <see cref="Depth"/> counts the lambdas between the reference and the one that
+/// binds it (0 for the innermost around the reference), <see cref="Index"/> is the parameter's position in that
+/// lambda. The numbering is relative, so a lambda means the same wherever an expression holding it is moved.
+/// </summary>
+public sealed record ResolvedLambdaParameter(int Depth, int Index, SqlType Type) : ResolvedExpression(Type);
+
 public sealed record ResolvedBinary(
     BinaryOperator Operator,
     ResolvedExpression Left,
@@ -56,6 +74,26 @@ public sealed record ResolvedBinary(
     /// that rebuilds the node must use <c>with</c> to keep it.
     /// </summary>
     public bool NullOnArithmeticError { get; init; }
+
+    /// <summary>
+    /// DuckDB's division (<see cref="SqlDialect.DuckDb"/>; decided with the user on 2026-12-20): the expression as
+    /// DuckDB's error prints it, set by the resolver on <c>//</c>, on <c>%</c> other than of a REAL or DOUBLE, and on an
+    /// INTERVAL's <c>/</c>; null on every other node, the <c>/</c> of numbers among them (DuckDB's is a DOUBLE or REAL
+    /// division, ±Infinity or NaN by zero). Where set, a zero divisor raises
+    /// <see cref="DivideByZeroException"/> <c>Division by zero in expression (x // y).</c>, of a DOUBLE or REAL too;
+    /// an integer's <c>MIN // -1</c> raises <see cref="OverflowException"/> <c>Overflow in division of MIN / -1</c> and
+    /// its <c>MIN % -1</c> is 0. Both expression compilers call <c>DuckDbDivision</c>. A rewriter that rebuilds the
+    /// node must use <c>with</c> to keep it.
+    /// </summary>
+    public string? DuckDbDivision { get; init; }
+
+    /// <summary>
+    /// A comparison the parser made of <c>[NOT] BETWEEN</c> (<c>BinaryExpression.Between</c>). DuckDB keeps a BETWEEN
+    /// whole, and its <c>NotNullExpressionAnalyzer</c> takes no BETWEEN as a proof that its operand is not NULL, so the
+    /// resolver's mirror of it (<c>Resolver.MarkDuckDbAverages</c>) skips the comparison. Read only there, during
+    /// resolve; a rewriter may drop it.
+    /// </summary>
+    public bool DuckDbBetween { get; init; }
 }
 
 public sealed record ResolvedUnary(
@@ -78,9 +116,20 @@ public sealed record ResolvedCast(ResolvedExpression Operand, SqlType Type, bool
     /// <summary>
     /// A cast written to SMALLINT (16) or TINYINT (8), which are stored as INTEGER: the result
     /// is range-checked to that width, and a value outside it is an <see cref="OverflowException"/>.
-    /// 0 for every other cast. A rewriter that rebuilds the node must use <c>with</c> to keep it.
+    /// 64 for a cast written to UBIGINT, stored as HUGEINT: the result is range-checked to 0 to 2^64 - 1,
+    /// with DuckDB's message. 0 for every other cast. A rewriter that rebuilds the node must use <c>with</c>
+    /// to keep it.
     /// </summary>
     public int NarrowIntegerBits { get; init; }
+
+    /// <summary>
+    /// The range checks of the parts of a cast to a LIST or a STRUCT, whose elements or fields are SMALLINT, TINYINT
+    /// or UBIGINT (2026-12-21): the <see cref="NarrowIntegerBits"/> of each part, written <c>[e]</c> for a list's element
+    /// and <c>{f1,f2}</c> for a struct's fields in order, so <c>CAST(x AS STRUCT(a UBIGINT, b SMALLINT[]))</c> is
+    /// <c>{64,[16]}</c> (<see cref="TypeInference.NestedNarrowing"/>); null where no part has one. The compiler gives
+    /// each part's cast its share. A rewriter that rebuilds the node must use <c>with</c> to keep it.
+    /// </summary>
+    public string? NestedNarrowing { get; init; }
 
     /// <summary>
     /// A VARCHAR-to-integer cast accepts only an optionally signed run of digits, with ASCII
@@ -90,6 +139,21 @@ public sealed record ResolvedCast(ResolvedExpression Operand, SqlType Type, bool
     /// from the dialect in force during resolve, like <see cref="NumericEpochMillis"/>.
     /// </summary>
     public bool StrictIntegerText { get; init; } = SqlDialectMode.IsFeldera;
+
+    /// <summary>
+    /// A DOUBLE-, REAL- or BOOLEAN-to-VARCHAR cast writes the text as DuckDB does (<see cref="SqlDialect.DuckDb"/>:
+    /// <c>FloatText.FormatDuckDb</c>, <c>true</c> and <c>false</c>) rather than as Feldera does. Captured from the
+    /// dialect in force during resolve, like <see cref="NumericEpochMillis"/>.
+    /// </summary>
+    public bool DuckDbText { get; init; } = SqlDialectMode.IsDuckDb;
+
+    /// <summary>
+    /// A cast the resolver put in to a comparison's common type, not one written (2026-12-21). It changes no value:
+    /// only the resolver's mirror of DuckDB's AVG decision (<c>Resolver.MarkDuckDbAverages</c>) reads it, to tell its
+    /// own common type, which DuckDB's binder may choose otherwise, from a user's cast, which DuckDB keeps. Read only
+    /// there, during resolve; a rewriter may drop it.
+    /// </summary>
+    public bool Coercion { get; init; }
 }
 
 /// <summary>
@@ -110,6 +174,14 @@ public sealed record ResolvedFunctionCall(
     /// to keep it.
     /// </summary>
     public SqlDialect Dialect { get; init; }
+
+    /// <summary>
+    /// A <c>COALESCE(b, false)</c> or <c>COALESCE(b, true)</c> the parser wrote for <c>b IS TRUE</c> or, under NOT, for
+    /// <c>b IS FALSE</c> (<c>FunctionCallExpression.TruthTest</c>), not one written: DuckDB reads such a test of a
+    /// comparison at a filter's root as the comparison or its negation, which the resolver's mirror of DuckDB's AVG
+    /// decision follows (<c>Resolver.MarkDuckDbAverages</c>). The same value either way; read only there, during resolve.
+    /// </summary>
+    public bool DuckDbTruthTest { get; init; }
 }
 
 /// <summary>

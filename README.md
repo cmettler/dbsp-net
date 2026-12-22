@@ -117,8 +117,13 @@ behaviour, such as NULL collation and numeric↔string coercion.
 **Queries**
 - `SELECT [DISTINCT]`, `WHERE`, `GROUP BY` (on any expression), `HAVING`, and
   derived tables.
-- CTEs: a CTE used twice is built once. `WITH RECURSIVE` is fully incremental:
-  semi-naive on inserts, delete-and-re-derive on deletes.
+- CTEs: a CTE used twice is built once. `WITH RECURSIVE` is fully incremental,
+  on DBSP's nested circuit (changes in two dimensions, step and iteration),
+  linear or not (a body may join the recursive relation with itself, or read a
+  table twice); what a body reads beside the recursion is any query.
+  `WITH MUTUALLY RECURSIVE` (Materialize's syntax and meaning) gives mutual
+  recursion, multisets and a bounded number of iterations
+  (`RETURN AT` / `ERROR AT RECURSION LIMIT n`).
 - Joins: `INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS` and comma joins, with `ON`
   (equi, computed-key or non-equi) or `USING`.
 - Set operations: `UNION [ALL]`, `INTERSECT`, `EXCEPT`.
@@ -179,8 +184,8 @@ The full list is in [`docs/skipped.md`](docs/skipped.md).
 - `ROWS` / `GROUPS` frames and `FOLLOWING` bounds.
 - SESSION windows. HOP windows work but are not garbage-collected.
 - `NATURAL JOIN`, `INTERSECT ALL` and `EXCEPT ALL`.
-- Correlation more than one level deep. `WITH RECURSIVE` bodies are limited to
-  filters, projections, inner joins and `UNION ALL`.
+- Correlation more than one level deep. Where a recursive body reads the
+  recursion: window functions, `ORDER BY … LIMIT` and rankings.
 - Trigonometric functions and `MOD`. Use `%` instead of `MOD`.
 - The `SUBSTRING(s FROM a FOR b)` and `TRIM(LEADING … FROM …)` keyword forms.
 - `INTERVAL` as a stored (Arrow) column.

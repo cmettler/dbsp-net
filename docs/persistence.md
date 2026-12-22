@@ -304,6 +304,12 @@ stream-layout op files, WAL segments) are covered by the manifest that lists the
   format change. The corpus catches this: such a change either makes the new operator restore the
   old one's state (`IFingerprintAlias` / `IFingerprintIdentity`) or is a deliberate break, with a
   bump. This may be revisited if checkpoints come to store their plans as well as their state.
+- *A change of a value's type counts as a break, and is caught.* The schema fingerprint covers every stored column's
+  type (`SqlType.Display`), so a compiler change that gives a stored value another type (a DECIMAL's precision, a DATE
+  that became a TIMESTAMP, an INTEGER that became a BIGINT, a STRUCT field's name) refuses an older snapshot instead of
+  reading its values as the new type. The changes of 2026-12-20 and 2026-12-21 that did so are listed in
+  design-hugeint.md, "Snapshots across a change of type". A change of a value alone, its type kept (a function now
+  rounding as DuckDB does), is not caught: such a program must start from empty state after the upgrade.
 
 **The corpus.** `tests/checkpoint-corpus/<generation>/` holds one directory per entry, each a store
 as the engine leaves it, and a `generation.json` (its versions and the recipe that wrote it). A
@@ -557,12 +563,21 @@ violation. Nothing changes on Unix.
   deleted and written again is still read as it was, until the handle is evicted. Every block is checksummed,
   so a block that no longer matches its index fails as corrupt instead of being used. This was already so on
   Unix; Windows used to refuse the change instead. The rule above stands: keep the snapshot directory in
-  place while the process runs.
+  place while a circuit restored from it runs.
+- *A restore drops the handles under its store's root first* (2026-12-20). `Snapshot.ReadAsync` and
+  `ParallelSnapshot.ReadAsync` call `LocalReadHandles.InvalidateStore`, which drops every handle under the root
+  of a `LocalTableFileSystem`: handles not in use close at once, the others when their read ends. So a checkpoint directory replaced in the same process (a
+  restore from a backup: the directory deleted and the backup copied in, its files under the same names) is
+  read as it is now. Before, a handle kept from the replaced directory's run file went on reading the deleted
+  file, and the restored circuit failed its first step with `CorruptStateException` ("checksum mismatch in
+  'runs/snap-1/…'") although the new checkpoint was sound. A circuit that still reads the old directory then
+  opens the new files, whose blocks do not match its index, and fails as corrupt: the rule above.
 
 `LocalReadHandlesSharingTests` holds each point on the platform it runs on (on Windows: a held file deleted and
 its name reused, its directory deleted, a sync of it, a restored circuit's checkpoint directory deleted while
 the circuit lives, the handles under a directory closed and no others, invalidation across spellings, the
-spill root's cleanup); its mutants are below, under "Test coverage".
+spill root's cleanup, and a checkpoint replaced behind the store restored as it is now, by a serial and a
+parallel restore); its mutants are below, under "Test coverage".
 
 ### What ships in (B)
 
@@ -675,8 +690,11 @@ state. `ParallelSnapshot.RecordedWorkersAsync` reports it: W, 1 for a serial sna
 `DbspNetEngine.DeployAsync` uses the recorded W over `DBSPNET_WORKERS` and logs the override.
 Serial and parallel restores refuse each other's snapshots and name the worker count.
 The hash function is pinned too. `parallel.json` records the circuit's `PartitionFingerprint`,
-and a circuit whose fingerprint differs refuses the snapshot. The SQL compilers set it to
-`StablePartitionHash.Fingerprint`; a hand-built `ParallelCircuit` sets its own or leaves it null. The fingerprint came with manifest
+and a circuit whose fingerprint differs refuses the snapshot, naming what differs. The SQL compilers set it to
+`StablePartitionHash.Fingerprint`, combined with the nested hash's fingerprint for a program that places rows by
+a LIST or STRUCT key (design-structural-parallel.md §11.2, which also gives the one difference a restore accepts: a
+program without such a key reads a snapshot that recorded the nested fingerprint, as 964d651 and 55fc1c3 recorded it
+for payloads); a hand-built `ParallelCircuit` sets its own or leaves it null. The fingerprint came with manifest
 schema version 3, so a build from before it refuses a new snapshot too instead of ignoring the field. Run files record the row hash of
 `RunFile.FingerprintRow`, and a run from another hash is refused when it is opened. Both
 fingerprints include a NaN whose payload differs from `double.NaN`. The stream layout has no run
@@ -817,8 +835,8 @@ pass against the batch oracle, and the persistence suite covers spine
 snapshot round-trips for distinct / aggregate / inner / left-join
 compositions (`tests/.../Persistence/SpineSnapshotTests.cs`).
 
-Both earlier limits are gone. Recursive CTEs honour spine mode: the
-fixpoint's import-relation integral is a `SpineZSetTrace`. The typed-row
+Both earlier limits are gone, but for recursion: a recursive CTE's loop keeps its
+timed traces in memory in either family (`docs/design-nested-circuit.md`). The typed-row
 fast path also emits the spine family, using the emitted structs'
 generated `IComparable<TSelf>`. Spine is still not the default
 ([`decision-trace-family.md`](decision-trace-family.md) explains why). The
@@ -851,4 +869,6 @@ shared for reading only, without deletion, or without writing; the spill root's 
 handles; `InvalidateUnder` dropping nothing, dropping without closing, or taking in a sibling directory whose
 name starts with the same text; invalidation comparing case, by its slot or by its directory prefix; and one
 handle shared by two spellings of a path. They are not in `tests/mutants/`: the share-mode ones change nothing
-on Unix, where CI runs.
+on Unix, where CI runs. The three of a restore's invalidation (2026-12-20: neither restore drops the handles, or
+`InvalidateStore` drops none) change what Unix reads too, so they are in `tests/mutants/checksums.toml`; each is
+killed by `LocalReadHandlesSharingTests`.

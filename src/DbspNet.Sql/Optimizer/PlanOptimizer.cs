@@ -133,6 +133,8 @@ public static class PlanOptimizer
             // LAG/LEAD is likewise a pushdown barrier — a filter or projection
             // moved across it would change per-partition row positions.
             WindowOffsetPlan wo => wo with { Input = OptimizeNode(wo.Input) },
+            // UNNEST is a pushdown barrier too (its list reads the input's columns by position).
+            UnnestPlan u => u with { Input = OptimizeNode(u.Input) },
             DifferencePlan diff => new DifferencePlan(
                 OptimizeNode(diff.Left), OptimizeNode(diff.Right)),
             ScalarSubqueryJoinPlan s => s with
@@ -152,9 +154,8 @@ public static class PlanOptimizer
             },
             // ScanPlan / CteScanPlan: leaves (CTE body was already optimized
             // at its defining site or we skip to avoid breaking sharing).
-            // RecursiveCtePlan: the base/step subplans are executed by a
-            // dedicated runtime that handles its own semantics; leaving them
-            // unoptimized is the safe default for v1.
+            // RecursivePlan: the loop's bodies compile onto the nested circuit
+            // as resolved; leaving them unoptimized is the safe default.
             _ => plan,
         };
 
@@ -243,10 +244,12 @@ public static class PlanOptimizer
         switch (filter.Input)
         {
             case FilterPlan inner:
-                // Filter(Filter(x, p2), p1) → Filter(x, p1 AND p2).
+                // Filter(Filter(x, p2), p1) → Filter(x, p2 AND p1): the inner predicate first, so a guard below
+                // (len(l) > 0) still keeps an expression above that would raise (list_reduce(l, …)) from rows it
+                // removes, as AND evaluates its right operand only where its left is not FALSE.
                 return OptimizeNode(new FilterPlan(
                     inner.Input,
-                    ExpressionRewriter.AndAll(new[] { filter.Predicate, inner.Predicate })));
+                    ExpressionRewriter.AndAll(new[] { inner.Predicate, filter.Predicate })));
 
             case ProjectPlan proj:
                 // Push past a projection via expression substitution. We can
@@ -301,8 +304,8 @@ public static class PlanOptimizer
         var pushRight = new List<ResolvedExpression>();
         var keepAbove = new List<ResolvedExpression>();
 
-        // A side whose rows an outer join pads with NULLs takes no conjunct (docs/skipped.md, the
-        // logical-plan optimizer): below the join, a conjunct keeps the side's
+        // A side whose rows an outer join pads with NULLs takes no conjunct (2026-12-20,
+        // docs/skipped.md, the logical-plan optimizer): below the join, a conjunct keeps the side's
         // rows from matching, and the join then pads the other side's rows instead of dropping them; it
         // would also never see the padded rows it must judge (b.g IS NULL). A conjunct on the side the
         // join keeps whole is pushed: a row of that side and every row the join makes of it agree on its
@@ -330,7 +333,8 @@ public static class PlanOptimizer
             }
 
             // No refs (a constant) goes left with the left-only ones: either side would do, where it
-            // takes conjuncts at all. What stays above keeps its written order.
+            // takes conjuncts at all. What stays above keeps its written order, so a guard written first
+            // still keeps a conjunct after it from rows it removes.
             if (usesLeft && usesRight)
             {
                 keepAbove.Add(c);
@@ -483,9 +487,9 @@ public static class PlanOptimizer
 
         foreach (var call in agg.Aggregates)
         {
-            if (call.Argument is not null)
+            foreach (var arg in call.Expressions())
             {
-                used.UnionWith(ExpressionRewriter.CollectColumnIndices(call.Argument));
+                used.UnionWith(ExpressionRewriter.CollectColumnIndices(arg));
             }
         }
 
@@ -536,10 +540,8 @@ public static class PlanOptimizer
         var newAggregates = new List<AggregateCall>(agg.Aggregates.Count);
         foreach (var call in agg.Aggregates)
         {
-            var newArg = call.Argument is null
-                ? null
-                : ExpressionRewriter.RemapColumnIndices(call.Argument, remap);
-            newAggregates.Add(new AggregateCall(call.Kind, newArg, call.ResultType));
+            // Every expression remapped, the rest of the call kept (a quantile's fraction among it).
+            newAggregates.Add(call.MapExpressions(e => ExpressionRewriter.RemapColumnIndices(e, remap)));
         }
 
         // The aggregate's output schema is unchanged — group-key
@@ -815,9 +817,9 @@ public static class PlanOptimizer
 
                 foreach (var call in a.Aggregates)
                 {
-                    if (call.Argument is not null)
+                    foreach (var arg in call.Expressions())
                     {
-                        used.UnionWith(ExpressionRewriter.CollectColumnIndices(call.Argument));
+                        used.UnionWith(ExpressionRewriter.CollectColumnIndices(arg));
                     }
                 }
 
@@ -906,9 +908,7 @@ public static class PlanOptimizer
         var result = new List<AggregateCall>(calls.Count);
         foreach (var call in calls)
         {
-            result.Add(call.Argument is null
-                ? call
-                : call with { Argument = ExpressionRewriter.RemapColumnIndices(call.Argument, remap) });
+            result.Add(call.MapExpressions(e => ExpressionRewriter.RemapColumnIndices(e, remap)));
         }
 
         return result;

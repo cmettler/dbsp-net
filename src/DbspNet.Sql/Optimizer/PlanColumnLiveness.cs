@@ -136,7 +136,7 @@ public static class PlanColumnLiveness
     {
         switch (p)
         {
-            case ScanPlan:
+            case ScanPlan or ValuesPlan:
                 return p;
 
             case CteScanPlan c:
@@ -257,7 +257,7 @@ public static class PlanColumnLiveness
 
                 foreach (var agg in a.Aggregates)
                 {
-                    if (agg.Argument is { } arg)
+                    foreach (var arg in agg.Expressions())
                     {
                         liveIn.UnionWith(ExpressionRewriter.CollectColumnIndices(arg));
                     }
@@ -300,12 +300,13 @@ public static class PlanColumnLiveness
         }
     }
 
-    private static IEnumerable<LogicalPlan> Children(LogicalPlan p) => p switch
+    internal static IEnumerable<LogicalPlan> Children(LogicalPlan p) => p switch
     {
         ScanPlan => System.Array.Empty<LogicalPlan>(),
         CteScanPlan => System.Array.Empty<LogicalPlan>(), // body handled by the caller
         FilterPlan f => new[] { f.Input },
         TemporalFilterPlan tf => new[] { tf.Input },
+        UnnestPlan un => new[] { un.Input },
         ProjectPlan pr => new[] { pr.Input },
         JoinPlan j => new[] { j.Left, j.Right },
         AggregatePlan a => new[] { a.Input },
@@ -320,7 +321,7 @@ public static class PlanColumnLiveness
         TopKPlan t => new[] { t.Input },
         PartitionedTopKPlan pt => new[] { pt.Input },
         PartitionedRankPlan prk => new[] { prk.Input },
-        RecursiveCtePlan r => new[] { r.BasePlan, r.RecursivePlan },
+        RecursivePlan r => r.Loop.Relations.Select(relation => relation.Body).ToArray(),
         _ => System.Array.Empty<LogicalPlan>(),
     };
 
@@ -406,6 +407,10 @@ public static class PlanColumnLiveness
         {
             case ScanPlan s:
                 Demand(acc, s.TableName, Clamp(liveOut, s.Schema.Count));
+                break;
+
+            // Constant rows: nothing below them to demand.
+            case ValuesPlan:
                 break;
 
             case CteScanPlan c:
@@ -503,7 +508,7 @@ public static class PlanColumnLiveness
 
                 foreach (var agg in a.Aggregates)
                 {
-                    if (agg.Argument is { } arg)
+                    foreach (var arg in agg.Expressions())
                     {
                         liveIn.UnionWith(ExpressionRewriter.CollectColumnIndices(arg));
                     }
@@ -539,9 +544,12 @@ public static class PlanColumnLiveness
                     AddWindowKeys(liveIn, wa.PartitionKeys, wa.OrderKey is { } ok ? new[] { ok } : null);
                     for (var k = 0; k < wa.Aggregates.Count; k++)
                     {
-                        if (liveOut.Contains(inCount + k) && wa.Aggregates[k].Argument is { } arg)
+                        if (liveOut.Contains(inCount + k))
                         {
-                            liveIn.UnionWith(ExpressionRewriter.CollectColumnIndices(arg));
+                            foreach (var arg in wa.Aggregates[k].Expressions())
+                            {
+                                liveIn.UnionWith(ExpressionRewriter.CollectColumnIndices(arg));
+                            }
                         }
                     }
                 }
@@ -607,6 +615,9 @@ public static class PlanColumnLiveness
             case TemporalFilterPlan tf:
                 MarkAllLive(tf.Input, acc, active);
                 break;
+            case UnnestPlan un:
+                MarkAllLive(un.Input, acc, active);
+                break;
             case SemiJoinPlan sj:
                 MarkAllLive(sj.Input, acc, active);
                 MarkAllLive(sj.Subquery, acc, active);
@@ -632,10 +643,17 @@ public static class PlanColumnLiveness
             case PartitionedRankPlan prk:
                 MarkAllLive(prk.Input, acc, active);
                 break;
-            case RecursiveCtePlan r:
-                active.Add(r.SelfRef);
-                MarkAllLive(r.BasePlan, acc, active);
-                MarkAllLive(r.RecursivePlan, acc, active);
+            case RecursivePlan r:
+                foreach (var relation in r.Loop.Relations)
+                {
+                    active.Add(relation.Ref);
+                }
+
+                foreach (var relation in r.Loop.Relations)
+                {
+                    MarkAllLive(relation.Body, acc, active);
+                }
+
                 break;
 
             default:

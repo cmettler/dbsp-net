@@ -43,10 +43,14 @@ reflect that shape, not a backlog.
   AST node and a re-plan-with-bindings API.
 - **[P3]** `EXPLAIN`. The plan is reachable via the in-process API; no
   SQL surface for it.
-- **[P2]** `SELECT` without `FROM` (`SELECT 1 + 2`). Calcite, and so
-  Feldera, read it as a one-row `VALUES`. The sqllogictest harness
-  rewrites it to read a one-row table (`SltDialect.FromOneRow`), so the
-  corpus runs it; the parser still expects `FROM`.
+- `SELECT` without `FROM` (`SELECT 1 + 2`) — **implemented**, as Calcite and
+  so Feldera read it: one row of no column (`ValuesPlan.OneRow`), which the
+  select list, WHERE, GROUP BY and UNNEST read like any input. A constant
+  relation's rows enter on the first step and never again (`FirstTick`; a
+  restore restores the tick count). It blocks the parallel compile: its rows
+  enter on one replica and nothing routes them yet. The sqllogictest harness
+  still rewrites a FROM-less SELECT to read a one-row table
+  (`SltDialect.FromOneRow`), which it inserts, retracts and reinserts.
 
 ### Query constructs
 - `IN (subquery)` / `EXISTS` / `NOT EXISTS` — **implemented** for the
@@ -59,9 +63,12 @@ reflect that shape, not a backlog.
   too — anti-semi-join plus full three-valued NULL handling; see the
   correlated-subquery bullet below, which covers the uncorrelated form via
   the same machinery.
-- Correlated subqueries — **implemented** for the single-level form
-  across all four shapes: `IN (subquery)`, `EXISTS (subquery)`,
-  scalar subquery, and the anti-semi-join forms
+- Correlated subqueries — **implemented** in general (2026-12-18,
+  `docs/design-decorrelation.md`): a subquery may read the columns of every
+  query it is nested in, anywhere in its body, and is decorrelated over the
+  domain of the outer values it reads when its correlations are not all
+  equalities in its WHERE. The four shapes: `IN (subquery)`,
+  `EXISTS (subquery)`, scalar subquery, and the anti-semi-join forms
   `NOT IN (subquery)` + correlated `NOT EXISTS`. When the subquery's
   body equi-references an outer column (`outer.col = inner.col`),
   the resolver decorrelates by lifting the correlation predicate out
@@ -80,11 +87,12 @@ reflect that shape, not a backlog.
       and to an outer row no inner row matches, also one whose key is
       NULL, the subquery's value over no rows: the scalar over the
       aggregate's empty-set row, COUNT 0 and the rest NULL, or NULL
-      when the subquery groups by a key of its own. Before 2026-12-21
-      it appended NULL there, so `(SELECT COUNT(*) …) = 0` dropped the
+      when the subquery groups by a key of its own. Until 2026-12 it
+      appended NULL there, so `(SELECT COUNT(*) …) = 0` dropped the
       rows it should keep, the decorrelation "COUNT bug"; the batch
-      oracle did the same).
-  All shapes share the same `outerSchema: Schema?` plumbing,
+      oracle did the same, and `RecursionAgainstIteratedDuckDbTests`
+      found it).
+  All shapes share the same `OuterScope` plumbing,
   `ResolvedCorrelationRef` expression node, and
   `TryMatchEquiCorrelation` / `FindAllCorrelations` helpers. `NOT IN`
   covers the full SQL three-valued logic — nullable probe drops the
@@ -117,48 +125,72 @@ reflect that shape, not a backlog.
   the full SQL three-valued result as a `CASE`: `match>0 → TRUE`, empty
   group → `FALSE`, NULL probe (vs a non-empty group) or a NULL subquery
   value with no match → `NULL`, else `FALSE`; `NOT IN` is the three-valued
-  negation. Deferred:
-    - **[P2]** Correlated scalar subquery without an aggregate — would
-      need a uniqueness guarantee on the inner per correlation key.
-    - **[P2]** Correlation refs inside the aggregate expressions
-      themselves (`SELECT MAX(outer.k + y) FROM t WHERE ...`).
-      Rejected today as "unknown column" via the existing
-      column-resolution path.
-    - **[P2]** Nested correlation (subquery inside subquery
-      referencing grand-outer columns). v1 supports a single level.
-    - **[P2]** Non-equi correlation (`outer.col > inner.col`) and
-      correlation in JOIN ON / HAVING / GROUP BY / aggregates.
-      Rejected with explicit "only equi-correlation in inner WHERE
-      supported" errors; a correlated scalar subquery whose only
-      correlation is non-equi is rejected as "inner aggregate must filter
-      the input directly". The sqllogictest gate classifies both as
-      `non-equi-correlation`: it is most of select1–3's skips
-      (`(SELECT count(*) FROM t1 AS x WHERE x.b<t1.b)`). Feldera
-      decorrelates these through Calcite.
+  negation. Done 2026-12-18 (`docs/design-decorrelation.md`), all once
+  deferred: a correlated scalar subquery without an aggregate (guarded to
+  one row per outer value), correlation inside an aggregate's arguments,
+  nested correlation (any depth), non-equi correlation and correlation in
+  JOIN ON / HAVING / GROUP BY / a select list / a derived table / an
+  UNNEST; a scalar subquery in an aggregate's arguments, a GROUP BY key or
+  an UNNEST's list. Still refused, by name:
+    - **[P3]** An outer value read below the subquery's `ORDER BY … LIMIT`
+      (a per-value top-k), below a window function, or on the NULL-padded
+      side of an outer join.
+    - **[P3]** An aggregate whose arguments read only columns of an
+      enclosing query (`SELECT (SELECT SUM(a.x) FROM b) FROM a`): SQL makes
+      it an aggregate of that query, which would have to be hoisted there.
+    - **[P3]** A select item that repeats, spelled out, a `GROUP BY` key
+      holding a subquery (`SELECT (SELECT …) … GROUP BY (SELECT …)`; `GROUP
+      BY 1` works): the item is evaluated per group, where the outer row's
+      columns are gone.
+    - **[P3]** A CTE declared inside a subquery, a window function's
+      arguments and a temporal filter do not see the enclosing queries'
+      columns.
 - ~~**[P2]** DBSP-paper-faithful retraction propagation for recursive CTEs.~~
-  **Done.** `WITH RECURSIVE` evaluation is fully incremental on both trace
-  families. Insert ticks extend the preserved fixpoint `R` semi-naïvely (per-tick
-  cost proportional to the newly-reachable output, not the full closure).
-  Retraction ticks use Delete-and-Re-Derive: over-delete the R-tuples whose
-  derivation used a deleted input (propagated transitively through the old
-  graph), then re-derive those still reachable from the survivors via surviving
-  edges — correct under cycles and alternative derivation paths. Recursion
-  compiles onto a reusable Core nested-circuit (fixpoint) primitive
-  (`SemiNaiveFixpointOperator`); the old `RecursiveCteOp` is gone.
-  Correctness is held by a random insert/delete incremental≡batch PBT
-  (`RecursiveCtePbtTests`, flat and spine). Multiset input deltas
-  (a weight magnitude &gt; 1) fall outside the set model and keep a from-scratch
-  recompute.
+  **Done.** `WITH RECURSIVE` compiles onto DBSP's nested circuit
+  (`NestedOperators.Nested`, `docs/design-nested-circuit.md`): every stream of
+  the loop carries its change in two dimensions, outer step and iteration, so a
+  step costs what it changes, inserts and deletes alike, under cycles and
+  alternative derivations. The plan is a `RecursiveLoop` read through
+  `RecursivePlan`: the relation starts empty and its body is applied until it no
+  longer changes. Whatever the body reads beside the recursion compiles in front
+  of the loop with the whole compiler and enters it as an import. Before, it
+  compiled onto a semi-naive operator (semi-naive inserts,
+  delete-and-re-derive deletes, inputs read as sets), removed once a SQL
+  benchmark showed the nested circuit ahead on every measure
+  (`docs/design-nested-circuit.md` § Cost). Correctness is held by a random
+  insert/delete incremental≡batch PBT (`RecursiveCtePbtTests`, flat and spine)
+  against `BatchPlanEvaluator`, which iterates the body from scratch.
   <br/>
-  Remaining v1 restrictions on the recursive body:
-  - body must be a `UNION ALL` with at least one base case and one recursive branch
-  - body may reference only base tables and the self-reference (not other CTEs)
-  - no aggregates, no subqueries, no outer joins inside the recursive body
-  - no nested recursion (recursive CTE inside recursive CTE)
-  - set semantics (duplicates collapsed per iteration) — deliberate
+  The body may read the self-reference more than once (non-linear, `tc ⋈ tc`)
+  and a table more than once (`e1 ⋈ e2`, `edges a JOIN edges b`).
+  <br/>
+  Rules and remaining restrictions:
+  - the body is a `UNION` or `UNION ALL` with at least one base case (it gives
+    the schema); `WITH RECURSIVE` marks the clause, so a CTE in it that does not
+    read itself is an ordinary CTE; a self-reference counts anywhere, in a
+    derived table or a subquery too
+  - where the body reads the recursion: filters, projections, joins of every
+    kind, `GROUP BY` and global aggregates, `UNION [ALL]`, `INTERSECT`,
+    `EXCEPT`, `DISTINCT`, `[NOT] IN`, `[NOT] EXISTS` and scalar subqueries;
+    window functions, `ORDER BY … LIMIT`, rankings and `NOW()` there are
+    rejected by name (as Feldera). Negation or aggregation of the recursion
+    itself is not checked for stratification: iterated from the empty relation,
+    it may not converge, and the limit fails the step. What a body reads beside
+    the recursion is unrestricted.
+  - no nested recursion that reads the outer recursion; mutual recursion is
+    `WITH MUTUALLY RECURSIVE`, Materialize's syntax and meaning (bindings with
+    declared column types, multisets unless a body says otherwise,
+    `RETURN AT` / `ERROR AT RECURSION LIMIT n`;
+    `docs/design-nested-circuit.md` § SQL); Feldera's `DECLARE RECURSIVE VIEW`
+    is not supported
+  - set semantics (a `DISTINCT` over the union, `UNION ALL` too) — deliberate
     deviation from strict `UNION ALL` bag semantics to guarantee termination
-    on finite inputs; a 10,000-iteration safety cap throws if a query
-    diverges regardless
+    on finite inputs. A limit of 10,000 iterations per step fails the step if
+    a query diverges regardless, or if a derivation is longer than that (a
+    chain of more edges, for a transitive closure); `DBSPNET_RECURSION_LIMIT`
+    or `CompileOptions.RecursionLimit` sets it, and `off`
+    (`CompileOptions.NoRecursionLimit`) lifts it, as Feldera and DuckDB have
+    none
 - `CROSS JOIN` and non-equi `INNER JOIN` — **implemented**. A join with no
   equi-key conjunct (`ON a.x > b.y`, `ON TRUE`, or the `CROSS JOIN` keyword,
   which desugars to `INNER JOIN ... ON TRUE` at parse time) builds a
@@ -228,7 +260,11 @@ reflect that shape, not a backlog.
   except — min/clamped-subtract of weights). DbspNet supports the
   set-semantics variants: `UNION` / `UNION ALL` / `INTERSECT` / `EXCEPT`.
   Feldera supports neither `INTERSECT ALL` nor `EXCEPT ALL`.
-- **[P2]** `UNNEST`, `LATERAL`. Feldera supports both.
+- `UNNEST` — **implemented** for a list: in a select list, `UNNEST(x) [AS] t[(c)]` in FROM and
+  DuckDB's `(SELECT unnest(x) AS c) AS t`, each lateral over the FROM items before it
+  (`UnnestPlan`, a flat-map); alone in FROM over a constant relation of one row, so a LEFT JOIN
+  can preserve it. Open: an UNNEST in a correlated subquery, `WITH ORDINALITY`, `LEFT JOIN UNNEST`.
+- **[P2]** `LATERAL` in general. Feldera supports it.
 - **[P2]** `GROUPING SETS`, `ROLLUP`, `CUBE`.
 - `ORDER BY` / `LIMIT` / `OFFSET` / `FETCH FIRST` (incremental TOP-K) —
   **implemented**. The parser wraps any query expression in an
@@ -250,7 +286,9 @@ reflect that shape, not a backlog.
   FROM scope, under the resolver's normal aggregate / non-grouped-column rules),
   TOP-K orders by the hidden column, and a final projection strips it. NULL
   ordering follows the PostgreSQL default (`ASC` ⇒ NULLS LAST, `DESC` ⇒ NULLS
-  FIRST), overridable with `NULLS FIRST | LAST`. Notes on semantics and what is
+  FIRST; `NullCollation.High`), DuckDB 2.0.1's NULLS LAST in both directions under
+  `SqlDialect.DuckDb` (`NullCollation.Last`, since 2026-12-22), or the collation the
+  caller passes, overridable with `NULLS FIRST | LAST`. Notes on semantics and what is
   deferred:
   - A **bare** `ORDER BY` (no `LIMIT`/`OFFSET`) is a validated no-op — row order
     is unobservable in the output Z-set, so the result set equals the inner
@@ -390,18 +428,29 @@ reflect that shape, not a backlog.
   `select s1.* … using (symbol)` (a null qualifier was silently dropped by
   `t1.*`). Bare-name access is unaffected (an unqualified reference ignores the
   qualifier). Output order is SQL-standard: merged USING columns, then remaining
-  left, then remaining right. Supported for INNER / LEFT / RIGHT / FULL.
-- **[P2]** `VALUES (...), (...) AS t(a, b)` as a row source.
-  `ParsePrimaryTableRef` accepts only `(SELECT ...)` or a base table;
-  would need a literal-table constructor.
+  left, then remaining right. Supported for INNER / LEFT / RIGHT / FULL. Under
+  `SqlDialect.DuckDb` the order is DuckDB's (2026-12-21): the left side's columns in
+  their order, each USING column merged where the left side has it, then the right
+  side's others (`a(x, k, y) JOIN b(j, k, w) USING (k)` is `x, k, y, j, w`). Not
+  followed: DuckDB keeps both sides' own copies of a USING column for a qualified
+  star and name (`b.*` is `j, k, w`, `a.k` of an unmatched right row NULL), where
+  DbspNet has only the merged one, under the qualifier of the side it is taken from.
+- `VALUES (...), (...)` — **implemented** as a query (a statement, a view's
+  body, a set operation's branch) and as `(VALUES ...) [AS] t[(a, b)]` in
+  FROM: a constant relation (`ValuesPlan`), each column of the rows' common
+  type, named `col0`, `col1`, … as DuckDB names them where the alias does not.
+  `VALUES` is a contextual keyword, so it stays usable as a name. A row reads
+  no column (no subquery, no correlation).
 - `||` string concatenation operator — **implemented**. A run of `||`
   parses to a single flat `FunctionCallExpression("||", …)` (not a binary
   chain), keeping walkers shallow and compiling each operand once. Unlike
   PG-style `CONCAT` (which skips NULLs), `||` PROPAGATES NULL per the SQL
   standard — it's a distinct internal builtin, not a `CONCAT` desugar.
   Supported on both compiler paths.
-- **[P2]** `ROW(...)` and `ARRAY[...]` constructors. Tied to the
-  deferred ROW/STRUCT and ARRAY types under Type system.
+- `ROW(...)` and `ARRAY[...]` constructors — **implemented** (2026-12): `ARRAY[…]` is a LIST
+  literal (4d); `ROW(a, b)` is DuckDB's TUPLE, a STRUCT whose fields have no names, which casts
+  to a STRUCT by position (5b2). A TUPLE does not unify with a named STRUCT in `=`, `UNION` or
+  a list literal, where DuckDB's does.
 - **[P2]** Exponentiation operator `**` / `^`. `POWER(x, y)` exists.
 - **[P2]** Bitwise operators (`&`, `|`, `^`, `<<`, `>>`, `~`).
 - **[P2]** `OVERLAPS`, `ALL` / `ANY` / `SOME` quantifiers.
@@ -489,13 +538,27 @@ reflect that shape, not a backlog.
   Structural + spine + batch-oracle; the typed fast path falls back to
   structural (one null aggregator bails the whole composite). Serves
   ivm-bench's 11 `STDDEV` sites.
-- **[P2]** `ARG_MIN`, `ARG_MAX`, `ARRAY_AGG` (with `ORDER BY`,
-  `RESPECT|IGNORE NULLS`).
+- `ARG_MIN(a, v)` / `ARG_MAX(a, v)` (also `ARGMIN`, `ARGMAX`, `MIN_BY`, `MAX_BY`) and
+  `STRING_AGG(x [, sep] [ORDER BY …])` (also `GROUP_CONCAT`, `LISTAGG`, with `DISTINCT`) —
+  **implemented**, with DuckDB's names and meaning: the ARGs leave out a row whose `a` or `v`
+  is NULL; `STRING_AGG` reads its value as text, skips NULL, takes `,` by default and orders by
+  its `ORDER BY` inside the parentheses (the parser reads `ORDER BY` there). Where DuckDB's
+  answer depends on the order it reads rows, DbspNet's is fixed: a tie of the ARGs goes to the
+  least `a`, and `STRING_AGG` orders ties and an unordered call by the value
+  (`OrderedValuesAggregator`). They count a value present while its summed weight is positive,
+  so they are functions of the weights summed per value, like the per-value presence aggregates
+  of row A of `docs/input-contract.md`. Structural + spine + batch oracle and recursive loops; the
+  typed path falls back; not as window functions. Checked against DuckDB 2.0.1 over random
+  histories (`OrderedAggregatesDuckDbTests`). `ARG_MIN(a, v, n)` (a list of the first n) and
+  `LIST(x [ORDER BY …])` / `ARRAY_AGG` (NULLs kept, `DISTINCT`) came with the LIST type
+  (`docs/design-nested-types.md` § LIST as a value); `RESPECT|IGNORE NULLS` is open.
 - **[P2]** Bitwise aggregates: `BIT_AND`, `BIT_OR`, `BIT_XOR`.
 - **[P2]** Boolean aggregates: `BOOL_AND`/`EVERY`, `BOOL_OR`/`SOME`,
   `LOGICAL_AND`, `LOGICAL_OR`, `COUNTIF`.
-- **[P1]** Multi-argument aggregates. v1 requires exactly one argument for
-  `SUM`/`COUNT`/`MIN`/`MAX`/`AVG`; `COUNT(*)` is the only zero-arg form.
+- **[P1]** Multi-argument aggregates. `AggregateCall` carries a second argument
+  (`Argument2`), an order and a separator, and every rewrite of an aggregate's input reaches
+  them through `AggregateCall.MapExpressions`; `ARG_MIN`/`ARG_MAX` use the second argument.
+  `SUM`/`COUNT`/`MIN`/`MAX`/`AVG` still take exactly one; `COUNT(*)` is the only zero-arg form.
 - **[P1]** Nested aggregates inside scalar expressions inside aggregates
   (e.g. `SUM(CASE WHEN MAX(x) ...)`). Rejected by `Resolver.HasAggregate`.
 
@@ -709,7 +772,7 @@ reflect that shape, not a backlog.
   built-in `LocalFileBlobStore` and `InMemoryBlobStore`. Every
   stateful SQL operator — `DistinctOp`, `IncrementalAggregateOp`,
   `IncrementalJoinOp`, `IncrementalLeftJoinOp`, `IncrementalFullJoinOp`,
-  `SemiNaiveFixpointOperator` (recursive CTEs) —
+  `NestedCircuitOperator` (recursive CTEs, its traces with their iterations) —
   implements `ISnapshotable` and round-trips its trace(s) as Arrow IPC
   via the `ArrowSqlSnapshotCodecs` registry. Snapshot manifests carry
   both a plan fingerprint (operator-type sequence with generic args)
@@ -731,6 +794,12 @@ reflect that shape, not a backlog.
   check. The remaining hard upper bound is ~10^38 at the result column
   itself (Decimal128 capacity); supporting Decimal256-typed result
   columns is a future SQL-frontend extension.
+- **HUGEINT** (DuckDB's 128-bit integer, `INT128`) — **implemented** (2026-12-19, decided with the user;
+  `docs/design-hugeint.md`): `System.Int128`, between BIGINT and DECIMAL in the numeric lattice;
+  arithmetic, casts and text with DuckDB's rounding and errors; under `SqlDialect.DuckDb` an integer
+  literal past BIGINT and `SUM` of an INTEGER or BIGINT are HUGEINTs; an exact Int256 sum; Arrow
+  `Decimal128(38, 0)`. Typed path falls back; no block encoding (a trace with one stays managed). Not
+  built: DuckDB's `UHUGEINT` and `BIGNUM`.
 - **[P2]** Unsigned integer variants (`UINT8`, `UINT16`, etc.). Feldera
   supports them.
 - `TINYINT` / `SMALLINT` — **parsed**, widened to `INTEGER` (lossy, like
@@ -741,9 +810,17 @@ reflect that shape, not a backlog.
   hold (docs/design-data-errors.md). Arithmetic on such a column, and a column declared
   SMALLINT, still run as INTEGER: `s + s` of two SMALLINT 30000s is 60000, where Feldera
   raises.
-- **ROW/STRUCT** — `ROW(field TYPE, …)` column declarations (nested) and
+- **STRUCT** (DuckDB's) as a first-class value — **implemented** (2026-12,
+  `docs/design-nested-types.md` § STRUCT as a value): one column, equality and order by
+  field (a NULL field equal to a NULL field and last, as in DuckDB), `{a: x}`, `struct_pack`,
+  `s.a`, `s['a']`, `struct_extract`, `::` casts, Arrow struct columns. Typed path falls back.
+  Since 5b2 a STRUCT casts to a STRUCT as DuckDB 2.0.1 maps the fields (by name in any case,
+  a field the target lacks dropped, one the source lacks NULL, at least one in common), and a
+  VARCHAR casts to a STRUCT or a LIST by DuckDB's nested text (`{a: 1}`, JSON objects too).
+- **ROW** — `ROW(field TYPE, …)` column declarations (nested) and
   multi-level dotted field access (`cm.Customer.ContactInfo.C_PHONE_1.C_CTRY_CODE`)
-  are **[DONE]**, but by FLATTENING at CREATE TABLE — a ROW column expands into
+  are **[DONE]**, but by FLATTENING at CREATE TABLE (a `ROW(…)` type anywhere else — a CAST,
+  a STRUCT's field, a LIST's element — is a STRUCT since 5b2, as in DuckDB) — a ROW column expands into
   dotted-name scalar leaf columns, and there is **no runtime struct value**.
   Consequently a whole-struct reference / `SELECT *` of nested structs is *not*
   supported (resolves to no leaf, errors cleanly), and there is no `ROW(...)`
@@ -751,8 +828,17 @@ reflect that shape, not a backlog.
   a runtime value, round-trippable through Arrow `StructArray`) remains **[P2]** —
   needed only for whole-struct values and as the shared foundation for **ARRAY**
   (which cannot be flattened — variable arity). See `docs/design-nested-types.md`.
-- **[P2]** ARRAY, MAP. Feldera supports both. ARRAY specifically needs the
-  first-class composite-value machinery (see above and `design-nested-types.md`).
+- LIST (DuckDB's `T[]`; Feldera's ARRAY) — **implemented** (2026-12,
+  `docs/design-nested-types.md` § LIST as a value): literals, `[i]`, slices, the list functions
+  with DuckDB's names and Feldera's aliases, casts, comparisons, list aggregates, `UNNEST`,
+  Arrow list columns. Typed path falls back. Lambdas (`list_transform`, `list_filter`,
+  `list_reduce`, `invoke`, list comprehensions) **implemented** (2026-12-19, decided with the user;
+  `docs/design-lambdas.md`). DuckDB's list aggregates (`list_aggregate` and its macros) and
+  structural list functions (`list_zip` … `generate_series`) **implemented** (2026-12-19, decided
+  with the user; `docs/design-list-functions.md`); not built: `list_histogram` (a MAP), the
+  vector functions (`list_cosine_similarity`, …), `array_to_json`, and table functions in FROM
+  (`generate_series(…)`, `range(…)`; `UNNEST(list)` is built), which the parser refuses with a message.
+- **[P2]** MAP. Feldera supports it.
 - **[P2]** BINARY, VARBINARY, UUID.
 - **[P3]** VARIANT (dynamic / JSON). Feldera supports it but restricts it
   in table schemas.
@@ -823,9 +909,8 @@ reflect that shape, not a backlog.
   Deferred follow-ons: duration-literal sugar (`'1' HOUR`) and a first-class
   `INTERVAL` type (the bound is written today as a plain integer in native
   units); GC on the typed-row fast path (`LATENESS` forces the structural
-  compile); and a recursive-fixpoint retain-keys story
-  (`SemiNaiveFixpointOperator`'s materialised `_r` still grows unbounded — only
-  joins / aggregates / distinct are bounded so far).
+  compile); and a retain-keys story for recursion (the nested circuit's traces
+  still grow unbounded — only joins / aggregates / distinct are bounded so far).
 - **Temporal filters (`NOW()` / `CURRENT_TIMESTAMP`)** — **implemented** (the
   `mz_now()`-style advancing-clock model; the headline streaming feature). An
   injected, monotone, persisted per-circuit logical clock (`RootCircuit.AdvanceTime`,
@@ -922,8 +1007,17 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
   the step on NaN), so a view over `SIGN(x)` of a DOUBLE, REAL, BIGINT or DECIMAL
   now has a column of that type. SIGN of a nonzero DECIMAL(p, p) overflows: 1
   does not fit (Feldera's conversion panics there).
-  Missing and commonly needed: other math (`SIN`/`COS`/`TAN`, `MOD`,
-  `TRUNC`). `NOW`/`CURRENT_TIMESTAMP` is **not** a scalar function — it is
+  Since 5b2 (DuckDB's names and meaning): `MOD` (as `%`), `POW`, `SIN`, `COS`, `TAN`, `COT`,
+  `ASIN`, `ACOS`, `ATAN`, `ATAN2`, `DEGREES`, `RADIANS`, `PI`, `PRINTF` (DuckDB's fork of fmt's
+  printf; since 2026-12-20 within fmt's limits, a width or precision past the 32-bit `int` an error,
+  `docs/design-data-errors.md`), `HASH` (DuckDB's bits, a HUGEINT for its UBIGINT, since 2026-12-20,
+  `docs/design-hugeint.md`), the aggregate `ANY_VALUE` (the smallest value: a function of the group, where
+  DuckDB's is its first in scan order), `GROUP BY` of a position (it was a constant key, one
+  group, silently), casts VARCHAR to BOOLEAN and BOOLEAN to a number, and `SqlDialect.DuckDb`
+  (a DOUBLE, REAL or BOOLEAN written as text as DuckDB writes it; since 2026-12-19 a TIME and an
+  INTERVAL too, and a REAL with fmt 6.1.2's digits, `docs/design-list-functions.md`). Since 2026-12-19
+  a DECIMAL cast to DOUBLE or REAL is rounded once, as DuckDB's, and `STDDEV`/`VARIANCE` of a DECIMAL
+  read it as a DOUBLE. Missing: `TRUNC`. `NOW`/`CURRENT_TIMESTAMP` is **not** a scalar function — it is
   non-deterministic (breaks the purity the registry and the incremental≡batch
   oracle rest on) and is instead **implemented as advancing temporal filters**
   (the `mz_now()` model): an injected, monotone, persisted logical clock legal
@@ -972,8 +1066,12 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
 
 ## Runtime
 
-- **[P1]** Nested / child circuits. Needed for recursive CTEs and some
-  aggregate implementations. Explicit `TODO` in `Circuit/RootCircuit.cs`.
+- ~~**[P1]** Nested / child circuits.~~ **Done in Core**:
+  `NestedOperators.Nested` (`NestedScope`), DBSP's incremental recursion after
+  Feldera's `recursive()`, with joins, `DISTINCT`, aggregates and differences in
+  the loop, several variables, bounded rounds (`docs/design-nested-circuit.md`).
+  `WITH RECURSIVE` compiles onto it, and its snapshots save the loop's traces
+  with their iterations. Open: spine-backed and parallel nested traces.
 - Spine-backed Trace (layered LSM-style). Implemented in
   `DbspNet.Core.Operators.Stateful.Spine` —
   `SpineZSetTrace<TKey,TWeight>` and
@@ -1008,13 +1106,10 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
   spine-PBT and SQL compile tests plus dedicated
   `SpineCompileTests.Spine{Distinct,Aggregate,InnerJoin,LeftJoin}_ClosesOverTypedRow`
   that inspect the spine ops' closed generic args. Deferred follow-ons:
-    - ~~**[P1]** `RecursiveCteOp` has no spine sibling.~~ **Done.** Recursive
-      CTEs honour `TraceFamily.Spine`: the nested fixpoint circuit's import-
-      relation integrals use a `SpineZSetTrace` (via the `IImportTrace`
-      abstraction, with per-batch snapshot), the same family as every other
-      stateful site. The recursive body itself is stateless, so the import
-      integral is the only trace. Covered by the spine arm of
-      `RecursiveCtePbtTests` and a spine snapshot round-trip.
+    - **[P1]** The nested circuit has no spine sibling: under
+      `TraceFamily.Spine` a recursive CTE's loop keeps its timed traces in
+      memory (what it reads beside the recursion compiles in the spine family).
+      Before, the semi-naive operator's import integrals were spine traces.
     - **[P2]** Trace-size-driven automatic flat/spine decision — today
       it's an explicit caller toggle.
 - Trace compaction / waterline — **implemented** for the spine traces.
@@ -1071,12 +1166,18 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
 
 - **[P1]** Logical-plan optimizer — partial. <c>DbspNet.Sql.Optimizer.PlanOptimizer</c>
   does predicate pushdown (through Project, InnerJoin + outer-join-safe,
-  UnionAll, Distinct, Difference; adjacent-filter merging; a conjunct on a
-  side the join pads with NULLs stays above the join, which for a FULL join is
-  every side-only conjunct: before 2026-12-21 a FULL join took them below it,
-  and the optimized path, so every program, returned the other side's unmatched
-  rows padded; the join is not reduced to an inner or one-sided one under a
-  conjunct that rejects its padded rows, as a fuller optimizer would), projection
+  UnionAll, Distinct, Difference; adjacent-filter merging; since 2026-12-20 a
+  conjunct on a NULL-padded side stays above the join, which for a FULL join is
+  every side-only conjunct: FULL took them below it, and the optimized path, so
+  every program, returned the other side's unmatched rows padded; the join is not
+  reduced to an inner or one-sided one under a conjunct that rejects its padded
+  rows, as a fuller optimizer would, and kept-above conjuncts keep their written
+  order, so a guard still comes first. DuckDB does reduce a LEFT join under a WHERE
+  that rejects its padded rows to an inner one, and then pushes the WHERE's
+  conjuncts below it, so a cast there meets rows the join would drop and can raise
+  where DbspNet, which keeps the filter above the join, returns rows:
+  `a LEFT JOIN b ON a.k = b.k WHERE a.s <> b.t AND CAST(b.t AS INTEGER) > 0` raises
+  `Could not convert string 'bad' to INT32` in DuckDB for an unmatched `b` row (2026-12-21)), projection
   composition, and aggregate-input column pruning (inserts a narrowing
   <c>ProjectPlan</c> between <c>AggregatePlan</c> and its input when
   the input carries more columns than the aggregate references). Still

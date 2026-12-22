@@ -529,3 +529,80 @@ stay equal to a batch re-computation over three Delta batches.
 already gets from `TryCompileProgramParallel`: a view whose gathered delta and summed integral equal
 the serial program's. Add it to `ParallelProgramRunnerTests.ProgramSql`, which checks exactly that
 through the runner.
+
+## 11. Fixes of 2026-12-20
+
+### 11.1 The blockers walk and recursive loops
+
+`SqlProgram.ParallelBlockers` (and `PlanToCircuit.ParallelBlockers`) overflowed the stack on any program with a
+`WITH RECURSIVE` or `WITH MUTUALLY RECURSIVE` loop, whatever its column types; a stack overflow ends the process.
+The walk that collects every blocker went on into a refused node's children: into a loop's bodies, whose scans
+of the loop's bindings lead back to the loop, round and round. The walk now keeps the verdict of each CTE and
+each loop it has walked (`CollectParallelBlockers`' `seen`): a CTE read in several places is walked once, a scan
+that leads back into a loop being walked adds nothing, and a loop is named once ("recursive CTE"), however many
+of its bindings are read. `CanCompileParallel`, which stops at the first blocker, gives the same answers.
+`MutuallyRecursiveTests.ParallelBlockers_NameEachLoopOnce` holds it for a loop of one binding, of two that read
+each other, and for `WITH RECURSIVE`.
+
+### 11.2 Nested values: LIST and STRUCT keys
+
+A parallel program shards LIST and STRUCT values. Before, `StablePartitionHash` had no hash for them, so a
+parallel program could not read a table with such a column (its rows are split by a hash of the whole row), and
+a GROUP BY, join key, DISTINCT or partition over one was a blocker.
+
+- **The hash.** `StablePartitionHash.OfNested` hashes a list or struct (a `StructuralRow` of its elements or
+  fields) by its content: its arity, then each element, recursively, through `StableHash.Combine`. It is
+  consistent with the value's equality (a row's, element by element): an element hashes by its value, not by
+  which CLR type holds it where two can hold one value, so an INTEGER, a BIGINT and a HUGEINT of one value hash
+  alike, a REAL as the DOUBLE it widens to, -0.0 as 0.0 and every NaN as one. An element of the untyped NULL
+  literal is NULL. `IsHashableType` accepts a list or struct whose element types are hashable.
+- **The fingerprint.** Every parallel snapshot records `StablePartitionHash.Fingerprint`
+  (`ParallelSnapshotManifest.PartitionHash`; the checkpoint corpus pins it at 1117521462), and a restore refuses a
+  snapshot whose fingerprint differs. A program that places rows by the hash of a LIST or STRUCT value records
+  `FingerprintFor(nested: true)`, the fingerprint combined with `NestedFingerprint` (the nested hash of a few
+  values); every other program records the fingerprint as before. A hash places rows by a nested value where one
+  of its key columns is a LIST or STRUCT: a GROUP BY, join, semi-join or PARTITION BY key, a DISTINCT row, an outer
+  join's preserved side shuffled by its whole row, a table's rows (split by the whole row) or a view's rows a
+  temporal filter shuffles. Every partition hash a compile builds comes from `StablePartitionHash.Key` or
+  `WholeRow`, which tell the compile's `Watch` when a key column is nested (`OfRow` and `OfWholeRow` are private,
+  so no hash bypasses them). A LIST or STRUCT that no hash reads (an aggregate's result such as `list(x)`, a
+  projected `[k, x]`, a struct made in a view and read field by field, a join's payload) does not count: such a
+  program compiled in parallel before nested values could be hashed, and keeps its fingerprint, so its snapshots
+  still restore and re-shard. (964d651 counted a nested column anywhere, and refused those snapshots; fixed
+  2026-12-21.) A later change of the nested hash refuses the snapshots of the programs it placed rows for, instead
+  of putting their keys on other workers. A refusal names what differs: a nested key in this program and none in
+  the snapshot's (or a snapshot of a build that could not hash one), or another partition hash
+  (`ParallelSnapshotManifest.PartitionHashChange`).
+- **The compatibility rule** (2026-12-21, `ParallelSnapshotManifest.PlacedAlike`). A restore and
+  `ParallelReshard.RewriteAsync` accept a snapshot whose fingerprint is the circuit's, and one more: a program that
+  records the flat fingerprint (no nested key) accepts a snapshot that recorded the nested one. Such a program never
+  computes a nested hash, and the flat hash it places every key by is the one the nested fingerprint combines, so
+  its keys are where the snapshot's program put them. That covers the snapshots 964d651 and 55fc1c3 wrote of programs
+  whose LIST and STRUCT values are only payloads: those builds labelled such a program nested, but placed its rows
+  by flat keys, by the same hashes as this build. A program with a nested key under this build was one under those
+  builds too, so it records the nested fingerprint and restores their snapshots as before. A snapshot that recorded
+  the nested fingerprint because its program has a nested key, read by a program without one, is another program:
+  the workers' plan and schema fingerprints refuse it. The other way round stays refused: a program with a nested
+  key does not read a snapshot that recorded the flat fingerprint, since a build before 964d651 could not hash a
+  nested key and this build records the flat one only for a program without one. A re-shard writes the restoring
+  program's fingerprint.
+- **Tests.** `NestedPartitionHashTests` runs a program over two tables with INTEGER, BIGINT and HUGEINT lists,
+  a struct of a list and a struct, at two and three workers, against the serial program after every step of
+  random inserts and deletes: the tables themselves, GROUP BY a list and a struct, DISTINCT, joins on a list,
+  on a struct and on an INTEGER list against a BIGINT one, a LEFT join with a residual (whose preserved side is
+  shuffled by its whole row), COUNT(DISTINCT) of a list and of a struct, and keys of nested lists and structs.
+  A checkpoint of it restores and continues equal, and a program without nested columns keeps the fingerprint.
+  `StablePartitionHashTests` pins the nested hash and checks its consistency with equality.
+  `NestedPayloadSnapshotTests` (2026-12-21) pins the fingerprint of seven programs whose LIST and STRUCT values are
+  no key, checks that five with a nested key record the nested one, and restores a snapshot written by a6c4eb4 (the
+  build before nested values could be hashed; `tests/parallel-fixtures/nested-payload-a6c4eb4`, bytes, never
+  edited) of a program with lists and structs as aggregates, projections, a view's struct and a join's payload, at
+  its two workers and re-sharded to three, continuing as an uninterrupted serial run. The same program's snapshot
+  written by 55fc1c3 (`tests/parallel-fixtures/nested-payload-55fc1c3`, recorded -130195167, the nested
+  fingerprint) restores and re-shards the same way under the compatibility rule.
+
+### 11.3 A failed step raises the serial error
+
+A data error in a parallel step raises the exception itself, as the serial step does, not the
+`AggregateException` the parallel circuit gathers: [design-data-errors.md](design-data-errors.md), "Parallel
+steps".

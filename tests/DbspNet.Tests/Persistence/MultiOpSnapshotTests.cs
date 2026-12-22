@@ -221,8 +221,8 @@ public class MultiOpSnapshotTests : IDisposable
     [Fact]
     public async Task RecursiveCtePlusGroupBy_BothOpsCompose()
     {
-        // Stateful ops: 1 FixpointOperator (driving the recursive fixpoint) + 1
-        // IncrementalAggregateOp (counting reachable nodes per source).
+        // Stateful ops: 1 NestedCircuitOperator (the recursive CTE's loop) + 1
+        // aggregate (counting reachable nodes per source).
         string[] ddl =
         {
             "CREATE TABLE edges (src INT NOT NULL, dst INT NOT NULL)",
@@ -246,8 +246,8 @@ public class MultiOpSnapshotTests : IDisposable
         var consumer = Compile(ddl, Query);
         await Snapshot.ReadAsync(consumer.Circuit, _snapshotDir);
 
-        // Extend the chain. The recursive CTE's restored R lets the
-        // semi-naïve path discover (3,4),(2,4),(1,4) as new derivations.
+        // Extend the chain. The recursive CTE's restored traces let the
+        // loop discover (3,4),(2,4),(1,4) as new derivations.
         // Aggregate counts: src=1 gains 1 (now reaches 2,3,4), src=2 gains
         // 1 (now reaches 3,4), src=3 gains 1 (new key, count=1).
         consumer.Table("edges").Insert(3, 4);

@@ -10,9 +10,9 @@ using DbspNet.Sql.Plan;
 namespace DbspNet.Tests.Persistence;
 
 /// <summary>
-/// End-to-end snapshot of the recursive CTE's nested fixpoint circuit
-/// (<c>FixpointOperator</c>): every imported base table's integrated trace
-/// plus the prior-tick fixpoint round-trip through Arrow IPC. After restore,
+/// End-to-end snapshot of the recursive CTE's nested circuit
+/// (<c>NestedCircuitOperator</c>): the timed traces of the loop's join and
+/// distinct round-trip through Arrow IPC. After restore,
 /// the consumer's next-tick output is the delta — exactly what the producer
 /// would have emitted continuing from the same point. Covers chain extension
 /// and the retraction path.
@@ -77,8 +77,8 @@ public class RecursiveCteSnapshotTests : IDisposable
 
         await Snapshot.WriteAsync(producer.Circuit, _snapshotDir);
 
-        // Consumer: fresh circuit, restore _r + external trace, then
-        // extend the chain. The semi-naïve path must use the restored R
+        // Consumer: fresh circuit, restore the loop's traces, then extend
+        // the chain. The loop must join the new edge with the restored R
         // to find newly-derivable pairs.
         var consumer = Compile();
         await Snapshot.ReadAsync(consumer.Circuit, _snapshotDir);
@@ -137,9 +137,9 @@ public class RecursiveCteSnapshotTests : IDisposable
 
         await Snapshot.WriteAsync(producer.Circuit, _snapshotDir);
 
-        // Consumer: restore, then retract the bridge edge. The incremental
-        // delete (DRED) walks the restored R and import traces — both must be
-        // restored from the snapshot for the retraction to be correct.
+        // Consumer: restore, then retract the bridge edge. The retraction
+        // runs through the restored traces of R and of the edges — both must
+        // be restored from the snapshot for it to be correct.
         var consumer = Compile();
         await Snapshot.ReadAsync(consumer.Circuit, _snapshotDir);
 

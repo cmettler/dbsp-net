@@ -256,6 +256,14 @@ public static class MonotonicityAnalyzer
             case DistinctPlan d:
                 return Visit(d.Input, memo);
 
+            // The input's columns keep their monotonicity; the element column has none.
+            case UnnestPlan u:
+                return ResizeTo(Visit(u.Input, memo), u.Schema.Count);
+
+            // Constant rows: no column advances with time.
+            case ValuesPlan v:
+                return new MonotoneColumn?[v.Schema.Count];
+
             case DifferencePlan diff:
                 return Visit(diff.Left, memo);
 
@@ -280,7 +288,7 @@ public static class MonotonicityAnalyzer
                 return ResizeTo(Visit(csp.Input, memo), csp.Schema.Count);
 
             // Recursion + frontier is unsolved here; conservatively not monotone.
-            case RecursiveCtePlan r:
+            case RecursivePlan r:
                 return new MonotoneColumn?[r.Schema.Count];
 
             case WindowAggregatePlan wa:

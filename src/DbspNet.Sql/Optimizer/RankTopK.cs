@@ -308,6 +308,7 @@ internal static class RankTopK
         {
             FilterPlan f => f with { Input = M(f.Input) },
             TemporalFilterPlan tf => tf with { Input = M(tf.Input) },
+            UnnestPlan u => u with { Input = M(u.Input) },
             ProjectPlan pr => pr with { Input = M(pr.Input) },
             JoinPlan j => j with { Left = M(j.Left), Right = M(j.Right) },
             AggregatePlan a => a with { Input = M(a.Input) },
@@ -322,7 +323,7 @@ internal static class RankTopK
             ScalarSubqueryJoinPlan s => s with { Input = M(s.Input), Subqueries = ML(s.Subqueries) },
             SemiJoinPlan sj => sj with { Input = M(sj.Input), Subquery = M(sj.Subquery) },
             CorrelatedScalarSubqueryJoinPlan csp => csp with { Input = M(csp.Input), Subquery = M(csp.Subquery) },
-            _ => p, // ScanPlan, CteScanPlan (handled by the caller), RecursiveCtePlan (left intact)
+            _ => p, // ScanPlan, CteScanPlan (handled by the caller), RecursivePlan (left intact)
         };
 
         return changed ? rebuilt : p;

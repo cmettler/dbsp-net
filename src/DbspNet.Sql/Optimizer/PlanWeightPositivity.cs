@@ -32,7 +32,7 @@ namespace DbspNet.Sql.Optimizer;
 /// <para><b>Conservative by construction.</b> Every node this analysis does not
 /// explicitly understand answers <c>false</c>. <see cref="DifferencePlan"/> answers
 /// <c>false</c> because <c>a − b</c> is precisely how a negative weight is created;
-/// <see cref="RecursiveCtePlan"/> answers <c>false</c> rather than reason about a
+/// <see cref="RecursivePlan"/> answers <c>false</c> rather than reason about a
 /// fixpoint. A wrong <c>false</c> costs an optimization; a wrong <c>true</c> costs
 /// correctness.</para>
 /// </remarks>
@@ -53,6 +53,9 @@ internal static class PlanWeightPositivity
         // --- declared ---
         ScanPlan s => s.AppendOnly,
 
+        // Rows of weight one, inserted once and never retracted.
+        ValuesPlan => true,
+
         // --- sign-laundering: non-negative regardless of what feeds them ---
 
         // Cumulative output weight is 1 (input cumulative weight positive) or 0.
@@ -68,6 +71,7 @@ internal static class PlanWeightPositivity
         // together. Sums of non-negatives stay non-negative.
         FilterPlan f => IsNonNegative(f.Input, activeCtes),
         TemporalFilterPlan tf => IsNonNegative(tf.Input, activeCtes),
+        UnnestPlan u => IsNonNegative(u.Input, activeCtes),
         ProjectPlan p => IsNonNegative(p.Input, activeCtes),
 
         // Join weights multiply; UnionAll sums.

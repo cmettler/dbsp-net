@@ -88,6 +88,9 @@ internal static class ScalarFunctionRegistry
 
     public static bool IsKnown(string name) => ByName.ContainsKey(name);
 
+    /// <summary>The function <paramref name="name"/> names if it takes a lambda (docs/design-lambdas.md), else null.</summary>
+    public static ILambdaFunction? Lambda(string name) => ByName.TryGetValue(name, out var f) ? f as ILambdaFunction : null;
+
     public static ResolvedFunctionCall Resolve(string name, IReadOnlyList<ResolvedExpression> args) =>
         ByName.TryGetValue(name, out var f)
             ? f.Resolve(args)
@@ -122,6 +125,7 @@ internal static class ScalarFunctionRegistry
             new StrptimeFunction("try_strptime", safe: true),
             new JsonExtractStringFunction(),
             new WindowStartFunction(),
+            new SecondFunction(),
 
             // General.
             new DbspNet.Sql.Plan.AssertSingleRowFunction(),
@@ -129,6 +133,7 @@ internal static class ScalarFunctionRegistry
             new NullIfFunction(),
             new GreatestLeastFunction("greatest", greatest: true),
             new GreatestLeastFunction("least", greatest: false),
+            new HashFunction(),
 
             // String.
             new UpperLowerFunction("upper", isUpper: true),
@@ -153,6 +158,10 @@ internal static class ScalarFunctionRegistry
             new RegexpLikeFunction(),
             new RegexpReplaceFunction(),
             new RegexpSubstrFunction(),
+            new PrintfFunction(),
+            new StrlenFunction(),
+            new LeftRightFunction("left", left: true),
+            new LeftRightFunction("right", left: false),
 
             // Numeric.
             new AbsFunction(),
@@ -165,18 +174,32 @@ internal static class ScalarFunctionRegistry
             new LnExpFunction("ln", isExp: false),
             new LnExpFunction("exp", isExp: true),
             new LogFunction(),
+
+            // STRUCT.
+            new StructPackFunction(),
+            new TupleFunction(),
+            new StructFieldFunction(),
+            new StructExtractFunction("struct_extract"),
         };
 
         var map = new Dictionary<string, IScalarFunction>(StringComparer.Ordinal);
-        foreach (var f in fns)
+        foreach (var f in fns.Concat(ListFunctions.All()).Concat(ListAggregates.All()).Concat(LambdaFunctions.All()).Concat(DoubleMathFunction.All()))
         {
             map[f.Name] = f;
         }
+
+        // LENGTH of a list is its length (DuckDB), of a string the string function's.
+        map["length"] = new LengthDispatchFunction("length");
 
         // Aliases (same instance under another spelling).
         map["date_part"] = map["extract"]; // DATE_PART(field, source) ≡ EXTRACT(field FROM source)
         map["substr"] = map["substring"];
         map["ceiling"] = map["ceil"];
+        map["pow"] = map["power"]; // DuckDB's other name
+        map["char_length"] = map["length"]; // DuckDB's (and the standard's) other names of LENGTH
+        map["character_length"] = map["length"];
+        map["instr"] = map["strpos"]; // DuckDB's instr(s, sub) is strpos(s, sub)
+        map["date_diff"] = map["datediff"]; // DuckDB's other name
         return map;
     }
 }

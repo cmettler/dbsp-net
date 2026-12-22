@@ -78,6 +78,24 @@ public class PersistenceConformanceTests : IDisposable
         // whenever anything changes — the case where a failed retraction doubles the whole view.
         ["rank_global"] = "SELECT k, RANK() OVER (ORDER BY v DESC, k) AS r FROM t",
         ["topk_global"] = "SELECT k, v FROM t ORDER BY v DESC, k LIMIT 3",
+        // A recursive CTE: the nested circuit, its traces saved with their iterations.
+        ["recursive"] = "WITH RECURSIVE r AS (SELECT k, g FROM t UNION " +
+                        "SELECT r.k, t.g FROM r JOIN t ON r.g = t.k) SELECT k, g FROM r",
+        // MIN and a correlated NOT EXISTS on the recursion: the nested aggregate's traces.
+        ["recursive_min"] = "WITH RECURSIVE r AS (SELECT k AS n, 0 AS d FROM t UNION " +
+                            "SELECT t.g AS n, MIN(r.d + 1) AS d FROM r JOIN t ON r.n = t.k " +
+                            "WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.k = t.g) GROUP BY t.g) " +
+                            "SELECT n, MIN(d) AS d FROM r GROUP BY n",
+        // A LEFT JOIN of the recursion, padded where u has no next key.
+        ["recursive_left"] = "WITH RECURSIVE r AS (SELECT k AS n, 0 AS d FROM t UNION " +
+                             "SELECT r.n, COALESCE(u.k, -1) AS d FROM r LEFT JOIN u ON r.d = u.k - 1 WHERE r.d >= 0) " +
+                             "SELECT n, d FROM r",
+        // WITH MUTUALLY RECURSIVE: three relations of one loop, a set, a multiset and an aggregate.
+        ["recursive_mutual"] = "WITH MUTUALLY RECURSIVE " +
+                               "a (k INT, g INT) AS (SELECT k, g FROM t UNION SELECT b.k, t.g FROM b JOIN t ON b.g = t.k), " +
+                               "b (k INT, g INT) AS (SELECT a.k, a.g FROM a JOIN u ON a.g = u.k), " +
+                               "c (k INT, g INT) AS (SELECT k, MIN(g) FROM b GROUP BY k) " +
+                               "SELECT k, g FROM c",
         ["topk_partitioned"] = "SELECT k, g, v FROM (" +
                                "SELECT k, g, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY v DESC, k) AS rn FROM t" +
                                ") AS ranked WHERE rn <= 2",
@@ -267,10 +285,6 @@ public class PersistenceConformanceTests : IDisposable
         {
             ["LatenessOperator"] = "needs a LATENESS declaration; covered by LatenessSnapshotTests",
             ["TemporalFilterOp"] = "needs NOW()-relative predicates; covered by LogicalClockSnapshotTests",
-            ["FixpointOperator"] = "recursive-CTE machinery; RecursiveCteSnapshotTests asserts " +
-                                   "restore-then-step in both trace families",
-            ["SemiNaiveFixpointOperator"] = "recursive-CTE machinery; RecursiveCteSnapshotTests " +
-                                            "asserts restore-then-step in both trace families",
             ["PartitionedTopKNarrowOp"] = "a narrowed variant the planner picks by shape; not selectable from SQL directly",
             ["LinearAggregateOp"] = "typed single-query path only (the program path compiles structurally); " +
                                     "LinearAggregateTests restores it mid-stream and from a legacy-operator snapshot",

@@ -244,10 +244,15 @@ incrementalises against it. All of them implement `ISnapshotable`.
 | `LatenessOperator` | drops late rows; advances the `LATENESS` frontier |
 | `IntegrateOp` | stored output (the full view, not just deltas) |
 
-Recursion uses the nested-circuit fixpoint primitives in `Core/Operators/Nested/`
-(`SemiNaiveFixpointOperator`, `FixpointOperator`, `NestedScopeBuilder`).
-Inserts are semi-naive and deletes use delete-and-re-derive (DRED). Only
-multiset (non-set) input deltas fall back to recompute.
+Recursion uses the nested circuit in `Core/Operators/Nested/`.
+`NestedOperators.Nested` (`NestedScope`) is DBSP's incremental recursion: a loop
+whose streams carry changes in two dimensions (outer step and iteration), with
+joins, `DISTINCT`, aggregates and differences inside and several recursive
+variables (`docs/design-nested-circuit.md`). `WITH RECURSIVE` and
+`WITH MUTUALLY RECURSIVE` compile onto it: their plan is a `RecursiveLoop` of
+one relation or of the bindings, read through `RecursivePlan`; whatever the bodies
+read beside the recursion compiles in front of the loop and enters it as an
+import, and the part that reads the recursion is built of the scope's operators.
 
 Semi-joins and anti-joins are compiled in SQL from these operators. They have
 no dedicated operator.

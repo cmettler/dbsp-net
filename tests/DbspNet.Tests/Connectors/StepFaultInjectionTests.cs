@@ -619,8 +619,6 @@ public sealed class StepFaultInjectionTests : IDisposable
             ["LinearAggregateOp"] = "typed single-query path only; the program path (what a runner drives) compiles structurally",
             ["PartitionedTopKOp"] = "the Legacy state arm of PartitionedTopKStateMode, off by default; its step and state are the compact op's",
             ["PartitionedTopKNarrowOp"] = "a narrowed variant the planner picks by shape, not selectable from SQL directly",
-            ["FixpointOperator"] = "the naive fixpoint; the SQL compiler builds the semi-naive one (covered here), and the " +
-                                   "naive one is built only by Core's own tests",
             ["DelayOp"] = "the z^-1 primitive; no SQL plan builds it (integration and differentiation are their own operators)",
         };
 

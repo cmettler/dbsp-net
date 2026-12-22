@@ -214,6 +214,25 @@ public readonly record struct Timestamp(long Microseconds) : IComparable<Timesta
         return FromDateTime(dt);
     }
 
+    /// <summary>A TIMESTAMP's text as DuckDB reads it (<see cref="SqlDialect.DuckDb"/>, 2026-12-21): also a date alone (its
+    /// midnight), hours, minutes and seconds of one digit, and white space around.</summary>
+    public static Timestamp ParseDuckDb(string s)
+    {
+        var formats = new[]
+        {
+            "yyyy-MM-dd",
+            "yyyy-MM-dd H:m",
+            "yyyy-MM-dd H:m:s",
+            "yyyy-MM-dd H:m:s.FFFFFFF",
+            "yyyy-MM-ddTH:m",
+            "yyyy-MM-ddTH:m:s",
+            "yyyy-MM-ddTH:m:s.FFFFFFF",
+        };
+        return DateTime.TryParseExact(s.Trim(), formats, CultureInfo.InvariantCulture, DateTimeStyles.None, out var dt)
+            ? FromDateTime(dt)
+            : Parse(s);
+    }
+
     public int CompareTo(Timestamp other) => Microseconds.CompareTo(other.Microseconds);
 
     int IComparable.CompareTo(object? obj) => obj switch
