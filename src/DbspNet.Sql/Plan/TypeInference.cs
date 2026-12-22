@@ -205,6 +205,41 @@ internal static class TypeInference
         };
     }
 
+    /// <summary>
+    /// The type an equality compares <paramref name="a"/> and <paramref name="b"/> in (<c>=</c>, <c>&lt;&gt;</c>, and so
+    /// <c>IS [NOT] DISTINCT FROM</c> and a simple CASE's arms, which are written with <c>=</c>; an <c>IN</c> list): their
+    /// <see cref="CommonComparableType"/>, but under <see cref="SqlDialect.DuckDb"/> a VARCHAR beside a number is cast to
+    /// the number's type, as DuckDB 2.0.1's binder casts it for an equality (<c>TryBindComparison</c>:
+    /// <c>ForceMaxLogicalType</c> gives VARCHAR, which a numeric side replaces), so <c>CAST(s AS INTEGER) = i</c>:
+    /// <c>'01' = 1</c> is true and <c>'1.5' = 2</c> too (the text is rounded as a cast rounds it), and text that is no
+    /// number raises the cast's error. An order (<c>&lt;</c>, <c>BETWEEN</c>) casts only a string literal so
+    /// (<see cref="TextLiteralAsNumber"/>); elsewhere text beside a number stays refused, as DuckDB refuses it, or takes
+    /// VARCHAR where DuckDB does (a set operation's column), which DbspNet refuses (SqlDialect's remarks).
+    /// </summary>
+    public static SqlType EqualityComparableType(SqlType a, SqlType b) =>
+        TextAsNumber(a, b) ?? CommonComparableType(a, b);
+
+    /// <summary>
+    /// Under <see cref="SqlDialect.DuckDb"/>, where one of <paramref name="a"/> and <paramref name="b"/> is a VARCHAR and
+    /// the other a number, the number's type (nullable if either is), which DuckDB casts the text to in an equality and
+    /// a string literal to in any comparison; else null (and always in the other dialects, where
+    /// <see cref="NumericStringCoercionMode"/> alone casts text so, in every comparison and common type).
+    /// </summary>
+    public static SqlType? TextAsNumber(SqlType a, SqlType b) =>
+        !SqlDialectMode.IsDuckDb ? null
+        : IsNumeric(a) && IsString(b) ? a.WithNullable(a.Nullable || b.Nullable)
+        : IsString(a) && IsNumeric(b) ? b.WithNullable(a.Nullable || b.Nullable)
+        : null;
+
+    /// <summary>
+    /// The type an order (<c>&lt;</c>, <c>&lt;=</c>, <c>&gt;</c>, <c>&gt;=</c>, and so <c>BETWEEN</c>) compares in where
+    /// one side is a string literal: under <see cref="SqlDialect.DuckDb"/> a string literal beside a number is cast to the
+    /// number's type, as DuckDB 2.0.1 binds its STRING_LITERAL (<c>i &lt; '3'</c>); a VARCHAR that is no literal there is
+    /// DuckDB's binder error (<c>Cannot compare values of type VARCHAR and type INTEGER</c>), so null.
+    /// </summary>
+    public static SqlType? TextLiteralAsNumber(SqlType a, bool aIsTextLiteral, SqlType b, bool bIsTextLiteral) =>
+        (aIsTextLiteral && IsNumeric(b)) || (bIsTextLiteral && IsNumeric(a)) ? TextAsNumber(a, b) : null;
+
     public static SqlType CommonComparableType(SqlType a, SqlType b)
     {
         // An untyped NULL is comparable to anything and adopts the peer type

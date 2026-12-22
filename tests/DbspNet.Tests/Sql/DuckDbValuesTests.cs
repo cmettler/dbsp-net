@@ -19,8 +19,10 @@ namespace DbspNet.Tests.Sql;
 /// overflow; the messages of a cast to an integer; TIMESTAMP - DATE, a DATE beside a TIMESTAMP in <c>date_diff</c>,
 /// DuckDB's weeks, a DATE past DuckDB's day count; <c>strlen</c>, <c>char_length</c>, <c>instr</c>, <c>left</c>,
 /// <c>right</c> and <c>second</c>; an aggregate's argument computed only where its FILTER holds (2026-12-21, DuckDB's rows
-/// where it does not compute the argument for a row the filter drops); and the cast checks of an
-/// aggregate query's SELECT list in every dialect. The other dialects keep their behaviour. Every result is computed on
+/// where it does not compute the argument for a row the filter drops); the cast checks of an
+/// aggregate query's SELECT list in every dialect; and text beside a number, which issue #116's list found refused
+/// (2026-12-22): cast to the number's type in an equality, and a string literal in an order. The other dialects keep
+/// their behaviour. Every result is computed on
 /// six engines (the typed-first query, the structural, spine and optimized ones, the batch oracle, and a program), which
 /// must agree. Random histories against DuckDB are in <c>EndToEnd/DuckDbTypesDuckDbTests</c>.
 /// </summary>
@@ -679,4 +681,88 @@ public class DuckDbValuesTests
     [Fact]
     public void ACastOfAnAggregate_UnderDuckDb_IsItsText() =>
         Assert.Equal(["1|[aü😀b]"], Rows("SELECT k, CAST(list(s) AS VARCHAR) FROM t GROUP BY k"));
+
+    // ---- text beside a number (issue #116's list, 2026-12-22) ----
+
+    private const string TextDdl = "CREATE TABLE t (k INT NOT NULL, i INT, s VARCHAR, f DOUBLE, m DECIMAL(4,1), h HUGEINT)";
+
+    /// <summary>The rows of <see cref="TextDdl"/>'s table: text that is a number (one padded, with a leading zero) and
+    /// NULL.</summary>
+    private static readonly object?[][] TextRows =
+    [
+        [1, 2, Utf8String.Of("1.5"), 1.5, new Decimal128(15), (Int128)2],
+        [2, 2, Utf8String.Of("2"), 2.0, new Decimal128(20), (Int128)3],
+        [3, null, null, null, null, null],
+        [4, 10, Utf8String.Of(" 010 "), 10.0, new Decimal128(100), (Int128)10],
+    ];
+
+    /// <summary>
+    /// Under DuckDB's dialect an equality of text and a number casts the text to the number's type, as DuckDB 2.0.1's
+    /// binder does (<c>TryBindComparison</c>), so the text reads as a cast reads it (<c>'1.5'</c> is the INTEGER 2,
+    /// <c>' 010 '</c> 10): <c>=</c>, <c>&lt;&gt;</c>, <c>IS [NOT] DISTINCT FROM</c>, a simple CASE, an IN list (folded from
+    /// its probe), a join's ON, a correlated subquery's equality and a HAVING. Every row is DuckDB 2.0.1's.
+    /// </summary>
+    [Theory]
+    [InlineData("SELECT k, s = i, s <> i, i = s, s = 2, s = f, s = m, s = h FROM t",
+        "1|True|False|True|True|True|True|True", "2|True|False|True|True|True|True|False", "3|NULL|NULL|NULL|NULL|NULL|NULL|NULL",
+        "4|True|False|True|False|True|True|True")]
+    [InlineData("SELECT k, s IS DISTINCT FROM i, s IS NOT DISTINCT FROM h, CASE s WHEN 2 THEN 'two' WHEN 10 THEN 'ten' ELSE 'other' END FROM t",
+        "1|False|True|two", "2|False|False|two", "3|False|True|other", "4|False|True|ten")]
+    [InlineData("SELECT k, s IN (2, 3), s NOT IN (i, 3), i IN (s, '7'), s IN ('2', 10), 10 IN (s, k) FROM t",
+        "1|True|False|True|True|False", "2|True|False|True|True|False", "3|NULL|NULL|NULL|NULL|NULL", "4|False|False|True|True|True")]
+    [InlineData("SELECT a.k, b.k FROM t a JOIN t b ON a.s = b.i", "1|1", "1|2", "2|1", "2|2", "4|4")]
+    [InlineData("SELECT a.k, b.k FROM t a LEFT JOIN t b ON a.s = b.h", "1|1", "2|1", "3|NULL", "4|4")]
+    [InlineData("SELECT i, COUNT(*) FROM t GROUP BY i HAVING MAX(s) = i", "10|1", "2|2")]
+    [InlineData("SELECT k FROM t WHERE EXISTS (SELECT 1 FROM t u WHERE u.s = t.k + 1)", "1")]
+    public void TextBesideANumber_InAnEquality_IsTheNumber(string sql, params string[] expected) =>
+        Assert.Equal(expected, Rows(sql, table: TextRows, ddl: TextDdl));
+
+    /// <summary>A string literal beside a number is cast to the number's type in an order too, as DuckDB binds its
+    /// STRING_LITERAL, and so in a BETWEEN (<c>'2.4'</c> is the INTEGER 2, <c>'1.55'</c> the <c>DECIMAL(4,1)</c> 1.6).</summary>
+    [Fact]
+    public void AStringLiteralBesideANumber_InAnOrder_IsTheNumber() =>
+        Assert.Equal(
+            ["1|True|True|True|True|True|False", "2|True|True|True|True|False|True", "3|NULL|NULL|NULL|NULL|NULL|NULL", "4|False|False|False|True|False|True"],
+            Rows("SELECT k, i < '3', i BETWEEN '1' AND '2.4', '3' > i, f >= '1.5', m <= '1.55', h > '2' FROM t", table: TextRows, ddl: TextDdl));
+
+    /// <summary>Text that is no number raises the cast's error, as in DuckDB (whose message adds <c>when casting from
+    /// source column s</c>).</summary>
+    [Fact]
+    public void TextThatIsNoNumber_InAnEquality_RaisesTheCastsError() =>
+        Assert.Equal("Could not convert string 'aü😀b' to INT32", Fails("SELECT k FROM t WHERE s = k").Message);
+
+    /// <summary>
+    /// Where DuckDB 2.0.1 refuses text beside a number, so does its dialect: a VARCHAR that is no literal in an order or a
+    /// BETWEEN, among a CASE's, a COALESCE's, GREATEST's or a list's values, in arithmetic, and beside an IN subquery's
+    /// column. Where DuckDB takes it and DbspNet does not follow, DbspNet refuses too: a set operation's column, which
+    /// DuckDB makes a VARCHAR (the number cast to text); JOIN USING, whose merged column DuckDB takes from one side as it
+    /// is; NULLIF, which DuckDB compares as <c>=</c> does (SqlDialect's remarks).
+    /// </summary>
+    [Theory]
+    [InlineData("SELECT s < i FROM t")]
+    [InlineData("SELECT s >= 1 FROM t")]
+    [InlineData("SELECT s BETWEEN 1 AND 3 FROM t")]
+    [InlineData("SELECT CASE WHEN k > 0 THEN s ELSE i END FROM t")]
+    [InlineData("SELECT CASE WHEN k > 0 THEN s ELSE 5 END FROM t")]
+    [InlineData("SELECT COALESCE(s, i) FROM t")]
+    [InlineData("SELECT GREATEST(s, 5) FROM t")]
+    [InlineData("SELECT [s, i] FROM t")]
+    [InlineData("SELECT s + 1 FROM t")]
+    [InlineData("SELECT k FROM t WHERE s IN (SELECT i FROM t)")]
+    [InlineData("SELECT s FROM t UNION ALL SELECT i FROM t")]
+    [InlineData("SELECT * FROM (SELECT s AS n FROM t) a JOIN (SELECT i AS n FROM t) b USING (n)")]
+    [InlineData("SELECT NULLIF(s, 2) FROM t")]
+    public void TextBesideANumber_ElseUnderDuckDb_IsRefused(string sql) => Assert.NotEmpty(Refusal(sql));
+
+    /// <summary>The other dialects refuse text beside a number unless numeric-string coercion is on (PostgreSQL's
+    /// rule).</summary>
+    [Theory]
+    [InlineData(SqlDialect.Default)]
+    [InlineData(SqlDialect.Feldera)]
+    public void TextBesideANumber_InTheOtherDialects_IsRefused(SqlDialect dialect)
+    {
+        Assert.Contains("are not comparable", Refusal("SELECT s = i FROM t", dialect), StringComparison.Ordinal);
+        Assert.Contains("are not comparable", Refusal("SELECT k FROM t WHERE i < '3'", dialect), StringComparison.Ordinal);
+        Assert.Contains("are not comparable", Refusal("SELECT k FROM t WHERE s IN (1, 2)", dialect), StringComparison.Ordinal);
+    }
 }

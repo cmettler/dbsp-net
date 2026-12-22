@@ -11,7 +11,9 @@ namespace DbspNet.Tests.EndToEnd;
 /// compile path and the batch oracle equal DuckDB's rows. The NULL order: DuckDB sorts a NULL last in both
 /// directions, so its dialect's collation is <see cref="NullCollation.Last"/> (it was <see cref="NullCollation.High"/>,
 /// a NULL first under DESC), in an <c>ORDER BY … LIMIT</c>, a window's ranks, offsets and frames, a <c>ROW_NUMBER</c>
-/// filter and an ordered aggregate.
+/// filter and an ordered aggregate. Text beside a number: DuckDB casts the text to the number's type in an equality
+/// (<c>=</c>, <c>&lt;&gt;</c>, <c>IS DISTINCT FROM</c>, a simple CASE, an IN list, a join's ON, a correlated subquery's
+/// equality, a HAVING), and a string literal so in an order too (<c>v &lt; '2'</c>, <c>BETWEEN</c>); DbspNet refused both.
 /// </summary>
 [Trait("Category", OracleDepth.Category)]
 public class DialectDefaultsDuckDbTests
@@ -30,8 +32,26 @@ public class DialectDefaultsDuckDbTests
         { "ordered-aggregates", "SELECT g, string_agg(COALESCE(CAST(v AS VARCHAR), 'n'), ',' ORDER BY v DESC), list(v ORDER BY v DESC)[1], list(g ORDER BY v DESC)[1] FROM a GROUP BY g" },
     };
 
+    public static TheoryData<string, string> TextBesideANumberQueries => new()
+    {
+        { "equalities", "SELECT g, v, CAST(v AS VARCHAR) = g, CAST(v AS VARCHAR) <> g, g = CAST(v AS VARCHAR), CAST(v AS VARCHAR) || '.5' = g, " +
+            "CAST(v AS VARCHAR) = 1, CAST(g AS VARCHAR) = CAST(v AS DOUBLE) / 2, CAST(v AS VARCHAR) IS DISTINCT FROM g FROM a" },
+        { "in-lists", "SELECT g, v, CAST(v AS VARCHAR) IN (g, 2), v IN (CAST(g AS VARCHAR), '1'), CAST(v AS VARCHAR) NOT IN (g, 2), CAST(g AS VARCHAR) IN ('1', 2) FROM a" },
+        { "simple-case", "SELECT g, CASE CAST(v AS VARCHAR) WHEN g THEN 'g' WHEN 2 THEN 'two' ELSE 'other' END FROM a" },
+        { "string-literals-in-orders", "SELECT g, v, v < '2', v >= '1.5', '1' > g, v BETWEEN '0' AND '1.4' FROM a" },
+        { "join-on", "SELECT a.g, a.v, b.g, b.v FROM a JOIN b ON CAST(a.v AS VARCHAR) = b.g" },
+        { "left-join-on", "SELECT a.g, b.v FROM a LEFT JOIN b ON a.g = CAST(b.v AS VARCHAR) || '.0'" },
+        { "correlated", "SELECT g, v FROM a WHERE EXISTS (SELECT 1 FROM b WHERE CAST(b.v AS VARCHAR) = a.g)" },
+        { "having", "SELECT g, COUNT(*) FROM a GROUP BY g HAVING CAST(MAX(v) AS VARCHAR) = g" },
+    };
+
     [Theory]
     [MemberData(nameof(NullOrderQueries))]
     public void NullOrder_EveryStep_EqualsDuckDb(string name, string sql) =>
+        OuterJoinFiltersDuckDbTests.EveryStep(name, sql, SqlDialect.DuckDb);
+
+    [Theory]
+    [MemberData(nameof(TextBesideANumberQueries))]
+    public void TextBesideANumber_EveryStep_EqualsDuckDb(string name, string sql) =>
         OuterJoinFiltersDuckDbTests.EveryStep(name, sql, SqlDialect.DuckDb);
 }

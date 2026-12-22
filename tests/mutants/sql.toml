@@ -6460,3 +6460,51 @@ replace = "NullCollationMode.Collation = NullCollationMode.DefaultFor(dialect);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NullCollationTests"
 expect  = "killed"
 
+# Text beside a number: DuckDB 2.0.1 casts the text to the number's type in an equality...
+[[mutant]]
+id      = "duckdb-equality-keeps-text-apart"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "            ? TypeInference.EqualityComparableType(left.Type, right.Type)"
+replace = "            ? TypeInference.CommonComparableType(left.Type, right.Type)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.DialectDefaultsDuckDbTests"
+expect  = "killed"
+
+# ...an IN list's too...
+[[mutant]]
+id      = "duckdb-in-list-keeps-text-apart"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "            common = TypeInference.EqualityComparableType(common, v.Type);"
+replace = "            common = TypeInference.CommonComparableType(common, v.Type);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.DialectDefaultsDuckDbTests"
+expect  = "killed"
+
+# ...a string literal in an order...
+[[mutant]]
+id      = "duckdb-order-keeps-a-string-literal-apart"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '''
+            : TypeInference.TextLiteralAsNumber(left.Type, IsTextLiteral(left), right.Type, IsTextLiteral(right))
+                ?? TypeInference.CommonComparableType(left.Type, right.Type);'''
+replace = '''
+            : TypeInference.CommonComparableType(left.Type, right.Type);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.DialectDefaultsDuckDbTests"
+expect  = "killed"
+
+# ...but not a VARCHAR that is no literal, which DuckDB refuses there...
+[[mutant]]
+id      = "duckdb-order-casts-any-text"
+file    = "src/DbspNet.Sql/Plan/TypeInference.cs"
+find    = "(aIsTextLiteral && IsNumeric(b)) || (bIsTextLiteral && IsNumeric(a)) ? TextAsNumber(a, b) : null;"
+replace = "TextAsNumber(a, b);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests"
+expect  = "killed"
+
+# ...and only under its dialect
+[[mutant]]
+id      = "text-as-number-in-the-default-dialect"
+file    = "src/DbspNet.Sql/Plan/TypeInference.cs"
+find    = "        !SqlDialectMode.IsDuckDb ? null"
+replace = "        SqlDialectMode.IsFeldera ? null"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests"
+expect  = "killed"
+

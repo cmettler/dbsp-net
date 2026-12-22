@@ -233,6 +233,24 @@ namespace DbspNet.Sql.TypeSystem;
 /// aggregate's (<c>LIST</c>, <c>STRING_AGG</c>). <c>list_sort</c> and the like sort NULLs last already, as DuckDB's;
 /// <c>ARG_MIN</c>, <c>ARG_MAX</c> and the quantiles skip them. A collation passed wins; the other dialects keep
 /// <see cref="NullCollation.High"/>.</description></item>
+/// <item><description>Text beside a number. DuckDB 2.0.1 casts a VARCHAR to the number's type where an equality compares
+/// them (its <c>TryBindComparison</c>: <c>=</c>, <c>&lt;&gt;</c>, <c>IS [NOT] DISTINCT FROM</c>, an <c>IN</c> list, and so
+/// a simple CASE, a join's ON and a correlated subquery's equality), so <c>'01' = 1</c> and <c>'1.5' = 2</c> are true (the
+/// text read as a cast reads it, rounded) and <c>'x' = 1</c> raises the cast's error; and a string literal (its
+/// STRING_LITERAL) in any comparison, so <c>i &lt; '3'</c> and <c>i BETWEEN '1' AND '3'</c>. DbspNet refused both; under
+/// <see cref="DuckDb"/> it now does the same (<c>TypeInference.EqualityComparableType</c>,
+/// <c>TypeInference.TextLiteralAsNumber</c>). Numeric-string coercion (<c>SqlProgram</c>'s switch) is not DuckDB's: it
+/// casts the text in every comparison and common type, where DuckDB refuses a VARCHAR that is no literal in an order
+/// (<c>s &lt; i</c>), a BETWEEN, an IN subquery, a CASE's, a COALESCE's, GREATEST's, LEAST's and a list's values, VALUES
+/// and arithmetic, and makes a set operation's column a VARCHAR (the number cast to text), so it stays off. Not followed:
+/// a set operation of text and a number (DuckDB's VARCHAR) is still refused, so is a <c>JOIN … USING</c> of them (DuckDB
+/// keeps one side's column as it is, and refuses FULL), NULLIF (DuckDB compares as <c>=</c> does: the common type NULLIF
+/// computes again when compiled would be the other dialects'), a string literal in an IN subquery's probe and one among a
+/// CASE's, a COALESCE's, GREATEST's, LEAST's or a list's values (DuckDB casts it to the number's type there; a set
+/// operation keeps it VARCHAR). A decimal literal's type is DbspNet's <c>DECIMAL(38, s)</c> (above), so <c>s = 1.5</c>
+/// casts <c>' 010 '</c> to 10.0 where DuckDB's <c>DECIMAL(2,1)</c> raises; a literal that is no number raises when a
+/// row reaches it, where DuckDB folds it and raises when it binds. Other types DuckDB casts text to in an equality
+/// (BOOLEAN, DATE, TIME, TIMESTAMP, INTERVAL) are not built.</description></item>
 /// </list></description></item>
 /// </list>
 /// <para>The first two were found by the TPC-DI re-validation against Feldera (issue #6), AVG by
@@ -260,8 +278,9 @@ public enum SqlDialect
     /// <c>+</c>, <c>-</c> and <c>*</c> with DuckDB's types, and DuckDB's types of DATE arithmetic, of a DECIMAL without
     /// precision, of lengths, positions, ROUND, FLOOR, CEIL, SIGN and EXTRACT(SECOND), and the text of a LIST or a
     /// STRUCT, TIMESTAMP - DATE, ROUND's precision and rounding, cast messages, STRUCT field names as written, a set
-    /// operation's common DECIMAL type, a CASE's STRUCT names, untyped NULL arguments and a JOIN USING's columns; and
-    /// NULLs last in both directions where neither the query nor the caller says otherwise.</summary>
+    /// operation's common DECIMAL type, a CASE's STRUCT names, untyped NULL arguments and a JOIN USING's columns; NULLs
+    /// last in both directions where neither the query nor the caller says otherwise; text cast to a number beside it in
+    /// an equality, and a string literal in any comparison.</summary>
     DuckDb,
 }
 

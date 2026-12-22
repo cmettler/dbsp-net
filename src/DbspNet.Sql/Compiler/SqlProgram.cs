@@ -124,9 +124,11 @@ public static class SqlProgram
     /// Resolve (without compiling) — parse each statement against a shared catalog,
     /// registering each view's schema so later views resolve references to it. Exposed so
     /// callers (and tests) can inspect the resolved plans before / instead of compiling.
-    /// <paramref name="numericStringCoercion"/> enables implicit numeric↔string comparison
-    /// coercion for the whole program (the ivm-bench / Spark / DuckDB / Feldera behaviour;
-    /// off = PostgreSQL-faithful). <paramref name="nullCollation"/> selects the default NULL
+    /// <paramref name="numericStringCoercion"/> enables implicit numeric↔string coercion for the
+    /// whole program, in every comparison and common type (the ivm-bench / Spark / Feldera
+    /// behaviour; off = PostgreSQL-faithful). <see cref="SqlDialect.DuckDb"/> casts text to a
+    /// number where DuckDB 2.0.1 does without it: in an equality, and a string literal in any
+    /// comparison (<see cref="SqlDialect"/>'s remarks). <paramref name="nullCollation"/> selects the default NULL
     /// placement for an <c>ORDER BY</c> key without <c>NULLS FIRST</c>/<c>LAST</c>; left out, the
     /// dialect's: <see cref="NullCollation.Last"/> under <see cref="SqlDialect.DuckDb"/> (DuckDB's
     /// <c>NULLS_LAST</c>), else <see cref="NullCollation.High"/> (PostgreSQL's;
