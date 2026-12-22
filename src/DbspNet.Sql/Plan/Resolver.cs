@@ -8858,15 +8858,15 @@ public sealed partial class Resolver
 
     /// <summary>
     /// A column a subquery layers onto the FROM plan for the expressions that read it, never for
-    /// <c>SELECT *</c>: a scalar subquery's value (<c>$sub</c>), the counts of a nullable
-    /// <c>NOT IN</c> in WHERE (<c>$subcnt</c>, <c>$nullcnt</c>, <see cref="LayerNullCountAndFilter"/>),
-    /// and the match and NULL counts of an <c>IN</c> or <c>EXISTS</c> in the select list
-    /// (<c>$bcount</c>, <c>$nincnt</c>). Unqualified, unlike every column a FROM item gives.
+    /// <c>SELECT *</c>: a scalar subquery's value (<c>$sub</c>), and the match and NULL counts of an
+    /// <c>IN</c> or <c>EXISTS</c> in the select list (<c>$bcount</c>, <c>$nincnt</c>). Unqualified, unlike
+    /// every column a FROM item gives. The counts a WHERE layers (a nullable <c>NOT IN</c>'s,
+    /// <see cref="LayerNullCountAndFilter"/>; an <c>IN</c>'s below its top-level AND) are its filter's own
+    /// and are dropped where they are layered, so no star meets them.
     /// </summary>
     private static bool IsHiddenSubqueryColumn(SchemaColumn c) =>
         c.Qualifier is null
         && (c.Name.StartsWith("$sub", StringComparison.Ordinal)
-            || c.Name.StartsWith("$nullcnt", StringComparison.Ordinal)
             || c.Name.StartsWith("$bcount", StringComparison.Ordinal)
             || c.Name.StartsWith("$nincnt", StringComparison.Ordinal));
 

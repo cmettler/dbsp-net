@@ -806,16 +806,8 @@ expect  = "killed"
 # ---------------------------------------------------------------------------------------------
 # SELECT * and the subquery columns (Plan/Resolver.cs)
 
-# SELECT * leaves out the counts a nullable NOT IN in WHERE layers...
-[[mutant]]
-id      = "star-expands-not-in-null-count"
-file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = "|| c.Name.StartsWith(\"$nullcnt\", StringComparison.Ordinal)"
-replace = "|| c.Name.StartsWith(\"$nullcnt\", StringComparison.Ordinal) && c.Qualifier is not null"
-tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NullableNotInTests"
-expect  = "killed"
-
-# ...and the match count of an IN or EXISTS in the select list.
+# SELECT * leaves out the match count of an IN or EXISTS in the select list (the counts a WHERE layers, a
+# nullable NOT IN's among them, are dropped where they are layered: NullableNotInTests checks those too)...
 [[mutant]]
 id      = "star-expands-select-list-match-count"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
@@ -831,7 +823,8 @@ file    = "src/DbspNet.Sql/Plan/Resolver.cs"
 find    = "foreach (var c in schema.Columns)\n            {\n                if (IsHiddenSubqueryColumn(c))"
 replace = "foreach (var c in schema.Columns)\n            {\n                if (IsHiddenSubqueryColumn(c) && c.Name.StartsWith(\"$sub\", StringComparison.Ordinal))"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NullableNotInTests"
-expect  = "killed"
+expect  = "equivalent"
+reason  = "The grouped star is expanded over the plan after WHERE, whose counts are dropped where they are layered (a nullable NOT IN's, an IN's below the top-level AND), and before the select list's subqueries are layered, so no $bcount or $nincnt column reaches it; the check stays as a guard"
 
 # ---------------------------------------------------------------------------------------------
 # Optimizer gates (Optimizer/PlanOptimizer.cs, Optimizer/PlanWeightPositivity.cs)
@@ -2346,7 +2339,7 @@ id      = "not-in-null-counts-left-in-the-row"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
 find    = "return semi.Schema.Count == before.Count ? semi : ProjectColumns(semi, [.. Enumerable.Range(0, before.Count)]);"
 replace = "return semi;"
-tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.CorrelatedSubqueriesDuckDbTests"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.CorrelatedSubqueriesDuckDbTests|FullyQualifiedName~DbspNet.Tests.Sql.NullableNotInTests"
 expect  = "killed"
 
 # ---------------------------------------------------------------------------------------------
