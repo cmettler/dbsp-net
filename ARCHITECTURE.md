@@ -89,7 +89,7 @@ scalar-subquery-join plans, including decorrelation, and recognises the
 window, rank, TOP-K and temporal-filter shapes. Errors throw `ResolveException`.
 
 **Logical plan.** A record algebra in `LogicalPlan.cs`. It covers Scan, Filter,
-Project, Join, Aggregate, UnionAll, Distinct, Difference, SemiJoin,
+Project, Join, AsofJoin, Aggregate, UnionAll, Distinct, Difference, SemiJoin,
 (Correlated)ScalarSubqueryJoin, CteScan, RecursiveCte, TopK, PartitionedTopK,
 PartitionedRank, WindowAggregate, WindowOffset and TemporalFilter. Every node
 carries its output `Schema`.
@@ -240,6 +240,7 @@ incrementalises against it. All of them implement `ISnapshotable`.
 | `RangeRankOp` | a global rank split across workers by key range |
 | `PartitionedWindowAggregateOp` | `agg OVER (PARTITION BY … ORDER BY … RANGE …)` |
 | `PartitionedOffsetOp` | `LAG` / `LEAD` / `FIRST_VALUE` / `LAST_VALUE` |
+| `AsofJoinOp` | `ASOF [LEFT] JOIN`: per key both sides ordered by time, a right change re-matching only the left rows it can reach ([design-asof-join.md](docs/design-asof-join.md)) |
 | `TemporalFilterOp` | `NOW()` windows; rows age in and out as the clock advances |
 | `LatenessOperator` | drops late rows; advances the `LATENESS` frontier |
 | `IntegrateOp` | stored output (the full view, not just deltas) |

@@ -6444,3 +6444,50 @@ replace = 'var duckDbOrder = true;'
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.JoinUsingTests"
 expect  = "killed"
 
+# ---------------------------------------------------------------------------------------------
+# ASOF join (docs/design-asof-join.md): DuckDB's reading of its ON, and its lowering.
+
+# Under LEFT a conjunct of the left side alone pads the rows it fails; only INNER filters them.
+[[mutant]]
+id      = "asof-left-gate-filters"
+file    = "src/DbspNet.Sql/Plan/Resolver.Asof.cs"
+find    = "(type == JoinType.Inner ? leftFilters : gates).Add(conjunct);"
+replace = "leftFilters.Add(conjunct);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.AsofJoinTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.AsofJoinDuckDbTests"
+expect  = "killed"
+
+# r.t <= l.t is l.t >= r.t.
+[[mutant]]
+id      = "asof-flip-not-flipped"
+file    = "src/DbspNet.Sql/Plan/Resolver.Asof.cs"
+find    = "BinaryOperator.LessEqual => BinaryOperator.GreaterEqual,"
+replace = "BinaryOperator.LessEqual => BinaryOperator.LessEqual,"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.AsofJoinTests"
+expect  = "killed"
+
+# The last column of ASOF … USING is >= (DuckDB's bind_joinref.cpp).
+[[mutant]]
+id      = "asof-using-strict"
+file    = "src/DbspNet.Sql/Plan/Resolver.Asof.cs"
+find    = "var op = i == columns.Count - 1 ? BinaryOperator.GreaterEqual : BinaryOperator.Equal;"
+replace = "var op = i == columns.Count - 1 ? BinaryOperator.Greater : BinaryOperator.Equal;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.AsofJoinTests"
+expect  = "killed"
+
+# IS NOT DISTINCT FROM keys match NULL to NULL: their NULLs are not filtered out.
+[[mutant]]
+id      = "asof-null-safe-key-filtered"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Asof.cs"
+find    = "var nullSafe = plan.Keys.Select(k => k.NullSafe).ToArray();"
+replace = "var nullSafe = plan.Keys.Select(k => false).ToArray();"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.AsofJoinDuckDbTests"
+expect  = "killed"
+
+# The residual filters the candidates of a pair.
+[[mutant]]
+id      = "asof-residual-negated"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Asof.cs"
+find    = "residual = (_, l, r) => predicate(new PairRowView(l, r));"
+replace = "residual = (_, l, r) => !predicate(new PairRowView(l, r));"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.AsofJoinDuckDbTests"
+expect  = "killed"

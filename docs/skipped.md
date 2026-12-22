@@ -255,7 +255,14 @@ reflect that shape, not a backlog.
   collapsed by **presence** (`Distinct(x) + Distinct(−x)`, weight ≠ 0) not by
   `Distinct` alone (weight > 0), because signed streams cancel. See
   `ivm-bench-gap-analysis.md` §4.
-- **[P2]** `LEFT ASOF JOIN`. Feldera-specific, used for time-series matching.
+- `ASOF JOIN` — **implemented** (2026-12-22, [design-asof-join.md](design-asof-join.md)): DuckDB's
+  `ASOF [INNER | LEFT [OUTER]] JOIN … ON | USING` and Feldera's `[LEFT] ASOF JOIN … MATCH_CONDITION(…) ON …`,
+  with DuckDB 2.0.1's semantics in every dialect (`>=`, `>`, `<=`, `<`; keys with `=` or `IS NOT DISTINCT FROM`, or
+  none; other ON conjuncts filter the candidates; a duplicated right row counts once, which Feldera's weights do
+  not), maintained by `AsofJoinOp` on the structural, typed and parallel paths. Open: `ASOF RIGHT` and `ASOF FULL
+  JOIN` (DuckDB has them; refused by name), `ASOF SEMI`/`ANTI JOIN` (refused, as DbspNet has no SEMI or ANTI join),
+  an ASOF join that reads the recursion (DuckDB allows it), one below a correlated subquery's outer columns, and
+  bounded state under `LATENESS`.
 - **[P2]** `INTERSECT ALL` / `EXCEPT ALL` (bag semantics for intersect/
   except — min/clamped-subtract of weights). DbspNet supports the
   set-semantics variants: `UNION` / `UNION ALL` / `INTERSECT` / `EXCEPT`.
