@@ -24,6 +24,7 @@ namespace DbspNet.Tests.EndToEnd;
 /// INNER and LEFT, runs over each time type: INTEGER, DOUBLE with NaN, -0.0 and infinities, a DATE against a TIMESTAMP,
 /// two DECIMALs, VARCHAR.
 /// </summary>
+[Trait("Category", OracleDepth.Category)]
 public class AsofJoinDuckDbTests
 {
     private static readonly string[] Ops = [">=", ">", "<=", "<"];
@@ -201,10 +202,7 @@ public class AsofJoinDuckDbTests
         var genChange = Gen.Select(Gen.Bool, Gen.Int[-1, 2], Gen.Int[0, 7], Gen.Int[-1, 3], Gen.Int[0, 9], Gen.Int[0, 999]);
         genChange.Array[0, 7].Array[1, 6].Sample(steps =>
         {
-            using var duck = new DuckDBConnection("Data Source=:memory:");
-            duck.Open();
-            Execute(duck, ddl[0]);
-            Execute(duck, ddl[1]);
+            var duck = DuckDbOracle.Open(ddl[0], ddl[1]);
             using var engines = new Engines(resolved, program, outputs);
             var bags = new Dictionary<string, Dictionary<string, (object?[] Row, string[] Sql, long Count)>>(StringComparer.Ordinal)
             {
@@ -274,14 +272,7 @@ public class AsofJoinDuckDbTests
 
                 foreach (var (table, bag) in bags)
                 {
-                    Execute(duck, "DELETE FROM " + table);
-                    foreach (var (_, sql, n) in bag.Values)
-                    {
-                        for (var i = 0; i < n; i++)
-                        {
-                            Execute(duck, $"INSERT INTO {table} VALUES ({string.Join(", ", sql)})");
-                        }
-                    }
+                    DuckDbOracle.Replace(duck, table, bag.Values.Select(v => (v.Sql, v.Count)), sql => string.Join(", ", sql));
                 }
 
                 var tables = bags.ToDictionary(t => t.Key, t => ZSetOf(t.Value.Values.Select(v => (v.Row, v.Count))), StringComparer.Ordinal);
@@ -303,7 +294,7 @@ public class AsofJoinDuckDbTests
                     }
                 }
             }
-        }, iter: 8);
+        }, iter: OracleDepth.Iterations(8));
     }
 
     /// <summary>Every compile path, each over every view.</summary>
@@ -536,13 +527,6 @@ public class AsofJoinDuckDbTests
         }
 
         return rows;
-    }
-
-    private static void Execute(DuckDBConnection duck, string sql)
-    {
-        using var cmd = duck.CreateCommand();
-        cmd.CommandText = sql;
-        cmd.ExecuteNonQuery();
     }
 
     private static bool Same(Dictionary<string, long> a, Dictionary<string, long> b) =>

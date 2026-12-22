@@ -52,13 +52,23 @@ public class ParallelReshardTests
         new(["by_c", "by_a", "nested", "dist", "lo", "ro", "fo", "lor", "semi", "anti", "total", "share", "top2", "ranked",
              "running", "prev", "best", "grun", "asof_k", "asof_g"], StringComparer.Ordinal);
 
-    private static ParallelCompiledProgram Compile(int workers, TraceFamily family = TraceFamily.Flat)
+    // The crash test's program: every view but the ASOF joins, whose placement the other tests check. Each crash
+    // point compiles the program three times and each view's state adds mutations to crash at, so the two ASOF
+    // views made that one test, the suite's longest, about 30% slower.
+    private static readonly string[] CrashSql = [.. Sql.Where(s => !s.Contains(" ASOF ", StringComparison.Ordinal))];
+
+    private static readonly HashSet<string> CrashViews = new(Views.Where(v => !v.StartsWith("asof_", StringComparison.Ordinal)), StringComparer.Ordinal);
+
+    private static ParallelCompiledProgram Compile(int workers, TraceFamily family = TraceFamily.Flat) =>
+        Compile(Sql, Views, workers, family);
+
+    private static ParallelCompiledProgram Compile(string[] sql, HashSet<string> views, int workers, TraceFamily family = TraceFamily.Flat)
     {
         Assert.True(
             SqlProgram.TryCompileParallel(
-                Sql, Views, workers, out var p, ArrowSqlSnapshotCodecs.Instance,
+                sql, views, workers, out var p, ArrowSqlSnapshotCodecs.Instance,
                 new CompileOptions { TraceFamily = family }),
-            "parallel compile refused: " + string.Join("; ", SqlProgram.ParallelBlockers(Sql, Views)
+            "parallel compile refused: " + string.Join("; ", SqlProgram.ParallelBlockers(sql, views)
                 .Select(b => b.View + " [" + string.Join(", ", b.Blockers) + "]")));
         return p!;
     }
@@ -136,10 +146,10 @@ public class ParallelReshardTests
             .Select(v => v + ": " + string.Join("; ", rows(v).OrderBy(s => s, StringComparer.Ordinal))));
 
     private static string Digest(ParallelCompiledProgram p) =>
-        Digest(Views, v => p.Outputs[v].CurrentView.Select(e => Row(e.Key, p.Outputs[v].Schema.Count) + "#" + e.Value.Value));
+        Digest(p.Outputs.Keys, v => p.Outputs[v].CurrentView.Select(e => Row(e.Key, p.Outputs[v].Schema.Count) + "#" + e.Value.Value));
 
     private static string Digest(CompiledProgram p) =>
-        Digest(Views, v => p.Outputs[v].CurrentView.Select(e => Row(e.Key, p.Outputs[v].Schema.Count) + "#" + e.Value.Value));
+        Digest(p.Outputs.Keys, v => p.Outputs[v].CurrentView.Select(e => Row(e.Key, p.Outputs[v].Schema.Count) + "#" + e.Value.Value));
 
     private static string Row(DbspNet.Core.Collections.StructuralRow r, int n) =>
         string.Join("|", Enumerable.Range(0, n).Select(i => FormattableString.Invariant($"{r[i]}")));
@@ -321,10 +331,10 @@ public class ParallelReshardTests
         // each crash (process crash and power loss), the store must restore either at the old W
         // (before the commit) or at the new W (after it), and either way equal the reference.
         var source = new CrashSimulatingFileSystem();
-        var reference = SqlProgram.Compile(Sql, Views, ArrowSqlSnapshotCodecs.Instance);
+        var reference = SqlProgram.Compile(CrashSql, CrashViews, ArrowSqlSnapshotCodecs.Instance);
         var refFeed = new Feed(21);
         var feed = new Feed(21);
-        using (var producer = Compile(3))
+        using (var producer = Compile(CrashSql, CrashViews, 3))
         {
             for (var tick = 0; tick < 3; tick++)
             {
@@ -342,7 +352,7 @@ public class ParallelReshardTests
         {
             var fs = await source.AfterProcessCrashAsync();
             fs.CrashAt = fs.Mutations + k;
-            using var target = Compile(2);
+            using var target = Compile(CrashSql, CrashViews, 2);
             var completed = true;
             try
             {
@@ -359,7 +369,7 @@ public class ParallelReshardTests
                 Assert.True(w is 3 or 2, $"crash point {k}: recorded W {w}");
                 sawOld |= w == 3;
                 sawNew |= w == 2;
-                using var restored = Compile(w!.Value);
+                using var restored = Compile(CrashSql, CrashViews, w!.Value);
                 await ParallelSnapshot.ReadAsync(restored.Circuit, after);
                 Assert.True(expected == Digest(restored), $"crash point {k}: restored state differs (W={w})");
             }
