@@ -60,6 +60,7 @@ public sealed class StepFaultInjectionTests : IDisposable
             "CREATE VIEW lj AS SELECT t.k AS k, t.v AS v, u.w AS w FROM t LEFT JOIN u ON t.k = u.k",
             "CREATE VIEW fj AS SELECT t.k AS k, t.v AS v, u.w AS w FROM t FULL OUTER JOIN u ON t.k = u.k",
             "CREATE VIEW un AS SELECT k FROM t UNION SELECT k FROM u",
+            "CREATE VIEW asof AS SELECT t.k AS k, t.v AS v, u.w AS w FROM t ASOF LEFT JOIN u ON t.k = u.k AND t.g * 10 >= u.w",
         ]),
         new("windows", ["CREATE TABLE t (k INT NOT NULL, g INT NOT NULL, v DOUBLE NOT NULL)"],
         [
@@ -620,7 +621,6 @@ public sealed class StepFaultInjectionTests : IDisposable
             ["PartitionedTopKOp"] = "the Legacy state arm of PartitionedTopKStateMode, off by default; its step and state are the compact op's",
             ["PartitionedTopKNarrowOp"] = "a narrowed variant the planner picks by shape, not selectable from SQL directly",
             ["DelayOp"] = "the z^-1 primitive; no SQL plan builds it (integration and differentiation are their own operators)",
-            ["AsofJoinOp"] = "not yet reachable from SQL (docs/design-asof-join.md); the SQL step adds its case",
         };
 
         var kinds = typeof(RootCircuit).Assembly.GetTypes()

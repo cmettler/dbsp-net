@@ -70,6 +70,10 @@ public class PersistenceConformanceTests : IDisposable
         ["join_inner"] = "SELECT t.k AS k, t.v AS v, u.w AS w FROM t JOIN u ON t.k = u.k",
         ["join_left"] = "SELECT t.k AS k, t.v AS v, u.w AS w FROM t LEFT JOIN u ON t.k = u.k",
         ["join_full"] = "SELECT t.k AS k, t.v AS v, u.w AS w FROM t FULL OUTER JOIN u ON t.k = u.k",
+
+        // ASOF joins (docs/design-asof-join.md): the stored matches are derived, rebuilt by the restore.
+        ["asof_left"] = "SELECT t.k AS k, t.v AS v, u.w AS w FROM t ASOF LEFT JOIN u ON t.g * 10 >= u.w",
+        ["asof_inner"] = "SELECT t.k AS k, u.w AS w FROM t ASOF JOIN u ON t.k = u.k AND t.v < u.w",
         ["window_agg"] = "SELECT k, g, SUM(v) OVER (PARTITION BY g ORDER BY k) AS rs FROM t",
         ["window_offset"] = "SELECT k, g, LAG(v) OVER (PARTITION BY g ORDER BY k, v) AS prv, " +
                             "LEAD(v) OVER (PARTITION BY g ORDER BY k, v) AS nxt FROM t",
@@ -294,7 +298,6 @@ public class PersistenceConformanceTests : IDisposable
                               "re-sharded, and continues it against the serial program",
             ["PartitionedTopKOp"] = "the Legacy state arm (PartitionedTopKStateMode); the default is " +
                                     "PartitionedTopKCompactOp. PartitionedTopKSnapshotTests restores across both arms",
-            ["AsofJoinOp"] = "not yet reachable from SQL (docs/design-asof-join.md); the SQL step adds its shapes",
         };
 
         var snapshotable = typeof(RootCircuit).Assembly

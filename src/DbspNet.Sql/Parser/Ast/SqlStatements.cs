@@ -280,7 +280,16 @@ public sealed record JoinClause(
     FromClause Right,
     JoinType Type,
     Expression? OnCondition,
-    IReadOnlyList<string>? UsingColumns = null) : FromClause;
+    IReadOnlyList<string>? UsingColumns = null) : FromClause
+{
+    /// <summary>An ASOF join (docs/design-asof-join.md): DuckDB's <c>ASOF [LEFT] JOIN</c> or Feldera's
+    /// <c>LEFT ASOF JOIN</c>.</summary>
+    public bool Asof { get; init; }
+
+    /// <summary>Feldera's <c>MATCH_CONDITION(l.t &gt;= r.t)</c> of an ASOF join, read as one more conjunct of its
+    /// ON; null otherwise.</summary>
+    public Expression? MatchCondition { get; init; }
+}
 
 public enum JoinType
 {

@@ -97,6 +97,10 @@ internal static class StateCensus
                         lines.Add($"  JOIN {j.GetType().GetProperty("Kind")?.GetValue(j)}");
                         Hit("Join", v.ViewName);
                         break;
+                    case AsofJoinPlan a:
+                        lines.Add($"  ASOF {a.JoinType} {a.Comparison} keys={a.Keys.Count}");
+                        Hit("AsofJoin", v.ViewName);
+                        break;
                 }
             }
 

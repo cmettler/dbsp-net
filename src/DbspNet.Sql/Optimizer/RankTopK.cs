@@ -320,6 +320,7 @@ internal static class RankTopK
             PartitionedRankPlan prk => prk with { Input = M(prk.Input) },
             WindowAggregatePlan wa => wa with { Input = M(wa.Input) },
             WindowOffsetPlan wo => wo with { Input = M(wo.Input) },
+            AsofJoinPlan aj => aj with { Left = M(aj.Left), Right = M(aj.Right) },
             ScalarSubqueryJoinPlan s => s with { Input = M(s.Input), Subqueries = ML(s.Subqueries) },
             SemiJoinPlan sj => sj with { Input = M(sj.Input), Subquery = M(sj.Subquery) },
             CorrelatedScalarSubqueryJoinPlan csp => csp with { Input = M(csp.Input), Subquery = M(csp.Subquery) },

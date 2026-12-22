@@ -155,6 +155,8 @@ public sealed partial class Resolver
                     "a correlated subquery that reads an outer column below its ORDER BY … LIMIT / OFFSET is not supported"),
                 PartitionedTopKPlan or PartitionedRankPlan or WindowAggregatePlan or WindowOffsetPlan => throw new ResolveException(
                     "a correlated subquery that reads an outer column below a window function is not supported"),
+                AsofJoinPlan => throw new ResolveException(
+                    "a correlated subquery that reads an outer column below an ASOF join is not supported"),
                 _ => throw new ResolveException(
                     $"a correlated subquery that reads an outer column below {p.GetType().Name} is not supported"),
             };

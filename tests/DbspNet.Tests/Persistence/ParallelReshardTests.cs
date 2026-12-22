@@ -43,11 +43,14 @@ public class ParallelReshardTests
         // gathered to worker 0: a global TOP-K and an unpartitioned window
         "CREATE VIEW best AS SELECT a, b FROM t ORDER BY b DESC, a LIMIT 3",
         "CREATE VIEW grun AS SELECT a, b, SUM(b) OVER (ORDER BY b) AS rs FROM t",
+        // ASOF joins (docs/design-asof-join.md): placed by the key, and gathered to worker 0 without one
+        "CREATE VIEW asof_k AS SELECT t.a, t.b, u.c FROM t ASOF LEFT JOIN u ON t.a = u.a AND t.b >= u.c",
+        "CREATE VIEW asof_g AS SELECT t.a, t.b, u.c FROM t ASOF JOIN u ON t.b < u.c",
     ];
 
     private static readonly HashSet<string> Views =
         new(["by_c", "by_a", "nested", "dist", "lo", "ro", "fo", "lor", "semi", "anti", "total", "share", "top2", "ranked",
-             "running", "prev", "best", "grun"], StringComparer.Ordinal);
+             "running", "prev", "best", "grun", "asof_k", "asof_g"], StringComparer.Ordinal);
 
     private static ParallelCompiledProgram Compile(int workers, TraceFamily family = TraceFamily.Flat)
     {

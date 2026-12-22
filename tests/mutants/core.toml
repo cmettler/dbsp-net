@@ -445,6 +445,15 @@ replace = "CompareTimes(matchTime, last) >= 0"
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.AsofJoinOpTests"
 expect  = "killed"
 
+# A restore recomputes the matches: they are derived, never written.
+[[mutant]]
+id      = "asof-restore-without-matches"
+file    = "src/DbspNet.Core/Operators/Stateful/AsofJoinOp.cs"
+find    = "run.InsertAt(p, new LeftEntry(row, time, w.Value) { HasMatch = has, Match = match });"
+replace = "run.InsertAt(p, new LeftEntry(row, time, w.Value));"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.PersistenceConformanceTests"
+expect  = "killed"
+
 # A left row with a NULL time never matches, and is padded under LEFT.
 [[mutant]]
 id      = "asof-null-time-not-padded"

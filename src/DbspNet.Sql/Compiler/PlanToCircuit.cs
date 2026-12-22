@@ -1465,6 +1465,23 @@ public static partial class PlanToCircuit
             case WindowOffsetPlan wo:
                 return Then(Partitioned("LAG/LEAD", wo.PartitionKeys), wo.Input);
 
+            // An ASOF join shards both sides on its equality keys; without one it gathers them onto worker 0
+            // (CompileAsofJoin), so only the keys have to hash.
+            case AsofJoinPlan aj:
+            {
+                var ok = true;
+                foreach (var key in aj.Keys)
+                {
+                    if (!IsHashableType(key.KeyType))
+                    {
+                        ok = Block("ASOF join on a non-hashable key type " + key.KeyType);
+                        break;
+                    }
+                }
+
+                return Then(ok, aj.Left, aj.Right);
+            }
+
             case TopKPlan t:
                 // A global ORDER BY … LIMIT gathers onto worker 0 (CompileTopK).
                 return Walk(t.Input);
@@ -2554,6 +2571,10 @@ public static partial class PlanToCircuit
             case WindowOffsetPlan wo:
                 visit(wo.Input);
                 break;
+            case AsofJoinPlan aj:
+                visit(aj.Left);
+                visit(aj.Right);
+                break;
             case DifferencePlan diff:
                 visit(diff.Left);
                 visit(diff.Right);
@@ -2689,6 +2710,10 @@ public static partial class PlanToCircuit
                     break;
                 case WindowOffsetPlan wo:
                     Walk(wo.Input);
+                    break;
+                case AsofJoinPlan aj:
+                    Walk(aj.Left);
+                    Walk(aj.Right);
                     break;
                 case DifferencePlan diff:
                     Walk(diff.Left);
@@ -2855,6 +2880,10 @@ public static partial class PlanToCircuit
                     break;
                 case WindowOffsetPlan wo:
                     Walk(wo.Input);
+                    break;
+                case AsofJoinPlan aj:
+                    Walk(aj.Left);
+                    Walk(aj.Right);
                     break;
                 case DifferencePlan diff:
                     Walk(diff.Left);
@@ -3036,6 +3065,9 @@ public static partial class PlanToCircuit
 
             case JoinPlan j:
                 return CompileJoin(builder, j, ctx);
+
+            case AsofJoinPlan aj:
+                return CompileAsofJoin(builder, aj, ctx);
 
             case AggregatePlan a:
                 return WithEmptySetRow(builder, a, CompileAggregate(builder, a, ctx), ctx);
@@ -5617,6 +5649,9 @@ public static partial class PlanToCircuit
 
                 case WindowAggregatePlan or WindowOffsetPlan:
                     throw Unsupported("a window function");
+
+                case AsofJoinPlan:
+                    throw Unsupported("an ASOF join");
 
                 case TopKPlan or PartitionedTopKPlan or PartitionedRankPlan:
                     throw Unsupported("ORDER BY … LIMIT or a ranking (ROW_NUMBER, RANK, DENSE_RANK)");

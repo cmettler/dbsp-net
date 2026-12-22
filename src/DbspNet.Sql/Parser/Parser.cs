@@ -1120,6 +1120,32 @@ public sealed class Parser
         FromClause left = ParsePrimaryTableRef();
         while (true)
         {
+            // DuckDB's SEMI JOIN and ANTI JOIN, which DbspNet does not have: named, not read as an alias.
+            if (IsSemiOrAntiJoin(0))
+            {
+                throw Error(Peek(), $"{Peek().Text.ToUpperInvariant()} JOIN is not supported: DbspNet has no SEMI or " +
+                    "ANTI join (an EXISTS or NOT EXISTS subquery is one)");
+            }
+
+            // DuckDB's ASOF before the join type (docs/design-asof-join.md):
+            // ASOF [INNER | LEFT [OUTER] | RIGHT [OUTER] | FULL [OUTER]] JOIN.
+            var asof = false;
+            if (IsAsofJoinStart(0))
+            {
+                Advance();
+                asof = true;
+                if (IsSemiOrAntiJoin(0))
+                {
+                    throw Error(Peek(), $"ASOF {Peek().Text.ToUpperInvariant()} JOIN is not supported: DbspNet has no " +
+                        "SEMI or ANTI join (an EXISTS or NOT EXISTS subquery is one)");
+                }
+
+                if (Peek().Kind == TokenKind.Cross)
+                {
+                    throw Error(Peek(), "syntax error at CROSS: an ASOF join takes an ON or a USING (ASOF JOIN … ON …)");
+                }
+            }
+
             var t = Peek();
             JoinType joinType;
 
@@ -1145,6 +1171,14 @@ public sealed class Parser
             else if (t.Kind == TokenKind.Left)
             {
                 Advance();
+
+                // Feldera's spelling: LEFT ASOF JOIN … MATCH_CONDITION(…) ON ….
+                if (!asof && IsContextualKeyword("asof") && PeekAt(1).Kind == TokenKind.Join)
+                {
+                    Advance();
+                    asof = true;
+                }
+
                 if (Peek().Kind == TokenKind.Outer)
                 {
                     Advance();
@@ -1181,12 +1215,31 @@ public sealed class Parser
                 Advance();
                 joinType = JoinType.Inner;
             }
+            else if (asof)
+            {
+                throw Error(t, $"expected JOIN after ASOF, got {Describe(t)}");
+            }
             else
             {
                 break;
             }
 
             var right = ParsePrimaryTableRef();
+
+            // Feldera's MATCH_CONDITION(l.t >= r.t) of an ASOF join, before its ON or USING.
+            Expression? match = null;
+            if (IsContextualKeyword("match_condition") && PeekAt(1).Kind == TokenKind.LParen)
+            {
+                if (!asof)
+                {
+                    throw Error(Peek(), "MATCH_CONDITION belongs to an ASOF join (LEFT ASOF JOIN … MATCH_CONDITION(…) ON …)");
+                }
+
+                Advance();
+                Expect(TokenKind.LParen);
+                match = ParseExpression();
+                Expect(TokenKind.RParen);
+            }
 
             // The join condition is either `ON <predicate>` or
             // `USING (col, …)`. USING is desugared by the resolver into an
@@ -1203,13 +1256,13 @@ public sealed class Parser
                 }
 
                 Expect(TokenKind.RParen);
-                left = new JoinClause(left, right, joinType, OnCondition: null, cols);
+                left = new JoinClause(left, right, joinType, OnCondition: null, cols) { Asof = asof, MatchCondition = match };
             }
             else
             {
                 Expect(TokenKind.On);
                 var cond = ParseExpression();
-                left = new JoinClause(left, right, joinType, cond);
+                left = new JoinClause(left, right, joinType, cond) { Asof = asof, MatchCondition = match };
             }
         }
 
@@ -1238,7 +1291,7 @@ public sealed class Parser
                 Advance();
                 valuesAlias = ExpectIdentifier("VALUES alias");
             }
-            else if (Peek().Kind == TokenKind.Identifier)
+            else if (TakesImplicitAlias())
             {
                 valuesAlias = Advance().Text;
             }
@@ -1286,7 +1339,7 @@ public sealed class Parser
                 Advance();
                 derivedAlias = ExpectIdentifier("derived table alias");
             }
-            else if (Peek().Kind == TokenKind.Identifier)
+            else if (TakesImplicitAlias())
             {
                 derivedAlias = Advance().Text;
             }
@@ -1313,7 +1366,7 @@ public sealed class Parser
                 Advance();
                 unnestAlias = ExpectIdentifier("UNNEST alias");
             }
-            else if (Peek().Kind == TokenKind.Identifier)
+            else if (TakesImplicitAlias())
             {
                 unnestAlias = Advance().Text;
             }
@@ -1351,7 +1404,7 @@ public sealed class Parser
             Advance();
             alias = ExpectIdentifier("table alias");
         }
-        else if (Peek().Kind == TokenKind.Identifier)
+        else if (TakesImplicitAlias())
         {
             alias = Advance().Text;
         }
@@ -1428,7 +1481,7 @@ public sealed class Parser
             Advance();
             alias = ExpectIdentifier("table alias");
         }
-        else if (Peek().Kind == TokenKind.Identifier)
+        else if (TakesImplicitAlias())
         {
             alias = Advance().Text;
         }
@@ -3112,6 +3165,29 @@ public sealed class Parser
 
         throw Error(Peek(), $"expected PRECEDING or FOLLOWING after frame offset, got {Describe(Peek())}");
     }
+
+    /// <summary>Whether the token at <paramref name="offset"/> starts an ASOF join: an unquoted <c>asof</c> before a
+    /// join type, <c>JOIN</c>, <c>CROSS</c> or DuckDB's <c>SEMI</c>/<c>ANTI</c> (refused by name). DuckDB and Feldera
+    /// reserve <c>asof</c>; DbspNet keeps it a name everywhere else.</summary>
+    private bool IsAsofJoinStart(int offset) =>
+        IsContextualKeywordAt(offset, "asof")
+        && (PeekAt(offset + 1).Kind is TokenKind.Join or TokenKind.Inner or TokenKind.Left or TokenKind.Right
+            or TokenKind.Full or TokenKind.Cross
+            || IsSemiOrAntiJoin(offset + 1));
+
+    /// <summary>Whether the token at <paramref name="offset"/> is DuckDB's <c>SEMI</c> or <c>ANTI</c> before
+    /// <c>JOIN</c>.</summary>
+    private bool IsSemiOrAntiJoin(int offset) =>
+        (IsContextualKeywordAt(offset, "semi") || IsContextualKeywordAt(offset, "anti"))
+        && PeekAt(offset + 1).Kind == TokenKind.Join;
+
+    /// <summary>Whether the next token is an implicit alias of a FROM item: an identifier that does not start an
+    /// ASOF, SEMI or ANTI join or Feldera's <c>MATCH_CONDITION(…)</c>.</summary>
+    private bool TakesImplicitAlias() =>
+        Peek().Kind == TokenKind.Identifier
+        && !IsAsofJoinStart(0)
+        && !IsSemiOrAntiJoin(0)
+        && !(IsContextualKeyword("match_condition") && PeekAt(1).Kind == TokenKind.LParen);
 
     /// <summary>A non-reserved word matched by text in a position where it acts
     /// as a keyword (e.g. <c>OVER</c>, <c>PARTITION</c>). Quoted identifiers

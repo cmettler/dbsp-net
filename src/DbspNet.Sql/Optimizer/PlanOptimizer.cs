@@ -117,6 +117,14 @@ public static class PlanOptimizer
                 Left = OptimizeNode(j.Left),
                 Right = OptimizeNode(j.Right),
             },
+            // An ASOF join is a pushdown barrier on both sides (docs/design-asof-join.md): a filter moved into its
+            // right side changes which right row is the best, and its right rows break ties, so the right side is
+            // never narrowed either.
+            AsofJoinPlan aj => aj with
+            {
+                Left = OptimizeNode(aj.Left),
+                Right = OptimizeNode(aj.Right),
+            },
             AggregatePlan a => a with { Input = OptimizeNode(a.Input) },
             UnionAllPlan u => u with { Branches = OptimizeBranches(u.Branches) },
             DistinctPlan d => new DistinctPlan(OptimizeNode(d.Input)),
