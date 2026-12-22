@@ -497,7 +497,8 @@ internal static class StateAttribution
     }
 
     private static bool IsStateful(LogicalPlan p) => p is JoinPlan or SemiJoinPlan or AggregatePlan or DistinctPlan
-        or DifferencePlan or TopKPlan or PartitionedTopKPlan or PartitionedRankPlan or WindowAggregatePlan or WindowOffsetPlan;
+        or DifferencePlan or TopKPlan or PartitionedTopKPlan or PartitionedRankPlan or WindowAggregatePlan or WindowOffsetPlan
+        or AsofJoinPlan;
 
     // docs/design-cross-view-cse.md §7.1–7.2, in the same pass: stateful subexpressions that intern
     // to one instance across ≥2 views (after per-view optimization; inlined views expanded), and the
@@ -597,6 +598,8 @@ internal static class StateAttribution
 
             case JoinPlan or SemiJoinPlan:
                 return ("join (other)", null);
+            case AsofJoinPlan:
+                return ("asof join", null);
             case AggregatePlan a when part == "_trace":
                 return ("aggregate", AggregateSite(m, view, a));
             case AggregatePlan:

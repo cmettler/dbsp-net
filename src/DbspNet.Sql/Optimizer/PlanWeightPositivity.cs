@@ -82,6 +82,9 @@ internal static class PlanWeightPositivity
         WindowAggregatePlan wa => IsNonNegative(wa.Input, activeCtes),
         WindowOffsetPlan wo => IsNonNegative(wo.Input, activeCtes),
 
+        // A left row's weight is its output's; a right row counts once, whatever its weight.
+        AsofJoinPlan aj => IsNonNegative(aj.Left, activeCtes),
+
         // Rank / TOP-K retain a subset of input rows with their weights.
         TopKPlan t => IsNonNegative(t.Input, activeCtes),
         PartitionedTopKPlan pt => IsNonNegative(pt.Input, activeCtes),

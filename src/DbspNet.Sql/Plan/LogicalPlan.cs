@@ -585,6 +585,43 @@ public sealed record ValuesPlan(IReadOnlyList<IReadOnlyList<ResolvedExpression>>
 /// <summary>One equi-join conjunct: <c>left[LeftIndex] = right[RightIndex]</c>.</summary>
 public sealed record JoinEquality(int LeftIndex, int RightIndex, SqlType KeyType);
 
+/// <summary>One equality key of an <see cref="AsofJoinPlan"/>: <c>left[LeftIndex] = right[RightIndex]</c>, both
+/// columns of <see cref="KeyType"/>; <see cref="NullSafe"/> for <c>IS NOT DISTINCT FROM</c>, where NULL matches
+/// NULL.</summary>
+public sealed record AsofKey(int LeftIndex, int RightIndex, SqlType KeyType, bool NullSafe);
+
+/// <summary>
+/// An ASOF join (docs/design-asof-join.md), with DuckDB 2.0.1's semantics: each row of <see cref="Left"/> with
+/// the one row of <see cref="Right"/> whose <see cref="Keys"/> equal its own and whose time
+/// (<see cref="RightTime"/>) is the closest one <see cref="Comparison"/> admits against its time
+/// (<see cref="LeftTime"/>), among the right rows <see cref="Residual"/> passes; ties go to the greatest right row
+/// in DbspNet's row order (DuckDB's pick is arbitrary). <see cref="JoinType"/> is INNER or LEFT; under LEFT a left
+/// row without a match, or one <see cref="LeftGate"/> does not pass, is padded with NULLs. A right row counts once
+/// whatever its multiplicity; a left row's multiplicity is its output's. A NULL time, or a NULL in a key that is
+/// not <see cref="AsofKey.NullSafe"/>, matches nothing.
+/// </summary>
+/// <remarks>
+/// The resolver hoists the keys and the times to columns of one type on each side (a DATE against a TIMESTAMP
+/// compares as TIMESTAMP), pushes an ON conjunct of the right side alone into a filter of <see cref="Right"/>, and
+/// one of the left side alone (or a constant) into a filter of <see cref="Left"/> under INNER and into
+/// <see cref="LeftGate"/> under LEFT. <see cref="LeftGate"/> reads <see cref="Left"/>'s columns,
+/// <see cref="Residual"/> those of <see cref="Left"/> then <see cref="Right"/>. <see cref="Schema"/> is the left
+/// columns then the right ones, nullable under LEFT. A plan rule for joins never applies: the right side's rows
+/// break ties, so it is neither narrowed nor filtered from above.
+/// </remarks>
+public sealed record AsofJoinPlan(
+    LogicalPlan Left,
+    LogicalPlan Right,
+    DbspNet.Sql.Parser.Ast.JoinType JoinType,
+    IReadOnlyList<AsofKey> Keys,
+    int LeftTime,
+    int RightTime,
+    SqlType TimeType,
+    AsofComparison Comparison,
+    ResolvedExpression? LeftGate,
+    ResolvedExpression? Residual,
+    Schema Schema) : LogicalPlan(Schema);
+
 public enum AggregateKind
 {
     CountStar,

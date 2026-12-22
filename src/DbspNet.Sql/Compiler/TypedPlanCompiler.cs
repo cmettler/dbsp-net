@@ -568,6 +568,7 @@ public static partial class TypedPlanCompiler
         FilterPlan => CompileLinearChain(plan, ctx),
         ProjectPlan => CompileLinearChain(plan, ctx),
         JoinPlan j => CompileJoin(j, ctx),
+        AsofJoinPlan aj => CompileAsofJoin(aj, ctx),
         AggregatePlan a => CompileAggregate(a, ctx),
         UnionAllPlan u => CompileUnionAll(u, ctx),
         DistinctPlan d => CompileDistinct(d, ctx),

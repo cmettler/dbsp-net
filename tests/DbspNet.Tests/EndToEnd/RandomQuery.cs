@@ -365,7 +365,13 @@ internal static class RandomQuery
 
         // 60. Comma-join (implicit cross join) filtered by WHERE — the classic
         // pre-ANSI inner-join spelling.
-        Gen.Const("SELECT a.k, a.v, b.v FROM t a, u b WHERE a.k = b.k"));
+        Gen.Const("SELECT a.k, a.v, b.v FROM t a, u b WHERE a.k = b.k"),
+
+        // 61. ASOF join (docs/design-asof-join.md): each comparison, INNER and LEFT, with a key or without,
+        // over the nullable table or not; the right side's rows tie at the best time.
+        Gen.Select(Gen.OneOfConst(">=", ">", "<=", "<"), Gen.Bool, Gen.OneOfConst("t", "n"), Gen.Bool)
+            .Select(p => $"SELECT a.k, a.v, b.k, b.v FROM {p.Item3} a ASOF {(p.Item2 ? "LEFT " : "")}JOIN u b " +
+                $"ON {(p.Item4 ? "a.k = b.k AND " : "")}a.v {p.Item1} b.v"));
 
     /// <summary>
     /// True when <paramref name="sql"/> aggregates SUM over the NULLable table

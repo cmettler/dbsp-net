@@ -1023,7 +1023,8 @@ public sealed partial class Resolver
         JoinClause jc =>
             FromReferencesName(jc.Left, name)
             || FromReferencesName(jc.Right, name)
-            || (jc.OnCondition is not null && ExpressionReferencesName(jc.OnCondition, name)),
+            || (jc.OnCondition is not null && ExpressionReferencesName(jc.OnCondition, name))
+            || (jc.MatchCondition is not null && ExpressionReferencesName(jc.MatchCondition, name)),
         _ => throw new InvalidOperationException($"unexpected FROM node {from.GetType().Name}"),
     };
 
@@ -2989,6 +2990,11 @@ public sealed partial class Resolver
 
     private LogicalPlan ResolveJoin(JoinClause join, IReadOnlyDictionary<string, CteRef> cteScope, OuterScope? outer)
     {
+        if (join.Asof)
+        {
+            return ResolveAsofJoin(join, cteScope, outer);
+        }
+
         // An UNNEST on the left reads nothing before it: an inner join unnests it over the right (a flat-map,
         // no join state); any other join reads it as a constant relation.
         if (LateralUnnest(join.Right) is not null
@@ -3354,18 +3360,37 @@ public sealed partial class Resolver
         };
 
         var joinPlan = new JoinPlan(left, right, join.Type, equi, Residual: null, joinOutputSchema);
+        return ProjectUsing(
+            join.Type, joinPlan, join.UsingColumns!, usingLeftIdx, usingRightCombinedIdx, [.. equi.Select(e => e.KeyType)], leftCount);
+    }
+
+    /// <summary>
+    /// The output of a <c>JOIN … USING (c1, …)</c> over <paramref name="joinPlan"/> (its left columns then its right
+    /// ones): each USING column merged to one copy, in DuckDB's place or the standard's (below).
+    /// <paramref name="mergedTypes"/> are the merged columns' types, read for FULL's COALESCE.
+    /// </summary>
+    private static ProjectPlan ProjectUsing(
+        JoinType type,
+        LogicalPlan joinPlan,
+        IReadOnlyList<string> usingColumns,
+        List<int> usingLeftIdx,
+        List<int> usingRightCombinedIdx,
+        IReadOnlyList<SqlType> mergedTypes,
+        int leftCount)
+    {
+        var joinOutputSchema = joinPlan.Schema;
 
         // INNER and LEFT keep the (non-null) left copy of each shared column;
         // RIGHT keeps the (non-null) right copy. FULL has no non-null side, so
         // each shared column merges via COALESCE(left, right) — at least one
         // side is non-null for any output row (the join key is present on the
         // preserved side).
-        var takeLeftForMerged = join.Type != JoinType.RightOuter;
+        var takeLeftForMerged = type != JoinType.RightOuter;
         var mergedLeft = new HashSet<int>(usingLeftIdx);
         var mergedRight = new HashSet<int>(usingRightCombinedIdx);
 
         var merged = new List<ProjectionItem>();
-        for (var i = 0; i < join.UsingColumns!.Count; i++)
+        for (var i = 0; i < usingColumns.Count; i++)
         {
             // The merged column carries the source side's qualifier (the side it
             // is taken from; the left side for FULL's COALESCE), NOT null. This
@@ -3374,11 +3399,11 @@ public sealed partial class Resolver
             // (`s1.*` keeps only `Qualifier == "s1"`), which is how the ivm-bench
             // SCD2 models (`select s1.* … using (symbol)`) lost the key. Bare-name
             // access still works: an unqualified reference ignores the qualifier.
-            if (join.Type == JoinType.FullOuter)
+            if (type == JoinType.FullOuter)
             {
                 var leftCol = joinOutputSchema[usingLeftIdx[i]];
                 var rightCol = joinOutputSchema[usingRightCombinedIdx[i]];
-                var mergedType = equi[i].KeyType.WithNullable(false);
+                var mergedType = mergedTypes[i].WithNullable(false);
                 var coalesce = new ResolvedFunctionCall(
                     "coalesce",
                     new ResolvedExpression[]
@@ -3387,13 +3412,13 @@ public sealed partial class Resolver
                         new ResolvedColumn(usingRightCombinedIdx[i], rightCol.Type),
                     },
                     mergedType);
-                merged.Add(new ProjectionItem(coalesce, join.UsingColumns[i], leftCol.Qualifier));
+                merged.Add(new ProjectionItem(coalesce, usingColumns[i], leftCol.Qualifier));
                 continue;
             }
 
             var idx = takeLeftForMerged ? usingLeftIdx[i] : usingRightCombinedIdx[i];
             var c = joinOutputSchema[idx];
-            merged.Add(new ProjectionItem(new ResolvedColumn(idx, c.Type), join.UsingColumns[i], c.Qualifier));
+            merged.Add(new ProjectionItem(new ResolvedColumn(idx, c.Type), usingColumns[i], c.Qualifier));
         }
 
         // DuckDB keeps the left side's order, a merged column where the left side has it; the standard puts the merged
@@ -4951,6 +4976,12 @@ public sealed partial class Resolver
                 if (j.Residual is { } res) action(res);
                 WalkResolvedExpressions(j.Left, action);
                 WalkResolvedExpressions(j.Right, action);
+                break;
+            case AsofJoinPlan aj:
+                if (aj.LeftGate is { } gate) action(gate);
+                if (aj.Residual is { } asofResidual) action(asofResidual);
+                WalkResolvedExpressions(aj.Left, action);
+                WalkResolvedExpressions(aj.Right, action);
                 break;
             case AggregatePlan a:
                 foreach (var k in a.GroupKeys) action(k);

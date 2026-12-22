@@ -302,6 +302,11 @@ public static class MonotonicityAnalyzer
                 // Base columns pass through; appended LAG/LEAD columns are non-monotone.
                 return ResizeTo(Visit(wo.Input, memo), wo.Schema.Count);
 
+            case AsofJoinPlan aj:
+                // A left row's columns pass through; the right ones are not monotone: a new left row can match an
+                // old right row, below any frontier of its columns.
+                return ResizeTo(Visit(aj.Left, memo), aj.Schema.Count);
+
             default:
                 return new MonotoneColumn?[node.Schema.Count];
         }
