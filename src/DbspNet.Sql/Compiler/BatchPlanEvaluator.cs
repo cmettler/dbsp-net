@@ -2,6 +2,7 @@
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Collections;
 using DbspNet.Core.Operators.Stateful;
@@ -28,6 +29,31 @@ namespace DbspNet.Sql.Compiler;
 /// </summary>
 internal static class BatchPlanEvaluator
 {
+    // Every expression the evaluator reads is compiled once per thread and kept while the expression lives, keyed by
+    // the object (an expression is immutable). Its callers evaluate one plan many times: the sqllogictest runner after
+    // every tick of a query and again for every join it costs, the DuckDB oracle tests after every step. A LINQ
+    // compile costs far more than evaluating the expression over a test's tables: the sqllogictest PR slice spent
+    // three quarters of its time and more compiling this evaluator's predicates. ExpressionCompiler reads no ambient
+    // setting (the resolver stamps the dialect into the nodes), so an expression always compiles to the same function.
+    // Per thread, because a compiled function may hold objects built for it (a list aggregate's fold over an
+    // aggregator, a regex, a text writer), which no caller has shared between threads before.
+    [ThreadStatic]
+    private static ConditionalWeakTable<ResolvedExpression, Func<IReadOnlyList<object?>, object?>>? t_compiled;
+
+    /// <summary>Expressions this thread has compiled (tests: a plan evaluated again compiles nothing).</summary>
+    [ThreadStatic]
+    internal static int CompiledOnThisThread;
+
+    private static Func<IReadOnlyList<object?>, object?> CompileScalar(ResolvedExpression expr) =>
+        (t_compiled ??= new()).GetValue(expr, static e =>
+        {
+            CompiledOnThisThread++;
+            return ExpressionCompiler.CompileScalar(e);
+        });
+
+    private static Func<IReadOnlyList<object?>, bool> CompilePredicate(ResolvedExpression expr) =>
+        ExpressionCompiler.CompilePredicate(expr, CompileScalar);
+
     public static ZSet<StructuralRow, Z64> Evaluate(LogicalPlan plan, BatchEvalContext ctx)
     {
         switch (plan)
@@ -59,7 +85,7 @@ internal static class BatchPlanEvaluator
             case FilterPlan f:
                 {
                     var input = Evaluate(f.Input, ctx);
-                    var pred = ExpressionCompiler.CompilePredicate(f.Predicate);
+                    var pred = CompilePredicate(f.Predicate);
                     return input.Filter(row => pred(row));
                 }
 
@@ -71,7 +97,7 @@ internal static class BatchPlanEvaluator
                     // circuit's final clock). Validity logic is kept identical to
                     // TemporalFilterOp.IsValidAt.
                     var input = Evaluate(tf.Input, ctx);
-                    var timeKey = ExpressionCompiler.CompileScalar(tf.TimeKey);
+                    var timeKey = CompileScalar(tf.TimeKey);
                     var now = ctx.Now;
                     return input.Filter(row => TemporalValid(timeKey(row), now, tf));
                 }
@@ -214,7 +240,7 @@ internal static class BatchPlanEvaluator
         var delegates = new Func<IReadOnlyList<object?>, object?>[plan.Projections.Count];
         for (var i = 0; i < plan.Projections.Count; i++)
         {
-            delegates[i] = ExpressionCompiler.CompileScalar(plan.Projections[i].Expression);
+            delegates[i] = CompileScalar(plan.Projections[i].Expression);
         }
 
         var builder = new ZSetBuilder<StructuralRow, Z64>();
@@ -267,7 +293,7 @@ internal static class BatchPlanEvaluator
         var joined = builder.Build();
         if (plan.Residual is { } residual)
         {
-            var pred = ExpressionCompiler.CompilePredicate(residual);
+            var pred = CompilePredicate(residual);
             return joined.Filter(row => pred(row));
         }
 
@@ -316,7 +342,7 @@ internal static class BatchPlanEvaluator
         // anti-join rewrite has to reproduce.
         var residualFn = plan.Residual is null
             ? null
-            : ExpressionCompiler.CompileScalar(plan.Residual);
+            : CompileScalar(plan.Residual);
 
         var builder = new ZSetBuilder<StructuralRow, Z64>();
         foreach (var (lrow, lw) in left)
@@ -386,7 +412,7 @@ internal static class BatchPlanEvaluator
         // See BatchLeftOuterJoin: a residual participates in match detection.
         var residualFn = plan.Residual is null
             ? null
-            : ExpressionCompiler.CompileScalar(plan.Residual);
+            : CompileScalar(plan.Residual);
 
         var builder = new ZSetBuilder<StructuralRow, Z64>();
         foreach (var (rrow, rw) in right)
@@ -455,7 +481,7 @@ internal static class BatchPlanEvaluator
         // See BatchLeftOuterJoin: a residual participates in match detection.
         var residualFn = plan.Residual is null
             ? null
-            : ExpressionCompiler.CompileScalar(plan.Residual);
+            : CompileScalar(plan.Residual);
 
         // Track which right ROWS found a left match, so the right-only pass
         // below skips exactly those. Rows, not keys: with a residual, two right
@@ -533,7 +559,7 @@ internal static class BatchPlanEvaluator
         var keyCols = new SchemaColumn[plan.GroupKeys.Count];
         for (var i = 0; i < plan.GroupKeys.Count; i++)
         {
-            keyFns[i] = ExpressionCompiler.CompileScalar(plan.GroupKeys[i]);
+            keyFns[i] = CompileScalar(plan.GroupKeys[i]);
             keyCols[i] = new SchemaColumn("$gk" + i, plan.GroupKeys[i].Type);
         }
 
@@ -628,7 +654,7 @@ internal static class BatchPlanEvaluator
         var partFns = new Func<IReadOnlyList<object?>, object?>[plan.PartitionKeys.Count];
         for (var i = 0; i < plan.PartitionKeys.Count; i++)
         {
-            partFns[i] = ExpressionCompiler.CompileScalar(plan.PartitionKeys[i]);
+            partFns[i] = CompileScalar(plan.PartitionKeys[i]);
         }
 
         var sqlAggs = new SqlAggregator[plan.Aggregates.Count];
@@ -639,7 +665,7 @@ internal static class BatchPlanEvaluator
 
         var whole = plan.OrderKey is null;
         Func<IReadOnlyList<object?>, object?>? orderFn =
-            plan.OrderKey is { } sk ? ExpressionCompiler.CompileScalar(sk.Expression) : null;
+            plan.OrderKey is { } sk ? CompileScalar(sk.Expression) : null;
         var descending = plan.OrderKey?.Descending ?? false;
         var nullsFirst = plan.OrderKey?.NullsFirst ?? false;
         var preceding = plan.Frame?.Preceding;
@@ -744,7 +770,7 @@ internal static class BatchPlanEvaluator
         var partFns = new Func<IReadOnlyList<object?>, object?>[plan.PartitionKeys.Count];
         for (var i = 0; i < plan.PartitionKeys.Count; i++)
         {
-            partFns[i] = ExpressionCompiler.CompileScalar(plan.PartitionKeys[i]);
+            partFns[i] = CompileScalar(plan.PartitionKeys[i]);
         }
 
         var sortKeys = new Func<StructuralRow, object?>[plan.OrderKeys.Count];
@@ -752,7 +778,7 @@ internal static class BatchPlanEvaluator
         var sortNullsFirst = new bool[plan.OrderKeys.Count];
         for (var i = 0; i < plan.OrderKeys.Count; i++)
         {
-            var sortScalar = ExpressionCompiler.CompileScalar(plan.OrderKeys[i].Expression);
+            var sortScalar = CompileScalar(plan.OrderKeys[i].Expression);
             sortKeys[i] = row => sortScalar(row);
             sortDescending[i] = plan.OrderKeys[i].Descending;
             sortNullsFirst[i] = plan.OrderKeys[i].NullsFirst;
@@ -764,7 +790,7 @@ internal static class BatchPlanEvaluator
         var valueFns = new Func<StructuralRow, object?>[plan.Functions.Count];
         for (var i = 0; i < plan.Functions.Count; i++)
         {
-            valueFns[i] = ExpressionCompiler.CompileScalar(plan.Functions[i].Value);
+            valueFns[i] = CompileScalar(plan.Functions[i].Value);
         }
 
         var parts = new Dictionary<StructuralRow, List<(StructuralRow Row, long Weight)>>();
@@ -904,7 +930,7 @@ internal static class BatchPlanEvaluator
         var sortNullsFirst = new bool[plan.SortKeys.Count];
         for (var i = 0; i < plan.SortKeys.Count; i++)
         {
-            var sortScalar = ExpressionCompiler.CompileScalar(plan.SortKeys[i].Expression);
+            var sortScalar = CompileScalar(plan.SortKeys[i].Expression);
             sortKeys[i] = row => sortScalar(row);
             sortDescending[i] = plan.SortKeys[i].Descending;
             sortNullsFirst[i] = plan.SortKeys[i].NullsFirst;
@@ -955,7 +981,7 @@ internal static class BatchPlanEvaluator
         var partFns = new Func<IReadOnlyList<object?>, object?>[partitionKeys.Count];
         for (var i = 0; i < partitionKeys.Count; i++)
         {
-            partFns[i] = ExpressionCompiler.CompileScalar(partitionKeys[i]);
+            partFns[i] = CompileScalar(partitionKeys[i]);
         }
 
         var sortKeys = new Func<StructuralRow, object?>[sortKeyPlans.Count];
@@ -963,7 +989,7 @@ internal static class BatchPlanEvaluator
         var sortNullsFirst = new bool[sortKeyPlans.Count];
         for (var i = 0; i < sortKeyPlans.Count; i++)
         {
-            var sortScalar = ExpressionCompiler.CompileScalar(sortKeyPlans[i].Expression);
+            var sortScalar = CompileScalar(sortKeyPlans[i].Expression);
             sortKeys[i] = row => sortScalar(row);
             sortDescending[i] = sortKeyPlans[i].Descending;
             sortNullsFirst[i] = sortKeyPlans[i].NullsFirst;
@@ -1082,7 +1108,7 @@ internal static class BatchPlanEvaluator
                 continue;
             }
 
-            var argument = ExpressionCompiler.CompileScalar(call.Argument);
+            var argument = CompileScalar(call.Argument);
             foreach (var (row, _) in group)
             {
                 argument(row);
@@ -1093,24 +1119,24 @@ internal static class BatchPlanEvaluator
     private static SqlAggregator BuildSqlAggregator(AggregateCall call, bool exactDouble = false) => call.Kind switch
     {
         AggregateKind.CountStar => new SqlCountStarAggregator(),
-        AggregateKind.Count => new SqlCountAggregator(ExpressionCompiler.CompileScalar(call.Argument!)),
+        AggregateKind.Count => new SqlCountAggregator(CompileScalar(call.Argument!)),
         // DBSPNET_SIGNED_INPUTS: the presence aggregates sum each value's weights (#25), as the
         // engines' do under the setting.
-        AggregateKind.CountDistinct when SignedInputsMode.Enabled => new SqlCountDistinctPerValueAggregator(ExpressionCompiler.CompileScalar(call.Argument!)),
-        AggregateKind.CountDistinct => new SqlCountDistinctAggregator(ExpressionCompiler.CompileScalar(call.Argument!)),
-        AggregateKind.ApproxCountDistinct when SignedInputsMode.Enabled => new SqlApproxCountDistinctPerValueAggregator(ExpressionCompiler.CompileScalar(call.Argument!)),
-        AggregateKind.ApproxCountDistinct => new SqlApproxCountDistinctAggregator(ExpressionCompiler.CompileScalar(call.Argument!)),
+        AggregateKind.CountDistinct when SignedInputsMode.Enabled => new SqlCountDistinctPerValueAggregator(CompileScalar(call.Argument!)),
+        AggregateKind.CountDistinct => new SqlCountDistinctAggregator(CompileScalar(call.Argument!)),
+        AggregateKind.ApproxCountDistinct when SignedInputsMode.Enabled => new SqlApproxCountDistinctPerValueAggregator(CompileScalar(call.Argument!)),
+        AggregateKind.ApproxCountDistinct => new SqlApproxCountDistinctAggregator(CompileScalar(call.Argument!)),
         AggregateKind.ApproxPercentile => DdSketchSupport.BuildStructuralPercentile(call),
-        AggregateKind.Sum => new SqlSumAggregator(ExpressionCompiler.CompileScalar(call.Argument!), call.ResultType, summedWeightPresence: SignedInputsMode.Enabled && call.Argument!.Type.Nullable, exactDouble, call.DuckDbDecimalSum),
-        AggregateKind.Min when SignedInputsMode.Enabled => new SqlMinMaxPerValueAggregator(ExpressionCompiler.CompileScalar(call.Argument!), wantMin: true),
-        AggregateKind.Min => new SqlMinMaxAggregator(ExpressionCompiler.CompileScalar(call.Argument!), wantMin: true),
-        AggregateKind.Max when SignedInputsMode.Enabled => new SqlMinMaxPerValueAggregator(ExpressionCompiler.CompileScalar(call.Argument!), wantMin: false),
-        AggregateKind.Max => new SqlMinMaxAggregator(ExpressionCompiler.CompileScalar(call.Argument!), wantMin: false),
-        AggregateKind.Avg => new SqlAvgAggregator(ExpressionCompiler.CompileScalar(call.Argument!), call.ResultType, call.Argument!.Type, exactDouble, call.SumOverCount),
-        AggregateKind.VarSamp => new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: true, sqrt: false, exactDouble),
-        AggregateKind.VarPop => new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: false, sqrt: false, exactDouble),
-        AggregateKind.StddevSamp => new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: true, sqrt: true, exactDouble),
-        AggregateKind.StddevPop => new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: false, sqrt: true, exactDouble),
+        AggregateKind.Sum => new SqlSumAggregator(CompileScalar(call.Argument!), call.ResultType, summedWeightPresence: SignedInputsMode.Enabled && call.Argument!.Type.Nullable, exactDouble, call.DuckDbDecimalSum),
+        AggregateKind.Min when SignedInputsMode.Enabled => new SqlMinMaxPerValueAggregator(CompileScalar(call.Argument!), wantMin: true),
+        AggregateKind.Min => new SqlMinMaxAggregator(CompileScalar(call.Argument!), wantMin: true),
+        AggregateKind.Max when SignedInputsMode.Enabled => new SqlMinMaxPerValueAggregator(CompileScalar(call.Argument!), wantMin: false),
+        AggregateKind.Max => new SqlMinMaxAggregator(CompileScalar(call.Argument!), wantMin: false),
+        AggregateKind.Avg => new SqlAvgAggregator(CompileScalar(call.Argument!), call.ResultType, call.Argument!.Type, exactDouble, call.SumOverCount),
+        AggregateKind.VarSamp => new SqlStddevAggregator(CompileScalar(call.Argument!), sample: true, sqrt: false, exactDouble),
+        AggregateKind.VarPop => new SqlStddevAggregator(CompileScalar(call.Argument!), sample: false, sqrt: false, exactDouble),
+        AggregateKind.StddevSamp => new SqlStddevAggregator(CompileScalar(call.Argument!), sample: true, sqrt: true, exactDouble),
+        AggregateKind.StddevPop => new SqlStddevAggregator(CompileScalar(call.Argument!), sample: false, sqrt: true, exactDouble),
         AggregateKind.ArgMin or AggregateKind.ArgMax or AggregateKind.StringAgg or AggregateKind.ListAgg => PlanToCircuit.BuildOrderedAggregator(call),
         _ => throw new InvalidOperationException($"unknown aggregate kind {call.Kind}"),
     };
@@ -1157,7 +1183,7 @@ internal static class BatchPlanEvaluator
         var probeFns = new Func<IReadOnlyList<object?>, object?>[plan.EquiKeys.Count];
         for (var i = 0; i < plan.EquiKeys.Count; i++)
         {
-            probeFns[i] = ExpressionCompiler.CompileScalar(plan.EquiKeys[i].OuterKey);
+            probeFns[i] = CompileScalar(plan.EquiKeys[i].OuterKey);
         }
 
         var builder = new ZSetBuilder<StructuralRow, Z64>();
@@ -1279,7 +1305,7 @@ internal static class BatchPlanEvaluator
         var probeFns = new Func<IReadOnlyList<object?>, object?>[plan.CorrelationKeys.Count];
         for (var i = 0; i < plan.CorrelationKeys.Count; i++)
         {
-            probeFns[i] = ExpressionCompiler.CompileScalar(plan.CorrelationKeys[i].OuterKey);
+            probeFns[i] = CompileScalar(plan.CorrelationKeys[i].OuterKey);
         }
 
         var empty = PlanToCircuit.EmptyScalar(plan);

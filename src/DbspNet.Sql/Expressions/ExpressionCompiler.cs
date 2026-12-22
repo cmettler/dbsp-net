@@ -64,7 +64,13 @@ public static class ExpressionCompiler
     /// JOIN ON pipeline: NULL coerces to FALSE, so the predicate is always
     /// a definite <c>bool</c>.
     /// </summary>
-    public static Func<IReadOnlyList<object?>, bool> CompilePredicate(ResolvedExpression expr)
+    public static Func<IReadOnlyList<object?>, bool> CompilePredicate(ResolvedExpression expr) =>
+        CompilePredicate(expr, CompileScalar);
+
+    /// <summary><see cref="CompilePredicate(ResolvedExpression)"/> over the scalar function <paramref name="compile"/>
+    /// gives (the batch evaluator's, which keeps what it compiled).</summary>
+    internal static Func<IReadOnlyList<object?>, bool> CompilePredicate(
+        ResolvedExpression expr, Func<ResolvedExpression, Func<IReadOnlyList<object?>, object?>> compile)
     {
         ArgumentNullException.ThrowIfNull(expr);
         if (expr.Type is not SqlBooleanType)
@@ -72,7 +78,7 @@ public static class ExpressionCompiler
             throw new InvalidOperationException($"predicate must be BOOLEAN, got {expr.Type.Display}");
         }
 
-        var f = CompileScalar(expr);
+        var f = compile(expr);
         return row => f(row) is bool b && b;
     }
 
