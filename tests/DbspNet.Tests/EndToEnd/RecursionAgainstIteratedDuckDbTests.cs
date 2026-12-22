@@ -456,19 +456,18 @@ public class RecursionAgainstIteratedDuckDbTests
     {
         private const int MaxIterations = 1000;
         private readonly Case _case;
-        private readonly DuckDBConnection _duck = new("Data Source=:memory:");
+        private readonly DuckDBConnection _duck;
 
         public IteratedDuckDb(Case c)
         {
             _case = c;
-            _duck.Open();
-            foreach (var table in c.Tables)
-            {
-                Execute($"CREATE TABLE {table} ({TableColumns[table]})");
-            }
+            _duck = DuckDbOracle.Open([.. c.Tables.Select(table => $"CREATE TABLE {table} ({TableColumns[table]})")]);
         }
 
-        public void Dispose() => _duck.Dispose();
+        public void Dispose()
+        {
+            // The connection is this thread's (DuckDbOracle), kept for the next iteration.
+        }
 
         /// <summary>The final query's rows over <paramref name="contents"/>, the loop run from empty bindings.</summary>
         public Dictionary<string, long> Evaluate(Dictionary<string, Dictionary<string, (object?[] Row, long Count)>> contents) =>

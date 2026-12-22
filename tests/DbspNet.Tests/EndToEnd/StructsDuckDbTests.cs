@@ -61,9 +61,7 @@ public class StructsDuckDbTests
         var genOp = Gen.Select(genRow, Gen.Int[0, 9], Gen.Int[0, 999]);
         genOp.Array[0, 6].Array[1, 8].Sample(steps =>
         {
-            using var duck = new DuckDBConnection("Data Source=:memory:");
-            duck.Open();
-            Execute(duck, Ddl);
+            var duck = DuckDbOracle.Open(Ddl);
             var queries = Enum.GetValues<CompilePath>().ToDictionary(p => p, p => Compile(plan, p));
             var accumulated = queries.Keys.ToDictionary(p => p, _ => ZSet<StructuralRow, Z64>.Empty);
             var bag = new Dictionary<string, (object?[] Row, long Count)>(StringComparer.Ordinal);
@@ -117,14 +115,7 @@ public class StructsDuckDbTests
                     accumulated[path] += q.Current;
                 }
 
-                Execute(duck, "DELETE FROM t");
-                foreach (var (row, n) in bag.Values)
-                {
-                    for (var i = 0; i < n; i++)
-                    {
-                        Execute(duck, "INSERT INTO t VALUES (" + string.Join(", ", row.Select(Literal)) + ")");
-                    }
-                }
+                DuckDbOracle.Replace(duck, "t", bag.Values, row => string.Join(", ", row.Select(Literal)));
 
                 var expected = Query(duck, sql);
                 foreach (var (path, rows) in accumulated)
@@ -205,13 +196,6 @@ public class StructsDuckDbTests
         }
 
         return rows;
-    }
-
-    private static void Execute(DuckDBConnection duck, string sql)
-    {
-        using var cmd = duck.CreateCommand();
-        cmd.CommandText = sql;
-        cmd.ExecuteNonQuery();
     }
 
     private static bool Same(Dictionary<string, long> a, Dictionary<string, long> b) =>

@@ -22,8 +22,7 @@ public class HashDuckDbTests
     /// <c>|</c>.</summary>
     private static string[] DuckDb(string select)
     {
-        using var duck = new DuckDBConnection("Data Source=:memory:");
-        duck.Open();
+        var duck = DuckDbOracle.Open();
         using var cmd = duck.CreateCommand();
         cmd.CommandText = "SELECT " + select;
         using var reader = cmd.ExecuteReader();
@@ -235,8 +234,7 @@ public class HashDuckDbTests
             row[1 + (rows.IndexOf(row) % 6)] = null;
         }
 
-        using var duck = new DuckDBConnection("Data Source=:memory:");
-        duck.Open();
+        var duck = DuckDbOracle.Open();
         using (var cmd = duck.CreateCommand())
         {
             cmd.CommandText = Ddl;
@@ -318,8 +316,7 @@ public class HashDuckDbTests
     {
         string Expected()
         {
-            using var duck = new DuckDBConnection("Data Source=:memory:");
-            duck.Open();
+            var duck = DuckDbOracle.Open();
             using var cmd = duck.CreateCommand();
             cmd.CommandText = $"SELECT {Over(expression, "x")} FROM (SELECT CAST({value} AS {type}) AS x)";
             try

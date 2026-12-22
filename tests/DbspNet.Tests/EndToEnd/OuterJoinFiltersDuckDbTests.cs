@@ -98,10 +98,7 @@ public class OuterJoinFiltersDuckDbTests
         var genOp = Gen.Select(genRow, Gen.Int[0, 9], Gen.Int[0, 999]);
         genOp.Array[0, 8].Array[1, 6].Sample(steps =>
         {
-            using var duck = new DuckDBConnection("Data Source=:memory:");
-            duck.Open();
-            Execute(duck, TableA);
-            Execute(duck, TableB);
+            var duck = DuckDbOracle.Open(TableA, TableB);
             var engines = Enum.GetValues<CompilePath>().ToDictionary(p => p, p => Engine.Of(p, plan, program, dialect));
             try
             {
@@ -160,14 +157,7 @@ public class OuterJoinFiltersDuckDbTests
 
                     foreach (var (table, bag) in bags)
                     {
-                        Execute(duck, "DELETE FROM " + table);
-                        foreach (var (row, n) in bag.Values)
-                        {
-                            for (var i = 0; i < n; i++)
-                            {
-                                Execute(duck, $"INSERT INTO {table} VALUES (" + string.Join(", ", row.Select(Cell)) + ")");
-                            }
-                        }
+                        DuckDbOracle.Replace(duck, table, bag.Values, row => string.Join(", ", row.Select(Cell)));
                     }
 
                     var expected = Query(duck, sql);
@@ -335,13 +325,6 @@ public class OuterJoinFiltersDuckDbTests
         }
 
         return rows;
-    }
-
-    private static void Execute(DuckDBConnection duck, string sql)
-    {
-        using var cmd = duck.CreateCommand();
-        cmd.CommandText = sql;
-        cmd.ExecuteNonQuery();
     }
 
     private static bool Same(Dictionary<string, long> a, Dictionary<string, long> b) =>

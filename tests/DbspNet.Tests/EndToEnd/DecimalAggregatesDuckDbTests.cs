@@ -145,9 +145,7 @@ public class DecimalAggregatesDuckDbTests
         var genOp = Gen.Select(genRow, Gen.Int[0, 9], Gen.Int[0, 999]);
         genOp.Array[0, 6].Array[1, 8].Sample(steps =>
         {
-            using var duck = new DuckDBConnection("Data Source=:memory:");
-            duck.Open();
-            Execute(duck, Ddl);
+            var duck = DuckDbOracle.Open(Ddl);
             Assert.Equal(DescribeTypes(duck, sql), types);
             var queries = Enum.GetValues<CompilePath>().ToDictionary(p => p, p => Compile(plan, p));
             var accumulated = queries.Keys.ToDictionary(p => p, _ => ZSet<StructuralRow, Z64>.Empty);

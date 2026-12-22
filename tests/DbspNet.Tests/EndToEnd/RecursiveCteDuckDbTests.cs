@@ -189,11 +189,9 @@ public class RecursiveCteDuckDbTests
 
     private static HashSet<string> DuckDb(string[] tables, Dictionary<string, HashSet<(int, int)>> contents, string sql)
     {
-        using var duck = new DuckDBConnection("Data Source=:memory:");
-        duck.Open();
+        var duck = DuckDbOracle.Open([.. tables.Select(Ddl)]);
         foreach (var table in tables)
         {
-            Execute(duck, Ddl(table));
             if (contents[table].Count > 0)
             {
                 Execute(duck, $"INSERT INTO {table} VALUES " + string.Join(", ", contents[table].Select(r => $"({r.Item1}, {r.Item2})")));

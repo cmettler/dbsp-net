@@ -109,10 +109,7 @@ public class CorrelatedSubqueriesDuckDbTests
         var genOp = Gen.Select(genRow, Gen.Int[0, 9], Gen.Int[0, 999]);
         genOp.Array[0, 6].Array[1, 8].Sample(steps =>
         {
-            using var duck = new DuckDBConnection("Data Source=:memory:");
-            duck.Open();
-            Execute(duck, TableA);
-            Execute(duck, TableB);
+            var duck = DuckDbOracle.Open(TableA, TableB);
             var queries = Enum.GetValues<CompilePath>().ToDictionary(p => p, p => Compile(plan, p));
             var accumulated = queries.Keys.ToDictionary(p => p, _ => ZSet<StructuralRow, Z64>.Empty);
             var bags = new Dictionary<string, Dictionary<string, (object?[] Row, long Count)>>
@@ -182,14 +179,7 @@ public class CorrelatedSubqueriesDuckDbTests
 
                 foreach (var (table, bag) in bags)
                 {
-                    Execute(duck, "DELETE FROM " + table);
-                    foreach (var (row, n) in bag.Values)
-                    {
-                        for (var i = 0; i < n; i++)
-                        {
-                            Execute(duck, $"INSERT INTO {table} VALUES (" + string.Join(", ", row.Select(Literal)) + ")");
-                        }
-                    }
+                    DuckDbOracle.Replace(duck, table, bag.Values, row => string.Join(", ", row.Select(Literal)));
                 }
 
                 var expected = Query(duck, duckDbSql ?? sql);
@@ -307,13 +297,6 @@ public class CorrelatedSubqueriesDuckDbTests
         var read = typeof(System.Data.Common.DbDataReader).GetMethod(nameof(System.Data.Common.DbDataReader.GetFieldValue))!
             .MakeGenericMethod(typeof(List<>).MakeGenericType(nullable));
         return read.Invoke(reader, [i]);
-    }
-
-    private static void Execute(DuckDBConnection duck, string sql)
-    {
-        using var cmd = duck.CreateCommand();
-        cmd.CommandText = sql;
-        cmd.ExecuteNonQuery();
     }
 
     private static bool Same(Dictionary<string, long> a, Dictionary<string, long> b) =>

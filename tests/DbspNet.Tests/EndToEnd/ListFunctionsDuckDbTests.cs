@@ -140,10 +140,7 @@ public class ListFunctionsDuckDbTests
         var genOp = Gen.Select(Gen.Bool, genRowT, genRowU, Gen.Int[0, 9], Gen.Int[0, 999]);
         genOp.Array[0, 6].Array[1, 6].Sample(steps =>
         {
-            using var duck = new DuckDBConnection("Data Source=:memory:");
-            duck.Open();
-            Execute(duck, TableT);
-            Execute(duck, TableU);
+            var duck = DuckDbOracle.Open(TableT, TableU);
             Assert.Equal(DescribeTypes(duck, describeOurs ? sql : duckDbSql ?? sql), types);
             var queries = Enum.GetValues<CompilePath>().ToDictionary(p => p, p => Compile(plan, p));
             var accumulated = queries.Keys.ToDictionary(p => p, _ => ZSet<StructuralRow, Z64>.Empty);
@@ -197,14 +194,7 @@ public class ListFunctionsDuckDbTests
                 history.Add($"step {s}: " + string.Join(", ", deltas.SelectMany(t => t.Value.Where(x => x.Value.Weight != 0).Select(x => $"{t.Key} {x.Key} {x.Value.Weight:+#;-#}"))));
                 foreach (var (table, bag) in bags)
                 {
-                    Execute(duck, $"DELETE FROM {table}");
-                    foreach (var (row, c) in bag.Values)
-                    {
-                        for (var k = 0; k < c; k++)
-                        {
-                            Execute(duck, $"INSERT INTO {table} VALUES (" + string.Join(", ", row.Select((v, i) => Literal(v, Columns[table][i]))) + ")");
-                        }
-                    }
+                    DuckDbOracle.Replace(duck, table, bag.Values, row => string.Join(", ", row.Select((v, i) => Literal(v, Columns[table][i]))));
                 }
 
                 Dictionary<string, long>? expected;
@@ -263,7 +253,6 @@ public class ListFunctionsDuckDbTests
     private const string NullSelector = "NULLs are not allowed as list elements in the second input parameter.";
 
     private static Exception Unwrap(Exception e) => e is AggregateException { InnerExceptions: [var inner] } ? Unwrap(inner) : e;
-
 
     private static string? Text(int v) => v is 0 or 7 ? null : ((char)('a' + ((v - 1) % 4))).ToString();
 
@@ -423,13 +412,6 @@ public class ListFunctionsDuckDbTests
             t.IsGenericType && t.GetGenericTypeDefinition() == typeof(List<>)
                 ? typeof(List<>).MakeGenericType(Nullable(t.GetGenericArguments()[0]))
                 : t.IsValueType && System.Nullable.GetUnderlyingType(t) is null ? typeof(Nullable<>).MakeGenericType(t) : t;
-    }
-
-    private static void Execute(DuckDBConnection duck, string sql)
-    {
-        using var cmd = duck.CreateCommand();
-        cmd.CommandText = sql;
-        cmd.ExecuteNonQuery();
     }
 
     private static bool Same(Dictionary<string, long> a, Dictionary<string, long> b) =>

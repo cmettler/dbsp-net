@@ -146,8 +146,7 @@ public class CastsToFloatAndTextDuckDbTests
                 plan,
                 new BatchEvalContext(new Dictionary<string, ZSet<StructuralRow, Z64>>(StringComparer.Ordinal) { ["t"] = input.Build() }, new Dictionary<CteRef, ZSet<StructuralRow, Z64>>())));
 
-            using var duck = new DuckDBConnection("Data Source=:memory:");
-            duck.Open();
+            var duck = DuckDbOracle.Open();
             using var cmd = duck.CreateCommand();
             cmd.CommandText = "CREATE TABLE t (k INT NOT NULL); INSERT INTO t VALUES (1); " + sql;
             using var reader = cmd.ExecuteReader();

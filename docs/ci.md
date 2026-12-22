@@ -98,6 +98,11 @@ depth `n`:
   (`DBSPNET_ORACLE_DEPTH=2`; `n` runs `n` times it).
 - **The weekly mutation run** sets `DBSPNET_ORACLE_DEPTH=1`, so a mutant whose tests are oracle tests
   meets the depth they were written at (below, "Mutation testing").
+- **Their DuckDB** is `DuckDbOracle`'s: one in-memory database per thread with one DuckDB thread
+  (the tests and their samples already run in parallel), kept across iterations and tests; each use
+  starts with every table and view an earlier one made dropped, and a table's rows go in as one
+  INSERT, whose VALUES DuckDB casts to the columns as one INSERT per row does. Opening a database
+  per iteration and an INSERT per row were most of these tests' time.
 - **A failure message** has CsCheck's seed; `CsCheck_Seed=<seed>` with the test's filter replays it,
   at either depth.
 

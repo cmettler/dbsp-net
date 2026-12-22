@@ -171,10 +171,7 @@ public class DuckDbTypesDuckDbTests
         var genOp = Gen.Select(genRow, Gen.Int[0, 9], Gen.Int[0, 999]);
         genOp.Array[0, 6].Array[1, 8].Sample(steps =>
         {
-            using var duck = new DuckDBConnection("Data Source=:memory:");
-            duck.Open();
-            Execute(duck, Ddl);
-            Execute(duck, TypedDdl);
+            var duck = DuckDbOracle.Open(Ddl, TypedDdl);
             Assert.Equal(DescribeTypes(duck, sql), types);
             // A constant relation (VALUES) keeps a program off the parallel compile, which refuses it.
             var engines = Enum.GetValues<CompilePath>()

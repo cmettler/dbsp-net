@@ -92,9 +92,7 @@ public class HugeintDuckDbTests
         var genOp = Gen.Select(genRow, Gen.Int[0, 9], Gen.Int[0, 999]);
         genOp.Array[0, 6].Array[1, 8].Sample(steps =>
         {
-            using var duck = new DuckDBConnection("Data Source=:memory:");
-            duck.Open();
-            Execute(duck, Ddl);
+            var duck = DuckDbOracle.Open(Ddl);
             Assert.Equal(DescribeTypes(duck, duckDbSql ?? sql), types);
             var queries = Enum.GetValues<CompilePath>().ToDictionary(p => p, p => Compile(plan, p));
             var accumulated = queries.Keys.ToDictionary(p => p, _ => ZSet<StructuralRow, Z64>.Empty);
@@ -136,14 +134,7 @@ public class HugeintDuckDbTests
                 history.Add($"step {s}: " + string.Join(", ", delta.Where(x => x.Value.Weight != 0).Select(x => $"{x.Key} {x.Value.Weight:+#;-#}")));
                 var changes = delta.Values.Where(x => x.Weight != 0).Select(x => (x.Row, x.Weight)).ToList();
 
-                Execute(duck, "DELETE FROM t");
-                foreach (var (row, n) in bag.Values)
-                {
-                    for (var k = 0; k < n; k++)
-                    {
-                        Execute(duck, "INSERT INTO t VALUES (" + string.Join(", ", row.Select(Literal)) + ")");
-                    }
-                }
+                DuckDbOracle.Replace(duck, "t", bag.Values, row => string.Join(", ", row.Select(Literal)));
 
                 Dictionary<string, long>? expected;
                 try
@@ -311,13 +302,6 @@ public class HugeintDuckDbTests
         var read = typeof(System.Data.Common.DbDataReader).GetMethod(nameof(System.Data.Common.DbDataReader.GetFieldValue))!
             .MakeGenericMethod(typeof(List<>).MakeGenericType(nullable));
         return read.Invoke(reader, [i]);
-    }
-
-    private static void Execute(DuckDBConnection duck, string sql)
-    {
-        using var cmd = duck.CreateCommand();
-        cmd.CommandText = sql;
-        cmd.ExecuteNonQuery();
     }
 
     private static bool Same(Dictionary<string, long> a, Dictionary<string, long> b) =>

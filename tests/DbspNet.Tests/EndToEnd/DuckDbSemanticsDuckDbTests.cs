@@ -63,9 +63,8 @@ public class DuckDbSemanticsDuckDbTests
     public void PrintfLimits_AreDuckDbs(string call)
     {
         string? expected;
-        using (var duck = new DuckDB.NET.Data.DuckDBConnection("Data Source=:memory:"))
         {
-            duck.Open();
+            var duck = DuckDbOracle.Open();
             using var cmd = duck.CreateCommand();
             cmd.CommandText = "SELECT " + call;
             try
