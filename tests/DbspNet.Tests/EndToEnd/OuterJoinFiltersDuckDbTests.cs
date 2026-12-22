@@ -88,7 +88,9 @@ public class OuterJoinFiltersDuckDbTests
     [MemberData(nameof(UsingQueries))]
     public void EveryStep_UnderDuckDbsDialect_EqualsDuckDb(string name, string sql) => EveryStep(name, sql, SqlDialect.DuckDb);
 
-    private static void EveryStep(string name, string sql, SqlDialect dialect)
+    /// <summary>The check of both theories for a query over <c>a</c> and <c>b</c> under <paramref name="dialect"/>: after every
+    /// step, every compile path and the batch oracle equal DuckDB's rows (also <see cref="DialectDefaultsDuckDbTests"/>).</summary>
+    internal static void EveryStep(string name, string sql, SqlDialect dialect)
     {
         string[] program = [TableA, TableB, "CREATE VIEW v AS " + sql];
         var plan = SqlProgram.Resolve(program, new HashSet<string>(["v"]), dialect: dialect).Views.Single(v => v.ViewName == "v").Query;

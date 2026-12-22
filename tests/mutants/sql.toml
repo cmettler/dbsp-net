@@ -6437,3 +6437,26 @@ replace = 'var duckDbOrder = true;'
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.JoinUsingTests"
 expect  = "killed"
 
+# ---------------------------------------------------------------------------------------------
+# Defaults of SqlDialect.DuckDb that issue #116's list found left at the other dialects' (2026-12-22; SqlDialect's
+# remarks, EndToEnd/DialectDefaultsDuckDbTests).
+
+# The NULL order: DuckDB 2.0.1 sorts a NULL last in both directions, so its dialect's collation, where the caller passes
+# none, is NullCollation.Last (it was High, a NULL first under DESC)...
+[[mutant]]
+id      = "duckdb-null-order-high"
+file    = "src/DbspNet.Sql/TypeSystem/NullCollationMode.cs"
+find    = "dialect == SqlDialect.DuckDb ? NullCollation.Last : NullCollation.High;"
+replace = "NullCollation.High;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NullCollationTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.DialectDefaultsDuckDbTests"
+expect  = "killed"
+
+# ...and a collation the caller passes wins over the dialect's
+[[mutant]]
+id      = "duckdb-null-order-ignores-the-caller"
+file    = "src/DbspNet.Sql/Compiler/SqlProgram.cs"
+find    = "NullCollationMode.Collation = nullCollation ?? NullCollationMode.DefaultFor(dialect);"
+replace = "NullCollationMode.Collation = NullCollationMode.DefaultFor(dialect);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NullCollationTests"
+expect  = "killed"
+

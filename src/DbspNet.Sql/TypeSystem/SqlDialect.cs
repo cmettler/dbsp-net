@@ -222,6 +222,18 @@ namespace DbspNet.Sql.TypeSystem;
 /// DuckDB's optimizer shares expressions of one SELECT that differ only in a name's case; a UNION's branch keeps its own
 /// names below the top in DuckDB; <c>t.*</c> and <c>t.k</c> of a USING join's other side, which DbspNet does not keep;
 /// and an aggregate's argument written with <c>FILTER</c> (above).</description></item>
+/// <item><description><b>Defaults that listing DuckDB's differences from upstream found</b> (issue #116, 2026-12-22;
+/// <c>EndToEnd/DialectDefaultsDuckDbTests</c> against DuckDB 2.0.1):
+/// <list type="bullet">
+/// <item><description>The NULL order. DuckDB 2.0.1 sorts a NULL last in both directions (its <c>default_null_order</c> is
+/// <c>NULLS_LAST</c>), so <see cref="DuckDb"/>'s collation, where the caller of <c>SqlProgram</c> passes none, is
+/// <see cref="NullCollation.Last"/>; it was <see cref="NullCollation.High"/>, PostgreSQL's, which put a NULL first under
+/// <c>DESC</c>. It decides every key written without <c>NULLS FIRST</c>/<c>LAST</c>: an <c>ORDER BY</c> (a TOP-K with
+/// <c>LIMIT</c>), a window's <c>ORDER BY</c> (its ranks, offsets and frames, a <c>ROW_NUMBER</c> filter), an ordered
+/// aggregate's (<c>LIST</c>, <c>STRING_AGG</c>). <c>list_sort</c> and the like sort NULLs last already, as DuckDB's;
+/// <c>ARG_MIN</c>, <c>ARG_MAX</c> and the quantiles skip them. A collation passed wins; the other dialects keep
+/// <see cref="NullCollation.High"/>.</description></item>
+/// </list></description></item>
 /// </list>
 /// <para>The first two were found by the TPC-DI re-validation against Feldera (issue #6), AVG by
 /// the sqllogictest gate, which runs under <see cref="Feldera"/>, and REGEXP_REPLACE beside the
@@ -248,7 +260,8 @@ public enum SqlDialect
     /// <c>+</c>, <c>-</c> and <c>*</c> with DuckDB's types, and DuckDB's types of DATE arithmetic, of a DECIMAL without
     /// precision, of lengths, positions, ROUND, FLOOR, CEIL, SIGN and EXTRACT(SECOND), and the text of a LIST or a
     /// STRUCT, TIMESTAMP - DATE, ROUND's precision and rounding, cast messages, STRUCT field names as written, a set
-    /// operation's common DECIMAL type, a CASE's STRUCT names, untyped NULL arguments and a JOIN USING's columns.</summary>
+    /// operation's common DECIMAL type, a CASE's STRUCT names, untyped NULL arguments and a JOIN USING's columns; and
+    /// NULLs last in both directions where neither the query nor the caller says otherwise.</summary>
     DuckDb,
 }
 
