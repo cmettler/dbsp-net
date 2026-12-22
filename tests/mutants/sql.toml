@@ -3160,6 +3160,25 @@ replace = 'Expression.Call(method, left, lift(r)));'
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests"
 expect  = "killed"
 
+# ...both read a right operand always only where it cannot raise (PlanOptimizer.MayRaise): taking every one for
+# one that cannot turns the guards off on both paths...
+[[mutant]]
+id      = "and-or-read-a-raising-right-always"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = 'internal static bool RightMayRaise(ResolvedBinary bin) => Optimizer.PlanOptimizer.MayRaise(bin.Right);'
+replace = 'internal static bool RightMayRaise(ResolvedBinary bin) => false;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests|FullyQualifiedName~DbspNet.Tests.Sql.AndOrRightOperandTests"
+expect  = "killed"
+
+# ...and the typed path asks the same.
+[[mutant]]
+id      = "typed-and-or-read-a-raising-right-always"
+file    = "src/DbspNet.Sql/Expressions/TypedExpressionCompiler.cs"
+find    = 'return BuildLogical(bin.Operator, l, r, ExpressionCompiler.RightMayRaise(bin));'
+replace = 'return BuildLogical(bin.Operator, l, r, false);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LambdaTests|FullyQualifiedName~DbspNet.Tests.Sql.AndOrRightOperandTests"
+expect  = "killed"
+
 # ...and a merged filter keeps the inner predicate first, so a guard below still guards.
 [[mutant]]
 id      = "merged-filter-outer-first"

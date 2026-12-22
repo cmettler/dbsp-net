@@ -417,7 +417,7 @@ public static class TypedExpressionCompiler
         {
             case BinOp.And:
             case BinOp.Or:
-                return BuildLogical(bin.Operator, l, r);
+                return BuildLogical(bin.Operator, l, r, ExpressionCompiler.RightMayRaise(bin));
 
             case BinOp.Add:
             case BinOp.Subtract:
@@ -454,7 +454,7 @@ public static class TypedExpressionCompiler
         }
     }
 
-    private static Expression BuildLogical(BinOp op, Expression l, Expression r)
+    private static Expression BuildLogical(BinOp op, Expression l, Expression r, bool rightMayRaise)
     {
         if (UnderlyingType(l.Type) != typeof(bool) || UnderlyingType(r.Type) != typeof(bool))
         {
@@ -473,6 +473,13 @@ public static class TypedExpressionCompiler
         var lift = (Expression e) => IsNullable(e.Type) ? e : LiftToNullable(e);
         var method = typeof(ThreeValuedLogic).GetMethod(
             op == BinOp.And ? nameof(ThreeValuedLogic.And) : nameof(ThreeValuedLogic.Or))!;
+        if (!rightMayRaise)
+        {
+            // A right operand that cannot raise is read always (ExpressionCompiler.RightMayRaise), as the structural
+            // compiler reads it: the same result, with less code.
+            return Expression.Call(method, lift(l), lift(r));
+        }
+
         var left = Expression.Variable(typeof(bool?), "left");
         var decides = Expression.Constant(op == BinOp.Or, typeof(bool?));
         return Expression.Block(

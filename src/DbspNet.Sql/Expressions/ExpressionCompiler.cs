@@ -314,8 +314,18 @@ public static class ExpressionCompiler
         switch (bin.Operator)
         {
             case BinOp.And:
+                if (!RightMayRaise(bin))
+                {
+                    return Call3VL(AndMethod, l, r);
+                }
+
                 return ShortCircuit3VL(AndMethod, l, r, decides: false);
             case BinOp.Or:
+                if (!RightMayRaise(bin))
+                {
+                    return Call3VL(OrMethod, l, r);
+                }
+
                 return ShortCircuit3VL(OrMethod, l, r, decides: true);
             case BinOp.Add:
             case BinOp.Subtract:
@@ -367,6 +377,15 @@ public static class ExpressionCompiler
         divisor.Type == typeof(double) || divisor.Type == typeof(float)
             ? Expression.Call(typeof(SqlCasts).GetMethod(nameof(SqlCasts.CanonicalZero), new[] { divisor.Type })!, divisor)
             : divisor;
+
+    /// <summary>
+    /// Whether the right operand of an AND or an OR may raise a data error (<see cref="Optimizer.PlanOptimizer.MayRaise"/>),
+    /// so that it is read only where the left does not decide the result (<see cref="ShortCircuit3VL"/>). One that cannot
+    /// raise gives the same result read always, and the plain call (<see cref="Call3VL"/>) is less code: a local and a
+    /// branch per AND and OR made a predicate of hundreds of them (sqllogictest's) about 1.5 times as slow to JIT. Both
+    /// compilers ask this.
+    /// </summary>
+    internal static bool RightMayRaise(ResolvedBinary bin) => Optimizer.PlanOptimizer.MayRaise(bin.Right);
 
     /// <summary>
     /// AND (<paramref name="decides"/> FALSE) or OR (TRUE) in three-valued logic, the right operand evaluated only where
