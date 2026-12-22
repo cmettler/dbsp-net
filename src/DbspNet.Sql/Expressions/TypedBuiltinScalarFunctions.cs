@@ -52,8 +52,8 @@ internal static class TypedBuiltinScalarFunctions
     internal static readonly MethodInfo MathExp =
         typeof(Math).GetMethod(nameof(Math.Exp), new[] { typeof(double) })!;
 
-    internal static Expression BuildSign(Expression arg, SqlType argType) =>
-        TypedExpressionCompiler.PropagateUnary(arg, v => BuiltinScalarFunctions.SignOf(v, argType));
+    internal static Expression BuildSign(Expression arg, SqlType argType, SqlType type) =>
+        TypedExpressionCompiler.PropagateUnary(arg, v => BuiltinScalarFunctions.SignOf(v, argType, type));
 
     internal static Expression BuildUnaryDouble(Expression arg, MethodInfo math) =>
         TypedExpressionCompiler.PropagateUnary(arg, v => Expression.Call(math, v));
@@ -110,9 +110,10 @@ internal static class TypedBuiltinScalarFunctions
     {
         var a = fn.Arguments[0];
         var b = fn.Arguments[1];
-        if (a.Type is SqlNullType || b.Type is SqlNullType)
+        if (a.Type is SqlNullType || b.Type is SqlNullType
+            || BuiltinScalarFunctions.NullIfComparisonType(a.Type, b.Type) is SqlStructType or SqlListType)
         {
-            return null; // the structural compiler handles untyped NULLs
+            return null; // the structural compiler handles untyped NULLs, LISTs and STRUCTs
         }
 
         // Evaluate each argument once, compare in the common type, and return x as written
@@ -215,11 +216,11 @@ internal static class TypedBuiltinScalarFunctions
             Expression.Call(v, isUpper ? Utf8ToUpperInvariant : Utf8ToLowerInvariant));
     }
 
-    internal static Expression BuildLength(Expression arg)
+    internal static Expression BuildLength(Expression arg, SqlType type)
     {
-        // PG semantics: LENGTH = number of code points.
+        // PG semantics: LENGTH = number of code points; a BIGINT under DuckDB's dialect.
         return TypedExpressionCompiler.PropagateUnary(arg, v =>
-            Expression.Call(v, Utf8CodePointCount));
+            BuiltinScalarFunctions.WidenCount(Expression.Call(v, Utf8CodePointCount), type));
     }
 
     internal static readonly MethodInfo ConcatTyped =
@@ -377,13 +378,19 @@ internal static class TypedBuiltinScalarFunctions
         return TypedExpressionCompiler.PropagateUnary(arg, v => Expression.Call(mathMethod, v));
     }
 
-    internal static Expression BuildFloorCeil(Expression arg, SqlType argType, bool floor)
+    internal static Expression BuildFloorCeil(Expression arg, SqlType argType, SqlType type, bool floor)
     {
         if (argType is SqlIntegerType or SqlBigintType)
         {
             // FLOOR(int) = int; nullable input → nullable output, the
             // arg expression already has the right type.
             return arg;
+        }
+
+        // DuckDB's: a DECIMAL(w, 0) of a DECIMAL(w, s).
+        if (argType is SqlDecimalType ds && type is SqlDecimalType { Scale: 0 } && ds.Scale > 0)
+        {
+            return TypedExpressionCompiler.PropagateUnary(arg, v => BuiltinScalarFunctions.DuckDbFloorCeil(v, ds, floor));
         }
 
         if (argType is SqlDecimalType d)
@@ -401,9 +408,18 @@ internal static class TypedBuiltinScalarFunctions
         return TypedExpressionCompiler.PropagateUnary(arg, v => Expression.Call(runtimeMethod, v));
     }
 
-    internal static Expression BuildRound(Expression[] args, IReadOnlyList<ResolvedExpression> astArgs)
+    internal static Expression BuildRound(Expression[] args, ResolvedFunctionCall fn)
     {
+        var astArgs = fn.Arguments;
         var argType = astArgs[0].Type;
+        if (fn.Dialect == SqlDialect.DuckDb)
+        {
+            return args.Length == 1
+                ? TypedExpressionCompiler.PropagateUnary(args[0], v => BuiltinScalarFunctions.DuckDbRound(v, null, fn)!)
+                : TypedExpressionCompiler.PropagateBinary(args[0], args[1], (xv, dv) =>
+                    BuiltinScalarFunctions.DuckDbRound(xv, dv.Type == typeof(int) ? dv : Expression.Convert(dv, typeof(int)), fn)!);
+        }
+
         if (argType is SqlIntegerType or SqlBigintType)
         {
             // Nothing to round, but the scale is still evaluated (and may raise), as on the

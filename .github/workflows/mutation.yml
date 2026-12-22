@@ -74,9 +74,12 @@ jobs:
 
       # DBSPNET_CGROUP_TESTS: memory.toml's startup-check wiring mutant is killed only by the cgroup recovery
       # test (docs/design-memory-limits.md §6.5), which needs the runner's systemd-run scopes.
+      # DBSPNET_ORACLE_DEPTH: the oracle tests (docs/ci.md) at their full depth, as their mutants were written
+      # against; PR CI runs a quarter of their iterations.
       - name: Run the mutants
         env:
           DBSPNET_CGROUP_TESTS: "on"
+          DBSPNET_ORACLE_DEPTH: "1"
           ONLY: ${{ github.event.inputs.only }}
           SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
         run: |

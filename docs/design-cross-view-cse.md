@@ -151,7 +151,7 @@ the **raw** view plans (pre per-view `Optimize`):
   (positional downstream); types + lateness compared. Lifting it to multiple roots
   changes nothing about soundness — it still only ever replaces a subplan with a
   structurally-equal one.
-- **Recursive CTEs / `z⁻¹`:** exclude sub-expressions inside `RecursiveCtePlan`
+- **Recursive CTEs / `z⁻¹`:** exclude sub-expressions inside `RecursivePlan`
   (already pass-through in `PlanCse`) — hoisting across a fixpoint back-edge is
   unsound. A synthetic view must itself be non-recursive.
 - **Schema/index alignment:** the synthetic view's output schema is `S.Schema`

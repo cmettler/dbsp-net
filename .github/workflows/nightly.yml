@@ -216,21 +216,24 @@ jobs:
   # subset; this run takes a new seed each night (the run id), the same on both architectures, so
   # a failure on one only is an architecture difference. A failure is red, is recorded by
   # record-flakes, and prints its seed: DBSPNET_RANDOM_SEED=<seed> DBSPNET_RANDOM_PROGRAMS=1 replays it.
-  # Four shards per arch, split by theory (docs/ci.md): one job ran ~20 min until the data-error gates
+  # Five shards per arch, split by theory (docs/ci.md): one job ran ~20 min until the data-error gates
   # (#48, #50, #52) and the weight-order gate (#57) took it to ~63 and past its limit (#53, #54).
-  # Shard 1 runs every theory the others don't name, so a new one always runs somewhere.
+  # Shard 1 runs every random-program theory the others don't name, so a new one always runs somewhere.
+  # Shard 5 runs the oracle tests (Category=Oracles: the DuckDB oracle classes and the recursion shapes),
+  # which PR CI runs at a quarter of their iterations, at twice their full depth (DBSPNET_ORACLE_DEPTH).
   random-programs:
-    name: random-programs (${{ matrix.arch }}, ${{ matrix.shard }}/4)
+    name: random-programs (${{ matrix.arch }}, ${{ matrix.shard }}/5)
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         arch: [x64, arm64]
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5]
     env:
       DBSPNET_RANDOM_PROGRAMS: "4000"
       DBSPNET_RANDOM_SEED: ${{ github.run_id }}
+      DBSPNET_ORACLE_DEPTH: "2"
     steps:
       - uses: actions/checkout@v7
 
@@ -250,6 +253,7 @@ jobs:
       # Its own limit (40 min; ~13-20 expected per shard on the runners) sits inside the job's 60, as in ci.yml.
       - name: Test (random programs)
         run: |
+          category=RandomPrograms
           case "${{ matrix.shard }}" in
             1) theories="FullyQualifiedName!~.DataErrors_&FullyQualifiedName!~.WeightArithmetic_&FullyQualifiedName!~.IngestErrors_&FullyQualifiedName!~.IngestStreams_"
                what="the engine, DuckDB, runner and checkpoint-chaos oracles" ;;
@@ -259,13 +263,15 @@ jobs:
                what="ingest errors, rejected" ;;
             4) theories="FullyQualifiedName~.IngestErrors_AreQuarantined_|FullyQualifiedName~.IngestErrors_ThePrSeed|FullyQualifiedName~.IngestStreams_"
                what="ingest errors, quarantined" ;;
+            5) category=Oracles theories="FullyQualifiedName~."
+               what="the DuckDB oracle classes and the recursion shapes, at twice their full depth" ;;
             *) echo "::error::no theories for shard ${{ matrix.shard }}"; exit 1 ;;
           esac
-          echo "### random programs (${{ matrix.arch }}, shard ${{ matrix.shard }}/4: $what): seed $DBSPNET_RANDOM_SEED, $DBSPNET_RANDOM_PROGRAMS per family and stream mode (DuckDB reference: the same; checkpoint chaos: a quarter, runners an eighth)" >> "$GITHUB_STEP_SUMMARY"
+          echo "### random programs (${{ matrix.arch }}, shard ${{ matrix.shard }}/5: $what): seed $DBSPNET_RANDOM_SEED, $DBSPNET_RANDOM_PROGRAMS per family and stream mode (DuckDB reference: the same; checkpoint chaos: a quarter, runners an eighth)" >> "$GITHUB_STEP_SUMMARY"
           mkdir -p TestResults
           status=0
           timeout --kill-after=1m 40m \
-            dotnet test tests/DbspNet.Tests -c Release --no-build --filter "Category=RandomPrograms&Flaky!~#&($theories)" \
+            dotnet test tests/DbspNet.Tests -c Release --no-build --filter "Category=$category&Flaky!~#&($theories)" \
             --logger "trx;LogFileName=results.trx" --logger "console;verbosity=detailed" \
             --results-directory TestResults || status=$?
           echo "$status" > TestResults/test-exit-code.txt

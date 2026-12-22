@@ -926,6 +926,51 @@ public static class StatefulOperators
     }
 
     /// <summary>
+    /// Incremental ASOF join of two indexed Z-set streams (docs/design-asof-join.md): each left row of a key
+    /// with the right row of that key whose time (<paramref name="rightTime"/>) is the closest one
+    /// <paramref name="comparison"/> admits against the left row's (<paramref name="leftTime"/>), among those
+    /// <paramref name="residual"/> passes; ties go to the greatest right row in <paramref name="rightOrder"/>.
+    /// A left row without one is padded by <paramref name="pad"/> (LEFT) or dropped (INNER, <paramref name="pad"/>
+    /// null). A right row counts once whatever its weight. Times compare in SQL's order unless
+    /// <paramref name="timeOrder"/> says otherwise; both orders must be total.
+    /// </summary>
+    public static Stream<ZSet<TOut, Z64>> AsofJoin<TKey, TLeft, TRight, TOut>(
+        this CircuitBuilder builder,
+        Stream<IndexedZSet<TKey, TLeft, Z64>> left,
+        Stream<IndexedZSet<TKey, TRight, Z64>> right,
+        AsofComparison comparison,
+        Func<TLeft, object?> leftTime,
+        Func<TRight, object?> rightTime,
+        IComparer<TLeft> leftOrder,
+        IComparer<TRight> rightOrder,
+        Func<TKey, TLeft, TRight, TOut> combine,
+        Func<TKey, TLeft, TOut>? pad,
+        Func<TKey, TLeft, TRight, bool>? residual = null,
+        IComparer<object>? timeOrder = null,
+        IIndexedZSetTraceCodec<TKey, TLeft, Z64>? leftSnapshotCodec = null,
+        IIndexedZSetTraceCodec<TKey, TRight, Z64>? rightSnapshotCodec = null)
+        where TKey : notnull
+        where TLeft : notnull
+        where TRight : notnull
+        where TOut : notnull
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        ArgumentNullException.ThrowIfNull(left);
+        ArgumentNullException.ThrowIfNull(right);
+        ArgumentNullException.ThrowIfNull(leftTime);
+        ArgumentNullException.ThrowIfNull(rightTime);
+        ArgumentNullException.ThrowIfNull(leftOrder);
+        ArgumentNullException.ThrowIfNull(rightOrder);
+        ArgumentNullException.ThrowIfNull(combine);
+
+        var output = new Stream<ZSet<TOut, Z64>>(ZSet<TOut, Z64>.Empty);
+        builder.AddRawOperator(new AsofJoinOp<TKey, TLeft, TRight, TOut>(
+            left, right, output, comparison, leftTime, rightTime, leftOrder, rightOrder, combine, pad, residual,
+            timeOrder, keyComparer: null, leftSnapshotCodec, rightSnapshotCodec));
+        return output;
+    }
+
+    /// <summary>
     /// Incremental FULL OUTER equi-join. Behaves like
     /// <see cref="IncrementalLeftJoin{TKey,TLeft,TRight,TOut,TWeight}"/> for the
     /// inner + left-preserved rows, and additionally emits a NULL-padded-left

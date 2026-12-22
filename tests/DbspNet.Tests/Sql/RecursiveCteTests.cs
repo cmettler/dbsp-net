@@ -2,6 +2,7 @@
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Collections;
+using DbspNet.Core.Operators.Nested;
 using DbspNet.Sql.Compiler;
 using DbspNet.Sql.Parser;
 using DbspNet.Sql.Parser.Ast;
@@ -11,7 +12,7 @@ namespace DbspNet.Tests.Sql;
 
 public class RecursiveCteTests
 {
-    private static CompiledQuery Compile(string[] ddl, string query)
+    private static CompiledQuery Compile(string[] ddl, string query, CompileOptions? options = null)
     {
         var catalog = new Catalog();
         var resolver = new Resolver(catalog);
@@ -21,7 +22,7 @@ public class RecursiveCteTests
         }
 
         var plan = ((SelectPlan)resolver.Resolve(Parser.ParseStatement(query))).Query;
-        return PlanToCircuit.Compile(plan);
+        return PlanToCircuit.Compile(plan, options: options);
     }
 
     private static long WeightOf(ZSet<StructuralRow, Z64> z, params object?[] row) =>
@@ -59,26 +60,28 @@ public class RecursiveCteTests
     // ---- Resolver errors ----
 
     [Fact]
-    public void Resolver_RecursiveCteMustBeUnionAll()
+    public void Resolver_RecursiveCteMustBeAUnion()
     {
         var cat = new Catalog();
         var r = new Resolver(cat);
         r.Resolve(Parser.ParseStatement("CREATE TABLE t (a INT NOT NULL)"));
 
-        Assert.Throws<ResolveException>(() => r.Resolve(Parser.ParseStatement(
-            "WITH RECURSIVE r AS (SELECT a FROM t) SELECT a FROM r")));
+        var e = Assert.Throws<ResolveException>(() => r.Resolve(Parser.ParseStatement(
+            "WITH RECURSIVE r AS (SELECT a FROM r) SELECT a FROM r")));
+        Assert.Contains("must be a UNION or UNION ALL", e.Message, StringComparison.Ordinal);
     }
 
     [Fact]
-    public void Resolver_RecursiveCteWithoutSelfReference_Throws()
+    public void WithRecursive_ACteThatDoesNotReadItself_IsAnOrdinaryCte()
     {
-        var cat = new Catalog();
-        var r = new Resolver(cat);
-        r.Resolve(Parser.ParseStatement("CREATE TABLE t (a INT NOT NULL)"));
-
-        // RECURSIVE declared but body never references itself.
-        Assert.Throws<ResolveException>(() => r.Resolve(Parser.ParseStatement(
-            "WITH RECURSIVE r AS (SELECT a FROM t UNION ALL SELECT a FROM t) SELECT a FROM r")));
+        // RECURSIVE marks the clause, not each CTE (standard SQL): a CTE that never reads itself is
+        // an ordinary CTE, a multiset like any query.
+        var q = Compile(
+            ["CREATE TABLE t (a INT NOT NULL)"],
+            "WITH RECURSIVE r AS (SELECT a FROM t UNION ALL SELECT a FROM t) SELECT a FROM r");
+        q.Table("t").Insert(1);
+        q.Step();
+        Assert.Equal(2, WeightOf(q.Current, 1));
     }
 
     [Fact]
@@ -275,40 +278,504 @@ public class RecursiveCteTests
         Assert.Equal(3, q.Current.Count);
     }
 
-    // ---- Termination guard ----
+    // ---- Iteration limit ----
     //
-    // Under set semantics, transitive closure over a finite edge set always
-    // terminates. The termination guard would kick in only under pathological
-    // queries that produce fresh rows forever — those require types like
-    // unbounded integers and a query that e.g. always increments, which v1
-    // doesn't easily let us construct. So we just verify the guard is wired
-    // up (reaching the iterations cap throws).
-    //
-    // The guard lives in the nested fixpoint driver (FixpointOperator's
-    // maxIterations). Since all practical SQL recursive CTEs over finite inputs
-    // DO terminate under set semantics, a natural trigger is hard to construct;
-    // we skip a dedicated trigger test.
+    // CompileOptions.RecursionLimit (DBSPNET_RECURSION_LIMIT, default 10,000)
+    // bounds the iterations of one step's loop. A recursion that produces fresh
+    // rows forever reaches it, and so does a finite one whose derivations are
+    // longer than the limit; NoRecursionLimit lifts it.
 
-    // ---- Non-recursive CTE still works ----
+    private const string Counter =
+        "WITH RECURSIVE r AS (SELECT x FROM t UNION ALL SELECT x + 1 AS x FROM r) SELECT x FROM r";
 
-    [Fact]
-    public void RecursiveFlagOnNonSelfReferencingCte_Rejected()
+    private const string Reach =
+        "WITH RECURSIVE reach AS ( " +
+        "    SELECT src, dst FROM edges " +
+        "    UNION ALL " +
+        "    SELECT r.src, e.dst FROM reach r JOIN edges e ON r.dst = e.src) " +
+        "SELECT src, dst FROM reach";
+
+    // Both compile paths build the loop: the typed one, which a query takes when it
+    // can, and the structural one (ShareArrangements is structural-only, so it forces
+    // that path).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RecursionLimit_ADivergentRecursion_FailsTheStepAtTheLimit(bool structural)
     {
-        // Consistency check: a CTE declared RECURSIVE must self-reference.
-        var cat = new Catalog();
-        var r = new Resolver(cat);
-        r.Resolve(Parser.ParseStatement("CREATE TABLE t (x INT NOT NULL)"));
-
-        Assert.Throws<ResolveException>(() => r.Resolve(Parser.ParseStatement(
-            "WITH RECURSIVE r AS (SELECT x FROM t UNION ALL SELECT x FROM t) SELECT x FROM r")));
+        var q = Compile(
+            ["CREATE TABLE t (x INT NOT NULL)"], Counter, new CompileOptions { RecursionLimit = 50, ShareArrangements = structural });
+        q.Table("t").Insert(0);
+        var e = Assert.Throws<InvalidOperationException>(() => q.Step());
+        Assert.Contains("did not converge after 50 iterations", e.Message, StringComparison.Ordinal);
     }
 
-    // ---- Semi-naïve incremental path ----
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RecursionLimit_BoundsALongDerivation_AndNoRecursionLimitLiftsIt(bool structural)
+    {
+        // A chain of 30 edges in one step: its closure takes about 30 iterations.
+        CompiledQuery Chain(int? limit)
+        {
+            var q = Compile(
+                ["CREATE TABLE edges (src INT NOT NULL, dst INT NOT NULL)"],
+                Reach,
+                new CompileOptions { RecursionLimit = limit, ShareArrangements = structural });
+            for (var i = 0; i < 30; i++)
+            {
+                q.Table("edges").Insert(i, i + 1);
+            }
+
+            q.Step();
+            return q;
+        }
+
+        Assert.Throws<InvalidOperationException>(() => Chain(10));
+        Assert.Equal(30 * 31 / 2, Chain(CompileOptions.NoRecursionLimit).Current.Count);
+        Assert.Equal(30 * 31 / 2, Chain(null).Current.Count); // DBSPNET_RECURSION_LIMIT's default, 10,000
+    }
+
+    // ---- A loop's rounds and limit, set in the plan (what Logicanet's lowering does) ----
+
+    /// <summary>The plan of <paramref name="query"/>, its recursive loop given these rounds and limit.</summary>
+    private static LogicalPlan WithLoop(string[] ddl, string query, int? rounds, int? errorLimit)
+    {
+        var resolver = new Resolver(new Catalog());
+        foreach (var s in ddl)
+        {
+            resolver.Resolve(Parser.ParseStatement(s));
+        }
+
+        var plan = ((SelectPlan)resolver.Resolve(Parser.ParseStatement(query))).Query;
+        var scan = plan switch
+        {
+            CteScanPlan c => c,
+            ProjectPlan { Input: CteScanPlan c } => c,
+            _ => throw new InvalidOperationException("expected SELECT … FROM the recursive CTE"),
+        };
+        var old = (RecursivePlan)scan.Cte.Plan;
+        scan.Cte.Plan = new RecursivePlan(new RecursiveLoop(old.Loop.Relations, rounds, errorLimit), old.Index, old.Schema);
+        return plan;
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Rounds_GiveTheBoundedIteration_IncrementallyAndInTheOracle(bool structural)
+    {
+        var plan = WithLoop(["CREATE TABLE t (x INT NOT NULL)"], Counter, rounds: 5, errorLimit: null);
+        var q = PlanToCircuit.Compile(plan, options: new CompileOptions { ShareArrangements = structural });
+        var accumulated = ZSet<StructuralRow, Z64>.Empty;
+
+        q.Table("t").Insert(0);
+        q.Step();
+        accumulated += q.Current;
+        Assert.Equal(5, q.Current.Count); // 0 … 4: five applications of the body to the empty set
+
+        q.Table("t").Insert(10);
+        q.Step();
+        accumulated += q.Current;
+        Assert.Equal(5, q.Current.Count); // 10 … 14
+        Assert.Equal(1, WeightOf(q.Current, 14));
+
+        var oracle = BatchPlanEvaluator.Evaluate(plan, new BatchEvalContext(
+            new Dictionary<string, ZSet<StructuralRow, Z64>>(StringComparer.Ordinal)
+            {
+                ["t"] = ZSet.FromEntries([(new StructuralRow(0), Z64.One), (new StructuralRow(10), Z64.One)]),
+            },
+            []));
+        Assert.Equal(oracle, accumulated);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ALoopsOwnLimit_FailsTheStep_AndRoundsAboveTheGlobalLimitDoNot(bool structural)
+    {
+        var limited = PlanToCircuit.Compile(
+            WithLoop(["CREATE TABLE t (x INT NOT NULL)"], Counter, rounds: null, errorLimit: 7),
+            options: new CompileOptions { ShareArrangements = structural });
+        limited.Table("t").Insert(0);
+        var e = Assert.Throws<InvalidOperationException>(() => limited.Step());
+        Assert.Contains("did not converge after 7 iterations", e.Message, StringComparison.Ordinal);
+
+        // Rounds are a meaning, not a divergence: 60 of them under a global limit of 50 run.
+        var bounded = PlanToCircuit.Compile(
+            WithLoop(["CREATE TABLE t (x INT NOT NULL)"], Counter, rounds: 60, errorLimit: null),
+            options: new CompileOptions { RecursionLimit = 50, ShareArrangements = structural });
+        bounded.Table("t").Insert(0);
+        bounded.Step();
+        Assert.Equal(60, bounded.Current.Count);
+    }
+
+    // ---- WITH RECURSIVE: ordinary CTEs beside, UNION, self-references in subqueries, hoisting ----
+
+    [Fact]
+    public void OrdinaryCtesBesideARecursiveOne_AndUnion_Work()
+    {
+        // An ordinary CTE in the same WITH RECURSIVE clause, read by the recursive one; the
+        // recursive CTE joined by UNION rather than UNION ALL (a set either way).
+        var q = Compile(
+            ["CREATE TABLE edges (src INT NOT NULL, dst INT NOT NULL)"],
+            "WITH RECURSIVE e AS (SELECT src, dst FROM edges WHERE src <> dst), " +
+            "reach AS (SELECT src, dst FROM e UNION SELECT r.src, x.dst FROM reach r JOIN e x ON r.dst = x.src) " +
+            "SELECT src, dst FROM reach");
+        q.Table("edges").Insert(1, 2);
+        q.Table("edges").Insert(2, 3);
+        q.Table("edges").Insert(3, 3);
+        q.Step();
+        Assert.Equal(3, q.Current.Count);
+        Assert.Equal(1, WeightOf(q.Current, 1, 3));
+        Assert.Equal(0, WeightOf(q.Current, 3, 3));
+    }
+
+    [Fact]
+    public void ASelfReferenceInADerivedTable_IsRecursive()
+    {
+        // Before, only FROM's table references and expression subqueries counted: this branch was
+        // taken for a base case and failed to resolve.
+        var q = Compile(
+            ["CREATE TABLE t (x INT NOT NULL)"],
+            "WITH RECURSIVE r AS (SELECT x FROM t UNION ALL " +
+            "SELECT x FROM (SELECT x + 1 AS x FROM r WHERE x < 5) AS d) SELECT x FROM r");
+        q.Table("t").Insert(0);
+        q.Step();
+        Assert.Equal(6, q.Current.Count);
+        Assert.Equal(1, WeightOf(q.Current, 5));
+    }
+
+    [Fact]
+    public void InOnTheRecursion()
+    {
+        var q = Compile(
+            ["CREATE TABLE edges (src INT NOT NULL, dst INT NOT NULL)"],
+            "WITH RECURSIVE r AS (SELECT src AS n FROM edges UNION ALL " +
+            "SELECT dst AS n FROM edges WHERE src IN (SELECT n FROM r)) SELECT n FROM r");
+        q.Table("edges").Insert(1, 2);
+        q.Table("edges").Insert(2, 3);
+        q.Table("edges").Insert(5, 6);
+        q.Step();
+        Assert.Equal(5, q.Current.Count); // 1, 2, 5 and 2, 3, 6
+
+        q.Table("edges").Delete(5, 6);
+        q.Step();
+        Assert.Equal(-1, WeightOf(q.Current, 5));
+        Assert.Equal(-1, WeightOf(q.Current, 6));
+        Assert.Equal(2, q.Current.Count);
+    }
+
+    // ---- What a body may do where it reads the recursion ----
+
+    private static readonly string[] Graph =
+    [
+        "CREATE TABLE edges (src INT NOT NULL, dst INT NOT NULL)",
+        "CREATE TABLE starts (n INT NOT NULL)",
+        "CREATE TABLE blocked (n INT NOT NULL)",
+        "CREATE TABLE links (src INT NOT NULL, dst INT NOT NULL)",
+    ];
+
+    [Fact]
+    public void NotExistsOnAnInput_InTheStep()
+    {
+        var q = Compile(
+            Graph,
+            "WITH RECURSIVE r AS (SELECT n FROM starts UNION " +
+            "SELECT e.dst AS n FROM r JOIN edges e ON r.n = e.src " +
+            "WHERE NOT EXISTS (SELECT 1 FROM blocked b WHERE b.n = e.dst)) SELECT n FROM r");
+        q.Table("starts").Insert(1);
+        q.Table("edges").Insert(1, 2);
+        q.Table("edges").Insert(2, 3);
+        q.Table("edges").Insert(1, 4);
+        q.Table("edges").Insert(4, 5);
+        q.Table("blocked").Insert(4);
+        q.Step();
+        Assert.Equal(3, q.Current.Count); // 1, 2, 3: 4 is blocked, so 5 is out of reach
+
+        q.Table("blocked").Delete(4);
+        q.Step();
+        Assert.Equal(1, WeightOf(q.Current, 4));
+        Assert.Equal(1, WeightOf(q.Current, 5));
+        Assert.Equal(2, q.Current.Count);
+    }
+
+    [Fact]
+    public void ExceptInTheStep()
+    {
+        var q = Compile(
+            Graph,
+            "WITH RECURSIVE r AS (SELECT n FROM starts UNION " +
+            "SELECT n FROM (SELECT e.dst AS n FROM r JOIN edges e ON r.n = e.src EXCEPT SELECT n FROM blocked) AS x) " +
+            "SELECT n FROM r");
+        q.Table("starts").Insert(1);
+        q.Table("edges").Insert(1, 2);
+        q.Table("edges").Insert(1, 4);
+        q.Table("edges").Insert(4, 5);
+        q.Table("blocked").Insert(4);
+        q.Step();
+        Assert.Equal(2, q.Current.Count); // 1, 2
+
+        q.Table("blocked").Delete(4);
+        q.Step();
+        Assert.Equal(2, q.Current.Count); // 4, 5
+    }
+
+    [Fact]
+    public void LeftJoinOnTheRecursion()
+    {
+        // Follow links from 0; a row with no further link is padded, and -1 marks the end.
+        var q = Compile(
+            Graph,
+            "WITH RECURSIVE r AS (SELECT n, 0 AS d FROM starts UNION " +
+            "SELECT r.n, COALESCE(l.dst, -1) AS d FROM r LEFT JOIN links l ON r.d = l.src WHERE r.d >= 0) " +
+            "SELECT n, d FROM r");
+        q.Table("starts").Insert(1);
+        q.Table("links").Insert(0, 1);
+        q.Table("links").Insert(1, 2);
+        q.Step();
+        Assert.Equal(4, q.Current.Count); // (1,0) (1,1) (1,2) (1,-1)
+        Assert.Equal(1, WeightOf(q.Current, 1, -1));
+
+        // 2 now links on: (1,3) is new, and the end (1,-1) is derived from it instead.
+        q.Table("links").Insert(2, 3);
+        q.Step();
+        Assert.Equal(1, WeightOf(q.Current, 1, 3));
+        Assert.Equal(1, q.Current.Count);
+    }
+
+    /// <summary>
+    /// The base case gives <c>d</c> and <c>e</c> NOT NULL; the step's <c>LEFT JOIN</c> gives NULL in
+    /// <c>d</c> where the links end, and <c>e</c> takes the previous <c>d</c>, so it can be NULL once
+    /// <c>d</c> can. Both columns are nullable: a column of the recursion is nullable when a branch
+    /// can give it NULL, found by resolving the step again until no column changes (the typed path
+    /// lifted the loop's rows into a NOT NULL field and failed on the first NULL).
+    /// </summary>
+    private const string FollowLinks =
+        "WITH RECURSIVE r AS (SELECT src AS n, dst AS d, dst AS e FROM edges UNION " +
+        "SELECT r.n, l.dst, r.d FROM r LEFT JOIN links l ON r.d = l.src) SELECT n, d, e FROM r";
+
+    [Fact]
+    public void AStepThatGivesNull_MakesTheColumnNullable_AndWhatItFeeds()
+    {
+        var resolver = new Resolver(new Catalog());
+        foreach (var ddl in Graph)
+        {
+            resolver.Resolve(Parser.ParseStatement(ddl));
+        }
+
+        var columns = ((SelectPlan)resolver.Resolve(Parser.ParseStatement(FollowLinks))).Query.Schema.Columns;
+        Assert.False(columns[0].Type.Nullable);
+        Assert.True(columns[1].Type.Nullable);
+        Assert.True(columns[2].Type.Nullable);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AStepThatGivesNull_RunsOnBothPaths(bool structural)
+    {
+        var q = Compile(Graph, FollowLinks, new CompileOptions { ShareArrangements = structural });
+        q.Table("edges").Insert(1, 2);
+        q.Table("links").Insert(2, 3);
+        q.Step();
+
+        // (1,2,2), then (1,3,2) through the link, (1,NULL,3) where it ends, (1,NULL,NULL) after.
+        Assert.Equal(1, WeightOf(q.Current, 1, 2, 2));
+        Assert.Equal(1, WeightOf(q.Current, 1, 3, 2));
+        Assert.Equal(1, WeightOf(q.Current, 1, null, 3));
+        Assert.Equal(1, WeightOf(q.Current, 1, null, null));
+        Assert.Equal(4, q.Current.Count);
+
+        // 3 links on to 4: the end moves from 3 to 4.
+        q.Table("links").Insert(3, 4);
+        q.Step();
+        Assert.Equal(-1, WeightOf(q.Current, 1, null, 3));
+        Assert.Equal(1, WeightOf(q.Current, 1, 4, 3));
+        Assert.Equal(1, WeightOf(q.Current, 1, null, 4));
+        Assert.Equal(3, q.Current.Count);
+
+        q.Table("links").Delete(2, 3);
+        q.Step();
+        Assert.Equal(-1, WeightOf(q.Current, 1, 3, 2));
+        Assert.Equal(-1, WeightOf(q.Current, 1, 4, 3));
+        Assert.Equal(-1, WeightOf(q.Current, 1, null, 4));
+        Assert.Equal(1, WeightOf(q.Current, 1, null, 2));
+        Assert.Equal(4, q.Current.Count);
+    }
+
+    /// <summary>
+    /// The typed path compiles the loop, then cannot type the <c>ROW_NUMBER</c> beside it and falls
+    /// back to the structural path, which reuses that loop instead of compiling a second one (an
+    /// orphaned copy that ran every step, held the same state and went into every snapshot).
+    /// </summary>
+    private const string ReachBesideARanking =
+        "WITH RECURSIVE reach AS (SELECT src, dst FROM edges UNION SELECT r.src, e.dst FROM reach r JOIN edges e ON r.dst = e.src) " +
+        "SELECT a.src, b.rn FROM reach a JOIN (SELECT src, ROW_NUMBER() OVER (PARTITION BY src ORDER BY dst) AS rn FROM edges) b " +
+        "ON a.dst = b.src";
+
+    [Fact]
+    public void ATypedCompileThatFallsBack_KeepsOneLoop()
+    {
+        var q = Compile(Graph, ReachBesideARanking);
+        Assert.Single(q.Circuit.Operators.OfType<NestedCircuitOperator>());
+
+        q.Table("edges").Insert(1, 2);
+        q.Table("edges").Insert(2, 3);
+        q.Table("edges").Insert(2, 4);
+        q.Step();
+        Assert.Equal(1, WeightOf(q.Current, 1, 1L)); // (1,2) meets 2's first edge (ROW_NUMBER is a BIGINT)
+        Assert.Equal(1, WeightOf(q.Current, 1, 2L)); // and its second
+        Assert.Equal(2, q.Current.Count);
+    }
+
+    [Fact]
+    public void ATypedViewThatFallsBack_KeepsOneLoop()
+    {
+        var program = SqlProgram.Compile(
+            [.. Graph, "CREATE VIEW v AS " + ReachBesideARanking],
+            new HashSet<string>(["v"], StringComparer.Ordinal),
+            options: new CompileOptions { TypeEligibleProgramViews = true });
+        Assert.Single(program.Circuit.Operators.OfType<NestedCircuitOperator>());
+    }
+
+    /// <summary>
+    /// A subplan the resolver shares compiles once in the loop: <c>EXCEPT</c> reads its left side
+    /// twice (the distinct rows and the intersection taken from them), so a chain of them doubled
+    /// the loop's operators, and their state, with each <c>EXCEPT</c> (18 for one, 2304 for eight).
+    /// </summary>
+    [Fact]
+    public void ASharedSubplan_CompilesOnceInTheLoop()
+    {
+        int OperatorsInTheLoop(int excepts)
+        {
+            var chain = string.Join(" ", Enumerable.Range(0, excepts).Select(i => $"EXCEPT SELECT n + {i} FROM blocked"));
+            var q = Compile(
+                Graph,
+                "WITH RECURSIVE r AS (SELECT n FROM starts UNION " +
+                $"SELECT x.n FROM (SELECT e.dst AS n FROM r JOIN edges e ON r.n = e.src {chain}) AS x) SELECT n FROM r");
+            return q.Circuit.Operators.OfType<NestedCircuitOperator>().Single().OperatorCount;
+        }
+
+        var one = OperatorsInTheLoop(1);
+        var each = OperatorsInTheLoop(2) - one;
+        Assert.Equal(one + (7 * each), OperatorsInTheLoop(8));
+    }
+
+    [Fact]
+    public void MinOnTheRecursion_ShortestDistances()
+    {
+        var q = Compile(
+            Graph,
+            "WITH RECURSIVE d AS (SELECT n, 0 AS dist FROM starts UNION " +
+            "SELECT e.dst AS n, MIN(d.dist + 1) AS dist FROM d JOIN edges e ON d.n = e.src GROUP BY e.dst) " +
+            "SELECT n, MIN(dist) AS dist FROM d GROUP BY n");
+        q.Table("starts").Insert(1);
+        q.Table("edges").Insert(1, 2);
+        q.Table("edges").Insert(2, 3);
+        q.Table("edges").Insert(1, 3);
+        q.Table("edges").Insert(3, 1);
+        q.Step();
+        Assert.Equal(1, WeightOf(q.Current, 1, 0));
+        Assert.Equal(1, WeightOf(q.Current, 2, 1));
+        Assert.Equal(1, WeightOf(q.Current, 3, 1));
+        Assert.Equal(3, q.Current.Count);
+
+        q.Table("edges").Delete(1, 3);
+        q.Step();
+        Assert.Equal(-1, WeightOf(q.Current, 3, 1));
+        Assert.Equal(1, WeightOf(q.Current, 3, 2));
+        Assert.Equal(2, q.Current.Count);
+    }
+
+    [Fact]
+    public void AGlobalAggregateOfTheRecursion_InAScalarSubquery()
+    {
+        // The step keeps the successors above the smallest node reached; MIN over the empty
+        // relation is NULL, which keeps nothing.
+        var q = Compile(
+            Graph,
+            "WITH RECURSIVE r AS (SELECT n FROM starts UNION " +
+            "SELECT e.dst AS n FROM r JOIN edges e ON r.n = e.src WHERE e.dst > (SELECT MIN(n) FROM r)) " +
+            "SELECT n FROM r");
+        q.Table("starts").Insert(2);
+        q.Table("edges").Insert(2, 3);
+        q.Table("edges").Insert(3, 1);
+        q.Table("edges").Insert(1, 4);
+        q.Step();
+        Assert.Equal(2, q.Current.Count); // 2, 3; 1 is not above 2
+
+        q.Table("starts").Insert(0);
+        q.Step();
+        Assert.Equal(3, q.Current.Count); // 0, then 1 (above 0) and 4
+        Assert.Equal(1, WeightOf(q.Current, 4));
+    }
+
+    [Fact]
+    public void AGlobalCountOfTheEmptyRecursion_IsZero()
+    {
+        // COUNT(*) over no rows is one row, 0: at iteration 0 the step follows the edge from 0, and
+        // r settles on {8} (the edge from |r| = 1). Without the empty-set row it would stay empty.
+        var q = Compile(
+            Graph,
+            "WITH RECURSIVE r AS (SELECT n FROM starts UNION " +
+            "SELECT e.dst AS n FROM edges e WHERE e.src = (SELECT COUNT(*) FROM r)) SELECT n FROM r");
+        q.Table("edges").Insert(0, 7);
+        q.Table("edges").Insert(1, 8);
+        q.Step();
+        Assert.Equal(1, WeightOf(q.Current, 8));
+        Assert.Equal(1, q.Current.Count);
+    }
+
+    [Theory]
+    [InlineData("SELECT SUM(n) OVER (PARTITION BY n ORDER BY n) AS n FROM r WHERE n < 3", "a window function")]
+    [InlineData(
+        "SELECT n FROM (SELECT n + 1 AS n FROM r WHERE n < 3 ORDER BY n LIMIT 1) AS x",
+        "ORDER BY … LIMIT or a ranking (ROW_NUMBER, RANK, DENSE_RANK)")]
+    [InlineData(
+        "SELECT n + 1 AS n FROM (SELECT n, ROW_NUMBER() OVER (PARTITION BY n ORDER BY n) AS k FROM r) AS w " +
+        "WHERE k <= 1 AND n < 3",
+        "ORDER BY … LIMIT or a ranking (ROW_NUMBER, RANK, DENSE_RANK)")]
+    public void WhatTheRecursivePathCannotHold_IsNamed(string step, string what)
+    {
+        var e = Assert.Throws<InvalidOperationException>(() => Compile(
+            Graph, "WITH RECURSIVE r AS (SELECT n FROM starts UNION " + step + ") SELECT n FROM r"));
+        Assert.Contains(what + " is not supported where it reads the recursion", e.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void WhatTheBodyReadsBesideTheRecursion_IsFullSql()
+    {
+        // The aggregate reads no recursion: it compiles in front of the loop, which imports it.
+        var q = Compile(
+            ["CREATE TABLE edges (src INT NOT NULL, dst INT NOT NULL)"],
+            "WITH RECURSIVE far AS (SELECT src, dst FROM edges UNION " +
+            "SELECT f.src, m.dst FROM far f JOIN (SELECT src, MAX(dst) AS dst FROM edges GROUP BY src) m " +
+            "ON f.dst = m.src) SELECT src, dst FROM far");
+        q.Table("edges").Insert(1, 2);
+        q.Table("edges").Insert(2, 3);
+        q.Table("edges").Insert(2, 4);
+        q.Step();
+
+        // Edges, then each farthest next hop: (1,4) through MAX(2 -> 3, 2 -> 4).
+        Assert.Equal(4, q.Current.Count);
+        Assert.Equal(1, WeightOf(q.Current, 1, 4));
+        Assert.Equal(0, WeightOf(q.Current, 1, 3));
+
+        q.Table("edges").Insert(2, 1);
+        q.Step();
+
+        // The edge, and through 1's farthest hop 1 -> 2 the pair (2, 2).
+        Assert.Equal(1, WeightOf(q.Current, 2, 1));
+        Assert.Equal(1, WeightOf(q.Current, 2, 2));
+        Assert.Equal(2, q.Current.Count);
+    }
+
+    // ---- Incremental steps ----
 
     [Fact]
     public void TransitiveClosure_ManySequentialInsertTicks_MatchesBatch()
     {
-        // Stress the semi-naïve incremental extension path: build a
+        // Stress the incremental extension across steps: build a
         // 10-node path graph one edge at a time across 9 separate ticks,
         // and confirm the final accumulated output matches what a single
         // batch tick would produce.
@@ -349,8 +816,8 @@ public class RecursiveCteTests
     [Fact]
     public void TransitiveClosure_InsertThenRetractThenInsert_StaysCorrect()
     {
-        // Exercise the retraction path: after semi-naïve extension, retract an
-        // edge (incremental delete-and-re-derive), then extend again.
+        // Exercise the retraction path: after an incremental extension,
+        // retract an edge, then extend again.
         var q = Compile(
             ["CREATE TABLE edges (src INT NOT NULL, dst INT NOT NULL)"],
             "WITH RECURSIVE reach AS ( " +
@@ -359,13 +826,13 @@ public class RecursiveCteTests
             "    SELECT r.src, e.dst FROM reach r JOIN edges e ON r.dst = e.src) " +
             "SELECT src, dst FROM reach");
 
-        // Tick 1: build 1→2→3 incrementally (second edge via semi-naïve).
+        // Ticks 1 and 2: build 1→2→3 incrementally (the second edge in a step of its own).
         q.Table("edges").Insert(1, 2);
         q.Step();
         q.Table("edges").Insert(2, 3);
         q.Step();
 
-        // Tick 3: retract the bridge → R drops to {(1,2)} via DRED.
+        // Tick 3: retract the bridge → R drops to {(1,2)}.
         q.Table("edges").Delete(2, 3);
         q.Step();
         Assert.Equal(-1, q.Current.WeightOf(new StructuralRow(2, 3)).Value);

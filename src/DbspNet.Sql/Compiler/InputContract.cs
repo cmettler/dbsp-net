@@ -3,6 +3,7 @@
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using Clast.DatabaseDecimal.Values;
+using DbspNet.Core.Collections;
 using DbspNet.Sql.Plan;
 using DbspNet.Sql.TypeSystem;
 
@@ -133,6 +134,7 @@ internal sealed class InputContract
                 SqlDateType => ValueCheck.Date,
                 SqlTimestampType => ValueCheck.Timestamp,
                 SqlTimeType => ValueCheck.Time,
+                SqlStructType or SqlListType => ValueCheck.Struct,
                 _ => ValueCheck.None,
             };
         }
@@ -148,6 +150,7 @@ internal sealed class InputContract
         Date,
         Timestamp,
         Time,
+        Struct,
     }
 
     internal string Table { get; }
@@ -285,6 +288,13 @@ internal sealed class InputContract
         InputContractException? error = null;
         switch (_check[column])
         {
+            case ValueCheck.Struct:
+                if (NestedError((StructuralRow)v, Schema[column].Type) is { } problem)
+                {
+                    error = IngestErrors.Row(IngestErrorCode.WrongType, problem, Table, Schema[column].Name, row);
+                }
+
+                break;
             case ValueCheck.Utf8 when IngestValidation.Utf8:
                 if (IngestValidation.FirstInvalidUtf8(((Utf8String)v).Span) is var bad and >= 0)
                 {
@@ -380,6 +390,44 @@ internal sealed class InputContract
         }
 
         return true;
+    }
+
+    /// <summary>
+    /// What is wrong with a STRUCT value, or null: one cell per field, each NULL or of the field's CLR
+    /// type (a string for a VARCHAR or DECIMAL field, which the boundary encodes), a nested STRUCT
+    /// checked the same way.
+    /// </summary>
+    private static string? NestedError(StructuralRow value, SqlType type)
+    {
+        if (type is SqlStructType s && value.Count != s.Fields.Count)
+        {
+            return $"a STRUCT value of {value.Count} fields was pushed to a {type.Name} column";
+        }
+
+        for (var i = 0; i < value.Count; i++)
+        {
+            var (name, cellType) = type is SqlStructType st
+                ? ($"the field {st.Fields[i].Name}", st.Fields[i].Type)
+                : ("an element", ((SqlListType)type).Element);
+            switch (value[i])
+            {
+                case null:
+                    break;
+                case string when cellType is SqlVarcharType or SqlDecimalType:
+                    break;
+                case StructuralRow nested when cellType is SqlStructType or SqlListType:
+                    if (NestedError(nested, cellType) is { } problem)
+                    {
+                        return problem;
+                    }
+
+                    break;
+                case var v when cellType is SqlNullType || v.GetType() != cellType.ClrType:
+                    return $"a {v.GetType().Name} was pushed to {name} of a {type.Name} column, which takes {cellType.ClrType.Name}";
+            }
+        }
+
+        return null;
     }
 
     private InputContractException WrongTypeError(object v, int column, long row)

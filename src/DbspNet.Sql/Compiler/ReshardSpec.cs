@@ -48,7 +48,7 @@ public abstract record ReshardPlacement
 
     /// <summary>On <c>OfWholeRow(entry, schema) % W</c>.</summary>
     public static ReshardPlacement WholeRow(Schema schema) =>
-        new Hash(row => StablePartitionHash.OfWholeRow(row, schema));
+        new Hash(StablePartitionHash.WholeRow(schema));
 }
 
 /// <summary>One file a stateful operator writes into its snapshot directory, the codec it is

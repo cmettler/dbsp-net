@@ -143,6 +143,7 @@ public static partial class PlanToCircuit
 
         // The hot rows sit where they arrived: no partition claim.
         Interlocked.Increment(ref HotKeySplitMode.Built);
+        HotKeySplitMode.BuiltOnThisThread++;
         HotKeySplitMode.LastHotKey = hot;
         return result;
     }
@@ -177,7 +178,7 @@ public static partial class PlanToCircuit
     private static Func<StructuralRow, bool> HotNullKey(int[] indices, bool want) => row => !HasNoNullKey(row, indices) == want;
 
     private static Func<StructuralRow, int> HotHash(int[] indices, Schema keySchema) =>
-        row => StablePartitionHash.OfRow(row, indices, keySchema);
+        StablePartitionHash.Key(indices, keySchema);
 
     private static Func<StructuralRow, StructuralRow> HotPad(Func<StructuralRow, StructuralRow, StructuralRow> pad) =>
         row => pad(null!, row);

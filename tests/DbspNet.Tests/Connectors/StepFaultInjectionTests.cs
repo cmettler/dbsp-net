@@ -60,6 +60,7 @@ public sealed class StepFaultInjectionTests : IDisposable
             "CREATE VIEW lj AS SELECT t.k AS k, t.v AS v, u.w AS w FROM t LEFT JOIN u ON t.k = u.k",
             "CREATE VIEW fj AS SELECT t.k AS k, t.v AS v, u.w AS w FROM t FULL OUTER JOIN u ON t.k = u.k",
             "CREATE VIEW un AS SELECT k FROM t UNION SELECT k FROM u",
+            "CREATE VIEW asof AS SELECT t.k AS k, t.v AS v, u.w AS w FROM t ASOF LEFT JOIN u ON t.k = u.k AND t.g * 10 >= u.w",
         ]),
         new("windows", ["CREATE TABLE t (k INT NOT NULL, g INT NOT NULL, v DOUBLE NOT NULL)"],
         [
@@ -619,8 +620,6 @@ public sealed class StepFaultInjectionTests : IDisposable
             ["LinearAggregateOp"] = "typed single-query path only; the program path (what a runner drives) compiles structurally",
             ["PartitionedTopKOp"] = "the Legacy state arm of PartitionedTopKStateMode, off by default; its step and state are the compact op's",
             ["PartitionedTopKNarrowOp"] = "a narrowed variant the planner picks by shape, not selectable from SQL directly",
-            ["FixpointOperator"] = "the naive fixpoint; the SQL compiler builds the semi-naive one (covered here), and the " +
-                                   "naive one is built only by Core's own tests",
             ["DelayOp"] = "the z^-1 primitive; no SQL plan builds it (integration and differentiation are their own operators)",
         };
 

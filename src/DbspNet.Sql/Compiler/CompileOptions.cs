@@ -264,4 +264,30 @@ public sealed record CompileOptions
 
     /// <summary>The policy a compile under these options pins.</summary>
     internal IngestErrorPolicy ResolvedIngestErrors => IngestErrors ?? IngestErrorPolicyMode.Current;
+
+    /// <summary>
+    /// The most iterations a recursive CTE's loop may take in one step; past it the step fails, and
+    /// the circuit with it. A recursion that diverges reaches it, and so does one whose derivations
+    /// are longer than the limit (a chain of more edges than the limit, for a transitive closure).
+    /// Null reads <c>DBSPNET_RECURSION_LIMIT</c> (default 10,000; <c>off</c> is unbounded);
+    /// <see cref="NoRecursionLimit"/> is unbounded, as Feldera and DuckDB are.
+    /// </summary>
+    public int? RecursionLimit { get; init; }
+
+    /// <summary>
+    /// Every DOUBLE sum exact, rounded once when it is read (<see cref="ExactDoubleSum"/>): SUM, AVG and the
+    /// moments of STDDEV and VARIANCE over a DOUBLE or REAL argument, in GROUP BY and window aggregates. A
+    /// running double sum depends on the order its rows came and went in, so the same rows can give results
+    /// that differ in the last bits after different sequences of changes; an exact sum depends on the rows
+    /// alone. It costs two fixed-point accumulators of 288 bytes per group and aggregate, and the
+    /// aggregates take the structural path. A recursive loop's sums are exact whatever this says.
+    /// </summary>
+    public bool ExactDoubleSums { get; init; }
+
+    /// <summary>A <see cref="RecursionLimit"/> that never stops a recursion.</summary>
+    public const int NoRecursionLimit = int.MaxValue;
+
+    /// <summary>The limit a compile under these options gives each recursive CTE.</summary>
+    internal int ResolvedRecursionLimit =>
+        RecursionLimit ?? DbspNet.Core.Configuration.DbspNetSettings.Current.RecursionLimit ?? NoRecursionLimit;
 }

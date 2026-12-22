@@ -139,6 +139,9 @@ public static partial class PlanToCircuit
         var emptyShareable = (IReadOnlySet<ArrangementKey>)
             System.Collections.Immutable.ImmutableHashSet<ArrangementKey>.Empty;
 
+        // Every partition hash this compile builds, the inputs' among them: whether one reads a LIST or STRUCT column
+        // decides the fingerprint (StablePartitionHash.Watch).
+        using var nestedKeys = StablePartitionHash.Watch();
         var inputSchemas = new Dictionary<string, Schema>(StringComparer.Ordinal);
         var appendOnly = new HashSet<string>(StringComparer.Ordinal);
 
@@ -208,7 +211,6 @@ public static partial class PlanToCircuit
 
                 late.AddRange(replicaLate);
             });
-            circuit.PartitionFingerprint = StablePartitionHash.Fingerprint;
         }
         finally
         {
@@ -216,7 +218,7 @@ public static partial class PlanToCircuit
         }
 
         var errorInput = circuit.ShardedInput<StructuralRow, Z64>(
-            ErrorView.Name, row => StablePartitionHash.OfWholeRow(row, ErrorView.Schema));
+            ErrorView.Name, StablePartitionHash.WholeRow(ErrorView.Schema));
         var errorOutput = circuit.ShardedOutput<StructuralRow, Z64>(ErrorView.Name + ":out");
         var lateOutputs = new List<(LateSource, Func<ZSet<StructuralRow, Z64>>)>();
         foreach (var (source, port) in lateNames)
@@ -230,11 +232,11 @@ public static partial class PlanToCircuit
         var inputs = new Dictionary<string, ShardedTableInput>(StringComparer.Ordinal);
         foreach (var (name, schema) in inputSchemas)
         {
-            var handle = circuit.ShardedInput<StructuralRow, Z64>(
-                name, row => StablePartitionHash.OfWholeRow(row, schema));
+            var handle = circuit.ShardedInput<StructuralRow, Z64>(name, StablePartitionHash.WholeRow(schema));
             inputs[name] = new ShardedTableInput(handle, schema, codec, name, appendOnly.Contains(name), errors);
         }
 
+        circuit.PartitionFingerprint = StablePartitionHash.FingerprintFor(nestedKeys.Nested);
         var output = circuit.ShardedOutput<StructuralRow, Z64>(ParallelResultPort);
         compiled = new ParallelStructuralCompiledQuery(circuit, inputs, output, plan.Schema)
         {
@@ -422,6 +424,9 @@ public static partial class PlanToCircuit
             // Arrangement CSE (options.ShareArrangements) is implemented only on
             // the structural path below, so the flag also forces it: skip the
             // typed fast path when sharing is requested.
+            // The loops the typed attempt compiles, kept for the structural compile when the
+            // attempt fails after them: a loop is built once either way.
+            var loopCache = NewLoopCache();
             Stream<ZSet<StructuralRow, Z64>>? queryStream = null;
             if (ReferenceEquals(codec, StructuralRowCodec.Instance)
                 && !hasLateness
@@ -429,7 +434,7 @@ public static partial class PlanToCircuit
                 && !options.ShareArrangements)
             {
                 queryStream = TypedPlanCompiler.TryCompileWithStructuralBoundary(
-                    builder, plan, streams, codec, snapshotCodecs, options);
+                    builder, plan, streams, codec, snapshotCodecs, options, loopCache);
             }
 
             if (queryStream is null)
@@ -443,6 +448,7 @@ public static partial class PlanToCircuit
                 {
                     SingleUseCtes = SingleUseCtes(plan),
                     SharedPlans = SharedPlanNodes(plan),
+                    LoopCache = loopCache,
                 };
                 queryStream = CompilePlan(builder, plan, ctx);
             }
@@ -735,7 +741,7 @@ public static partial class PlanToCircuit
                         && ReferenceEquals(codec, StructuralRowCodec.Instance))
                     {
                         stream = TypedPlanCompiler.TryCompileWithStructuralBoundary(
-                            builder, optimizedQuery, streams, codec, snapshotCodecs, options);
+                            builder, optimizedQuery, streams, codec, snapshotCodecs, options, ctx.LoopCache);
                     }
 
                     if (options.TypeEligibleProgramViews)
@@ -928,6 +934,9 @@ public static partial class PlanToCircuit
             System.Collections.Immutable.ImmutableHashSet<ArrangementKey>.Empty;
         var programViews = new HashSet<string>(prepared.Select(p => p.View.ViewName), StringComparer.Ordinal);
 
+        // Every partition hash this compile builds, the inputs' among them: whether one reads a LIST or STRUCT column
+        // decides the fingerprint (StablePartitionHash.Watch).
+        using var nestedKeys = StablePartitionHash.Watch();
         var inputSchemas = new Dictionary<string, Schema>(StringComparer.Ordinal);
         var appendOnly = new HashSet<string>(StringComparer.Ordinal);
         var outputSchemas = new Dictionary<string, Schema>(StringComparer.Ordinal);
@@ -1078,7 +1087,6 @@ public static partial class PlanToCircuit
                     }
                 }
             });
-            circuit.PartitionFingerprint = StablePartitionHash.Fingerprint;
         }
         finally
         {
@@ -1088,18 +1096,18 @@ public static partial class PlanToCircuit
         var inputs = new Dictionary<string, ShardedTableInput>(StringComparer.Ordinal);
         foreach (var (name, schema) in inputSchemas)
         {
-            var handle = circuit.ShardedInput<StructuralRow, Z64>(
-                name, row => StablePartitionHash.OfWholeRow(row, schema));
+            var handle = circuit.ShardedInput<StructuralRow, Z64>(name, StablePartitionHash.WholeRow(schema));
             inputs[name] = new ShardedTableInput(handle, schema, codec, name, appendOnly.Contains(name), errors);
         }
 
         ShardedTableInput? errorInput = null;
         if (buildErrorView)
         {
-            var handle = circuit.ShardedInput<StructuralRow, Z64>(
-                ErrorView.Name, row => StablePartitionHash.OfWholeRow(row, ErrorView.Schema));
+            var handle = circuit.ShardedInput<StructuralRow, Z64>(ErrorView.Name, StablePartitionHash.WholeRow(ErrorView.Schema));
             errorInput = new ShardedTableInput(handle, ErrorView.Schema, codec, ErrorView.Name);
         }
+
+        circuit.PartitionFingerprint = StablePartitionHash.FingerprintFor(nestedKeys.Nested);
 
         WireErrorSink(errors, errorInput is null ? null : errorInput.PushEncoded, errorInput is null ? null : errorInput.DiscardQueued, late);
 
@@ -1206,7 +1214,7 @@ public static partial class PlanToCircuit
             positions[i] = Array.IndexOf(groupIndices, pk[i]);
         }
 
-        return new ReshardPlacement.Hash(key => StablePartitionHash.OfRow(key, positions, keySchema));
+        return new ReshardPlacement.Hash(StablePartitionHash.Key(positions, keySchema));
     }
 
     /// <summary>The partition an elided aggregate's output carries: its input's columns, at their group-key
@@ -1246,7 +1254,7 @@ public static partial class PlanToCircuit
     /// filter — is refused so the caller falls back to the serial single circuit.
     /// </summary>
     private static bool CanCompileParallel(LogicalPlan plan) =>
-        CollectParallelBlockers(plan, blockers: null, new Dictionary<CteRef, bool>(ReferenceEqualityComparer.Instance));
+        CollectParallelBlockers(plan, blockers: null, new Dictionary<object, bool>(ReferenceEqualityComparer.Instance));
 
     /// <summary>
     /// Every construct in <paramref name="plan"/> (an optimized view plan) that keeps the
@@ -1257,16 +1265,16 @@ public static partial class PlanToCircuit
     internal static IReadOnlyList<string> ParallelBlockers(LogicalPlan plan)
     {
         var blockers = new List<string>();
-        CollectParallelBlockers(plan, blockers, new Dictionary<CteRef, bool>(ReferenceEqualityComparer.Instance));
+        CollectParallelBlockers(plan, blockers, new Dictionary<object, bool>(ReferenceEqualityComparer.Instance));
         return blockers;
     }
 
     // With blockers == null this short-circuits on the first blocker (CanCompileParallel);
     // with a list it records each blocker and keeps walking. `seen` holds the verdict of each CTE
-    // already walked: a CTE read twice is walked once, and the self-reference inside a recursive
-    // CTE's step, whose plan is the recursive CTE itself, stops there (the walk used to go round
-    // the recursion until the stack overflowed).
-    private static bool CollectParallelBlockers(LogicalPlan plan, List<string>? blockers, Dictionary<CteRef, bool> seen)
+    // and each recursive loop already walked: a CTE read twice is walked once, and a scan in a loop's
+    // body that leads back into the loop stops there (2026-12-20; the walk used to go round the loop
+    // until the stack overflowed).
+    private static bool CollectParallelBlockers(LogicalPlan plan, List<string>? blockers, Dictionary<object, bool> seen)
     {
         bool Block(string why)
         {
@@ -1276,16 +1284,16 @@ public static partial class PlanToCircuit
 
         bool Walk(LogicalPlan child) => CollectParallelBlockers(child, blockers, seen);
 
-        // The verdict of a CTE walked before; one in progress (a cycle back into it) adds nothing.
-        bool Once(CteRef cte)
+        // The verdict of a CTE or loop walked before; one in progress (a cycle back into it) adds nothing.
+        bool Once(object key, Func<bool> walk)
         {
-            if (seen.TryGetValue(cte, out var verdict))
+            if (seen.TryGetValue(key, out var verdict))
             {
                 return verdict;
             }
 
-            seen[cte] = true;
-            return seen[cte] = Walk(cte.Plan);
+            seen[key] = true;
+            return seen[key] = walk();
         }
 
         // A node-level verdict, then (when it passed, or when collecting) its children.
@@ -1322,19 +1330,43 @@ public static partial class PlanToCircuit
             case ScanPlan:
                 return true;
 
+            // Its rows enter on one replica, the first tick's emitter; nothing routes them yet.
+            case ValuesPlan:
+                return Block("a constant relation (VALUES, or a SELECT without FROM)");
+
             // A per-row filter over a clock every replica shares; its state sits where its input's
             // partition puts each row (docs/design-program-temporal.md §2 Q3).
             case TemporalFilterPlan tf:
                 return Walk(tf.Input);
 
+            // Per row, like a projection: each row's elements stay on its worker.
+            case UnnestPlan u:
+                return Walk(u.Input);
+
             case CteScanPlan c:
-                return Once(c.Cte);
+                return Once(c.Cte, () => Walk(c.Cte.Plan));
 
             case FilterPlan f:
                 return Walk(f.Input);
 
             case ProjectPlan p:
                 return Walk(p.Input);
+
+            // Each loop is named once, however many of its bindings are read.
+            case RecursivePlan r:
+                return Once(r.Loop, () =>
+                {
+                    Block("recursive CTE");
+                    if (blockers is not null)
+                    {
+                        foreach (var relation in r.Loop.Relations)
+                        {
+                            Walk(relation.Body);
+                        }
+                    }
+
+                    return false;
+                });
 
             case JoinPlan j:
             {
@@ -1433,6 +1465,23 @@ public static partial class PlanToCircuit
             case WindowOffsetPlan wo:
                 return Then(Partitioned("LAG/LEAD", wo.PartitionKeys), wo.Input);
 
+            // An ASOF join shards both sides on its equality keys; without one it gathers them onto worker 0
+            // (CompileAsofJoin), so only the keys have to hash.
+            case AsofJoinPlan aj:
+            {
+                var ok = true;
+                foreach (var key in aj.Keys)
+                {
+                    if (!IsHashableType(key.KeyType))
+                    {
+                        ok = Block("ASOF join on a non-hashable key type " + key.KeyType);
+                        break;
+                    }
+                }
+
+                return Then(ok, aj.Left, aj.Right);
+            }
+
             case TopKPlan t:
                 // A global ORDER BY … LIMIT gathers onto worker 0 (CompileTopK).
                 return Walk(t.Input);
@@ -1444,7 +1493,6 @@ public static partial class PlanToCircuit
                     ScalarSubqueryJoinPlan => "scalar subquery",
                     CorrelatedScalarSubqueryJoinPlan => "correlated scalar subquery",
                     DifferencePlan => "EXCEPT / set difference",
-                    RecursiveCtePlan => "recursive CTE",
                     _ => plan.GetType().Name,
                 };
                 Block(why);
@@ -1571,9 +1619,14 @@ public static partial class PlanToCircuit
     /// </summary>
     private static bool IsHashableType(SqlType type) => type switch
     {
-        SqlIntegerType or SqlBigintType or SqlBooleanType or SqlRealType or SqlDoubleType
+        SqlIntegerType or SqlBigintType or SqlHugeintType or SqlBooleanType or SqlRealType or SqlDoubleType
             or SqlDecimalType or SqlVarcharType or SqlDateType or SqlTimeType
             or SqlTimestampType or SqlIntervalType => true,
+
+        // A LIST or STRUCT by its content (StablePartitionHash.OfNested), when its elements have a hash; an element
+        // of the untyped NULL literal is always NULL.
+        SqlListType l => l.Element is SqlNullType || IsHashableType(l.Element),
+        SqlStructType s => s.Fields.All(f => f.Type is SqlNullType || IsHashableType(f.Type)),
         _ => false,
     };
 
@@ -1676,6 +1729,14 @@ public static partial class PlanToCircuit
         /// underlying subplan; every subsequent scan returns the cached stream.
         /// </summary>
         public Dictionary<CteRef, Stream<ZSet<StructuralRow, Z64>>> CteCache { get; } = new();
+
+        /// <summary>
+        /// The exports of every recursive loop compiled so far, by loop: a loop compiles once. Shared
+        /// with the typed attempt that runs first (<see cref="BoundaryLoops"/>), so a loop it compiled
+        /// before failing is the one the structural compile reads.
+        /// </summary>
+        public Dictionary<RecursiveLoop, IReadOnlyList<Stream<ZSet<StructuralRow, Z64>>>> LoopCache { get; init; } =
+            NewLoopCache();
 
         /// <summary>
         /// Program views compiled inline at their single reference instead of as their own
@@ -2375,8 +2436,12 @@ public static partial class PlanToCircuit
                     }
 
                     break;
-                case RecursiveCtePlan r:
-                    recursive.Add(r.SelfRef);
+                case RecursivePlan r:
+                    foreach (var relation in r.Loop.Relations)
+                    {
+                        recursive.Add(relation.Ref);
+                    }
+
                     ForEachChild(r, Walk);
                     break;
                 default:
@@ -2420,8 +2485,12 @@ public static partial class PlanToCircuit
                     }
 
                     break;
-                case RecursiveCtePlan r:
-                    ctes.Add(r.SelfRef);
+                case RecursivePlan r:
+                    foreach (var relation in r.Loop.Relations)
+                    {
+                        ctes.Add(relation.Ref);
+                    }
+
                     ForEachChild(r, Walk);
                     break;
                 default:
@@ -2436,11 +2505,11 @@ public static partial class PlanToCircuit
     /// <see cref="CteScanPlan"/> is a leaf). Exhaustive, like <see cref="CollectScans"/>:
     /// an unknown node type throws rather than being silently skipped.
     /// </summary>
-    private static void ForEachChild(LogicalPlan p, Action<LogicalPlan> visit)
+    internal static void ForEachChild(LogicalPlan p, Action<LogicalPlan> visit)
     {
         switch (p)
         {
-            case ScanPlan or CteScanPlan:
+            case ScanPlan or CteScanPlan or ValuesPlan:
                 break;
             case FilterPlan f:
                 visit(f.Input);
@@ -2450,6 +2519,9 @@ public static partial class PlanToCircuit
                 break;
             case ProjectPlan pr:
                 visit(pr.Input);
+                break;
+            case UnnestPlan u:
+                visit(u.Input);
                 break;
             case JoinPlan j:
                 visit(j.Left);
@@ -2499,13 +2571,20 @@ public static partial class PlanToCircuit
             case WindowOffsetPlan wo:
                 visit(wo.Input);
                 break;
+            case AsofJoinPlan aj:
+                visit(aj.Left);
+                visit(aj.Right);
+                break;
             case DifferencePlan diff:
                 visit(diff.Left);
                 visit(diff.Right);
                 break;
-            case RecursiveCtePlan r:
-                visit(r.BasePlan);
-                visit(r.RecursivePlan);
+            case RecursivePlan r:
+                foreach (var relation in r.Loop.Relations)
+                {
+                    visit(relation.Body);
+                }
+
                 break;
             default:
                 throw new InvalidOperationException($"unsupported plan node {p.GetType().Name}");
@@ -2561,6 +2640,11 @@ public static partial class PlanToCircuit
                     break;
                 case FilterPlan f:
                     Walk(f.Input);
+                    break;
+                case UnnestPlan u:
+                    Walk(u.Input);
+                    break;
+                case ValuesPlan:
                     break;
                 case TemporalFilterPlan tf:
                     // A disappear-bounded temporal filter whose time key reduces to an
@@ -2627,18 +2711,28 @@ public static partial class PlanToCircuit
                 case WindowOffsetPlan wo:
                     Walk(wo.Input);
                     break;
+                case AsofJoinPlan aj:
+                    Walk(aj.Left);
+                    Walk(aj.Right);
+                    break;
                 case DifferencePlan diff:
                     Walk(diff.Left);
                     Walk(diff.Right);
                     break;
-                case RecursiveCtePlan r:
-                    // Walk both the base and recursive subplans to register
-                    // every base-table scan they depend on as a circuit input.
-                    // Mark the self-ref as visited so we don't re-enter the
-                    // recursive plan through the self-ref CteScanPlan's back-edge.
-                    visitedCtes.Add(r.SelfRef);
-                    Walk(r.BasePlan);
-                    Walk(r.RecursivePlan);
+                case RecursivePlan r:
+                    // Walk every body of the loop to register every base-table scan they
+                    // depend on as a circuit input. Mark the loop's references as visited so
+                    // we don't re-enter the loop through their CteScanPlans' back-edges.
+                    foreach (var relation in r.Loop.Relations)
+                    {
+                        visitedCtes.Add(relation.Ref);
+                    }
+
+                    foreach (var relation in r.Loop.Relations)
+                    {
+                        Walk(relation.Body);
+                    }
+
                     break;
                 default:
                     throw new InvalidOperationException($"unsupported plan node {p.GetType().Name}");
@@ -2717,7 +2811,7 @@ public static partial class PlanToCircuit
         {
             switch (p)
             {
-                case ScanPlan:
+                case ScanPlan or ValuesPlan:
                     break;
                 case CteScanPlan c:
                     if (visitedCtes.Add(c.Cte))
@@ -2731,6 +2825,9 @@ public static partial class PlanToCircuit
                     break;
                 case TemporalFilterPlan tf:
                     Walk(tf.Input);
+                    break;
+                case UnnestPlan u:
+                    Walk(u.Input);
                     break;
                 case ProjectPlan pr:
                     Walk(pr.Input);
@@ -2784,14 +2881,25 @@ public static partial class PlanToCircuit
                 case WindowOffsetPlan wo:
                     Walk(wo.Input);
                     break;
+                case AsofJoinPlan aj:
+                    Walk(aj.Left);
+                    Walk(aj.Right);
+                    break;
                 case DifferencePlan diff:
                     Walk(diff.Left);
                     Walk(diff.Right);
                     break;
-                case RecursiveCtePlan r:
-                    visitedCtes.Add(r.SelfRef);
-                    Walk(r.BasePlan);
-                    Walk(r.RecursivePlan);
+                case RecursivePlan r:
+                    foreach (var relation in r.Loop.Relations)
+                    {
+                        visitedCtes.Add(relation.Ref);
+                    }
+
+                    foreach (var relation in r.Loop.Relations)
+                    {
+                        Walk(relation.Body);
+                    }
+
                     break;
                 default:
                     // Unknown node: don't recurse. Missing a nested join only
@@ -2940,8 +3048,26 @@ public static partial class PlanToCircuit
             case TemporalFilterPlan tf:
                 return CompileTemporalFilter(builder, tf, ctx);
 
+            case UnnestPlan u:
+                {
+                    var input = CompilePlan(builder, u.Input, ctx);
+                    return builder.FlatMapRows<StructuralRow, StructuralRow, Z64>(input, UnnestRows(u, ctx.Codec));
+                }
+
+            case ValuesPlan v:
+                {
+                    // On the first tick, never again: a restore restores the tick count.
+                    var rows = ValuesRows(v, ctx.Codec);
+                    return builder.Apply(
+                        builder.FirstTick(1L, 0L),
+                        first => first == 0 ? ZSet<StructuralRow, Z64>.Empty : rows());
+                }
+
             case JoinPlan j:
                 return CompileJoin(builder, j, ctx);
+
+            case AsofJoinPlan aj:
+                return CompileAsofJoin(builder, aj, ctx);
 
             case AggregatePlan a:
                 return WithEmptySetRow(builder, a, CompileAggregate(builder, a, ctx), ctx);
@@ -2995,8 +3121,8 @@ public static partial class PlanToCircuit
                     return builder.Difference(l, r);
                 }
 
-            case RecursiveCtePlan rcp:
-                return CompileRecursiveCte(builder, rcp, ctx);
+            case RecursivePlan rp:
+                return CompileRecursive(builder, rp, ctx);
 
             case TopKPlan t:
                 return CompileTopK(builder, t, ctx);
@@ -3145,7 +3271,7 @@ public static partial class PlanToCircuit
         if (input.PartitionKey is { } key && input.KeySchema is { } keySchema)
         {
             // The hash the upstream exchange used, from the key columns the row still carries.
-            return new ReshardPlacement.Hash(row => StablePartitionHash.OfRow(row, key, keySchema));
+            return new ReshardPlacement.Hash(StablePartitionHash.Key(key, keySchema));
         }
 
         return wholeRow is not null ? ReshardPlacement.WholeRow(wholeRow) : null;
@@ -3282,9 +3408,10 @@ public static partial class PlanToCircuit
         if (ctx.Workers > 1 && plan.PartitionKeys.Count > 0)
         {
             var partitionSchema = SyntheticKeySchema(plan.PartitionKeys);
+            var partitionHash = StablePartitionHash.WholeRow(partitionSchema);
             input = CompileExchangedInput(
-                builder, plan.Input, ctx, row => StablePartitionHash.OfWholeRow(PartitionOf(row), partitionSchema));
-            reshardPlace = new ReshardPlacement.Hash(row => StablePartitionHash.OfWholeRow(PartitionOf(row), partitionSchema));
+                builder, plan.Input, ctx, row => partitionHash(PartitionOf(row)));
+            reshardPlace = new ReshardPlacement.Hash(row => partitionHash(PartitionOf(row)));
         }
         else if (ctx.Workers > 1)
         {
@@ -3399,9 +3526,10 @@ public static partial class PlanToCircuit
         if (ctx.Workers > 1 && plan.PartitionKeys.Count > 0)
         {
             var partitionSchema = SyntheticKeySchema(plan.PartitionKeys);
+            var partitionHash = StablePartitionHash.WholeRow(partitionSchema);
             input = builder.Exchange(
-                input, row => StablePartitionHash.OfWholeRow(PartitionOf(row), partitionSchema));
-            reshardPlace = new ReshardPlacement.Hash(row => StablePartitionHash.OfWholeRow(PartitionOf(row), partitionSchema));
+                input, row => partitionHash(PartitionOf(row)));
+            reshardPlace = new ReshardPlacement.Hash(row => partitionHash(PartitionOf(row)));
         }
         else if (ctx.Workers > 1)
         {
@@ -3457,9 +3585,10 @@ public static partial class PlanToCircuit
         if (ctx.Workers > 1 && plan.PartitionKeys.Count > 0)
         {
             var partitionSchema = SyntheticKeySchema(plan.PartitionKeys);
+            var partitionHash = StablePartitionHash.WholeRow(partitionSchema);
             input = builder.Exchange(
-                input, row => StablePartitionHash.OfWholeRow(PartitionOf(row), partitionSchema));
-            reshardPlace = new ReshardPlacement.Hash(row => StablePartitionHash.OfWholeRow(PartitionOf(row), partitionSchema));
+                input, row => partitionHash(PartitionOf(row)));
+            reshardPlace = new ReshardPlacement.Hash(row => partitionHash(PartitionOf(row)));
         }
         else if (ctx.Workers > 1)
         {
@@ -3485,7 +3614,7 @@ public static partial class PlanToCircuit
             // or temporal type. A NULL key sits at the end of the value space it
             // sorts to (NullOrderValue).
             var nullValue = NullOrderValue(sk);
-            orderValueOf = row => scalar(row) is { } v ? MonotoneKey.Extract(v) : nullValue;
+            orderValueOf = row => scalar(row) is { } v ? MonotoneKey.WindowOrderValue(v) : nullValue;
 
             // A real BIGINT or TIMESTAMP can hold that end value too: the operator tells them apart.
             if (sk.Expression.Type.Nullable)
@@ -3506,7 +3635,7 @@ public static partial class PlanToCircuit
         var aggColumns = new SchemaColumn[plan.Aggregates.Count];
         for (var i = 0; i < plan.Aggregates.Count; i++)
         {
-            aggs[i] = BuildSqlAggregator(plan.Aggregates[i]);
+            aggs[i] = BuildSqlAggregator(plan.Aggregates[i], exactDouble: ctx.Options.ExactDoubleSums);
             aggColumns[i] = new SchemaColumn("$wagg" + i, plan.Aggregates[i].ResultType);
         }
 
@@ -3626,9 +3755,10 @@ public static partial class PlanToCircuit
         if (ctx.Workers > 1 && plan.PartitionKeys.Count > 0)
         {
             var partitionSchema = SyntheticKeySchema(plan.PartitionKeys);
+            var partitionHash = StablePartitionHash.WholeRow(partitionSchema);
             input = builder.Exchange(
-                input, row => StablePartitionHash.OfWholeRow(PartitionOf(row), partitionSchema));
-            reshardPlace = new ReshardPlacement.Hash(row => StablePartitionHash.OfWholeRow(PartitionOf(row), partitionSchema));
+                input, row => partitionHash(PartitionOf(row)));
+            reshardPlace = new ReshardPlacement.Hash(row => partitionHash(PartitionOf(row)));
         }
         else if (ctx.Workers > 1)
         {
@@ -3936,10 +4066,9 @@ public static partial class PlanToCircuit
     private static bool FusesExchange(CompileContext ctx) =>
         ctx.Workers > 1 && ExchangeFusionMode.Enabled && IndexFusionMode.Enabled;
 
-    /// <summary>A whole-row partition function over <paramref name="schema"/> (DISTINCT's key). Its own
-    /// method so the delegate captures only the schema (never a compiler context).</summary>
-    private static Func<StructuralRow, int> WholeRowPartition(Schema schema) =>
-        row => StablePartitionHash.OfWholeRow(row, schema);
+    /// <summary>A whole-row partition function over <paramref name="schema"/> (DISTINCT's key). The delegate
+    /// captures only the schema (never a compiler context).</summary>
+    private static Func<StructuralRow, int> WholeRowPartition(Schema schema) => StablePartitionHash.WholeRow(schema);
 
     /// <summary>
     /// Compile <paramref name="plan"/> and re-shard it by <paramref name="partition"/> with a plain exchange
@@ -4267,7 +4396,7 @@ public static partial class PlanToCircuit
         // worker, then index by that key. At W<=1 `ExchangeIndex`/`ExchangeIndexJoin`
         // degrade to exactly `GroupProject(side, keyOf, row => row)` — byte-identical
         // to the pre-parallel emit (docs/design-structural-parallel.md §1).
-        int LeftPart(StructuralRow row) => StablePartitionHash.OfRow(row, leftIndices, leftKeySchema);
+        var leftPart = StablePartitionHash.Key(leftIndices, leftKeySchema);
         var leftKeyOf = KeyOf(codec, leftKeySchema, leftIndices);
         StructuralRow Combine(StructuralRow _, StructuralRow lrow, StructuralRow rrow) =>
             MergeRows(codec, joinedSchema, lrow, rrow, leftCount, rightCount);
@@ -4322,7 +4451,7 @@ public static partial class PlanToCircuit
             var shared = GetOrBuildSharedArrangement(
                 builder, ctx, plan, rightIndices, rightKeySchema,
                 new ArrangementKey(shareSource, string.Join(",", rightIndices)));
-            var leftIndexed = IndexSide(leftFiltered, leftPre, LeftPart, leftKeyOf);
+            var leftIndexed = IndexSide(leftFiltered, leftPre, leftPart, leftKeyOf);
             joined = EmitSharedRightInnerJoin(
                 builder, ctx, leftIndexed, shared.RightIndexed, shared.Arrangement, Combine, residualFn);
         }
@@ -4346,7 +4475,7 @@ public static partial class PlanToCircuit
             var rightFiltered = plan.AllowNullKeys || fuseIndexing || fuseExchange
                 ? right
                 : builder.Filter(right, row => HasNoNullKey(row, rightIndices));
-            int RightPart(StructuralRow row) => StablePartitionHash.OfRow(row, rightIndices, rightKeySchema);
+            var rightPart = StablePartitionHash.Key(rightIndices, rightKeySchema);
             var rightKeyOf = KeyOf(codec, rightKeySchema, rightIndices);
 
             // A cross join (no equi-key) has nothing to shard on. When the right side is
@@ -4382,13 +4511,13 @@ public static partial class PlanToCircuit
                 // wall to (docs/design-structural-parallel.md §15). At W<=1 each
                 // side still degrades to the identical GroupProject.
                 (leftIndexed, rightIndexed) = builder.ExchangeIndexJoin(
-                    leftFiltered, LeftPart, leftKeyOf,
-                    rightFiltered, RightPart, rightKeyOf);
+                    leftFiltered, leftPart, leftKeyOf,
+                    rightFiltered, rightPart, rightKeyOf);
             }
             else
             {
-                leftIndexed = IndexSide(leftFiltered, leftPre, LeftPart, leftKeyOf);
-                rightIndexed = IndexSide(rightFiltered, rightPre, RightPart, rightKeyOf);
+                leftIndexed = IndexSide(leftFiltered, leftPre, leftPart, leftKeyOf);
+                rightIndexed = IndexSide(rightFiltered, rightPre, rightPart, rightKeyOf);
             }
 
             var leftCodec = ctx.SnapshotCodecs?.CreateIndexedZSetTraceCodec(leftKeySchema, plan.Left.Schema);
@@ -4649,7 +4778,7 @@ public static partial class PlanToCircuit
         var leftPartition = ctx.Workers > 1 && !leftProjects ? ctx.GetPartition(left) : default;
         if (!broadcastRight && !fuseExchange)
         {
-            left = builder.Exchange(left, row => StablePartitionHash.OfRow(row, leftIndices, leftKeySchema));
+            left = builder.Exchange(left, StablePartitionHash.Key(leftIndices, leftKeySchema));
         }
 
         // NULL-keyed left rows can never find a match (NULL = anything is
@@ -4663,7 +4792,7 @@ public static partial class PlanToCircuit
                 builder,
                 left,
                 leftPre,
-                row => StablePartitionHash.OfRow(row, leftIndices, leftKeySchema),
+                StablePartitionHash.Key(leftIndices, leftKeySchema),
                 KeyOf(codec, leftKeySchema, leftIndices));
         }
         else if (fuseLeft)
@@ -4694,7 +4823,7 @@ public static partial class PlanToCircuit
                 builder,
                 validKeyRight,
                 rightPre,
-                row => StablePartitionHash.OfRow(row, rightIndices, rightKeySchema),
+                StablePartitionHash.Key(rightIndices, rightKeySchema),
                 KeyOf(codec, rightKeySchema, rightIndices));
 
         var leftCodec = ctx.SnapshotCodecs?.CreateIndexedZSetTraceCodec(leftKeySchema, plan.Left.Schema);
@@ -4810,11 +4939,11 @@ public static partial class PlanToCircuit
         // matched pair is produced on the worker its key hashes to. GroupProject at W<=1.
         var leftIndexed = builder.ExchangeIndex(
             validKeyLeft,
-            row => StablePartitionHash.OfRow(row, leftIndices, leftKeySchema),
+            StablePartitionHash.Key(leftIndices, leftKeySchema),
             KeyOf(codec, leftKeySchema, leftIndices));
         var rightIndexed = builder.ExchangeIndex(
             validKeyRight,
-            row => StablePartitionHash.OfRow(row, rightIndices, rightKeySchema),
+            StablePartitionHash.Key(rightIndices, rightKeySchema),
             KeyOf(codec, rightKeySchema, rightIndices));
 
         // Push the residual INTO the inner join's combine (flat path) instead of
@@ -4845,7 +4974,7 @@ public static partial class PlanToCircuit
         // Matched rows sit on the worker their (left = right) equi-key hashes to; the left
         // columns lead the joined row.
         var matchedPlace = ctx.Workers > 1
-            ? new ReshardPlacement.Hash(row => StablePartitionHash.OfRow(row, leftIndices, leftKeySchema))
+            ? new ReshardPlacement.Hash(StablePartitionHash.Key(leftIndices, leftKeySchema))
             : null;
 
         var parts = new List<Stream<ZSet<StructuralRow, Z64>>> { matched };
@@ -4966,8 +5095,8 @@ public static partial class PlanToCircuit
         // at W<=1. The final Difference subtracts the semi rows from the UNshuffled
         // `side`; it is linear, so a row and its cancelling semi row may sit on
         // different workers.
-        int WholeRowPart(StructuralRow row) => StablePartitionHash.OfWholeRow(row, sideSchema);
-        projected = builder.Exchange(projected, WholeRowPart);
+        var wholeRowPart = StablePartitionHash.WholeRow(sideSchema);
+        projected = builder.Exchange(projected, wholeRowPart);
 
         // Collapse the per-match multiplicity: a preserved row that matched k
         // rows must be subtracted exactly once, not k times. Weights here are
@@ -4981,7 +5110,7 @@ public static partial class PlanToCircuit
         // Both sides are keyed by the whole row with an empty value: the row is the key, so each
         // trace holds it once (docs/design-flat-trace-state.md §3.26).
         var sideIndexed = builder.GroupProject<StructuralRow, StructuralRow, StructuralRow, Z64>(
-            builder.Exchange(side, WholeRowPart), static row => row, static _ => s_noValue);
+            builder.Exchange(side, wholeRowPart), static row => row, static _ => s_noValue);
         var distinctIndexed = builder.GroupProject<StructuralRow, StructuralRow, StructuralRow, Z64>(
             distinct, static row => row, static _ => s_noValue);
 
@@ -5031,7 +5160,7 @@ public static partial class PlanToCircuit
         // Parallel: the mirror of LEFT JOIN. Shuffle the whole preserved (right)
         // side by its key hash before the NULL-key split, and the probed (left) side
         // by the same key inside ExchangeIndex. Identity / GroupProject at W<=1.
-        right = builder.Exchange(right, row => StablePartitionHash.OfRow(row, rightIndices, rightKeySchema));
+        right = builder.Exchange(right, StablePartitionHash.Key(rightIndices, rightKeySchema));
 
         // NULL-keyed right rows bypass the join and emit as unmatched.
         // NULL-keyed left rows can never match and are dropped.
@@ -5043,7 +5172,7 @@ public static partial class PlanToCircuit
         var codec = ctx.Codec;
         var leftIndexed = builder.ExchangeIndex(
             validKeyLeft,
-            row => StablePartitionHash.OfRow(row, leftIndices, leftKeySchema),
+            StablePartitionHash.Key(leftIndices, leftKeySchema),
             KeyOf(codec, leftKeySchema, leftIndices));
         var rightIndexed = builder.GroupProject(
             validKeyRight,
@@ -5136,11 +5265,11 @@ public static partial class PlanToCircuit
         // column set co-locates every row. GroupProject at W<=1.
         var leftIndexed = builder.ExchangeIndex(
             validKeyLeft,
-            row => StablePartitionHash.OfRow(row, leftIndices, leftKeySchema),
+            StablePartitionHash.Key(leftIndices, leftKeySchema),
             KeyOf(codec, leftKeySchema, leftIndices));
         var rightIndexed = builder.ExchangeIndex(
             validKeyRight,
-            row => StablePartitionHash.OfRow(row, rightIndices, rightKeySchema),
+            StablePartitionHash.Key(rightIndices, rightKeySchema),
             KeyOf(codec, rightKeySchema, rightIndices));
 
         var leftCodec = ctx.SnapshotCodecs?.CreateIndexedZSetTraceCodec(leftKeySchema, plan.Left.Schema);
@@ -5181,200 +5310,697 @@ public static partial class PlanToCircuit
         }
 
         return codec.AdoptRow(schema, vs);
-    }    // ---- Recursive CTE ----
-    //
-    // The recursive CTE compiles onto the Core nested-circuit (fixpoint)
-    // primitive: the base and step subplans are wired as real Z-set operators
-    // inside a NestedScopeBuilder, the self-reference resolves to the loop's
-    // feedback stream, and each referenced base table is imported once. The
-    // SemiNaiveFixpointOperator preserves the fixpoint across ticks and updates
-    // it incrementally — semi-naive extension on inserts, delete-and-re-derive
-    // on deletes — through the reusable Core construct rather than a bespoke
-    // evaluation loop.
-    //
-    // Restrictions (v1):
-    //   - body may reference only base tables (ScanPlan) and the self-ref.
-    //     Other CTE references are rejected here.
-    //   - body may not contain aggregates, subqueries, outer joins, or
-    //     nested recursive CTEs. CompileRecursiveBody rejects anything else.
-
-    private static Stream<ZSet<StructuralRow, Z64>> CompileRecursiveCte(
-        CircuitBuilder builder,
-        RecursiveCtePlan plan,
-        CompileContext ctx) =>
-        CompileRecursiveCteFixpoint(
-            builder, plan, ctx.Scans, ctx.TableSchemas, ctx.Codec, ctx.SnapshotCodecs,
-            RecursiveSpineConfig(ctx.Options));
-
-    /// <summary>
-    /// Spine import-trace config for a recursive CTE when the query is compiled
-    /// in <see cref="TraceFamily.Spine"/> mode — the import integrals get the
-    /// same LSM trace family as every other stateful site (structural rows are
-    /// ordered by <see cref="StructuralRowComparer"/>); null for flat mode.
-    /// </summary>
-    internal static SpineImportConfig<StructuralRow>? RecursiveSpineConfig(CompileOptions options) =>
-        options.TraceFamily == TraceFamily.Spine
-            ? new SpineImportConfig<StructuralRow>(StructuralRowComparer.Instance, options.Compaction)
-            : null;
-
-    /// <summary>
-    /// Build the recursive CTE on the Core nested-circuit (fixpoint) primitive.
-    /// Shared by the structural compile and the typed fast path (which compiles
-    /// the recursive body structurally and lifts the output to typed at the
-    /// boundary), so the iteration loop is identical on both.
-    /// </summary>
-    internal static Stream<ZSet<StructuralRow, Z64>> CompileRecursiveCteFixpoint(
-        CircuitBuilder builder,
-        RecursiveCtePlan plan,
-        IReadOnlyDictionary<string, Stream<ZSet<StructuralRow, Z64>>> scans,
-        IReadOnlyDictionary<string, Schema> tableSchemas,
-        IRowCodec<StructuralRow> codec,
-        ISqlSnapshotCodecs? snapshotCodecs,
-        SpineImportConfig<StructuralRow>? spineConfig = null)
-    {
-        var bodyCtx = new RecursiveBodyCtx(scans, tableSchemas, codec, snapshotCodecs);
-
-        // Result codec persists the previous-tick fixpoint; per-import codecs
-        // are built lazily as base tables are imported in CompileRecursiveBody.
-        var resultCodec = snapshotCodecs?.CreateZSetTraceCodec(plan.Schema);
-
-        // R = distinct(base ∪ step(R)). The driver preserves R across ticks and
-        // updates it incrementally (semi-naive inserts, DRED deletes); both
-        // subplans share one import per base table, and the operator applies the
-        // set-collapse, so base and step are returned raw.
-        return builder.SemiNaiveFixpoint<StructuralRow>(
-            (scope, recRef) =>
-            {
-                var imports = new Dictionary<string, Stream<ZSet<StructuralRow, Z64>>>(StringComparer.Ordinal);
-                var baseStream = CompileRecursiveBody(scope, recRef, plan.BasePlan, plan.SelfRef, bodyCtx, imports);
-                var stepStream = CompileRecursiveBody(scope, recRef, plan.RecursivePlan, plan.SelfRef, bodyCtx, imports);
-                return (baseStream, stepStream);
-            },
-            resultCodec,
-            spineConfig);
     }
 
-    /// <summary>Inputs the recursive-body compiler threads through its recursion.</summary>
-    private sealed record RecursiveBodyCtx(
-        IReadOnlyDictionary<string, Stream<ZSet<StructuralRow, Z64>>> Scans,
-        IReadOnlyDictionary<string, Schema> TableSchemas,
-        IRowCodec<StructuralRow> Codec,
-        ISqlSnapshotCodecs? SnapshotCodecs);
+    // ---- Recursion ----
+    //
+    // A recursive loop (RecursiveLoop: the plan of WITH RECURSIVE) compiles onto the nested circuit
+    // (NestedOperators.Nested, docs/design-nested-circuit.md), once however many RecursivePlans read
+    // it. Whatever the bodies read that does not depend on the loop's relations compiles in front of
+    // the loop with the whole compiler and enters it as an import (δ₀); only the part that reads a
+    // relation is built of the nested scope's operators (LoopBodyCompiler). Each relation is a
+    // variable defined by its body, iterated from the empty relation; a body reads the relations
+    // before it at their new value (their bodies' streams of the same iteration) and itself and the
+    // relations after it at their current value (the variables), and the loop exports each body.
 
-    /// <summary>
-    /// Wire one recursive-body subplan (base or step) into the nested scope,
-    /// reproducing the structural-compile row semantics: <see cref="ScanPlan"/>
-    /// imports a base table (once, via <paramref name="imports"/>), the self-ref
-    /// <see cref="CteScanPlan"/> resolves to <paramref name="recRef"/>, and
-    /// Filter / Project / Inner-Join / UnionAll map to the scope's operators.
-    /// </summary>
-    private static Stream<ZSet<StructuralRow, Z64>> CompileRecursiveBody(
-        NestedScopeBuilder<StructuralRow> scope,
-        Stream<ZSet<StructuralRow, Z64>> recRef,
-        LogicalPlan plan,
-        CteRef selfRef,
-        RecursiveBodyCtx ctx,
-        Dictionary<string, Stream<ZSet<StructuralRow, Z64>>> imports)
+    private static Stream<ZSet<StructuralRow, Z64>> CompileRecursive(
+        CircuitBuilder builder,
+        RecursivePlan plan,
+        CompileContext ctx)
     {
-        var codec = ctx.Codec;
-        switch (plan)
+        if (!ctx.LoopCache.TryGetValue(plan.Loop, out var exports))
         {
-            case ScanPlan s:
+            exports = CompileLoop(builder, plan.Loop, ctx);
+            ctx.LoopCache[plan.Loop] = exports;
+        }
+
+        return exports[plan.Index];
+    }
+
+    private static IReadOnlyList<Stream<ZSet<StructuralRow, Z64>>> CompileLoop(
+        CircuitBuilder builder,
+        RecursiveLoop loop,
+        CompileContext ctx)
+    {
+        var reads = new LoopReads(loop);
+
+        // Every largest subplan of the bodies that reads no relation of the loop compiles here, in
+        // front of the loop, and enters it as an import.
+        var hoisted = new Dictionary<LogicalPlan, Stream<ZSet<StructuralRow, Z64>>>(ReferenceEqualityComparer.Instance);
+        var visitedCtes = new HashSet<CteRef>();
+        foreach (var relation in loop.Relations)
+        {
+            Hoist(relation.Body);
+        }
+
+        var global = ctx.Options.ResolvedRecursionLimit;
+        var options = new NestedLoopOptions
+        {
+            Rounds = loop.Rounds,
+            MaxIterations = loop.ErrorLimit ?? (loop.Rounds is { } rounds ? Math.Max(rounds, global) : global),
+            Name = string.Join(", ", loop.Relations.Select(r => r.Ref.Name)),
+        };
+
+        return builder.Nested(scope => new LoopBodyCompiler(builder, scope, loop, hoisted, ctx).Build(), options);
+
+        void Hoist(LogicalPlan p)
+        {
+            if (!reads.Reads(p))
             {
-                if (imports.TryGetValue(s.TableName, out var cached))
+                if (!hoisted.ContainsKey(p))
                 {
-                    return cached;
+                    hoisted[p] = CompilePlan(builder, p, ctx);
                 }
 
-                var snapshotCodec = ctx.SnapshotCodecs?.CreateZSetTraceCodec(ctx.TableSchemas[s.TableName]);
-                var inner = scope.Import(ctx.Scans[s.TableName], s.TableName, snapshotCodec);
-                imports[s.TableName] = inner;
-                return inner;
+                return;
             }
 
-            case CteScanPlan c when ReferenceEquals(c.Cte, selfRef):
-                return recRef;
-
-            case CteScanPlan c:
-                throw new InvalidOperationException(
-                    $"recursive CTE body cannot reference other CTE '{c.Cte.Name}' in v1");
-
-            case FilterPlan f:
+            switch (p)
             {
-                var input = CompileRecursiveBody(scope, recRef, f.Input, selfRef, ctx, imports);
-                var predicate = ExpressionCompiler.CompilePredicate(f.Predicate);
-                return scope.Filter(input, row => predicate(row));
-            }
-
-            case ProjectPlan p:
-            {
-                var input = CompileRecursiveBody(scope, recRef, p.Input, selfRef, ctx, imports);
-                var delegates = new Func<IReadOnlyList<object?>, object?>[p.Projections.Count];
-                for (var i = 0; i < p.Projections.Count; i++)
-                {
-                    delegates[i] = ExpressionCompiler.CompileScalar(p.Projections[i].Expression);
-                }
-
-                var outSchema = p.Schema;
-                return scope.Map(input, row =>
-                {
-                    var vs = new object?[delegates.Length];
-                    for (var i = 0; i < delegates.Length; i++)
+                case CteScanPlan c when loop.IndexOf(c.Cte) >= 0:
+                    return;
+                case CteScanPlan c:
+                    // An ordinary CTE that reads the loop compiles inside it, in place.
+                    if (visitedCtes.Add(c.Cte))
                     {
-                        vs[i] = delegates[i](row);
+                        Hoist(c.Cte.Plan);
                     }
 
-                    return codec.AdoptRow(outSchema, vs);
-                });
+                    return;
+                case RecursivePlan:
+                    throw new InvalidOperationException(
+                        "a recursive query inside a recursive body that reads the outer recursion is not supported");
+                default:
+                    ForEachChild(p, Hoist);
+                    return;
             }
-
-            case JoinPlan { JoinType: DbspNet.Sql.Parser.Ast.JoinType.Inner } j:
-            {
-                var left = CompileRecursiveBody(scope, recRef, j.Left, selfRef, ctx, imports);
-                var right = CompileRecursiveBody(scope, recRef, j.Right, selfRef, ctx, imports);
-                var (leftIndices, rightIndices) = ExtractEquiKeyIndices(j);
-
-                // INNER: NULL-keyed rows never match (mirrors CompileInnerJoin).
-                var leftFiltered = j.AllowNullKeys ? left : scope.Filter(left, row => HasNoNullKey(row, leftIndices));
-                var rightFiltered = j.AllowNullKeys ? right : scope.Filter(right, row => HasNoNullKey(row, rightIndices));
-
-                var leftKeySchema = j.Left.Schema.SubsetByIndex(leftIndices);
-                var rightKeySchema = j.Right.Schema.SubsetByIndex(rightIndices);
-                var joinedSchema = j.Schema;
-                var leftCount = j.Left.Schema.Count;
-                var rightCount = j.Right.Schema.Count;
-
-                var joined = scope.Join(
-                    leftFiltered,
-                    rightFiltered,
-                    leftKey: KeyOf(codec, leftKeySchema, leftIndices),
-                    rightKey: KeyOf(codec, rightKeySchema, rightIndices),
-                    combine: (lrow, rrow) => MergeRows(codec, joinedSchema, lrow, rrow, leftCount, rightCount));
-
-                if (j.Residual is { } residual)
-                {
-                    var residualPredicate = ExpressionCompiler.CompilePredicate(residual);
-                    joined = scope.Filter(joined, row => residualPredicate(row));
-                }
-
-                return joined;
-            }
-
-            case UnionAllPlan u:
-            {
-                var result = CompileRecursiveBody(scope, recRef, u.Branches[0], selfRef, ctx, imports);
-                for (var i = 1; i < u.Branches.Count; i++)
-                {
-                    result = scope.Union(result, CompileRecursiveBody(scope, recRef, u.Branches[i], selfRef, ctx, imports));
-                }
-
-                return result;
-            }
-
-            default:
-                throw new InvalidOperationException(
-                    $"{plan.GetType().Name} is not supported inside a recursive CTE body");
         }
+    }
+
+    /// <summary>A cache of compiled loops, by loop (<see cref="CompileContext.LoopCache"/>).</summary>
+    internal static Dictionary<RecursiveLoop, IReadOnlyList<Stream<ZSet<StructuralRow, Z64>>>> NewLoopCache() =>
+        new(ReferenceEqualityComparer.Instance);
+
+    /// <summary>
+    /// The typed fast path's way into recursion: a loop, and whatever it reads, compile structurally
+    /// over the boundary's structural scans (the typed compiler lifts the exports), each loop once,
+    /// into <c>loopCache</c>: when the typed attempt fails afterwards, the structural compile that
+    /// replaces it finds the loop there instead of building a second one beside it.
+    /// </summary>
+    internal sealed class BoundaryLoops
+    {
+        private readonly CircuitBuilder _builder;
+        private readonly CompileContext _ctx;
+
+        internal BoundaryLoops(
+            CircuitBuilder builder,
+            LogicalPlan root,
+            IReadOnlyDictionary<string, Stream<ZSet<StructuralRow, Z64>>> scans,
+            ISqlSnapshotCodecs? snapshotCodecs,
+            CompileOptions options,
+            Dictionary<RecursiveLoop, IReadOnlyList<Stream<ZSet<StructuralRow, Z64>>>> loopCache)
+        {
+            _builder = builder;
+            var tableSchemas = CollectScans(root).Scans.ToDictionary(kv => kv.Key, kv => kv.Value.Schema, StringComparer.Ordinal);
+            _ctx = new CompileContext(
+                scans,
+                tableSchemas,
+                StructuralRowCodec.Instance,
+                snapshotCodecs,
+                options,
+                MonotonicityAnalyzer.Analyze(root),
+                new Dictionary<LatenessSource, IFrontier>(),
+                System.Collections.Immutable.ImmutableHashSet<ArrangementKey>.Empty)
+            {
+                LoopCache = loopCache,
+            };
+        }
+
+        public Stream<ZSet<StructuralRow, Z64>> Compile(RecursivePlan plan) => CompileRecursive(_builder, plan, _ctx);
+    }
+
+    /// <summary>Which subplans read a relation of a loop (memoized by reference).</summary>
+    internal sealed class LoopReads(RecursiveLoop loop)
+    {
+        private readonly Dictionary<LogicalPlan, bool> _memo = new(ReferenceEqualityComparer.Instance);
+
+        public bool Reads(LogicalPlan plan)
+        {
+            if (_memo.TryGetValue(plan, out var known))
+            {
+                return known;
+            }
+
+            // Assumed false while it is computed: a cycle (another loop's bodies reading that loop)
+            // adds nothing.
+            _memo[plan] = false;
+            var result = plan switch
+            {
+                CteScanPlan c => loop.IndexOf(c.Cte) >= 0 || Reads(c.Cte.Plan),
+                RecursivePlan r => r.Loop.Relations.Any(relation => Reads(relation.Body)),
+                _ => AnyChild(plan),
+            };
+            _memo[plan] = result;
+            return result;
+        }
+
+        private bool AnyChild(LogicalPlan plan)
+        {
+            var any = false;
+            ForEachChild(plan, child => any |= Reads(child));
+            return any;
+        }
+    }
+
+    /// <summary>
+    /// Builds a loop's bodies of the nested scope's operators: the subplans that read a relation;
+    /// everything else arrives compiled (<c>hoisted</c>) and is imported once per stream.
+    /// </summary>
+    private sealed class LoopBodyCompiler(
+        CircuitBuilder builder,
+        NestedScope scope,
+        RecursiveLoop loop,
+        IReadOnlyDictionary<LogicalPlan, Stream<ZSet<StructuralRow, Z64>>> hoisted,
+        CompileContext ctx)
+    {
+        private readonly Dictionary<Stream<ZSet<StructuralRow, Z64>>, NestedStream<StructuralRow>> _imports =
+            new(ReferenceEqualityComparer.Instance);
+
+        // The value each relation is read at by the body being compiled.
+        private readonly Dictionary<CteRef, NestedStream<StructuralRow>> _relations = new(ReferenceEqualityComparer.Instance);
+
+        // Ordinary CTEs that read the loop, compiled once per body (what they read depends on it).
+        private readonly Dictionary<CteRef, NestedStream<StructuralRow>> _ctes = new(ReferenceEqualityComparer.Instance);
+
+        // Every subplan compiled once per body, by reference: the resolver shares nodes (EXCEPT reads
+        // its left side twice, the single-row guard and NOT IN their subquery), and compiling each
+        // occurrence doubled the operators and their state per sharing. Per body, as a subplan that
+        // reads a relation reads it at another value in the next body.
+        private readonly Dictionary<LogicalPlan, NestedStream<StructuralRow>> _plans = new(ReferenceEqualityComparer.Instance);
+
+        private IRowCodec<StructuralRow> Codec => ctx.Codec;
+
+        public IReadOnlyList<Stream<ZSet<StructuralRow, Z64>>> Build()
+        {
+            var relations = loop.Relations;
+            var variables = new NestedVariable<StructuralRow>[relations.Count];
+            for (var k = 0; k < relations.Count; k++)
+            {
+                variables[k] = scope.Variable<StructuralRow>();
+                _relations[relations[k].Ref] = variables[k].Stream;
+            }
+
+            var bodies = new NestedStream<StructuralRow>[relations.Count];
+            for (var k = 0; k < relations.Count; k++)
+            {
+                _ctes.Clear();
+                _plans.Clear();
+                bodies[k] = Compile(relations[k].Body);
+                variables[k].Define(bodies[k]);
+
+                // The bodies after this one read its new value.
+                _relations[relations[k].Ref] = bodies[k];
+            }
+
+            return [.. bodies.Select(scope.Export)];
+        }
+
+        private NestedStream<StructuralRow> Compile(LogicalPlan plan)
+        {
+            if (hoisted.TryGetValue(plan, out var outer))
+            {
+                if (!_imports.TryGetValue(outer, out var imported))
+                {
+                    imported = scope.Import(outer);
+                    _imports[outer] = imported;
+                }
+
+                return imported;
+            }
+
+            if (!_plans.TryGetValue(plan, out var compiled))
+            {
+                compiled = CompileNode(plan);
+                _plans[plan] = compiled;
+            }
+
+            return compiled;
+        }
+
+        private NestedStream<StructuralRow> CompileNode(LogicalPlan plan)
+        {
+            switch (plan)
+            {
+                case CteScanPlan c when _relations.TryGetValue(c.Cte, out var relation):
+                    return relation;
+
+                case CteScanPlan c:
+                {
+                    if (!_ctes.TryGetValue(c.Cte, out var body))
+                    {
+                        body = Compile(c.Cte.Plan);
+                        _ctes[c.Cte] = body;
+                    }
+
+                    return body;
+                }
+
+                case FilterPlan f:
+                {
+                    var input = Compile(f.Input);
+                    var predicate = ExpressionCompiler.CompilePredicate(f.Predicate);
+                    return scope.Filter(input, row => predicate(row));
+                }
+
+                case ProjectPlan p:
+                {
+                    var input = Compile(p.Input);
+                    var delegates = new Func<IReadOnlyList<object?>, object?>[p.Projections.Count];
+                    for (var i = 0; i < p.Projections.Count; i++)
+                    {
+                        delegates[i] = ExpressionCompiler.CompileScalar(p.Projections[i].Expression);
+                    }
+
+                    var codec = Codec;
+                    var outSchema = p.Schema;
+                    return scope.Map(input, row =>
+                    {
+                        var vs = new object?[delegates.Length];
+                        for (var i = 0; i < delegates.Length; i++)
+                        {
+                            vs[i] = delegates[i](row);
+                        }
+
+                        return codec.AdoptRow(outSchema, vs);
+                    });
+                }
+
+                case UnionAllPlan u:
+                {
+                    var result = Compile(u.Branches[0]);
+                    for (var i = 1; i < u.Branches.Count; i++)
+                    {
+                        result = scope.Plus(result, Compile(u.Branches[i]));
+                    }
+
+                    return result;
+                }
+
+                case DistinctPlan d:
+                    return scope.Distinct(Compile(d.Input), RowCodec(d.Schema));
+
+                case JoinPlan j:
+                    return OuterJoin(j);
+
+                case DifferencePlan diff:
+                    return scope.Minus(Compile(diff.Left), Compile(diff.Right));
+
+                case AggregatePlan a:
+                    return Aggregate(a);
+
+                case SemiJoinPlan sj:
+                    return SemiJoin(sj);
+
+                case ScalarSubqueryJoinPlan s:
+                {
+                    var current = Compile(s.Input);
+                    var currentSchema = s.Input.Schema;
+                    foreach (var sub in s.Subqueries)
+                    {
+                        var codec = Codec;
+                        current = LeftJoin(
+                            current,
+                            Compile(sub),
+                            static _ => s_unitKey,
+                            static _ => s_unitKey,
+                            (outerRow, scalarRow) => AppendColumn(codec, null, outerRow, scalarRow[0]),
+                            outerRow => AppendColumn(codec, null, outerRow, null),
+                            currentSchema,
+                            sub.Schema,
+                            Schema.Empty);
+                        currentSchema = currentSchema.Concat(sub.Schema);
+                    }
+
+                    return current;
+                }
+
+                case CorrelatedScalarSubqueryJoinPlan c:
+                    return CorrelatedScalarSubquery(c);
+
+                case WindowAggregatePlan or WindowOffsetPlan:
+                    throw Unsupported("a window function");
+
+                case AsofJoinPlan:
+                    throw Unsupported("an ASOF join");
+
+                case TopKPlan or PartitionedTopKPlan or PartitionedRankPlan:
+                    throw Unsupported("ORDER BY … LIMIT or a ranking (ROW_NUMBER, RANK, DENSE_RANK)");
+
+                case TemporalFilterPlan:
+                    throw Unsupported("a filter on NOW()");
+
+                case UnnestPlan u:
+                    return scope.FlatMap(Compile(u.Input), UnnestRows(u, Codec));
+
+                case RecursivePlan:
+                    throw Unsupported("a recursive query nested in a recursive body");
+
+                default:
+                    throw Unsupported(plan.GetType().Name);
+            }
+        }
+
+        private InvalidOperationException Unsupported(string what) =>
+            new($"{what} is not supported where it reads the recursion (in the recursive body of '{Names()}')");
+
+        /// <summary>
+        /// An outer join as the operator-free template does it outside
+        /// (<see cref="CompileOuterJoinWithResidual"/>): the inner join with its residual, plus each
+        /// preserved side's rows that made no matched pair, NULL-padded. A preserved row with a NULL
+        /// key matches nothing and is padded.
+        /// </summary>
+        private NestedStream<StructuralRow> OuterJoin(JoinPlan j)
+        {
+            var left = Compile(j.Left);
+            var right = Compile(j.Right);
+            var (leftIndices, rightIndices) = ExtractEquiKeyIndices(j);
+            var codec = Codec;
+            var joinedSchema = j.Schema;
+            var leftCount = j.Left.Schema.Count;
+            var rightCount = j.Right.Schema.Count;
+
+            // INNER: NULL-keyed rows never match (as CompileInnerJoin); an outer join's equi-keys
+            // never match NULL either.
+            var allowNull = j.AllowNullKeys && j.JoinType == DbspNet.Sql.Parser.Ast.JoinType.Inner;
+            var matched = scope.Join(
+                allowNull ? left : scope.Filter(left, row => HasNoNullKey(row, leftIndices)),
+                allowNull ? right : scope.Filter(right, row => HasNoNullKey(row, rightIndices)),
+                leftKey: KeyOf(codec, j.Left.Schema.SubsetByIndex(leftIndices), leftIndices),
+                rightKey: KeyOf(codec, j.Right.Schema.SubsetByIndex(rightIndices), rightIndices),
+                combine: (lrow, rrow) => MergeRows(codec, joinedSchema, lrow, rrow, leftCount, rightCount),
+                leftCodec: RowCodec(j.Left.Schema),
+                rightCodec: RowCodec(j.Right.Schema));
+
+            if (j.Residual is { } residual)
+            {
+                var residualPredicate = ExpressionCompiler.CompilePredicate(residual);
+                matched = scope.Filter(matched, row => residualPredicate(row));
+            }
+
+            if (j.JoinType == DbspNet.Sql.Parser.Ast.JoinType.Inner)
+            {
+                return matched;
+            }
+
+            var result = matched;
+            if (j.JoinType is DbspNet.Sql.Parser.Ast.JoinType.LeftOuter or DbspNet.Sql.Parser.Ast.JoinType.FullOuter)
+            {
+                var unmatched = Unmatched(left, matched, joinedSchema, j.Left.Schema, offset: 0);
+                result = scope.Plus(result, scope.Map(unmatched, row => NullPadRight(codec, joinedSchema, row, leftCount, rightCount)));
+            }
+
+            if (j.JoinType is DbspNet.Sql.Parser.Ast.JoinType.RightOuter or DbspNet.Sql.Parser.Ast.JoinType.FullOuter)
+            {
+                var unmatched = Unmatched(right, matched, joinedSchema, j.Right.Schema, offset: leftCount);
+                result = scope.Plus(result, scope.Map(unmatched, row => NullPadLeft(codec, joinedSchema, row, leftCount, rightCount)));
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// The rows of a preserved side that made no matched pair (<see cref="UnmatchedPreservedRows"/>):
+        /// the side less its rows found, whole, among the matched pairs present (weight ≠ 0).
+        /// </summary>
+        private NestedStream<StructuralRow> Unmatched(
+            NestedStream<StructuralRow> side,
+            NestedStream<StructuralRow> matched,
+            Schema matchedSchema,
+            Schema sideSchema,
+            int offset)
+        {
+            var codec = Codec;
+            var width = sideSchema.Count;
+            var present = scope.Plus(
+                scope.Distinct(matched, RowCodec(matchedSchema)),
+                scope.Distinct(scope.Negate(matched), RowCodec(matchedSchema)));
+            var projected = scope.Map(present, row =>
+            {
+                var vs = new object?[width];
+                for (var i = 0; i < width; i++)
+                {
+                    vs[i] = row[offset + i];
+                }
+
+                return codec.AdoptRow(sideSchema, vs);
+            });
+            return scope.AntiJoin(side, projected, static row => row, static row => row, RowCodec(sideSchema), RowCodec(sideSchema));
+        }
+
+        /// <summary>
+        /// <c>outer ⟕ inner</c> on keys: every matching pair combined, and every outer row whose key
+        /// no inner row has, padded.
+        /// </summary>
+        private NestedStream<StructuralRow> LeftJoin(
+            NestedStream<StructuralRow> outer,
+            NestedStream<StructuralRow> inner,
+            Func<StructuralRow, StructuralRow> outerKey,
+            Func<StructuralRow, StructuralRow> innerKey,
+            Func<StructuralRow, StructuralRow, StructuralRow> combine,
+            Func<StructuralRow, StructuralRow> pad,
+            Schema outerSchema,
+            Schema innerSchema,
+            Schema keySchema)
+        {
+            var matched = scope.Join(outer, inner, outerKey, innerKey, combine, RowCodec(outerSchema), RowCodec(innerSchema));
+            var unmatched = scope.AntiJoin(outer, inner, outerKey, innerKey, RowCodec(outerSchema), RowCodec(keySchema));
+            return scope.Plus(matched, scope.Map(unmatched, pad));
+        }
+
+        /// <summary>
+        /// GROUP BY (or a global aggregate) as <see cref="CompileAggregate"/> builds it, on the
+        /// nested aggregate: rows keyed by the group key, the composite aggregator, rows
+        /// <c>[keys…, aggregates…]</c>. Without GROUP BY the empty-set row (COUNT 0, the rest NULL)
+        /// stands in for the aggregate's row whenever the input is empty
+        /// (<see cref="WithEmptySetRow"/>): <c>aggregate − map(aggregate → zero) + zero</c>, the zero
+        /// row a constant imported into the loop.
+        /// </summary>
+        private NestedStream<StructuralRow> Aggregate(AggregatePlan plan)
+        {
+            var input = Compile(plan.Input);
+            var codec = Codec;
+            var keyFns = new Func<IReadOnlyList<object?>, object?>[plan.GroupKeys.Count];
+            var groupKeyCols = new SchemaColumn[plan.GroupKeys.Count];
+            for (var i = 0; i < plan.GroupKeys.Count; i++)
+            {
+                keyFns[i] = ExpressionCompiler.CompileScalar(plan.GroupKeys[i]);
+                groupKeyCols[i] = new SchemaColumn("$gk" + i, plan.GroupKeys[i].Type);
+            }
+
+            var groupKeySchema = new Schema(groupKeyCols);
+            var aggs = new SqlAggregator[plan.Aggregates.Count];
+            var aggColumns = new SchemaColumn[plan.Aggregates.Count];
+            for (var i = 0; i < plan.Aggregates.Count; i++)
+            {
+                // Folded anew in every outer step from the group's history, so a DOUBLE sum is exact
+                // to come out the same each time (also after a restore, and as a fresh run's).
+                aggs[i] = BuildSqlAggregator(plan.Aggregates[i], exactDouble: true);
+                aggColumns[i] = new SchemaColumn("$agg" + i, plan.Aggregates[i].ResultType);
+            }
+
+            var aggOnlySchema = new Schema(aggColumns);
+            var composite = new CompositeAggregator(aggs, codec, aggOnlySchema);
+            var groupCount = plan.GroupKeys.Count;
+            var aggCount = plan.Aggregates.Count;
+
+            StructuralRow KeyRowOf(StructuralRow row)
+            {
+                var vs = new object?[keyFns.Length];
+                for (var i = 0; i < keyFns.Length; i++)
+                {
+                    vs[i] = keyFns[i](row);
+                }
+
+                return codec.AdoptRow(groupKeySchema, vs);
+            }
+
+            StructuralRow Flatten(StructuralRow key, StructuralRow aggRow)
+            {
+                var vs = new object?[groupCount + aggCount];
+                for (var i = 0; i < groupCount; i++)
+                {
+                    vs[i] = key[i];
+                }
+
+                for (var i = 0; i < aggCount; i++)
+                {
+                    vs[groupCount + i] = aggRow[i];
+                }
+
+                return codec.AdoptRow(null, vs);
+            }
+
+            var outputSchema = new Schema([.. groupKeySchema.Columns, .. aggOnlySchema.Columns]);
+            var aggregated = scope.Aggregate(
+                input,
+                KeyRowOf,
+                static row => row,
+                composite,
+                Flatten,
+                KeyedCodec(groupKeySchema, plan.Input.Schema),
+                KeyedCodec(groupKeySchema, outputSchema));
+
+            if (groupCount > 0 || aggCount == 0)
+            {
+                return aggregated;
+            }
+
+            var zero = codec.AdoptRow(null, EmptySetRow(plan));
+            var once = builder.Apply(
+                builder.FirstTick(1L, 0L),
+                w => w == 0 ? ZSet<StructuralRow, Z64>.Empty : ZSet.Singleton(zero, new Z64(w)));
+            var zeroInLoop = scope.Import(once);
+            return scope.Plus(scope.Minus(aggregated, scope.Map(aggregated, _ => zero)), zeroInLoop);
+        }
+
+        /// <summary>
+        /// IN / EXISTS and their negations as <see cref="CompileSemiJoin"/> builds them: the
+        /// subquery's distinct key tuples (none with a NULL), joined with the outer rows whose probe
+        /// has no NULL; the anti-join is the outer rows less the matched ones.
+        /// </summary>
+        private NestedStream<StructuralRow> SemiJoin(SemiJoinPlan plan)
+        {
+            if (plan.EquiKeys.Count == 0)
+            {
+                throw new InvalidOperationException("internal: SemiJoinPlan with no equi-keys");
+            }
+
+            var outer = Compile(plan.Input);
+            var subquery = Compile(plan.Subquery);
+            var codec = Codec;
+            var probeFns = new Func<IReadOnlyList<object?>, object?>[plan.EquiKeys.Count];
+            var innerIndices = new int[plan.EquiKeys.Count];
+            var keyCols = new SchemaColumn[plan.EquiKeys.Count];
+            for (var i = 0; i < plan.EquiKeys.Count; i++)
+            {
+                probeFns[i] = ExpressionCompiler.CompileScalar(plan.EquiKeys[i].OuterKey);
+                innerIndices[i] = plan.EquiKeys[i].InnerColumnIndex;
+                keyCols[i] = new SchemaColumn("__semi_key_" + i, plan.EquiKeys[i].Type, null);
+            }
+
+            var keySchema = new Schema(keyCols);
+            var keys = scope.Distinct(
+                scope.Map(subquery, row =>
+                {
+                    var vs = new object?[innerIndices.Length];
+                    for (var i = 0; i < innerIndices.Length; i++)
+                    {
+                        vs[i] = row[innerIndices[i]];
+                    }
+
+                    return codec.AdoptRow(keySchema, vs);
+                }),
+                RowCodec(keySchema));
+
+            StructuralRow ProbeKeyOf(StructuralRow row)
+            {
+                var vs = new object?[probeFns.Length];
+                for (var i = 0; i < probeFns.Length; i++)
+                {
+                    vs[i] = probeFns[i](row);
+                }
+
+                return codec.AdoptRow(keySchema, vs);
+            }
+
+            var nullSafe = NullSafeKeys(plan.EquiKeys);
+            var matched = scope.Join(
+                scope.Filter(outer, row => HasNoNullProbe(probeFns, nullSafe, row)),
+                scope.Filter(keys, row => HasNoNullKeyRow(row, nullSafe)),
+                ProbeKeyOf,
+                static key => key,
+                static (outerRow, _) => outerRow,
+                RowCodec(plan.Input.Schema),
+                RowCodec(keySchema));
+
+            return plan.IsAnti ? scope.Minus(outer, matched) : matched;
+        }
+
+        /// <summary>
+        /// A correlated scalar subquery as <see cref="CompileCorrelatedScalarSubqueryJoin"/> builds it:
+        /// a left join on the correlation key appending the scalar (the subquery's value over no rows on
+        /// no match, <see cref="EmptyScalar"/>); outer rows with a NULL in their key are padded directly.
+        /// </summary>
+        private NestedStream<StructuralRow> CorrelatedScalarSubquery(CorrelatedScalarSubqueryJoinPlan plan)
+        {
+            if (plan.CorrelationKeys.Count == 0)
+            {
+                throw new InvalidOperationException(
+                    "internal: CorrelatedScalarSubqueryJoinPlan with no correlation keys");
+            }
+
+            var outer = Compile(plan.Input);
+            var subquery = Compile(plan.Subquery);
+            var codec = Codec;
+            var joinedSchema = plan.Schema;
+            var probeFns = new Func<IReadOnlyList<object?>, object?>[plan.CorrelationKeys.Count];
+            var innerIndices = new int[plan.CorrelationKeys.Count];
+            var keyCols = new SchemaColumn[plan.CorrelationKeys.Count];
+            for (var i = 0; i < plan.CorrelationKeys.Count; i++)
+            {
+                probeFns[i] = ExpressionCompiler.CompileScalar(plan.CorrelationKeys[i].OuterKey);
+                innerIndices[i] = plan.CorrelationKeys[i].InnerColumnIndex;
+                keyCols[i] = new SchemaColumn("__corr_key_" + i, plan.CorrelationKeys[i].Type, null);
+            }
+
+            var keySchema = new Schema(keyCols);
+            var scalarColumnIndex = plan.ScalarColumnIndex;
+            var empty = EmptyScalar(plan);
+            var nullSafe = NullSafeKeys(plan.CorrelationKeys);
+            var validInner = scope.Filter(subquery, row => HasNoNullKey(row, innerIndices, nullSafe));
+
+            var matched = LeftJoin(
+                scope.Filter(outer, row => HasNoNullProbe(probeFns, nullSafe, row)),
+                validInner,
+                row =>
+                {
+                    var vs = new object?[probeFns.Length];
+                    for (var i = 0; i < probeFns.Length; i++)
+                    {
+                        vs[i] = probeFns[i](row);
+                    }
+
+                    return codec.AdoptRow(keySchema, vs);
+                },
+                row =>
+                {
+                    var vs = new object?[innerIndices.Length];
+                    for (var i = 0; i < innerIndices.Length; i++)
+                    {
+                        vs[i] = row[innerIndices[i]];
+                    }
+
+                    return codec.AdoptRow(keySchema, vs);
+                },
+                (outerRow, innerRow) => AppendColumn(codec, joinedSchema, outerRow, innerRow[scalarColumnIndex]),
+                outerRow => AppendColumn(codec, joinedSchema, outerRow, empty()),
+                plan.Input.Schema,
+                plan.Subquery.Schema,
+                keySchema);
+
+            var nullKeyOuter = scope.Map(
+                scope.Filter(outer, row => !HasNoNullProbe(probeFns, nullSafe, row)),
+                row => AppendColumn(codec, joinedSchema, row, empty()));
+            return scope.Plus(matched, nullKeyOuter);
+        }
+
+        private INestedKeyedCodec<StructuralRow, StructuralRow>? KeyedCodec(Schema keySchema, Schema valueSchema) =>
+            ctx.SnapshotCodecs is { } codecs ? NestedSqlCodecs.Keyed(codecs, keySchema, valueSchema) : null;
+
+        private INestedRowCodec<StructuralRow>? RowCodec(Schema schema) =>
+            ctx.SnapshotCodecs is { } codecs ? NestedSqlCodecs.Rows(codecs, schema) : null;
+
+        private string Names() => string.Join("', '", loop.Relations.Select(r => r.Ref.Name));
     }
 
     // ---- Scalar subquery cross-product ----
@@ -5455,8 +6081,8 @@ public static partial class PlanToCircuit
         // subquery rows ARE key tuples, so shuffle them before the Distinct (which must
         // see every copy of a tuple); the outer rows shuffle by their probe tuple inside
         // ExchangeIndex below. Identity / GroupProject at W<=1.
-        int KeyPart(StructuralRow keyRow) => StablePartitionHash.OfWholeRow(keyRow, keySchema);
-        subqueryProjected = builder.Exchange(subqueryProjected, KeyPart);
+        var keyPart = StablePartitionHash.WholeRow(keySchema);
+        subqueryProjected = builder.Exchange(subqueryProjected, keyPart);
 
         var keyPlace = ctx.Workers > 1 ? ReshardPlacement.WholeRow(keySchema) : null;
         var subqueryDistinct = EmitDistinct(
@@ -5466,8 +6092,9 @@ public static partial class PlanToCircuit
 
         // Filter NULL probes (NULL = anything is NULL, never TRUE in WHERE)
         // and NULL inner-key tuples (same reason).
-        var outerNonNull = builder.Filter(outer, row => HasNoNullProbe(probeFns, row));
-        var subqNonNull = builder.Filter(subqueryDistinct, row => HasNoNullKeyRow(row));
+        var nullSafe = NullSafeKeys(plan.EquiKeys);
+        var outerNonNull = builder.Filter(outer, row => HasNoNullProbe(probeFns, nullSafe, row));
+        var subqNonNull = builder.Filter(subqueryDistinct, row => HasNoNullKeyRow(row, nullSafe));
 
         StructuralRow ProbeKeyOf(StructuralRow row)
         {
@@ -5481,7 +6108,7 @@ public static partial class PlanToCircuit
         }
 
         var outerIndexed = builder.ExchangeIndex<StructuralRow, StructuralRow, Z64>(
-            outerNonNull, row => KeyPart(ProbeKeyOf(row)), ProbeKeyOf);
+            outerNonNull, row => keyPart(ProbeKeyOf(row)), ProbeKeyOf);
         // The subquery's distinct key tuples are the keys; the value would repeat them, so it is
         // empty (docs/design-flat-trace-state.md §3.26).
         var subqIndexed = builder.GroupProject<StructuralRow, StructuralRow, StructuralRow, Z64>(
@@ -5543,12 +6170,25 @@ public static partial class PlanToCircuit
         return indices;
     }
 
+    /// <summary>Which of <paramref name="keys"/> match NULL to NULL (<see cref="SemiJoinEqui.NullSafe"/>); a
+    /// NULL in any other key matches nothing, so a row with one is not joined.</summary>
+    internal static bool[] NullSafeKeys(IReadOnlyList<SemiJoinEqui> keys)
+    {
+        var nullSafe = new bool[keys.Count];
+        for (var i = 0; i < nullSafe.Length; i++)
+        {
+            nullSafe[i] = keys[i].NullSafe;
+        }
+
+        return nullSafe;
+    }
+
     private static bool HasNoNullProbe(
-        Func<IReadOnlyList<object?>, object?>[] probeFns, StructuralRow row)
+        Func<IReadOnlyList<object?>, object?>[] probeFns, bool[] nullSafe, StructuralRow row)
     {
         for (var i = 0; i < probeFns.Length; i++)
         {
-            if (probeFns[i](row) is null)
+            if (!nullSafe[i] && probeFns[i](row) is null)
             {
                 return false;
             }
@@ -5557,11 +6197,25 @@ public static partial class PlanToCircuit
         return true;
     }
 
-    private static bool HasNoNullKeyRow(StructuralRow row)
+    private static bool HasNoNullKeyRow(StructuralRow row, bool[] nullSafe)
     {
         for (var i = 0; i < row.Count; i++)
         {
-            if (row[i] is null)
+            if (!nullSafe[i] && row[i] is null)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>Whether the row's key columns <paramref name="indices"/> hold no NULL, a null-safe one aside.</summary>
+    private static bool HasNoNullKey(StructuralRow row, int[] indices, bool[] nullSafe)
+    {
+        for (var i = 0; i < indices.Length; i++)
+        {
+            if (!nullSafe[i] && row[indices[i]] is null)
             {
                 return false;
             }
@@ -5673,23 +6327,13 @@ public static partial class PlanToCircuit
         // Outer rows with a NULL component in the correlation key tuple
         // can never match (NULL = anything is NULL); route them to the
         // padded branch directly rather than through the join.
-        var validKeyOuter = builder.Filter(outer, row => HasNoNullProbe(probeFns, row));
-        var nullKeyOuter = builder.Filter(outer, row => !HasNoNullProbe(probeFns, row));
+        var nullSafe = NullSafeKeys(plan.CorrelationKeys);
+        var validKeyOuter = builder.Filter(outer, row => HasNoNullProbe(probeFns, nullSafe, row));
+        var nullKeyOuter = builder.Filter(outer, row => !HasNoNullProbe(probeFns, nullSafe, row));
 
         // Drop inner rows whose correlation tuple has any NULL — they
-        // wouldn't match a non-NULL outer key either.
-        var validInner = builder.Filter(subqueryStream, row =>
-        {
-            for (var i = 0; i < innerIndices.Length; i++)
-            {
-                if (row[innerIndices[i]] is null)
-                {
-                    return false;
-                }
-            }
-
-            return true;
-        });
+        // wouldn't match a non-NULL outer key either (a null-safe key aside).
+        var validInner = builder.Filter(subqueryStream, row => HasNoNullKey(row, innerIndices, nullSafe));
 
         var outerIndexed = builder.GroupProject<StructuralRow, StructuralRow, StructuralRow, Z64>(
             validKeyOuter,
@@ -5756,6 +6400,43 @@ public static partial class PlanToCircuit
 
         var scalar = ExpressionCompiler.CompileScalar(plan.EmptyValue);
         return () => scalar([]);
+    }
+
+    /// <summary>A <see cref="ValuesPlan"/>'s rows, each of weight one (a row written twice is there twice), its
+    /// expressions evaluated each time the rows are asked for.</summary>
+    internal static Func<ZSet<StructuralRow, Z64>> ValuesRows(ValuesPlan plan, IRowCodec<StructuralRow> codec)
+    {
+        var rows = plan.Rows
+            .Select(row => row.Select(ExpressionCompiler.CompileScalar).ToArray())
+            .ToArray();
+        var schema = plan.Schema;
+        return () =>
+        {
+            var built = new ZSetBuilder<StructuralRow, Z64>(rows.Length);
+            foreach (var row in rows)
+            {
+                var values = new object?[row.Length];
+                for (var i = 0; i < row.Length; i++)
+                {
+                    values[i] = row[i]([]);
+                }
+
+                built.Add(codec.AdoptRow(schema, values), Z64.One);
+            }
+
+            return built.Build();
+        };
+    }
+
+    /// <summary>An <see cref="UnnestPlan"/>'s rows for one input row: the row once per element of its list,
+    /// the element appended; none for a NULL or empty list.</summary>
+    internal static Func<StructuralRow, IEnumerable<StructuralRow>> UnnestRows(UnnestPlan plan, IRowCodec<StructuralRow> codec)
+    {
+        var list = ExpressionCompiler.CompileScalar(plan.List);
+        var schema = plan.Schema;
+        return row => list(row) is StructuralRow elements
+            ? Enumerable.Range(0, elements.Count).Select(i => AppendColumn(codec, schema, row, elements[i]))
+            : [];
     }
 
     private static StructuralRow AppendColumn(IRowCodec<StructuralRow> codec, Schema? schema, StructuralRow row, object? value)
@@ -5928,7 +6609,7 @@ public static partial class PlanToCircuit
         var aggs = new SqlAggregator[plan.Aggregates.Count];
         for (var i = 0; i < plan.Aggregates.Count; i++)
         {
-            aggs[i] = BuildSqlAggregator(plan.Aggregates[i]);
+            aggs[i] = BuildSqlAggregator(plan.Aggregates[i], exactDouble: ctx.Options.ExactDoubleSums);
         }
 
         // Build the composite aggregator's output-row schema directly from
@@ -5978,9 +6659,16 @@ public static partial class PlanToCircuit
         Func<StructuralRow, StructuralRow> keyRowOf = bareGroupIndices is { } bareKey
             ? KeyOf(keyCodec, groupKeySchema, bareKey)
             : KeyRowOf;
-        Func<StructuralRow, int> keyPartition = bareGroupIndices is { } bareKeyColumns && StructuralKeyColumns.ProbeEnabled
-            ? row => StablePartitionHash.OfRow(row, bareKeyColumns, groupKeySchema)
-            : row => StablePartitionHash.OfWholeRow(KeyRowOf(row), groupKeySchema);
+        Func<StructuralRow, int> keyPartition;
+        if (bareGroupIndices is { } bareKeyColumns && StructuralKeyColumns.ProbeEnabled)
+        {
+            keyPartition = StablePartitionHash.Key(bareKeyColumns, groupKeySchema);
+        }
+        else
+        {
+            var keyRowPartition = StablePartitionHash.WholeRow(groupKeySchema);
+            keyPartition = row => keyRowPartition(KeyRowOf(row));
+        }
         var indexed = needsExchange
             ? ExchangeIndexFused(
                 builder,
@@ -6155,7 +6843,7 @@ public static partial class PlanToCircuit
 
     /// <summary>
     /// A synthetic key-row schema whose column types are those of a PARTITION BY /
-    /// group-key expression list — the types <see cref="StablePartitionHash.OfWholeRow"/>
+    /// group-key expression list — the types <see cref="StablePartitionHash.WholeRow"/>
     /// dispatches on when hashing the projected key row.
     /// </summary>
     private static Schema SyntheticKeySchema(IReadOnlyList<ResolvedExpression> keys)
@@ -6181,7 +6869,39 @@ public static partial class PlanToCircuit
         return a;
     }
 
-    private static SqlAggregator BuildSqlAggregator(AggregateCall call)
+    /// <summary>ARG_MIN, ARG_MAX and STRING_AGG (<see cref="OrderedValuesAggregator"/>), for the circuit
+    /// and the batch oracle alike.</summary>
+    internal static SqlAggregator BuildOrderedAggregator(AggregateCall call) => call.Kind switch
+    {
+        AggregateKind.ArgMin or AggregateKind.ArgMax => new SqlArgMinMaxAggregator(
+            ExpressionCompiler.CompileScalar(call.Argument!),
+            ExpressionCompiler.CompileScalar(call.Argument2!),
+            wantMin: call.Kind == AggregateKind.ArgMin,
+            call.TopN),
+        AggregateKind.ListAgg => new SqlListAggAggregator(
+            ExpressionCompiler.CompileScalar(call.Argument!),
+            call.OrderBy ?? [],
+            call.Distinct),
+        AggregateKind.StringAgg => new SqlStringAggAggregator(
+            ExpressionCompiler.CompileScalar(call.Argument!),
+            call.OrderBy ?? [],
+            call.Separator ?? ",",
+            call.Distinct),
+        _ => throw new InvalidOperationException($"{call.Kind} is not an ordered aggregate"),
+    };
+
+    /// <summary>Whether <paramref name="call"/> sums DOUBLE values (SUM, AVG, the moments of STDDEV and
+    /// VARIANCE over a DOUBLE or REAL argument), which <see cref="CompileOptions.ExactDoubleSums"/> makes
+    /// exact; the typed aggregates have no exact sum and leave such an aggregate to the structural ones.</summary>
+    internal static bool SumsDoubles(AggregateCall call) =>
+        call.Kind is AggregateKind.Sum or AggregateKind.Avg or AggregateKind.StddevSamp or AggregateKind.StddevPop
+            or AggregateKind.VarSamp or AggregateKind.VarPop
+        && call.Argument?.Type is SqlDoubleType or SqlRealType;
+
+    /// <param name="exactDouble">DOUBLE sums exact (<see cref="ExactDoubleSum"/>): a recursive loop's
+    /// aggregate, which folds a group anew in every outer step and must give the same bits each time, and
+    /// every aggregate under <see cref="CompileOptions.ExactDoubleSums"/>.</param>
+    private static SqlAggregator BuildSqlAggregator(AggregateCall call, bool exactDouble = false)
     {
         switch (call.Kind)
         {
@@ -6209,7 +6929,9 @@ public static partial class PlanToCircuit
                 return new SqlSumAggregator(
                     ExpressionCompiler.CompileScalar(call.Argument!),
                     call.ResultType,
-                    summedWeightPresence: SignedInputsMode.Enabled && call.Argument!.Type.Nullable);
+                    summedWeightPresence: SignedInputsMode.Enabled && call.Argument!.Type.Nullable,
+                    exactDouble,
+                    call.DuckDbDecimalSum);
             case AggregateKind.Min:
                 return StructuralCompactAggregatorStateMode.BuildMinMax(
                     ExpressionCompiler.CompileScalar(call.Argument!),
@@ -6222,15 +6944,22 @@ public static partial class PlanToCircuit
                 return new SqlAvgAggregator(
                     ExpressionCompiler.CompileScalar(call.Argument!),
                     call.ResultType,
-                    call.Argument!.Type);
+                    call.Argument!.Type,
+                    exactDouble,
+                    call.SumOverCount);
             case AggregateKind.VarSamp:
-                return new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: true, sqrt: false);
+                return new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: true, sqrt: false, exactDouble);
             case AggregateKind.VarPop:
-                return new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: false, sqrt: false);
+                return new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: false, sqrt: false, exactDouble);
             case AggregateKind.StddevSamp:
-                return new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: true, sqrt: true);
+                return new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: true, sqrt: true, exactDouble);
             case AggregateKind.StddevPop:
-                return new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: false, sqrt: true);
+                return new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: false, sqrt: true, exactDouble);
+            case AggregateKind.ArgMin:
+            case AggregateKind.ArgMax:
+            case AggregateKind.StringAgg:
+            case AggregateKind.ListAgg:
+                return BuildOrderedAggregator(call);
             default:
                 throw new InvalidOperationException($"unsupported aggregate kind {call.Kind}");
         }

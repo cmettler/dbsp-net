@@ -2,6 +2,7 @@
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using System.Globalization;
 using System.Text;
+using DbspNet.Sql.TypeSystem;
 
 namespace DbspNet.Sql.Parser;
 
@@ -157,7 +158,7 @@ public sealed class Lexer
             return LexQuotedIdentifier(start);
         }
 
-        if (char.IsDigit(c))
+        if (char.IsDigit(c) || (c == '.' && StartsDuckDbFraction()))
         {
             return LexNumber(start);
         }
@@ -245,10 +246,10 @@ public sealed class Lexer
         var folded = raw.ToLowerInvariant();
         if (Keywords.TryGetValue(folded, out var kw))
         {
-            return new Token(kw, folded, start);
+            return new Token(kw, folded, start) { Spelling = raw };
         }
 
-        return new Token(TokenKind.Identifier, folded, start);
+        return new Token(TokenKind.Identifier, folded, start) { Spelling = raw };
     }
 
     private Token LexQuotedIdentifier(SourcePosition start)
@@ -317,6 +318,26 @@ public sealed class Lexer
         throw new LexException("unterminated string literal", start);
     }
 
+    /// <summary>Whether the dot at the current position begins a number DuckDB reads (<c>.5</c>, a DECIMAL(1,1), under
+    /// <see cref="SqlDialect.DuckDb"/>, 2026-12-21): a digit follows, and no name, closing bracket or quote stands right
+    /// before it, after which it would be a member access.</summary>
+    private bool StartsDuckDbFraction() =>
+        SqlDialectMode.IsDuckDb
+        && _pos + 1 < _source.Length && char.IsDigit(_source[_pos + 1])
+        && (_pos == 0 || !(char.IsLetterOrDigit(_source[_pos - 1]) || _source[_pos - 1] is '_' or ')' or ']' or '"' or '$'));
+
+    /// <summary>Whether an exponent starts at <paramref name="i"/>: <c>e</c> or <c>E</c>, an optional sign, a digit.</summary>
+    private bool IsExponentAt(int i)
+    {
+        if (i >= _source.Length || _source[i] is not ('e' or 'E'))
+        {
+            return false;
+        }
+
+        var digit = i + 1 < _source.Length && _source[i + 1] is '+' or '-' ? i + 2 : i + 1;
+        return digit < _source.Length && char.IsAsciiDigit(_source[digit]);
+    }
+
     private Token LexNumber(SourcePosition start)
     {
         var begin = _pos;
@@ -332,6 +353,7 @@ public sealed class Lexer
         {
             // Only consume the dot if followed by digits (else it could be "1.foo" membership
             // syntax — but SQL doesn't have that; still guard to avoid swallowing a stray dot).
+            // Under SqlDialect.DuckDb "5." is DuckDB's DECIMAL(1,0) 5 (2026-12-21).
             if (_pos + 1 < _source.Length && char.IsDigit(_source[_pos + 1]))
             {
                 hasDot = true;
@@ -340,6 +362,15 @@ public sealed class Lexer
                 {
                     _pos++;
                 }
+            }
+            else if (SqlDialectMode.IsDuckDb && _pos > begin
+                && (_pos + 1 >= _source.Length || !(IsIdentStart(_source[_pos + 1]) || _source[_pos + 1] is '.' or '"')
+                    || IsExponentAt(_pos + 1)))
+            {
+                // "5." and "5.e1" (DuckDB's 50.0, 2026-12-21): a letter after the dot is an exponent only where digits
+                // follow it, so "5.e" and "5.x" stay a number and a name.
+                hasDot = true;
+                _pos++;
             }
         }
 
@@ -374,6 +405,13 @@ public sealed class Lexer
             return new Token(TokenKind.FloatLiteral, text, start) { FloatValue = dv };
         }
 
+        // Under SqlDialect.DuckDb a decimal literal of more than 38 digits is a DOUBLE, as DuckDB types it (2026-12-21).
+        if (hasDot && SqlDialectMode.IsDuckDb && text.Count(char.IsAsciiDigit) > 38)
+        {
+            var wide = double.Parse(text, NumberStyles.Float, CultureInfo.InvariantCulture);
+            return new Token(TokenKind.FloatLiteral, text, start) { FloatValue = wide };
+        }
+
         if (hasDot)
         {
             var (mantissa, scale) = ParseDecimalLiteral(text, start);
@@ -389,12 +427,18 @@ public sealed class Lexer
             return new Token(TokenKind.IntegerLiteral, text, start) { IntegerValue = lv };
         }
 
-        // Integer out of long range: parse as Int128 with scale 0.
-        var (bigMantissa, bigScale) = ParseDecimalLiteral(text, start);
+        // Integer out of long range: an Int128 mantissa of scale 0, marked as integer text, so the
+        // resolver types it as the dialect does (a HUGEINT under SqlDialect.DuckDb, else a DECIMAL).
+        if (!Int128.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var big))
+        {
+            throw new LexException($"integer literal {text} is past the HUGEINT range", start);
+        }
+
         return new Token(TokenKind.DecimalLiteral, text, start)
         {
-            DecimalMantissa = bigMantissa,
-            DecimalScale = bigScale,
+            DecimalMantissa = big,
+            DecimalScale = 0,
+            IntegerText = true,
         };
     }
 
@@ -454,9 +498,42 @@ public sealed class Lexer
             case ';': return new Token(TokenKind.Semicolon, ";", start);
             case '.': return new Token(TokenKind.Dot, ".", start);
             case '*': return new Token(TokenKind.Star, "*", start);
+            case '{': return new Token(TokenKind.LBrace, "{", start);
+            case '}': return new Token(TokenKind.RBrace, "}", start);
+            case '[': return new Token(TokenKind.LBracket, "[", start);
+            case ']': return new Token(TokenKind.RBracket, "]", start);
+            case ':':
+                if (_pos < _source.Length && _source[_pos] == '=')
+                {
+                    _pos++;
+                    return new Token(TokenKind.ColonEquals, ":=", start);
+                }
+
+                if (_pos < _source.Length && _source[_pos] == ':')
+                {
+                    _pos++;
+                    return new Token(TokenKind.DoubleColon, "::", start);
+                }
+
+                return new Token(TokenKind.Colon, ":", start);
             case '+': return new Token(TokenKind.Plus, "+", start);
-            case '-': return new Token(TokenKind.Minus, "-", start);
-            case '/': return new Token(TokenKind.Slash, "/", start);
+            case '-':
+                if (_pos < _source.Length && _source[_pos] == '>')
+                {
+                    _pos++;
+                    return new Token(TokenKind.Arrow, "->", start);
+                }
+
+                return new Token(TokenKind.Minus, "-", start);
+            case '/':
+                if (_pos < _source.Length && _source[_pos] == '/')
+                {
+                    // DuckDB's integer division (SqlDialect.DuckDb; the resolver refuses it in the other dialects).
+                    _pos++;
+                    return new Token(TokenKind.SlashSlash, "//", start);
+                }
+
+                return new Token(TokenKind.Slash, "/", start);
             case '%': return new Token(TokenKind.Percent, "%", start);
             case '|':
                 if (_pos < _source.Length && _source[_pos] == '|')

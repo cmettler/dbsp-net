@@ -113,6 +113,13 @@ public static class TypedExpressionCompiler
 
     private static Expression Build(ResolvedExpression expr, ParameterExpression row, Type rowType)
     {
+        // HUGEINT is the structural path's alone (docs/design-hugeint.md): an expression of that type, and so any
+        // expression over one, falls back.
+        if (expr.Type is SqlHugeintType)
+        {
+            throw Unsupported();
+        }
+
         return expr switch
         {
             ResolvedLiteral lit => BuildLiteral(lit),
@@ -410,7 +417,7 @@ public static class TypedExpressionCompiler
         {
             case BinOp.And:
             case BinOp.Or:
-                return BuildLogical(bin.Operator, l, r);
+                return BuildLogical(bin.Operator, l, r, ExpressionCompiler.RightMayRaise(bin));
 
             case BinOp.Add:
             case BinOp.Subtract:
@@ -419,15 +426,15 @@ public static class TypedExpressionCompiler
             case BinOp.Modulo:
                 if (bin.Type is SqlDecimalType decResult)
                 {
-                    return BuildDecimalArith(bin.Operator, l, bin.Left.Type, r, bin.Right.Type, decResult, bin.DecimalDivisionTowardZero);
+                    return BuildDecimalArith(bin.Operator, l, bin.Left.Type, r, bin.Right.Type, decResult, bin.DecimalDivisionTowardZero, bin.DuckDbDivision);
                 }
 
                 if (IsTemporalOrInterval(bin.Left.Type) || IsTemporalOrInterval(bin.Right.Type))
                 {
-                    return BuildTemporalArith(bin.Operator, l, bin.Left.Type, r, bin.Right.Type);
+                    return BuildTemporalArith(bin.Operator, l, bin.Left.Type, r, bin.Right.Type, bin.Type, bin.DuckDbDivision);
                 }
 
-                return BuildNumericArith(bin.Operator, l, r, bin.Type.ClrType);
+                return BuildNumericArith(bin.Operator, l, r, bin.Type.ClrType, bin.DuckDbDivision);
 
             case BinOp.Equal:
             case BinOp.NotEqual:
@@ -447,7 +454,7 @@ public static class TypedExpressionCompiler
         }
     }
 
-    private static Expression BuildLogical(BinOp op, Expression l, Expression r)
+    private static Expression BuildLogical(BinOp op, Expression l, Expression r, bool rightMayRaise)
     {
         if (UnderlyingType(l.Type) != typeof(bool) || UnderlyingType(r.Type) != typeof(bool))
         {
@@ -460,14 +467,29 @@ public static class TypedExpressionCompiler
             return op == BinOp.And ? Expression.AndAlso(l, r) : Expression.OrElse(l, r);
         }
 
-        // At least one nullable bool → three-valued logic via runtime helper.
+        // At least one nullable bool → three-valued logic via runtime helper, the right operand evaluated only where the
+        // left does not decide the result (FALSE for AND, TRUE for OR), as AndAlso / OrElse above and the structural
+        // compiler do.
         var lift = (Expression e) => IsNullable(e.Type) ? e : LiftToNullable(e);
         var method = typeof(ThreeValuedLogic).GetMethod(
             op == BinOp.And ? nameof(ThreeValuedLogic.And) : nameof(ThreeValuedLogic.Or))!;
-        return Expression.Call(method, lift(l), lift(r));
+        if (!rightMayRaise)
+        {
+            // A right operand that cannot raise is read always (ExpressionCompiler.RightMayRaise), as the structural
+            // compiler reads it: the same result, with less code.
+            return Expression.Call(method, lift(l), lift(r));
+        }
+
+        var left = Expression.Variable(typeof(bool?), "left");
+        var decides = Expression.Constant(op == BinOp.Or, typeof(bool?));
+        return Expression.Block(
+            typeof(bool?),
+            [left],
+            Expression.Assign(left, lift(l)),
+            Expression.Condition(Expression.Equal(left, decides), decides, Expression.Call(method, left, lift(r))));
     }
 
-    private static Expression BuildNumericArith(BinOp op, Expression l, Expression r, Type arithClr)
+    private static Expression BuildNumericArith(BinOp op, Expression l, Expression r, Type arithClr, string? duckDbDivision)
     {
         if (!IsNumericNonDecimal(arithClr)) throw Unsupported();
 
@@ -478,6 +500,12 @@ public static class TypedExpressionCompiler
         {
             if (lv.Type != arithClr) lv = Expression.Convert(lv, arithClr);
             if (rv.Type != arithClr) rv = Expression.Convert(rv, arithClr);
+            if (duckDbDivision is not null)
+            {
+                // DuckDB's // and % (ResolvedBinary.DuckDbDivision).
+                return ExpressionCompiler.DuckDbDivisionCall(op, lv, rv, duckDbDivision);
+            }
+
             return op switch
             {
                 BinOp.Add => Expression.AddChecked(lv, rv),
@@ -558,11 +586,17 @@ public static class TypedExpressionCompiler
     /// <see cref="TemporalArithmetic"/> runtime helper the structural path uses,
     /// with no box/unbox. NULL propagates when either operand is nullable.
     /// </summary>
-    private static Expression BuildTemporalArith(BinOp op, Expression l, SqlType lt, Expression r, SqlType rt) =>
-        PropagateBinary(l, r, (lv, rv) => EmitTemporalTyped(op, lv, lt, rv, rt));
+    private static Expression BuildTemporalArith(BinOp op, Expression l, SqlType lt, Expression r, SqlType rt, SqlType result, string? duckDbDivision) =>
+        PropagateBinary(l, r, (lv, rv) => EmitTemporalTyped(op, lv, lt, rv, rt, result, duckDbDivision));
 
-    private static Expression EmitTemporalTyped(BinOp op, Expression l, SqlType lt, Expression r, SqlType rt)
+    private static Expression EmitTemporalTyped(BinOp op, Expression l, SqlType lt, Expression r, SqlType rt, SqlType result, string? duckDbDivision)
     {
+        // DuckDB's DATE arithmetic (SqlDialect.DuckDb), which the result type says (the structural EmitTemporalCompute).
+        if (TemporalArithmetic.DuckDbDateMethod(op, lt, rt, result) is { } duckDb)
+        {
+            return lt is SqlDateType ? CallTemporal(duckDb, l, r) : CallTemporal(duckDb, r, l);
+        }
+
         var lInterval = lt is SqlIntervalType;
         var rInterval = rt is SqlIntervalType;
         var lTemporal = lt is SqlDateType or SqlTimeType or SqlTimestampType;
@@ -586,6 +620,7 @@ public static class TypedExpressionCompiler
                 if (rInterval) return CallTemporal(nameof(TemporalArithmetic.MulInterval), r, Dbl(l));
                 break;
             case BinOp.Divide:
+                if (lInterval && duckDbDivision is not null) return ExpressionCompiler.DuckDbIntervalDivision(l, Dbl(r), duckDbDivision);
                 if (lInterval) return CallTemporal(nameof(TemporalArithmetic.DivInterval), l, Dbl(r));
                 break;
         }
@@ -632,13 +667,24 @@ public static class TypedExpressionCompiler
     /// </summary>
     private static Expression BuildDecimalArith(
         BinOp op, Expression l, SqlType leftType, Expression r, SqlType rightType,
-        SqlDecimalType resultDec, bool divisionTowardZero)
+        SqlDecimalType resultDec, bool divisionTowardZero, string? duckDbDivision)
     {
         return PropagateBinary(l, r, (lv, rv) =>
         {
             var (lExpr, lType) = ToDecimalOperand(lv, leftType);
             var (rExpr, rType) = ToDecimalOperand(rv, rightType);
             var resultType = DecimalType.Numeric(resultDec.Precision, resultDec.Scale);
+            if (duckDbDivision is not null)
+            {
+                // DuckDB's remainder of DECIMALs: its zero divisor raises DuckDB's error.
+                return Expression.Call(
+                    typeof(DuckDbDivision).GetMethod(nameof(DuckDbDivision.Remainder), [typeof(Decimal128), typeof(DecimalType), typeof(Decimal128), typeof(DecimalType), typeof(DecimalType), typeof(string)])!,
+                    lExpr, Expression.Constant(lType),
+                    rExpr, Expression.Constant(rType),
+                    Expression.Constant(resultType),
+                    Expression.Constant(duckDbDivision));
+            }
+
             var methodName = op switch
             {
                 BinOp.Add => nameof(DecimalRuntime.Add),
@@ -769,16 +815,42 @@ public static class TypedExpressionCompiler
     /// <summary><paramref name="cast"/> applied to an already-built operand (only the cast's
     /// operand <em>type</em> is read).</summary>
     internal static Expression StrictCast(ResolvedCast cast, Expression operand) =>
-        cast.Operand.Type == cast.Type && cast.NarrowIntegerBits == 0 ? operand : BuildStrictCast(cast, operand);
+        cast.Operand.Type == cast.Type && cast.NarrowIntegerBits == 0 && cast.NestedNarrowing is null ? operand : BuildStrictCast(cast, operand);
 
     private static Expression BuildStrictCast(ResolvedCast cast, Expression operand)
     {
+        // DuckDB's error for a failed cast to an integer, as on the structural path (ExpressionCompiler.BuildCastValue).
+        if (SqlCasts.DuckDbIntegerCastBits(cast) is not 0 and var bits)
+        {
+            var input = Expression.Variable(operand.Type, "castOperand");
+            var checkedValue = BuildCheckedStrictCast(cast, input);
+            return Expression.Block(
+                checkedValue.Type,
+                [input],
+                Expression.Assign(input, operand),
+                SqlCasts.WithDuckDbIntegerCastError(cast, checkedValue, input, bits));
+        }
+
+        return BuildCheckedStrictCast(cast, operand);
+    }
+
+    /// <summary><see cref="BuildStrictCastCore"/> and the range check of a SMALLINT or TINYINT.</summary>
+    private static Expression BuildCheckedStrictCast(ResolvedCast cast, Expression operand)
+    {
         var value = BuildStrictCastCore(cast, operand);
-        return cast.NarrowIntegerBits == 0
-            ? value
-            : PropagateUnary(value, v => Expression.Call(
-                typeof(SqlCasts).GetMethod(nameof(SqlCasts.CheckNarrow))!, v,
-                Expression.Constant(cast.NarrowIntegerBits)));
+        return cast.NarrowIntegerBits switch
+        {
+            0 => value,
+            // UBIGINT is a HUGEINT, which the typed path does not have (Build refuses it first).
+            64 => throw Unsupported(),
+            _ => cast.DuckDbText
+                ? PropagateUnary(value, v => Expression.Call(
+                    typeof(SqlCasts).GetMethod(nameof(SqlCasts.CheckNarrowDuckDb))!, v,
+                    Expression.Constant(cast.NarrowIntegerBits), Expression.Constant(SqlCasts.UbigintSource(cast.Operand.Type))))
+                : PropagateUnary(value, v => Expression.Call(
+                    typeof(SqlCasts).GetMethod(nameof(SqlCasts.CheckNarrow))!, v,
+                    Expression.Constant(cast.NarrowIntegerBits))),
+        };
     }
 
     private static Expression BuildStrictCastCore(ResolvedCast cast, Expression operand)
@@ -821,7 +893,25 @@ public static class TypedExpressionCompiler
 
         if (srcClr == typeof(bool) && dstClr == typeof(Utf8String))
         {
-            return PropagateUnary(operand, BuildBoolToUtf8);
+            return PropagateUnary(operand, op => Expression.Call(SqlCasts.BoolToText(cast.DuckDbText), op));
+        }
+
+        if (srcClr == typeof(bool) && IsNumericNonDecimal(dstClr))
+        {
+            // CAST(boolean AS a number): 1 or 0.
+            return PropagateUnary(operand, op => SqlCasts.ConvertNumeric(
+                Expression.Condition(op, Expression.Constant(1), Expression.Constant(0)), dstClr));
+        }
+
+        if (IsNumericNonDecimal(srcClr) && dstClr == typeof(Utf8String) && cast.DuckDbText
+            && SqlCasts.DuckDbFloatText(srcClr) is { } duckDbText)
+        {
+            return PropagateUnary(operand, op => Expression.Call(duckDbText, op));
+        }
+
+        if (srcClr == typeof(Utf8String) && dstClr == typeof(bool))
+        {
+            return PropagateUnary(operand, op => Expression.Call(typeof(SqlCasts).GetMethod(nameof(SqlCasts.ParseBoolUtf8))!, op));
         }
 
         if (IsNumericNonDecimal(srcClr) && dstClr == typeof(Utf8String))
@@ -831,17 +921,17 @@ public static class TypedExpressionCompiler
 
         if (srcClr == typeof(Utf8String) && IsNumericNonDecimal(dstClr))
         {
-            return PropagateUnary(operand, op => BuildUtf8ToNumeric(op, dstClr, cast.StrictIntegerText));
+            return PropagateUnary(operand, op => BuildUtf8ToNumeric(op, dstClr, cast.StrictIntegerText, cast.DuckDbText));
         }
 
         if (srcClr == typeof(Utf8String) && IsTemporal(dstClr))
         {
-            return PropagateUnary(operand, op => BuildUtf8ToTemporal(op, dstClr));
+            return PropagateUnary(operand, op => BuildUtf8ToTemporal(op, dstClr, cast.DuckDbText));
         }
 
         if (IsTemporal(srcClr) && dstClr == typeof(Utf8String))
         {
-            return PropagateUnary(operand, op => BuildTemporalToUtf8(op, srcClr));
+            return PropagateUnary(operand, op => SqlCasts.TemporalToUtf8(op, srcClr, cast.DuckDbText));
         }
 
         // INTERVAL ↔ string. An `INTERVAL '…' <qualifier>` literal lowers to
@@ -859,7 +949,7 @@ public static class TypedExpressionCompiler
 
         if (srcClr == typeof(Interval) && dstClr == typeof(Utf8String))
         {
-            return PropagateUnary(operand, op => BuildTemporalToUtf8(op, typeof(Interval)));
+            return PropagateUnary(operand, op => SqlCasts.TemporalToUtf8(op, typeof(Interval), cast.DuckDbText));
         }
 
         if (srcClr == typeof(Timestamp) && dstClr == typeof(Date32))
@@ -905,13 +995,13 @@ public static class TypedExpressionCompiler
             Expression.Call(method, operand));
     }
 
-    private static Expression BuildUtf8ToNumeric(Expression operand, Type dstClr, bool strictInteger)
+    private static Expression BuildUtf8ToNumeric(Expression operand, Type dstClr, bool strictInteger, bool duckDb)
     {
-        var method = SqlCasts.Utf8ToNumericParser(dstClr, strictInteger) ?? throw Unsupported();
+        var method = SqlCasts.Utf8ToNumericParser(dstClr, strictInteger, duckDb) ?? throw Unsupported();
         return Expression.Call(method, operand);
     }
 
-    private static Expression BuildUtf8ToTemporal(Expression operand, Type dstClr)
+    private static Expression BuildUtf8ToTemporal(Expression operand, Type dstClr, bool duckDb)
     {
         if (dstClr == typeof(Date32))
         {
@@ -927,19 +1017,10 @@ public static class TypedExpressionCompiler
             var t when t == typeof(Time64) =>
                 typeof(Time64).GetMethod(nameof(Time64.Parse), [typeof(string)])!,
             var t when t == typeof(Timestamp) =>
-                typeof(Timestamp).GetMethod(nameof(Timestamp.Parse), [typeof(string)])!,
+                typeof(Timestamp).GetMethod(duckDb ? nameof(Timestamp.ParseDuckDb) : nameof(Timestamp.Parse), [typeof(string)])!,
             _ => throw Unsupported(),
         };
         return Expression.Call(method, asString);
-    }
-
-    private static Expression BuildTemporalToUtf8(Expression operand, Type srcClr)
-    {
-        var toStr = Expression.Call(operand,
-            srcClr.GetMethod(nameof(object.ToString), Type.EmptyTypes)!);
-        return Expression.Call(
-            typeof(Utf8String).GetMethod(nameof(Utf8String.Of), [typeof(string)])!,
-            toStr);
     }
 
     private static bool IsTemporal(Type t) =>
@@ -1000,15 +1081,12 @@ public static class TypedExpressionCompiler
 
         if (dstClr == typeof(float) || dstClr == typeof(double))
         {
-            // Float targets keep the fractional part (mantissa / 10^scale);
-            // rescaling to scale 0 would drop it. See DecimalRuntime.ToDouble.
-            var toDouble = Expression.Call(
-                typeof(DecimalRuntime).GetMethod(nameof(DecimalRuntime.ToDouble))!,
+            // Float targets keep the fractional part, rounded once; rescaling to scale 0 would drop it.
+            // See DecimalRuntime.ToDouble and ToSingle.
+            return Expression.Call(
+                typeof(DecimalRuntime).GetMethod(dstClr == typeof(float) ? nameof(DecimalRuntime.ToSingle) : nameof(DecimalRuntime.ToDouble))!,
                 operand,
                 Expression.Constant(src.Scale));
-            return dstClr == typeof(float)
-                ? Expression.Convert(toDouble, typeof(float))
-                : toDouble;
         }
 
         return Expression.Call(

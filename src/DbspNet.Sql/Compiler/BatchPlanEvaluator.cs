@@ -2,6 +2,7 @@
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Collections;
 using DbspNet.Core.Operators.Stateful;
@@ -14,9 +15,10 @@ namespace DbspNet.Sql.Compiler;
 
 /// <summary>
 /// Pure (non-circuit) evaluator for a <see cref="LogicalPlan"/> against a
-/// snapshot of base-table Z-sets. Handles every plan node <b>except</b>
-/// <see cref="RecursiveCtePlan"/> (which compiles to the nested fixpoint
-/// circuit rather than being batch-evaluated). One use:
+/// snapshot of base-table Z-sets. Handles every plan node; a
+/// <see cref="RecursivePlan"/> is evaluated by naive iteration from the empty
+/// relations, independently of the nested circuit that maintains it.
+/// One use:
 /// <list type="bullet">
 /// <item>Test oracle: a random-query PBT compares the circuit's accumulated
 /// output to what this evaluator produces over the accumulated input, for
@@ -27,6 +29,31 @@ namespace DbspNet.Sql.Compiler;
 /// </summary>
 internal static class BatchPlanEvaluator
 {
+    // Every expression the evaluator reads is compiled once per thread and kept while the expression lives, keyed by
+    // the object (an expression is immutable). Its callers evaluate one plan many times: the sqllogictest runner after
+    // every tick of a query and again for every join it costs, the DuckDB oracle tests after every step. A LINQ
+    // compile costs far more than evaluating the expression over a test's tables: the sqllogictest PR slice spent
+    // three quarters of its time and more compiling this evaluator's predicates. ExpressionCompiler reads no ambient
+    // setting (the resolver stamps the dialect into the nodes), so an expression always compiles to the same function.
+    // Per thread, because a compiled function may hold objects built for it (a list aggregate's fold over an
+    // aggregator, a regex, a text writer), which no caller has shared between threads before.
+    [ThreadStatic]
+    private static ConditionalWeakTable<ResolvedExpression, Func<IReadOnlyList<object?>, object?>>? t_compiled;
+
+    /// <summary>Expressions this thread has compiled (tests: a plan evaluated again compiles nothing).</summary>
+    [ThreadStatic]
+    internal static int CompiledOnThisThread;
+
+    private static Func<IReadOnlyList<object?>, object?> CompileScalar(ResolvedExpression expr) =>
+        (t_compiled ??= new()).GetValue(expr, static e =>
+        {
+            CompiledOnThisThread++;
+            return ExpressionCompiler.CompileScalar(e);
+        });
+
+    private static Func<IReadOnlyList<object?>, bool> CompilePredicate(ResolvedExpression expr) =>
+        ExpressionCompiler.CompilePredicate(expr, CompileScalar);
+
     public static ZSet<StructuralRow, Z64> Evaluate(LogicalPlan plan, BatchEvalContext ctx)
     {
         switch (plan)
@@ -37,10 +64,28 @@ internal static class BatchPlanEvaluator
             case CteScanPlan c:
                 return ctx.GetCte(c.Cte);
 
+            case ValuesPlan v:
+                return PlanToCircuit.ValuesRows(v, ctx.Codec)();
+
+            case UnnestPlan u:
+                {
+                    var expand = PlanToCircuit.UnnestRows(u, ctx.Codec);
+                    var unnested = new ZSetBuilder<StructuralRow, Z64>();
+                    foreach (var (row, w) in Evaluate(u.Input, ctx))
+                    {
+                        foreach (var element in expand(row))
+                        {
+                            unnested.Add(element, w);
+                        }
+                    }
+
+                    return unnested.Build();
+                }
+
             case FilterPlan f:
                 {
                     var input = Evaluate(f.Input, ctx);
-                    var pred = ExpressionCompiler.CompilePredicate(f.Predicate);
+                    var pred = CompilePredicate(f.Predicate);
                     return input.Filter(row => pred(row));
                 }
 
@@ -52,7 +97,7 @@ internal static class BatchPlanEvaluator
                     // circuit's final clock). Validity logic is kept identical to
                     // TemporalFilterOp.IsValidAt.
                     var input = Evaluate(tf.Input, ctx);
-                    var timeKey = ExpressionCompiler.CompileScalar(tf.TimeKey);
+                    var timeKey = CompileScalar(tf.TimeKey);
                     var now = ctx.Now;
                     return input.Filter(row => TemporalValid(timeKey(row), now, tf));
                 }
@@ -69,6 +114,9 @@ internal static class BatchPlanEvaluator
                     DbspNet.Sql.Parser.Ast.JoinType.FullOuter => BatchFullOuterJoin(j, ctx),
                     _ => throw new InvalidOperationException($"unsupported JoinType {j.JoinType}"),
                 };
+
+            case AsofJoinPlan aj:
+                return BatchAsofJoin(aj, ctx);
 
             case UnionAllPlan u:
                 {
@@ -114,9 +162,8 @@ internal static class BatchPlanEvaluator
             case CorrelatedScalarSubqueryJoinPlan csp:
                 return BatchCorrelatedScalarSubqueryJoin(csp, ctx);
 
-            case RecursiveCtePlan:
-                throw new InvalidOperationException(
-                    "RecursiveCtePlan cannot be batch-evaluated directly; it compiles to the nested fixpoint circuit.");
+            case RecursivePlan r:
+                return BatchRecursive(r, ctx);
 
             default:
                 throw new InvalidOperationException($"unsupported plan node: {plan.GetType().Name}");
@@ -196,7 +243,7 @@ internal static class BatchPlanEvaluator
         var delegates = new Func<IReadOnlyList<object?>, object?>[plan.Projections.Count];
         for (var i = 0; i < plan.Projections.Count; i++)
         {
-            delegates[i] = ExpressionCompiler.CompileScalar(plan.Projections[i].Expression);
+            delegates[i] = CompileScalar(plan.Projections[i].Expression);
         }
 
         var builder = new ZSetBuilder<StructuralRow, Z64>();
@@ -249,7 +296,7 @@ internal static class BatchPlanEvaluator
         var joined = builder.Build();
         if (plan.Residual is { } residual)
         {
-            var pred = ExpressionCompiler.CompilePredicate(residual);
+            var pred = CompilePredicate(residual);
             return joined.Filter(row => pred(row));
         }
 
@@ -298,7 +345,7 @@ internal static class BatchPlanEvaluator
         // anti-join rewrite has to reproduce.
         var residualFn = plan.Residual is null
             ? null
-            : ExpressionCompiler.CompileScalar(plan.Residual);
+            : CompileScalar(plan.Residual);
 
         var builder = new ZSetBuilder<StructuralRow, Z64>();
         foreach (var (lrow, lw) in left)
@@ -328,6 +375,115 @@ internal static class BatchPlanEvaluator
             }
 
             if (!matchedAny)
+            {
+                builder.Add(NullPadRight(ctx.Codec, lrow, leftCount, rightCount), lw);
+            }
+        }
+
+        return builder.Build();
+    }
+
+    /// <summary>
+    /// An ASOF join (docs/design-asof-join.md) as its definition states it: each left row with its best candidate
+    /// among the right rows of its keys (a NULL in a key that is not null-safe, or a NULL time, matches nothing),
+    /// whose time the comparison admits and with which the residual is TRUE: the best time, and among the rows at it
+    /// the greatest in the row order. A right row counts once while its weight is positive; a left row keeps its
+    /// weight. Under LEFT a left row without one, or one whose gate is not TRUE, is padded.
+    /// </summary>
+    private static ZSet<StructuralRow, Z64> BatchAsofJoin(AsofJoinPlan plan, BatchEvalContext ctx)
+    {
+        var left = Evaluate(plan.Left, ctx);
+        var right = Evaluate(plan.Right, ctx);
+        var leftCount = plan.Left.Schema.Count;
+        var rightCount = plan.Right.Schema.Count;
+        var leftIdx = plan.Keys.Select(k => k.LeftIndex).ToArray();
+        var rightIdx = plan.Keys.Select(k => k.RightIndex).ToArray();
+        var gate = plan.LeftGate is null ? null : CompileScalar(plan.LeftGate);
+        var residual = plan.Residual is null ? null : CompileScalar(plan.Residual);
+
+        bool Unmatchable(StructuralRow row, int[] indices, int time)
+        {
+            if (row[time] is null)
+            {
+                return true;
+            }
+
+            for (var i = 0; i < indices.Length; i++)
+            {
+                if (!plan.Keys[i].NullSafe && row[indices[i]] is null)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        var rightByKey = new Dictionary<StructuralRow, List<StructuralRow>>();
+        foreach (var (row, w) in right)
+        {
+            if (w.Value <= 0 || Unmatchable(row, rightIdx, plan.RightTime))
+            {
+                continue;
+            }
+
+            var key = ExtractKey(ctx.Codec, row, rightIdx);
+            if (!rightByKey.TryGetValue(key, out var list))
+            {
+                list = [];
+                rightByKey[key] = list;
+            }
+
+            list.Add(row);
+        }
+
+        var later = plan.Comparison is AsofComparison.GreaterEqual or AsofComparison.Greater;
+        var builder = new ZSetBuilder<StructuralRow, Z64>();
+        foreach (var (lrow, lw) in left)
+        {
+            StructuralRow? best = null;
+            if ((gate is null || gate(lrow) is true)
+                && !Unmatchable(lrow, leftIdx, plan.LeftTime)
+                && rightByKey.TryGetValue(ExtractKey(ctx.Codec, lrow, leftIdx), out var candidates))
+            {
+                var lt = lrow[plan.LeftTime]!;
+                foreach (var rrow in candidates)
+                {
+                    var rt = rrow[plan.RightTime]!;
+                    var c = SqlValueOrder.Compare(lt, rt);
+                    var admitted = plan.Comparison switch
+                    {
+                        AsofComparison.GreaterEqual => c >= 0,
+                        AsofComparison.Greater => c > 0,
+                        AsofComparison.LessEqual => c <= 0,
+                        _ => c < 0,
+                    };
+                    if (!admitted
+                        || (residual is not null && residual(MergeRows(ctx.Codec, lrow, rrow, leftCount, rightCount)) is not true))
+                    {
+                        continue;
+                    }
+
+                    if (best is null)
+                    {
+                        best = rrow;
+                        continue;
+                    }
+
+                    var against = SqlValueOrder.Compare(rt, best[plan.RightTime]!);
+                    if ((later ? against > 0 : against < 0)
+                        || (against == 0 && StructuralRowComparer.Instance.Compare(rrow, best) > 0))
+                    {
+                        best = rrow;
+                    }
+                }
+            }
+
+            if (best is not null)
+            {
+                builder.Add(MergeRows(ctx.Codec, lrow, best, leftCount, rightCount), lw);
+            }
+            else if (plan.JoinType == DbspNet.Sql.Parser.Ast.JoinType.LeftOuter)
             {
                 builder.Add(NullPadRight(ctx.Codec, lrow, leftCount, rightCount), lw);
             }
@@ -368,7 +524,7 @@ internal static class BatchPlanEvaluator
         // See BatchLeftOuterJoin: a residual participates in match detection.
         var residualFn = plan.Residual is null
             ? null
-            : ExpressionCompiler.CompileScalar(plan.Residual);
+            : CompileScalar(plan.Residual);
 
         var builder = new ZSetBuilder<StructuralRow, Z64>();
         foreach (var (rrow, rw) in right)
@@ -437,7 +593,7 @@ internal static class BatchPlanEvaluator
         // See BatchLeftOuterJoin: a residual participates in match detection.
         var residualFn = plan.Residual is null
             ? null
-            : ExpressionCompiler.CompileScalar(plan.Residual);
+            : CompileScalar(plan.Residual);
 
         // Track which right ROWS found a left match, so the right-only pass
         // below skips exactly those. Rows, not keys: with a residual, two right
@@ -515,16 +671,17 @@ internal static class BatchPlanEvaluator
         var keyCols = new SchemaColumn[plan.GroupKeys.Count];
         for (var i = 0; i < plan.GroupKeys.Count; i++)
         {
-            keyFns[i] = ExpressionCompiler.CompileScalar(plan.GroupKeys[i]);
+            keyFns[i] = CompileScalar(plan.GroupKeys[i]);
             keyCols[i] = new SchemaColumn("$gk" + i, plan.GroupKeys[i].Type);
         }
 
         var groupKeySchema = new Schema(keyCols);
 
         var sqlAggs = new SqlAggregator[plan.Aggregates.Count];
+        var exactDouble = ctx.IsLoopAggregate(plan);
         for (var i = 0; i < plan.Aggregates.Count; i++)
         {
-            sqlAggs[i] = BuildSqlAggregator(plan.Aggregates[i]);
+            sqlAggs[i] = BuildSqlAggregator(plan.Aggregates[i], exactDouble);
         }
 
         // Partition input rows by group key into per-group Z-set builders.
@@ -609,7 +766,7 @@ internal static class BatchPlanEvaluator
         var partFns = new Func<IReadOnlyList<object?>, object?>[plan.PartitionKeys.Count];
         for (var i = 0; i < plan.PartitionKeys.Count; i++)
         {
-            partFns[i] = ExpressionCompiler.CompileScalar(plan.PartitionKeys[i]);
+            partFns[i] = CompileScalar(plan.PartitionKeys[i]);
         }
 
         var sqlAggs = new SqlAggregator[plan.Aggregates.Count];
@@ -620,7 +777,7 @@ internal static class BatchPlanEvaluator
 
         var whole = plan.OrderKey is null;
         Func<IReadOnlyList<object?>, object?>? orderFn =
-            plan.OrderKey is { } sk ? ExpressionCompiler.CompileScalar(sk.Expression) : null;
+            plan.OrderKey is { } sk ? CompileScalar(sk.Expression) : null;
         var descending = plan.OrderKey?.Descending ?? false;
         var nullsFirst = plan.OrderKey?.NullsFirst ?? false;
         var preceding = plan.Frame?.Preceding;
@@ -640,7 +797,7 @@ internal static class BatchPlanEvaluator
             var key = new StructuralRow(kvs);
             var orderValue = orderFn?.Invoke(row);
             var isNull = orderFn is not null && orderValue is null;
-            var value = orderValue is { } v ? MonotoneKey.Extract(v) : 0L;
+            var value = orderValue is { } v ? MonotoneKey.WindowOrderValue(v) : 0L;
             if (!parts.TryGetValue(key, out var lst))
             {
                 lst = new List<(StructuralRow, long, long, bool)>();
@@ -725,7 +882,7 @@ internal static class BatchPlanEvaluator
         var partFns = new Func<IReadOnlyList<object?>, object?>[plan.PartitionKeys.Count];
         for (var i = 0; i < plan.PartitionKeys.Count; i++)
         {
-            partFns[i] = ExpressionCompiler.CompileScalar(plan.PartitionKeys[i]);
+            partFns[i] = CompileScalar(plan.PartitionKeys[i]);
         }
 
         var sortKeys = new Func<StructuralRow, object?>[plan.OrderKeys.Count];
@@ -733,7 +890,7 @@ internal static class BatchPlanEvaluator
         var sortNullsFirst = new bool[plan.OrderKeys.Count];
         for (var i = 0; i < plan.OrderKeys.Count; i++)
         {
-            var sortScalar = ExpressionCompiler.CompileScalar(plan.OrderKeys[i].Expression);
+            var sortScalar = CompileScalar(plan.OrderKeys[i].Expression);
             sortKeys[i] = row => sortScalar(row);
             sortDescending[i] = plan.OrderKeys[i].Descending;
             sortNullsFirst[i] = plan.OrderKeys[i].NullsFirst;
@@ -745,7 +902,7 @@ internal static class BatchPlanEvaluator
         var valueFns = new Func<StructuralRow, object?>[plan.Functions.Count];
         for (var i = 0; i < plan.Functions.Count; i++)
         {
-            valueFns[i] = ExpressionCompiler.CompileScalar(plan.Functions[i].Value);
+            valueFns[i] = CompileScalar(plan.Functions[i].Value);
         }
 
         var parts = new Dictionary<StructuralRow, List<(StructuralRow Row, long Weight)>>();
@@ -885,7 +1042,7 @@ internal static class BatchPlanEvaluator
         var sortNullsFirst = new bool[plan.SortKeys.Count];
         for (var i = 0; i < plan.SortKeys.Count; i++)
         {
-            var sortScalar = ExpressionCompiler.CompileScalar(plan.SortKeys[i].Expression);
+            var sortScalar = CompileScalar(plan.SortKeys[i].Expression);
             sortKeys[i] = row => sortScalar(row);
             sortDescending[i] = plan.SortKeys[i].Descending;
             sortNullsFirst[i] = plan.SortKeys[i].NullsFirst;
@@ -936,7 +1093,7 @@ internal static class BatchPlanEvaluator
         var partFns = new Func<IReadOnlyList<object?>, object?>[partitionKeys.Count];
         for (var i = 0; i < partitionKeys.Count; i++)
         {
-            partFns[i] = ExpressionCompiler.CompileScalar(partitionKeys[i]);
+            partFns[i] = CompileScalar(partitionKeys[i]);
         }
 
         var sortKeys = new Func<StructuralRow, object?>[sortKeyPlans.Count];
@@ -944,7 +1101,7 @@ internal static class BatchPlanEvaluator
         var sortNullsFirst = new bool[sortKeyPlans.Count];
         for (var i = 0; i < sortKeyPlans.Count; i++)
         {
-            var sortScalar = ExpressionCompiler.CompileScalar(sortKeyPlans[i].Expression);
+            var sortScalar = CompileScalar(sortKeyPlans[i].Expression);
             sortKeys[i] = row => sortScalar(row);
             sortDescending[i] = sortKeyPlans[i].Descending;
             sortNullsFirst[i] = sortKeyPlans[i].NullsFirst;
@@ -1063,7 +1220,7 @@ internal static class BatchPlanEvaluator
                 continue;
             }
 
-            var argument = ExpressionCompiler.CompileScalar(call.Argument);
+            var argument = CompileScalar(call.Argument);
             foreach (var (row, _) in group)
             {
                 argument(row);
@@ -1071,27 +1228,28 @@ internal static class BatchPlanEvaluator
         }
     }
 
-    private static SqlAggregator BuildSqlAggregator(AggregateCall call) => call.Kind switch
+    private static SqlAggregator BuildSqlAggregator(AggregateCall call, bool exactDouble = false) => call.Kind switch
     {
         AggregateKind.CountStar => new SqlCountStarAggregator(),
-        AggregateKind.Count => new SqlCountAggregator(ExpressionCompiler.CompileScalar(call.Argument!)),
+        AggregateKind.Count => new SqlCountAggregator(CompileScalar(call.Argument!)),
         // DBSPNET_SIGNED_INPUTS: the presence aggregates sum each value's weights (#25), as the
         // engines' do under the setting.
-        AggregateKind.CountDistinct when SignedInputsMode.Enabled => new SqlCountDistinctPerValueAggregator(ExpressionCompiler.CompileScalar(call.Argument!)),
-        AggregateKind.CountDistinct => new SqlCountDistinctAggregator(ExpressionCompiler.CompileScalar(call.Argument!)),
-        AggregateKind.ApproxCountDistinct when SignedInputsMode.Enabled => new SqlApproxCountDistinctPerValueAggregator(ExpressionCompiler.CompileScalar(call.Argument!)),
-        AggregateKind.ApproxCountDistinct => new SqlApproxCountDistinctAggregator(ExpressionCompiler.CompileScalar(call.Argument!)),
+        AggregateKind.CountDistinct when SignedInputsMode.Enabled => new SqlCountDistinctPerValueAggregator(CompileScalar(call.Argument!)),
+        AggregateKind.CountDistinct => new SqlCountDistinctAggregator(CompileScalar(call.Argument!)),
+        AggregateKind.ApproxCountDistinct when SignedInputsMode.Enabled => new SqlApproxCountDistinctPerValueAggregator(CompileScalar(call.Argument!)),
+        AggregateKind.ApproxCountDistinct => new SqlApproxCountDistinctAggregator(CompileScalar(call.Argument!)),
         AggregateKind.ApproxPercentile => DdSketchSupport.BuildStructuralPercentile(call),
-        AggregateKind.Sum => new SqlSumAggregator(ExpressionCompiler.CompileScalar(call.Argument!), call.ResultType, summedWeightPresence: SignedInputsMode.Enabled && call.Argument!.Type.Nullable),
-        AggregateKind.Min when SignedInputsMode.Enabled => new SqlMinMaxPerValueAggregator(ExpressionCompiler.CompileScalar(call.Argument!), wantMin: true),
-        AggregateKind.Min => new SqlMinMaxAggregator(ExpressionCompiler.CompileScalar(call.Argument!), wantMin: true),
-        AggregateKind.Max when SignedInputsMode.Enabled => new SqlMinMaxPerValueAggregator(ExpressionCompiler.CompileScalar(call.Argument!), wantMin: false),
-        AggregateKind.Max => new SqlMinMaxAggregator(ExpressionCompiler.CompileScalar(call.Argument!), wantMin: false),
-        AggregateKind.Avg => new SqlAvgAggregator(ExpressionCompiler.CompileScalar(call.Argument!), call.ResultType, call.Argument!.Type),
-        AggregateKind.VarSamp => new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: true, sqrt: false),
-        AggregateKind.VarPop => new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: false, sqrt: false),
-        AggregateKind.StddevSamp => new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: true, sqrt: true),
-        AggregateKind.StddevPop => new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: false, sqrt: true),
+        AggregateKind.Sum => new SqlSumAggregator(CompileScalar(call.Argument!), call.ResultType, summedWeightPresence: SignedInputsMode.Enabled && call.Argument!.Type.Nullable, exactDouble, call.DuckDbDecimalSum),
+        AggregateKind.Min when SignedInputsMode.Enabled => new SqlMinMaxPerValueAggregator(CompileScalar(call.Argument!), wantMin: true),
+        AggregateKind.Min => new SqlMinMaxAggregator(CompileScalar(call.Argument!), wantMin: true),
+        AggregateKind.Max when SignedInputsMode.Enabled => new SqlMinMaxPerValueAggregator(CompileScalar(call.Argument!), wantMin: false),
+        AggregateKind.Max => new SqlMinMaxAggregator(CompileScalar(call.Argument!), wantMin: false),
+        AggregateKind.Avg => new SqlAvgAggregator(CompileScalar(call.Argument!), call.ResultType, call.Argument!.Type, exactDouble, call.SumOverCount),
+        AggregateKind.VarSamp => new SqlStddevAggregator(CompileScalar(call.Argument!), sample: true, sqrt: false, exactDouble),
+        AggregateKind.VarPop => new SqlStddevAggregator(CompileScalar(call.Argument!), sample: false, sqrt: false, exactDouble),
+        AggregateKind.StddevSamp => new SqlStddevAggregator(CompileScalar(call.Argument!), sample: true, sqrt: true, exactDouble),
+        AggregateKind.StddevPop => new SqlStddevAggregator(CompileScalar(call.Argument!), sample: false, sqrt: true, exactDouble),
+        AggregateKind.ArgMin or AggregateKind.ArgMax or AggregateKind.StringAgg or AggregateKind.ListAgg => PlanToCircuit.BuildOrderedAggregator(call),
         _ => throw new InvalidOperationException($"unknown aggregate kind {call.Kind}"),
     };
 
@@ -1118,6 +1276,7 @@ internal static class BatchPlanEvaluator
             innerIndices[i] = plan.EquiKeys[i].InnerColumnIndex;
         }
 
+        var nullSafe = PlanToCircuit.NullSafeKeys(plan.EquiKeys);
         var matchSet = new HashSet<TupleKey>();
         foreach (var (row, w) in subquery)
         {
@@ -1126,7 +1285,7 @@ internal static class BatchPlanEvaluator
                 continue;
             }
 
-            var key = BuildTupleKey(row, innerIndices);
+            var key = BuildTupleKey(row, innerIndices, nullSafe);
             if (key is not null)
             {
                 matchSet.Add(key.Value);
@@ -1136,7 +1295,7 @@ internal static class BatchPlanEvaluator
         var probeFns = new Func<IReadOnlyList<object?>, object?>[plan.EquiKeys.Count];
         for (var i = 0; i < plan.EquiKeys.Count; i++)
         {
-            probeFns[i] = ExpressionCompiler.CompileScalar(plan.EquiKeys[i].OuterKey);
+            probeFns[i] = CompileScalar(plan.EquiKeys[i].OuterKey);
         }
 
         var builder = new ZSetBuilder<StructuralRow, Z64>();
@@ -1146,14 +1305,14 @@ internal static class BatchPlanEvaluator
             var hasNull = false;
             for (var i = 0; i < probeFns.Length; i++)
             {
-                var v = probeFns[i](row);
-                if (v is null)
+                var value = probeFns[i](row);
+                if (value is null && !nullSafe[i])
                 {
                     hasNull = true;
                     break;
                 }
 
-                probeVals[i] = v;
+                probeVals[i] = value;
             }
 
             if (hasNull)
@@ -1178,18 +1337,20 @@ internal static class BatchPlanEvaluator
         return builder.Build();
     }
 
-    private static TupleKey? BuildTupleKey(StructuralRow row, int[] indices)
+    /// <summary>The row's key of columns <paramref name="indices"/>, or null when one that is not null-safe is NULL
+    /// (it matches nothing).</summary>
+    private static TupleKey? BuildTupleKey(StructuralRow row, int[] indices, bool[] nullSafe)
     {
         var vs = new object?[indices.Length];
         for (var i = 0; i < indices.Length; i++)
         {
-            var v = row[indices[i]];
-            if (v is null)
+            var cell = row[indices[i]];
+            if (cell is null && !nullSafe[i])
             {
                 return null;
             }
 
-            vs[i] = v;
+            vs[i] = cell;
         }
 
         return new TupleKey(vs);
@@ -1242,12 +1403,13 @@ internal static class BatchPlanEvaluator
         }
 
         // Map composite correlation tuple → scalar value. Inner rows with
-        // any NULL component drop out (no outer can match a NULL key).
+        // any NULL component drop out (no outer can match a NULL key), a null-safe one aside.
+        var nullSafe = PlanToCircuit.NullSafeKeys(plan.CorrelationKeys);
         var lookup = new Dictionary<TupleKey, object?>();
         foreach (var (row, w) in subquery)
         {
             if (!Z64.IsPositive(w)) { continue; }
-            var key = BuildTupleKey(row, innerIndices);
+            var key = BuildTupleKey(row, innerIndices, nullSafe);
             if (key is null) { continue; }
             lookup[key.Value] = row[plan.ScalarColumnIndex];
         }
@@ -1255,7 +1417,7 @@ internal static class BatchPlanEvaluator
         var probeFns = new Func<IReadOnlyList<object?>, object?>[plan.CorrelationKeys.Count];
         for (var i = 0; i < plan.CorrelationKeys.Count; i++)
         {
-            probeFns[i] = ExpressionCompiler.CompileScalar(plan.CorrelationKeys[i].OuterKey);
+            probeFns[i] = CompileScalar(plan.CorrelationKeys[i].OuterKey);
         }
 
         var empty = PlanToCircuit.EmptyScalar(plan);
@@ -1268,7 +1430,7 @@ internal static class BatchPlanEvaluator
             for (var i = 0; i < probeFns.Length; i++)
             {
                 var v = probeFns[i](row);
-                if (v is null) { hasNull = true; break; }
+                if (v is null && !nullSafe[i]) { hasNull = true; break; }
                 probeVals[i] = v;
             }
 
@@ -1377,6 +1539,61 @@ internal static class BatchPlanEvaluator
 
     /// <summary>Collapse a Z-set to set semantics — weight 1 per distinct
     /// positive-weight row; non-positive-weight rows drop.</summary>
+    /// <summary>
+    /// A recursive loop by naive iteration from scratch: every relation starts empty; each
+    /// iteration evaluates the bodies in order, a body seeing the new values of the relations before
+    /// it and the current values of itself and those after it; the loop ends when an iteration
+    /// changes nothing, or after <see cref="RecursiveLoop.Rounds"/> iterations. The circuit
+    /// maintains the same values incrementally; this shares none of its code, so it is that
+    /// circuit's oracle. Every relation of the loop is bound in <paramref name="ctx"/> afterwards.
+    /// </summary>
+    private static ZSet<StructuralRow, Z64> BatchRecursive(RecursivePlan plan, BatchEvalContext ctx)
+    {
+        var loop = plan.Loop;
+        var relations = loop.Relations;
+        ctx.MarkLoopAggregates(loop);
+        var values = new ZSet<StructuralRow, Z64>[relations.Count];
+        Array.Fill(values, ZSet<StructuralRow, Z64>.Empty);
+        var rounds = loop.Rounds ?? int.MaxValue;
+        var limit = loop.ErrorLimit ?? Math.Max(10_000, loop.Rounds ?? 0);
+        for (var iteration = 0; iteration < rounds; iteration++)
+        {
+            if (iteration >= limit)
+            {
+                throw new InvalidOperationException(
+                    $"recursive query '{string.Join(", ", relations.Select(r => r.Ref.Name))}' did not converge " +
+                    $"after {limit} iterations");
+            }
+
+            var changed = false;
+            for (var k = 0; k < relations.Count; k++)
+            {
+                // A fresh context per body: an ordinary CTE that reads the loop is evaluated again.
+                var inner = ctx.Child();
+                for (var j = 0; j < relations.Count; j++)
+                {
+                    inner.Bind(relations[j].Ref, values[j]);
+                }
+
+                var next = Evaluate(relations[k].Body, inner);
+                changed |= !next.Equals(values[k]);
+                values[k] = next;
+            }
+
+            if (!changed)
+            {
+                break;
+            }
+        }
+
+        for (var j = 0; j < relations.Count; j++)
+        {
+            ctx.Bind(relations[j].Ref, values[j]);
+        }
+
+        return values[plan.Index];
+    }
+
     private static ZSet<StructuralRow, Z64> ToSet(ZSet<StructuralRow, Z64> z)
     {
         if (z.IsEmpty)
@@ -1504,6 +1721,63 @@ internal sealed class BatchEvalContext
     public ZSet<StructuralRow, Z64> GetTable(string name) =>
         _tables.TryGetValue(name, out var z) ? z : ZSet<StructuralRow, Z64>.Empty;
 
+    /// <summary>Bind <paramref name="cte"/> to <paramref name="value"/>: a relation of a recursive loop, per iteration.</summary>
+    public void Bind(CteRef cte, ZSet<StructuralRow, Z64> value) => _ctes[cte] = value;
+
+    // The aggregates on a loop's recursive path, which the circuit computes with exact DOUBLE sums.
+    private HashSet<AggregatePlan> _loopAggregates = new(ReferenceEqualityComparer.Instance);
+
+    /// <summary>Whether <paramref name="plan"/> reads a recursive loop's relation: the circuit compiles
+    /// it in the loop, with exact DOUBLE sums (an aggregate beside the recursion is hoisted out).</summary>
+    public bool IsLoopAggregate(AggregatePlan plan) => _loopAggregates.Contains(plan);
+
+    /// <summary>Marks the aggregates of <paramref name="loop"/>'s bodies that read it, through the
+    /// ordinary CTEs that read it, as the circuit's loop body compiler takes them.</summary>
+    public void MarkLoopAggregates(RecursiveLoop loop)
+    {
+        var reads = new PlanToCircuit.LoopReads(loop);
+        var visited = new HashSet<CteRef>(ReferenceEqualityComparer.Instance);
+        foreach (var relation in loop.Relations)
+        {
+            Mark(relation.Body);
+        }
+
+        void Mark(LogicalPlan p)
+        {
+            if (!reads.Reads(p))
+            {
+                return;
+            }
+
+            switch (p)
+            {
+                case AggregatePlan a:
+                    _loopAggregates.Add(a);
+                    Mark(a.Input);
+                    return;
+                case CteScanPlan c when loop.IndexOf(c.Cte) < 0:
+                    if (visited.Add(c.Cte))
+                    {
+                        Mark(c.Cte.Plan);
+                    }
+
+                    return;
+                case CteScanPlan or RecursivePlan:
+                    return;
+                default:
+                    PlanToCircuit.ForEachChild(p, Mark);
+                    return;
+            }
+        }
+    }
+
+    /// <summary>
+    /// A context over the same tables, clock and codec whose CTE values start as this one's and
+    /// are memoized apart: one iteration of a recursive loop.
+    /// </summary>
+    public BatchEvalContext Child() =>
+        new(_tables, new Dictionary<CteRef, ZSet<StructuralRow, Z64>>(_ctes), Codec, Now) { _loopAggregates = _loopAggregates };
+
     public ZSet<StructuralRow, Z64> GetCte(CteRef cte)
     {
         if (_ctes.TryGetValue(cte, out var cached))
@@ -1511,14 +1785,7 @@ internal sealed class BatchEvalContext
             return cached;
         }
 
-        // Lazily evaluate this CTE's body. Rejects recursive CTEs, which
-        // compile to the nested fixpoint circuit rather than batch evaluation.
-        if (cte.Plan is RecursiveCtePlan)
-        {
-            throw new InvalidOperationException(
-                $"recursive CTE '{cte.Name}' has no batch binding (it compiles to the nested fixpoint circuit)");
-        }
-
+        // Lazily evaluate this CTE's body (a recursive one as its fixpoint).
         var result = BatchPlanEvaluator.Evaluate(cte.Plan, this);
         _ctes[cte] = result;
         return result;

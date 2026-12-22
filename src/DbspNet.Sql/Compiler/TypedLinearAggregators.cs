@@ -382,25 +382,34 @@ internal sealed class LinearIntegerAvgAggregator<TIn> : TypedLinearAggregator<TI
 /// <summary>
 /// <c>SUM</c> / <c>AVG</c> over a DECIMAL argument, accumulated in <see cref="Int256"/>
 /// and narrowed at output exactly as <see cref="TypedSumDecimalAggregator{TIn}"/> /
-/// <see cref="TypedAvgDecimalAggregator{TIn}"/> do (same overflow behaviour).
+/// <see cref="TypedAvgDecimalAggregator{TIn}"/> do (same overflow behaviour). An AVG's mean is a
+/// DECIMAL of the argument's type or, under <see cref="SqlDialect.DuckDb"/>, one of DuckDB's DOUBLEs
+/// (<see cref="DecimalRuntime.Mean"/>); the state is the same (sum, count) either way.
 /// </summary>
 internal sealed class LinearDecimalAggregator<TIn> : TypedLinearAggregator<TIn>
     where TIn : notnull
 {
     private readonly Func<TIn, Decimal128?> _arg;
     private readonly bool _avg;
+    private readonly DecimalMean _mean;
     private readonly int _precision;
     private readonly int _scale;
+    private readonly bool _duckDb;
 
-    /// <param name="precision">The result type's precision: a SUM that needs more digits is an
-    /// <see cref="OverflowException"/> (<see cref="DecimalRuntime.NarrowSumToDecimal"/>). An AVG
+    /// <param name="mean">An AVG's mean (<paramref name="avg"/>).</param>
+    /// <param name="precision">A SUM's result type's precision: a SUM that needs more digits is an
+    /// <see cref="OverflowException"/> (<see cref="DecimalRuntime.NarrowSum"/>). An AVG
     /// is never wider than its widest row.</param>
-    public LinearDecimalAggregator(Func<TIn, Decimal128?> arg, bool avg, int precision, int scale)
+    /// <param name="scale">The argument's scale (a SUM's result keeps it).</param>
+    /// <param name="duckDb">A SUM is DuckDB's, with its overflow errors.</param>
+    public LinearDecimalAggregator(Func<TIn, Decimal128?> arg, bool avg, DecimalMean mean, int precision, int scale, bool duckDb)
     {
         _arg = arg;
         _avg = avg;
+        _mean = mean;
         _precision = precision;
         _scale = scale;
+        _duckDb = duckDb;
     }
 
     public override object NewState() => new LinearWideCell();
@@ -426,8 +435,8 @@ internal sealed class LinearDecimalAggregator<TIn> : TypedLinearAggregator<TIn>
         results[slots[0]] = s.N == 0
             ? null
             : _avg
-                ? DecimalRuntime.NarrowToDecimal128(s.Sum / (Int256)s.N)
-                : DecimalRuntime.NarrowSumToDecimal(s.Sum, _precision, _scale);
+                ? DecimalRuntime.Mean(s.Sum, s.N, _scale, _mean)
+                : DecimalRuntime.NarrowSum(s.Sum, _precision, _scale, _duckDb);
     }
 
     public override bool IsZero(object state)

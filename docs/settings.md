@@ -49,6 +49,7 @@ change behaviour through per-thread or per-async-context hooks, never through th
 | `DBSPNET_INGEST_ERRORS` | quarantine | What an ingest row error does: quarantine pushes the batch's good rows and logs each bad row in `error_view`; reject fails the whole batch. A batch error (a column's Arrow type) always fails the batch. A checkpoint records it, and a restore under the other is refused. |
 | `DBSPNET_SIGNED_INPUTS` | off | on compiles operators that stay exact when a delete removes a row never inserted (slower); off assumes it never happens, as Feldera does. |
 | `DBSPNET_STALL_TIMEOUT_SECS` | unset | Fail a parallel step (W>1) when a worker makes no progress (stays in one operator) for this many seconds (at most 31536000, a year), and abandon its thread; unset never does, as Feldera. A deadlock between workers fails at once either way. |
+| `DBSPNET_RECURSION_LIMIT` | 10000 | Iterations a recursive query's loop may take in one step before the step fails (a divergent recursion, or a derivation longer than this); off is unbounded, as Feldera and DuckDB. A compile's `CompileOptions.RecursionLimit` wins. |
 
 `INGEST_VALIDATE`, `INGEST_ERRORS` and `SIGNED_INPUTS` are the settings of the input contract
 ([input-contract.md](input-contract.md)); its other checks cost nothing measurable and are always
@@ -112,6 +113,7 @@ jobs (docs/ci.md, "Crash loops"). `DBSPNET_CGROUP_TESTS` is set by `.github/work
 | `DBSPNET_CRASH_SHARD` | unset | k/n (1 <= k <= n): run only the crash loops i of each configuration with i mod n = k - 1; the nightly crash-loops job splits its loops across n jobs this way. Unset runs every loop. |
 | `DBSPNET_CGROUP_TESTS` | off | on: run the Linux cgroup memory tests (the kernel-kill gate and the deliberate-kill recovery test), which start children in a systemd-run scope with passwordless sudo; PR CI sets it on both arches. |
 | `DBSPNET_CORRUPTION_FLIPS` | unset | Byte flips per configuration in the checkpoint corruption sweep (the nightly runs thousands); unset runs the PR slice. Flip i of a configuration is seeded by i, so a failure names the flip that replays it. |
+| `DBSPNET_ORACLE_DEPTH` | unset | n: the oracle tests (Category=Oracles: the DuckDB oracle classes, the recursion shapes) run n times each test's full iterations (the nightly sets 2, the weekly mutation run 1); unset runs a quarter of them, as PR CI does. |
 | `DBSPNET_SLT_CORPUS` | unset | The extracted sqllogictest corpus's test directory, which the nightly sqllogictest gate runs (scripts/sqllogictest/fetch.sh); unset runs only the vendored PR slice. |
 | `DBSPNET_SLT_FILES` | unset | Comma-separated corpus files (relative to DBSPNET_SLT_CORPUS) the nightly sqllogictest gate runs instead of the day's rotation; a failure prints the setting that replays it. |
 

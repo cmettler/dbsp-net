@@ -7,18 +7,21 @@ using DbspNet.Core.Collections;
 using DbspNet.Sql.Compiler;
 using DbspNet.Sql.Optimizer;
 using DbspNet.Sql.Plan;
+using DbspNet.Sql.TypeSystem;
 using DuckDB.NET.Data;
 
 namespace DbspNet.Tests.EndToEnd;
 
 /// <summary>
-/// A WHERE over an outer join, against DuckDB (docs/skipped.md, the logical-plan optimizer): after
+/// A WHERE over an outer join, against DuckDB 2.0.1 (2026-12-20; docs/skipped.md, the logical-plan optimizer): after
 /// every step of random multiset inserts and deletes into two tables, every compile path (the plan as written,
 /// typed, structural and spine; the optimized plan; a serial and a parallel program, which optimize) and the
 /// batch oracle equal DuckDB's rows. A conjunct on a NULL-padded side must stay above the join: below it, it
 /// keeps the side's rows from matching, and the join pads them instead of dropping them. The values are few and
-/// often NULL, so rows match, miss and pad.
+/// often NULL, so rows match, miss and pad. The same, under DuckDB's dialect, for <c>JOIN … USING</c>'s columns and
+/// their order (2026-12-21).
 /// </summary>
+[Trait("Category", OracleDepth.Category)]
 public class OuterJoinFiltersDuckDbTests
 {
     private const string TableA = "CREATE TABLE a (g INT, v INT)";
@@ -61,23 +64,44 @@ public class OuterJoinFiltersDuckDbTests
         { "full-under-an-aggregate", "SELECT b.g, COUNT(*) AS n FROM a FULL JOIN b ON a.g = b.g WHERE a.v = 1 GROUP BY b.g" },
     };
 
+    /// <summary>
+    /// <c>JOIN … USING</c> under <see cref="SqlDialect.DuckDb"/>, whose <c>SELECT *</c> has DuckDB's columns in DuckDB's
+    /// order (2026-12-21): the left side's in their order, the USING column merged where the left side has it (here not
+    /// first), then the right side's others; RIGHT takes the right side's value, FULL the first that is not NULL.
+    /// </summary>
+    public static TheoryData<string, string> UsingQueries => new()
+    {
+        { "using-inner", "SELECT * FROM a JOIN b USING (v)" },
+        { "using-left", "SELECT * FROM a LEFT JOIN b USING (v)" },
+        { "using-right", "SELECT * FROM a RIGHT JOIN b USING (v)" },
+        { "using-full", "SELECT * FROM a FULL JOIN b USING (v)" },
+        { "using-two-columns-out-of-order", "SELECT * FROM a FULL JOIN b USING (v, g)" },
+        { "using-left-star", "SELECT a.* FROM a LEFT JOIN b USING (v)" },
+        { "using-filtered", "SELECT * FROM a RIGHT JOIN b USING (v) WHERE a.g IS NOT NULL OR v > 0" },
+    };
+
     [Theory]
     [MemberData(nameof(Queries))]
-    public void EveryStep_EqualsDuckDb(string name, string sql)
+    public void EveryStep_EqualsDuckDb(string name, string sql) => EveryStep(name, sql, SqlDialect.Default);
+
+    [Theory]
+    [MemberData(nameof(UsingQueries))]
+    public void EveryStep_UnderDuckDbsDialect_EqualsDuckDb(string name, string sql) => EveryStep(name, sql, SqlDialect.DuckDb);
+
+    /// <summary>The check of both theories for a query over <c>a</c> and <c>b</c> under <paramref name="dialect"/>: after every
+    /// step, every compile path and the batch oracle equal DuckDB's rows (also <see cref="DialectDefaultsDuckDbTests"/>).</summary>
+    internal static void EveryStep(string name, string sql, SqlDialect dialect)
     {
         string[] program = [TableA, TableB, "CREATE VIEW v AS " + sql];
-        var plan = SqlProgram.Resolve(program, new HashSet<string>(["v"])).Views.Single(v => v.ViewName == "v").Query;
+        var plan = SqlProgram.Resolve(program, new HashSet<string>(["v"]), dialect: dialect).Views.Single(v => v.ViewName == "v").Query;
 
         // A row: its table, and g and v each NULL (-1) or 0 to 2.
         var genRow = Gen.Select(Gen.Bool, Gen.Int[-1, 2], Gen.Int[-1, 2]);
         var genOp = Gen.Select(genRow, Gen.Int[0, 9], Gen.Int[0, 999]);
         genOp.Array[0, 8].Array[1, 6].Sample(steps =>
         {
-            using var duck = new DuckDBConnection("Data Source=:memory:");
-            duck.Open();
-            Execute(duck, TableA);
-            Execute(duck, TableB);
-            var engines = Enum.GetValues<CompilePath>().ToDictionary(p => p, p => Engine.Of(p, plan, program));
+            var duck = DuckDbOracle.Open(TableA, TableB);
+            var engines = Enum.GetValues<CompilePath>().ToDictionary(p => p, p => Engine.Of(p, plan, program, dialect));
             try
             {
                 var bags = new Dictionary<string, Dictionary<string, (object?[] Row, long Count)>>
@@ -135,14 +159,7 @@ public class OuterJoinFiltersDuckDbTests
 
                     foreach (var (table, bag) in bags)
                     {
-                        Execute(duck, "DELETE FROM " + table);
-                        foreach (var (row, n) in bag.Values)
-                        {
-                            for (var i = 0; i < n; i++)
-                            {
-                                Execute(duck, $"INSERT INTO {table} VALUES (" + string.Join(", ", row.Select(Cell)) + ")");
-                            }
-                        }
+                        DuckDbOracle.Replace(duck, table, bag.Values, row => string.Join(", ", row.Select(Cell)));
                     }
 
                     var expected = Query(duck, sql);
@@ -167,7 +184,27 @@ public class OuterJoinFiltersDuckDbTests
                     engine.Dispose();
                 }
             }
-        }, iter: 30);
+        }, iter: OracleDepth.Iterations(30));
+    }
+
+    /// <summary>
+    /// The conjuncts that stay above an outer join keep their written order, so a guard written first still keeps
+    /// a conjunct after it from the rows it removes: <c>b.v &lt;&gt; 0</c> before an integer division by <c>b.v</c>
+    /// (the default dialect's, which raises by 0). The optimizer used to put the conjuncts over both sides first.
+    /// </summary>
+    [Fact]
+    public void AGuardWrittenFirst_StaysFirst()
+    {
+        string[] program =
+        [
+            TableA, TableB,
+            "CREATE VIEW v AS SELECT a.g, b.v FROM a LEFT JOIN b ON a.g = b.g WHERE b.v <> 0 AND 10 / b.v > a.v",
+        ];
+        var compiled = SqlProgram.Compile(program, new HashSet<string>(["v"]));
+        compiled.Inputs["a"].Push([([1, 1], 1), ([2, 1], 1)]);
+        compiled.Inputs["b"].Push([([1, 0], 1), ([1, 2], 1)]);
+        compiled.Step();
+        Assert.Equal(["1|2"], Normalize(compiled.Outputs["v"].CurrentView).Keys);
     }
 
     /// <summary>One compile path: its steps, and its rows so far.</summary>
@@ -185,15 +222,15 @@ public class OuterJoinFiltersDuckDbTests
             _parallel = parallel;
         }
 
-        public static Engine Of(CompilePath path, LogicalPlan plan, string[] program)
+        public static Engine Of(CompilePath path, LogicalPlan plan, string[] program, SqlDialect dialect)
         {
             var outputs = new HashSet<string>(["v"]);
             switch (path)
             {
                 case CompilePath.Program:
-                    return new Engine(null, SqlProgram.Compile(program, outputs), null);
+                    return new Engine(null, SqlProgram.Compile(program, outputs, dialect: dialect), null);
                 case CompilePath.ParallelProgram:
-                    Assert.True(SqlProgram.TryCompileParallel(program, outputs, 2, out var parallel));
+                    Assert.True(SqlProgram.TryCompileParallel(program, outputs, 2, out var parallel, dialect: dialect));
                     return new Engine(null, null, parallel);
             }
 
@@ -290,13 +327,6 @@ public class OuterJoinFiltersDuckDbTests
         }
 
         return rows;
-    }
-
-    private static void Execute(DuckDBConnection duck, string sql)
-    {
-        using var cmd = duck.CreateCommand();
-        cmd.CommandText = sql;
-        cmd.ExecuteNonQuery();
     }
 
     private static bool Same(Dictionary<string, long> a, Dictionary<string, long> b) =>

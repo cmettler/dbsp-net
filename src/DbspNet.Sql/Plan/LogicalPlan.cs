@@ -68,26 +68,109 @@ public sealed class CteRef
 public sealed record CteScanPlan(CteRef Cte, Schema Schema) : LogicalPlan(Schema);
 
 /// <summary>
-/// A recursive CTE: <c>WITH RECURSIVE r AS (base UNION ALL step(r))</c>.
-/// <see cref="BasePlan"/> is the union of the non-self-referencing branches;
-/// <see cref="RecursivePlan"/> is the union of the branches that reference
-/// <see cref="SelfRef"/>. This compiles onto the Core nested-circuit (fixpoint)
-/// primitive, which drives the body to a per-tick least fixpoint.
+/// One relation of a <see cref="RecursiveLoop"/>: the reference its body, the other bodies and the
+/// outer query read it through (<see cref="CteScanPlan"/> of <see cref="Ref"/>), and its body.
 /// </summary>
 /// <remarks>
-/// Equality on this record is reference-based to avoid cycles (the plan
-/// contains a CteRef whose Plan points back at this record, and inside
-/// RecursivePlan there can be CteScanPlans referencing that CteRef).
+/// <see cref="Body"/> is settable because the bodies read the relations: resolution creates the
+/// relations and their references first, then resolves the bodies in a scope that holds them.
 /// </remarks>
-public sealed record RecursiveCtePlan(
-    LogicalPlan BasePlan,
-    LogicalPlan RecursivePlan,
-    CteRef SelfRef,
-    Schema Schema) : LogicalPlan(Schema)
+public sealed class RecursiveRelation
 {
-    // Override structural equality — records' default walks into every field,
-    // which would infinite-loop across the CteRef.Plan back-edge.
-    public bool Equals(RecursiveCtePlan? other) => ReferenceEquals(this, other);
+    public RecursiveRelation(CteRef reference, LogicalPlan body)
+    {
+        ArgumentNullException.ThrowIfNull(reference);
+        ArgumentNullException.ThrowIfNull(body);
+        Ref = reference;
+        Body = body;
+    }
+
+    /// <summary>What the bodies and the outer query scan.</summary>
+    public CteRef Ref { get; }
+
+    /// <summary>The relation's next value, computed from the current values of the loop's relations.</summary>
+    public LogicalPlan Body { get; internal set; }
+}
+
+/// <summary>
+/// The loop of a recursive query: relations whose bodies read one another, computed from the
+/// empty relations by evaluating the bodies again and again until no relation changes.
+/// </summary>
+/// <remarks>
+/// <para><b>Meaning</b> (Materialize's <c>WITH MUTUALLY RECURSIVE</c>): every relation starts empty;
+/// each iteration updates the relations in order, a body reading the new values of the relations
+/// before it and the current values of itself and those after it; the loop ends when an iteration
+/// changes nothing. A body is a multiset like any query: a relation is a set when its body says so
+/// (<c>WITH RECURSIVE</c>'s body ends in a <see cref="DistinctPlan"/>).</para>
+/// <para><see cref="Rounds"/> ends the loop after that many iterations, its value then the result
+/// (<c>RETURN AT RECURSION LIMIT</c>); <see cref="ErrorLimit"/> fails the step that would need more
+/// (<c>ERROR AT RECURSION LIMIT</c>), and without it the compile options' limit does.</para>
+/// <para>A loop compiles onto the nested circuit (<c>NestedOperators.Nested</c>) once, however
+/// many <see cref="RecursivePlan"/>s read it; identity is by reference.</para>
+/// </remarks>
+public sealed class RecursiveLoop
+{
+    public RecursiveLoop(IReadOnlyList<RecursiveRelation> relations, int? rounds = null, int? errorLimit = null)
+    {
+        ArgumentNullException.ThrowIfNull(relations);
+        if (relations.Count == 0)
+        {
+            throw new ArgumentException("a recursive loop needs at least one relation", nameof(relations));
+        }
+
+        if (rounds is <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(rounds), rounds, "rounds must be positive");
+        }
+
+        if (errorLimit is <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(errorLimit), errorLimit, "the limit must be positive");
+        }
+
+        Relations = relations;
+        Rounds = rounds;
+        ErrorLimit = errorLimit;
+    }
+
+    /// <summary>The relations, in the order an iteration updates them.</summary>
+    public IReadOnlyList<RecursiveRelation> Relations { get; }
+
+    /// <summary>When set, the loop runs at most this many iterations and its result is their value.</summary>
+    public int? Rounds { get; }
+
+    /// <summary>When set, a step that needs more iterations than this fails.</summary>
+    public int? ErrorLimit { get; }
+
+    /// <summary>The index of the relation <paramref name="reference"/> names, or -1.</summary>
+    public int IndexOf(CteRef reference)
+    {
+        for (var i = 0; i < Relations.Count; i++)
+        {
+            if (ReferenceEquals(Relations[i].Ref, reference))
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+}
+
+/// <summary>
+/// The value of relation <see cref="Index"/> of <see cref="Loop"/> at the end of the loop: the plan
+/// of that relation's <see cref="CteRef"/>.
+/// </summary>
+/// <remarks>
+/// Equality is by reference: the plan holds the loop, whose bodies scan the reference whose plan
+/// is this record; structural equality would walk that cycle.
+/// </remarks>
+public sealed record RecursivePlan(RecursiveLoop Loop, int Index, Schema Schema) : LogicalPlan(Schema)
+{
+    /// <summary>The relation this plan reads.</summary>
+    public RecursiveRelation Relation => Loop.Relations[Index];
+
+    public bool Equals(RecursivePlan? other) => ReferenceEquals(this, other);
 
     public override int GetHashCode() => System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(this);
 }
@@ -364,12 +447,16 @@ public sealed record JoinPlan(
     Schema Schema,
     bool AllowNullKeys = false) : LogicalPlan(Schema);
 
-/// <summary>One equi-join key for a <see cref="SemiJoinPlan"/>: an
-/// outer-side expression matched against a fixed inner-side column index.</summary>
+/// <summary>One equi-join key for a <see cref="SemiJoinPlan"/> or a <see cref="CorrelatedScalarSubqueryJoinPlan"/>:
+/// an outer-side expression matched against a fixed inner-side column index. A key is SQL's equality, where NULL
+/// matches nothing, unless it is <see cref="NullSafe"/>: then it is <c>IS NOT DISTINCT FROM</c>, NULL matching NULL.
+/// The decorrelator's keys over the outer values a subquery reads are null-safe, since a subquery is evaluated
+/// for a NULL outer value as for any other.</summary>
 public sealed record SemiJoinEqui(
     ResolvedExpression OuterKey,
     int InnerColumnIndex,
-    SqlType Type);
+    SqlType Type,
+    bool NullSafe = false);
 
 /// <summary>
 /// Semi-join (equi-keyed): keep every row of <see cref="Input"/> whose
@@ -395,7 +482,40 @@ public sealed record SemiJoinPlan(
     LogicalPlan Input,
     LogicalPlan Subquery,
     IReadOnlyList<SemiJoinEqui> EquiKeys,
-    bool IsAnti = false) : LogicalPlan(Input.Schema);
+    bool IsAnti = false) : LogicalPlan(Input.Schema)
+{
+    /// <summary>How DuckDB plans this join of a correlated <c>EXISTS</c> or <c>IN</c> (<see cref="DuckDbDelim"/>), which
+    /// the resolver's mirror of DuckDB's AVG decision reads; <see cref="DuckDbDelim.None"/> for an uncorrelated one.
+    /// Read only there, during resolve; a rewriter may drop it.</summary>
+    public DuckDbDelim DuckDbDelim { get; init; }
+}
+
+/// <summary>
+/// How DuckDB 2.0.1 plans the join of a correlated subquery, as its <c>AvgRewriteRule</c> sees the plan
+/// (<c>Resolver.MarkDuckDbAverages</c>): DuckDB decorrelates it with a delim join, which its planner then rewrites
+/// (<c>DelimJoinCTERewriter</c>, <c>delim_join_cte_rewriter.cpp</c>): it removes the join to the duplicate-eliminated
+/// outer values where it can, leaving a comparison join its <c>NotNullExpressionAnalyzer</c> reads through
+/// (<see cref="Eliminated"/>); it keeps them as a materialized CTE, which the analyzer reads nothing through
+/// (<see cref="Kept"/>), where the outer side has a selection and the join is a <c>NOT EXISTS</c>'s or a
+/// <c>NOT IN</c>'s or under an aggregate of the subquery, or where the subquery is correlated other than by equalities of
+/// columns. <see cref="None"/>: not a subquery DuckDB decorrelates so (uncorrelated, or a join DbspNet adds).
+/// </summary>
+public enum DuckDbDelim
+{
+    /// <summary>Not a delim join of DuckDB's; the resolver reads the node by its keys.</summary>
+    None,
+
+    /// <summary>DuckDB removes the delim: the outer side is read through.</summary>
+    Eliminated,
+
+    /// <summary>DuckDB keeps the delim as a materialized CTE: nothing is read through.</summary>
+    Kept,
+
+    /// <summary>DuckDB removes the delim unless a filter above, of the outer columns alone, selects: it pushes such a
+    /// filter into the outer side, and then keeps the delim (<c>Resolver.PushedIntoKeptDelim</c>; a select list's subquery,
+    /// as an EXISTS or IN in a WHERE has DuckDB's filter on its mark above it, which stops the push).</summary>
+    KeptIfSelected,
+}
 
 /// <summary>
 /// Correlated scalar-subquery LEFT JOIN: appends one nullable column to
@@ -430,10 +550,77 @@ public sealed record CorrelatedScalarSubqueryJoinPlan(
     IReadOnlyList<SemiJoinEqui> CorrelationKeys,
     int ScalarColumnIndex,
     Schema Schema,
-    ResolvedExpression? EmptyValue = null) : LogicalPlan(Schema);
+    ResolvedExpression? EmptyValue = null) : LogicalPlan(Schema)
+{
+    /// <summary>How DuckDB plans this join of a correlated scalar subquery (<see cref="DuckDbDelim"/>), which the
+    /// resolver's mirror of DuckDB's AVG decision reads; <see cref="DuckDbDelim.None"/> for a join DbspNet adds (the
+    /// counts of a <c>NOT IN</c> or of an <c>EXISTS</c> in a select list). Read only there, during resolve; a rewriter
+    /// may drop it.</summary>
+    public DuckDbDelim DuckDbDelim { get; init; }
+}
+
+/// <summary>
+/// DuckDB's <c>UNNEST</c> of a list: each row of <see cref="Input"/> once per element of
+/// <see cref="List"/> over it (a NULL or empty list gives none), the element appended as the last column.
+/// Linear, so incremental as a flat-map: a row's weight goes to each of its elements' rows. The resolver
+/// builds it for <c>unnest(x)</c> in a select list, for <c>UNNEST(x) AS t(c)</c> in FROM and for DuckDB's
+/// <c>(SELECT unnest(x) AS c) AS t</c>, each over the FROM items before it (lateral).
+/// </summary>
+public sealed record UnnestPlan(LogicalPlan Input, ResolvedExpression List, Schema Schema) : LogicalPlan(Schema);
+
+/// <summary>
+/// A constant relation: each of <see cref="Rows"/> a row of constant expressions (they read no column), in the
+/// circuit once, on its first step; a restored circuit does not emit it again (a restore restores the tick count).
+/// The resolver builds it for <c>VALUES</c> and, as one row of no column (<see cref="OneRow"/>), for a SELECT
+/// without FROM and for an UNNEST alone in FROM, which then read it like any other input. A loop reads it as an
+/// import, like everything else that reads no relation of the loop.
+/// </summary>
+public sealed record ValuesPlan(IReadOnlyList<IReadOnlyList<ResolvedExpression>> Rows, Schema Schema) : LogicalPlan(Schema)
+{
+    /// <summary>One row of no column: the input of a SELECT without FROM. A new node each time, as plans are
+    /// told apart by reference.</summary>
+    public static ValuesPlan OneRow() => new([Array.Empty<ResolvedExpression>()], Schema.Empty);
+}
 
 /// <summary>One equi-join conjunct: <c>left[LeftIndex] = right[RightIndex]</c>.</summary>
 public sealed record JoinEquality(int LeftIndex, int RightIndex, SqlType KeyType);
+
+/// <summary>One equality key of an <see cref="AsofJoinPlan"/>: <c>left[LeftIndex] = right[RightIndex]</c>, both
+/// columns of <see cref="KeyType"/>; <see cref="NullSafe"/> for <c>IS NOT DISTINCT FROM</c>, where NULL matches
+/// NULL.</summary>
+public sealed record AsofKey(int LeftIndex, int RightIndex, SqlType KeyType, bool NullSafe);
+
+/// <summary>
+/// An ASOF join (docs/design-asof-join.md), with DuckDB 2.0.1's semantics: each row of <see cref="Left"/> with
+/// the one row of <see cref="Right"/> whose <see cref="Keys"/> equal its own and whose time
+/// (<see cref="RightTime"/>) is the closest one <see cref="Comparison"/> admits against its time
+/// (<see cref="LeftTime"/>), among the right rows <see cref="Residual"/> passes; ties go to the greatest right row
+/// in DbspNet's row order (DuckDB's pick is arbitrary). <see cref="JoinType"/> is INNER or LEFT; under LEFT a left
+/// row without a match, or one <see cref="LeftGate"/> does not pass, is padded with NULLs. A right row counts once
+/// whatever its multiplicity; a left row's multiplicity is its output's. A NULL time, or a NULL in a key that is
+/// not <see cref="AsofKey.NullSafe"/>, matches nothing.
+/// </summary>
+/// <remarks>
+/// The resolver hoists the keys and the times to columns of one type on each side (a DATE against a TIMESTAMP
+/// compares as TIMESTAMP), pushes an ON conjunct of the right side alone into a filter of <see cref="Right"/>, and
+/// one of the left side alone (or a constant) into a filter of <see cref="Left"/> under INNER and into
+/// <see cref="LeftGate"/> under LEFT. <see cref="LeftGate"/> reads <see cref="Left"/>'s columns,
+/// <see cref="Residual"/> those of <see cref="Left"/> then <see cref="Right"/>. <see cref="Schema"/> is the left
+/// columns then the right ones, nullable under LEFT. A plan rule for joins never applies: the right side's rows
+/// break ties, so it is neither narrowed nor filtered from above.
+/// </remarks>
+public sealed record AsofJoinPlan(
+    LogicalPlan Left,
+    LogicalPlan Right,
+    DbspNet.Sql.Parser.Ast.JoinType JoinType,
+    IReadOnlyList<AsofKey> Keys,
+    int LeftTime,
+    int RightTime,
+    SqlType TimeType,
+    AsofComparison Comparison,
+    ResolvedExpression? LeftGate,
+    ResolvedExpression? Residual,
+    Schema Schema) : LogicalPlan(Schema);
 
 public enum AggregateKind
 {
@@ -464,6 +651,33 @@ public enum AggregateKind
 
     /// <summary>Population standard deviation, <c>STDDEV_POP</c> — sqrt of <see cref="VarPop"/>.</summary>
     StddevPop,
+
+    /// <summary>
+    /// <c>ARG_MIN(a, v)</c> (also <c>ARGMIN</c>, <c>MIN_BY</c>): the <c>a</c> of the row with the least
+    /// <c>v</c>, rows whose <c>a</c> or <c>v</c> is NULL left out, as in DuckDB. Of tied rows the least
+    /// <c>a</c>, where DuckDB takes the first it reads. <see cref="AggregateCall.Argument2"/> is <c>v</c>.
+    /// </summary>
+    ArgMin,
+
+    /// <summary><c>ARG_MAX(a, v)</c> (also <c>ARGMAX</c>, <c>MAX_BY</c>): as <see cref="ArgMin"/> for the
+    /// greatest <c>v</c>; of tied rows also the least <c>a</c>.</summary>
+    ArgMax,
+
+    /// <summary>
+    /// <c>LIST(x [ORDER BY …])</c> / <c>ARRAY_AGG</c> (DuckDB): the values as a list, NULLs included, each as
+    /// often as it occurs (once under <see cref="AggregateCall.Distinct"/>), in the order's order, ties and an
+    /// unordered call by the value (NULL last); NULL for a group with no rows.
+    /// </summary>
+    ListAgg,
+
+    /// <summary>
+    /// <c>STRING_AGG(x [, sep] [ORDER BY …])</c> (also <c>GROUP_CONCAT</c>, <c>LISTAGG</c>): the non-NULL
+    /// values as text joined by <see cref="AggregateCall.Separator"/> (<c>,</c> by default), each as often
+    /// as it occurs, in <see cref="AggregateCall.OrderBy"/>'s order, ties and an unordered call by the
+    /// value (DuckDB takes the order it reads); NULL when there is none. With
+    /// <see cref="AggregateCall.Distinct"/> each value once.
+    /// </summary>
+    StringAgg,
 }
 
 /// <summary>
@@ -474,11 +688,70 @@ public enum AggregateKind
 /// <see cref="Discrete"/> distinguishes <c>PERCENTILE_DISC</c> (true) from
 /// <c>PERCENTILE_CONT</c>/MEDIAN/APPROX_PERCENTILE (false); it is honoured only by
 /// the exact DATE/TIMESTAMP path (the DDSketch numeric/INTERVAL path is
-/// approximate either way).
+/// approximate either way). <see cref="Argument2"/> is a second argument (the ordering value of
+/// <see cref="AggregateKind.ArgMin"/> and <see cref="AggregateKind.ArgMax"/>); <see cref="OrderBy"/> an
+/// ordered aggregate's order (<see cref="AggregateKind.StringAgg"/>); <see cref="Distinct"/> its
+/// <c>DISTINCT</c>; <see cref="Separator"/> <see cref="AggregateKind.StringAgg"/>'s constant separator;
+/// <see cref="TopN"/> the count of <c>ARG_MIN(a, v, n)</c>, which gives a list of the first n. A
+/// rewrite of the input's columns goes through <see cref="MapExpressions"/>, which reaches them all.
+/// <see cref="Filtered"/>: the call was written with <c>FILTER (WHERE p)</c>, folded into <see cref="Argument"/>.
+/// <see cref="Dialect"/>: the <see cref="SqlDialect"/> it was resolved under, which decides a DECIMAL
+/// <c>SUM</c>'s overflow error. <see cref="SumOverCount"/>: an <c>AVG</c> of a DECIMAL under
+/// <see cref="SqlDialect.DuckDb"/> that DuckDB's optimizer rewrites to <c>SUM(x) / COUNT(x)</c>, whose DOUBLE has other
+/// digits than DuckDB's <c>avg</c> function gives (the remarks of <see cref="SqlDialect"/>).
 /// </summary>
 public sealed record AggregateCall(
     AggregateKind Kind, ResolvedExpression? Argument, SqlType ResultType,
-    double? Fraction = null, bool Discrete = false);
+    double? Fraction = null, bool Discrete = false,
+    ResolvedExpression? Argument2 = null,
+    IReadOnlyList<SortKey>? OrderBy = null,
+    bool Distinct = false,
+    string? Separator = null,
+    int? TopN = null,
+    bool Filtered = false,
+    SqlDialect Dialect = SqlDialect.Default,
+    bool SumOverCount = false)
+{
+    /// <summary>How an <c>AVG</c> of a DECIMAL makes its value: in the argument's type (a DECIMAL result), or as
+    /// one of DuckDB's two DOUBLEs (<see cref="SumOverCount"/>).</summary>
+    internal DbspNet.Sql.Expressions.DecimalMean DecimalMean =>
+        ResultType is not SqlDoubleType
+            ? DbspNet.Sql.Expressions.DecimalMean.Decimal
+            : SumOverCount ? DbspNet.Sql.Expressions.DecimalMean.SumOverCount : DbspNet.Sql.Expressions.DecimalMean.Native;
+
+    /// <summary>A DECIMAL <c>SUM</c> is DuckDB's (<c>DECIMAL(38, s)</c>, DuckDB's overflow errors).</summary>
+    internal bool DuckDbDecimalSum => Dialect == SqlDialect.DuckDb;
+
+    /// <summary>Every expression the call evaluates over its input row.</summary>
+    public IEnumerable<ResolvedExpression> Expressions()
+    {
+        if (Argument is not null)
+        {
+            yield return Argument;
+        }
+
+        if (Argument2 is not null)
+        {
+            yield return Argument2;
+        }
+
+        if (OrderBy is not null)
+        {
+            foreach (var key in OrderBy)
+            {
+                yield return key.Expression;
+            }
+        }
+    }
+
+    /// <summary>The call with each of its expressions replaced by <paramref name="map"/>'s result.</summary>
+    public AggregateCall MapExpressions(Func<ResolvedExpression, ResolvedExpression> map) => this with
+    {
+        Argument = Argument is null ? null : map(Argument),
+        Argument2 = Argument2 is null ? null : map(Argument2),
+        OrderBy = OrderBy?.Select(k => k with { Expression = map(k.Expression) }).ToList(),
+    };
+}
 
 /// <summary>
 /// Group-by + aggregation. Output schema is

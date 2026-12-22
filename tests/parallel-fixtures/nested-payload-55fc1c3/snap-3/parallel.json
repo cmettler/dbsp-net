@@ -1,0 +1,12 @@
+{
+  "schema_version": 4,
+  "workers": 2,
+  "tick": 3,
+  "metadata": null,
+  "partition_hash": -130195167,
+  "worker_manifests": [
+    "35903b9869a4f313",
+    "0366b11cb4871293"
+  ]
+}
+xxh3:1724e5d22e9e7a78

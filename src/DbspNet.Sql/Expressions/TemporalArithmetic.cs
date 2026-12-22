@@ -1,6 +1,7 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using System;
+using DbspNet.Sql.Parser.Ast;
 using DbspNet.Sql.TypeSystem;
 
 namespace DbspNet.Sql.Expressions;
@@ -48,6 +49,63 @@ internal static class TemporalArithmetic
 
     public static Date32 SubFromDate(Date32 d, Interval iv) => AddToDate(d, Negate(iv));
 
+    /// <summary>DuckDB's <c>DATE + INTERVAL</c> (<see cref="SqlDialect.DuckDb"/>): a TIMESTAMP, the date at midnight
+    /// shifted by the whole interval, its hours too.</summary>
+    public static Timestamp AddToDateAsTimestamp(Date32 d, Interval iv) => AddToTimestamp(Timestamp.FromDate(d), iv);
+
+    /// <summary>DuckDB's <c>DATE - INTERVAL</c>, a TIMESTAMP.</summary>
+    public static Timestamp SubFromDateAsTimestamp(Date32 d, Interval iv) => AddToTimestamp(Timestamp.FromDate(d), Negate(iv));
+
+    /// <summary>DuckDB's <c>DATE + INTEGER</c> and <c>DATE - INTEGER</c> (<see cref="SqlDialect.DuckDb"/>): the date
+    /// <paramref name="days"/> days on. A day number DuckDB cannot hold either (past its 32-bit day count, whose ends are
+    /// its infinities) raises DuckDB's <c>Date out of range</c>; one it holds past DbspNet's years 0001 to 9999 raises as
+    /// <see cref="AddToDate"/> does (docs/design-hugeint.md: DbspNet's DATE range).</summary>
+    public static Date32 AddDays(Date32 d, int days) => ShiftDays(d, days);
+
+    /// <summary><see cref="AddDays"/> back: <c>DATE - INTEGER</c>; subtracting the least INTEGER leaves DuckDB's range too.</summary>
+    public static Date32 SubDays(Date32 d, int days) => ShiftDays(d, -(long)days);
+
+    private static Date32 ShiftDays(Date32 d, long days)
+    {
+        var day = d.Days + days;
+        if (day <= -int.MaxValue || day >= int.MaxValue)
+        {
+            throw new OverflowException("Date out of range");
+        }
+
+        var dayNumber = d.ToDateOnly().DayNumber + days;
+        return dayNumber >= DateOnly.MinValue.DayNumber && dayNumber <= DateOnly.MaxValue.DayNumber
+            ? Date32.FromDateOnly(DateOnly.FromDayNumber((int)dayNumber))
+            : throw TemporalRange.ResultOutOfRange("DATE");
+    }
+
+    /// <summary>DuckDB's <c>DATE - DATE</c> (<see cref="SqlDialect.DuckDb"/>): the BIGINT number of days.</summary>
+    public static long DaysBetween(Date32 a, Date32 b) => (long)a.Days - b.Days;
+
+    /// <summary>
+    /// The helper for DuckDB's DATE arithmetic, which the resolver gives a type of its own under
+    /// <see cref="SqlDialect.DuckDb"/>: <c>DATE ± INTERVAL</c> a TIMESTAMP, <c>DATE ± INTEGER</c> a DATE, <c>DATE - DATE</c>
+    /// a BIGINT; null for every other operation. Each helper takes the DATE first, whichever side it was written on.
+    /// </summary>
+    public static string? DuckDbDateMethod(BinaryOperator op, SqlType left, SqlType right, SqlType result)
+    {
+        var add = op == BinaryOperator.Add;
+        if (!add && op != BinaryOperator.Subtract)
+        {
+            return null;
+        }
+
+        return (left, right, result) switch
+        {
+            (SqlDateType, SqlIntervalType, SqlTimestampType) or (SqlIntervalType, SqlDateType, SqlTimestampType) =>
+                add ? nameof(AddToDateAsTimestamp) : nameof(SubFromDateAsTimestamp),
+            (SqlDateType, SqlIntegerType, SqlDateType) or (SqlIntegerType, SqlDateType, SqlDateType) =>
+                add ? nameof(AddDays) : nameof(SubDays),
+            (SqlDateType, SqlDateType, SqlBigintType) when !add => nameof(DaysBetween),
+            _ => null,
+        };
+    }
+
     public static Timestamp AddToTimestamp(Timestamp t, Interval iv)
     {
         var dt = t.ToDateTime();
@@ -73,6 +131,34 @@ internal static class TemporalArithmetic
     }
 
     public static Timestamp SubFromTimestamp(Timestamp t, Interval iv) => AddToTimestamp(t, Negate(iv));
+
+    /// <summary><paramref name="t"/> plus <paramref name="iv"/> (months first, then microseconds), or false where it
+    /// would leave the TIMESTAMP range (0001-01-01 to 9999-12-31).</summary>
+    public static bool TryAddToTimestamp(Timestamp t, Interval iv, out Timestamp result)
+    {
+        var dt = t.ToDateTime();
+        if (iv.Months != 0)
+        {
+            var month = ((long)dt.Year * 12) + dt.Month - 1 + iv.Months;
+            if (month < 12 || month > (9999 * 12) + 11)
+            {
+                result = t;
+                return false;
+            }
+
+            dt = dt.AddMonths(iv.Months);
+        }
+
+        var ticks = (Int128)dt.Ticks + ((Int128)iv.Micros * 10);
+        if (ticks < DateTime.MinValue.Ticks || ticks > DateTime.MaxValue.Ticks)
+        {
+            result = t;
+            return false;
+        }
+
+        result = Timestamp.FromDateTime(new DateTime((long)ticks));
+        return true;
+    }
 
     public static Time64 AddToTime(Time64 t, Interval iv)
     {

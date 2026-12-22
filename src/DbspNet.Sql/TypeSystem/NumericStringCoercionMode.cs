@@ -16,6 +16,10 @@ namespace DbspNet.Sql.TypeSystem;
 /// ivm-bench engines (Spark, DuckDB, Feldera) are on that side, so their shared models —
 /// e.g. <c>dim_account</c>'s <c>USING (broker_id)</c> joining a BIGINT broker_id against a
 /// VARCHAR one — are written assuming coercion.</para>
+/// <para>DuckDB 2.0.1 coerces less than this switch does: a VARCHAR beside a number only where an equality compares
+/// them, a string literal in any comparison; it refuses text that is no literal in an order (<c>s &lt; 1</c>), a CASE,
+/// COALESCE and the like, and makes a set operation's column a VARCHAR. <see cref="SqlDialect.DuckDb"/> follows DuckDB
+/// without the switch, which it leaves off (<see cref="SqlDialect"/>'s remarks).</para>
 /// <para>Enable it (before resolving) to run those models. The coercion casts the string
 /// to the numeric peer type; a non-numeric string then fails at runtime on the parse — the
 /// correct outcome (a non-numeric string cannot equal a number), and unlike MySQL's silent

@@ -19,6 +19,10 @@ public sealed class Parser
     private readonly IReadOnlyList<Token> _tokens;
     private int _pos;
 
+    /// <summary>The parameters of each lambda whose body is being parsed, the innermost last: a name of one of them
+    /// is a <see cref="LambdaParameterReference"/> (see <see cref="LambdaExpression"/>).</summary>
+    private readonly List<IReadOnlyList<string>> _lambdaScopes = [];
+
     public Parser(IReadOnlyList<Token> tokens)
     {
         ArgumentNullException.ThrowIfNull(tokens);
@@ -59,7 +63,8 @@ public sealed class Parser
             TokenKind.With => ParseQuery(),
             TokenKind.Create => ParseCreate(),
             TokenKind.Select => ParseQuery(),
-            _ => throw Error(t, $"expected WITH, CREATE or SELECT, got {Describe(t)}"),
+            _ when IsContextualKeyword("values") && PeekAt(1).Kind == TokenKind.LParen => ParseQuery(),
+            _ => throw Error(t, $"expected WITH, CREATE, SELECT or VALUES, got {Describe(t)}"),
         };
     }
 
@@ -186,7 +191,21 @@ public sealed class Parser
         return new ColumnDefinition(name, type, notNull, primaryKey, lateness);
     }
 
+    /// <summary>A type, and DuckDB's list of it: <c>T[]</c>, <c>T[][]</c>.</summary>
     private SqlTypeSpec ParseTypeSpec()
+    {
+        var spec = ParseBaseTypeSpec();
+        while (Peek().Kind == TokenKind.LBracket && PeekAt(1).Kind == TokenKind.RBracket)
+        {
+            Advance();
+            Advance();
+            spec = new SqlTypeSpec("LIST", Fields: [new RowFieldSpec("element", spec, Nullable: true)]);
+        }
+
+        return spec;
+    }
+
+    private SqlTypeSpec ParseBaseTypeSpec()
     {
         var t = Peek();
         switch (t.Kind)
@@ -278,15 +297,87 @@ public sealed class Parser
                 return new SqlTypeSpec("INTERVAL", IntervalQualifier: ParseIntervalQualifier());
             case TokenKind.Identifier when t.Text == "float":
                 // FLOAT is DOUBLE PRECISION (PostgreSQL's bare FLOAT, and Calcite's,
-                // so Feldera's). A contextual word, not a keyword, so a column may
+                // so Feldera's); under SqlDialect.DuckDb a REAL, as DuckDB 2.0.1's FLOAT
+                // is its 4-byte FLOAT (2026-12-22). FLOAT(p) is PostgreSQL's and DuckDB's
+                // in every dialect. A contextual word, not a keyword, so a column may
                 // still be named float.
                 Advance();
-                return new SqlTypeSpec("DOUBLE PRECISION");
+                return ParseFloatPrecision() ?? new SqlTypeSpec(SqlDialectMode.IsDuckDb ? "REAL" : "DOUBLE PRECISION");
+            case TokenKind.Identifier when t.Text is "float4" or "float8":
+                // PostgreSQL's and DuckDB's names of REAL and DOUBLE PRECISION, in every
+                // dialect; contextual words, as FLOAT is.
+                Advance();
+                return new SqlTypeSpec(t.Text == "float4" ? "REAL" : "DOUBLE PRECISION");
+            case TokenKind.Identifier when t.Text is "hugeint" or "int128":
+                // DuckDB's 128-bit integer; contextual words, as FLOAT is.
+                Advance();
+                return new SqlTypeSpec("HUGEINT");
+            case TokenKind.Identifier when t.Text is "ubigint" or "uint64":
+                // DuckDB's unsigned 64-bit integer, the type of its hash: a HUGEINT, a CAST to it range-checked
+                // (TypeInference.FromSpec; 2026-12-20).
+                Advance();
+                return new SqlTypeSpec("UBIGINT");
+            case TokenKind.Identifier when t.Text == "string":
+                // DuckDB's other name of VARCHAR.
+                Advance();
+                return new SqlTypeSpec("VARCHAR");
             case TokenKind.Row:
                 return ParseRowTypeSpec();
+            case TokenKind.Identifier when t.Text == "struct" && PeekAt(1).Kind == TokenKind.LParen:
+                return ParseStructTypeSpec();
             default:
                 throw Error(t, $"expected SQL type, got {Describe(t)}");
         }
+    }
+
+    /// <summary>
+    /// The <c>(p)</c> of <c>FLOAT(p)</c>, if written: p binary digits of precision, a REAL from 1 to 24 and a DOUBLE
+    /// PRECISION from 25 to 53, as in PostgreSQL and DuckDB 2.0.1, which refuse any other p with these messages; null
+    /// where no <c>(</c> follows.
+    /// </summary>
+    private SqlTypeSpec? ParseFloatPrecision()
+    {
+        if (Peek().Kind != TokenKind.LParen)
+        {
+            return null;
+        }
+
+        Advance();
+        var at = Peek();
+        var bits = ExpectIntegerLiteral("precision");
+        Expect(TokenKind.RParen);
+        return bits switch
+        {
+            < 1 => throw Error(at, "precision for type float must be at least 1 bit"),
+            <= 24 => new SqlTypeSpec("REAL"),
+            <= 53 => new SqlTypeSpec("DOUBLE PRECISION"),
+            _ => throw Error(at, "precision for type float must be less than 54 bits"),
+        };
+    }
+
+    /// <summary>
+    /// Parse DuckDB's <c>STRUCT(field TYPE, …)</c>: a struct value of one column, every field nullable
+    /// (unlike <c>ROW(…)</c>, which the resolver flattens into leaf columns).
+    /// </summary>
+    private SqlTypeSpec ParseStructTypeSpec()
+    {
+        Advance(); // struct
+        Expect(TokenKind.LParen);
+        var fields = new List<RowFieldSpec>();
+        do
+        {
+            if (fields.Count > 0)
+            {
+                Advance(); // ,
+            }
+
+            var name = ExpectStructFieldName("STRUCT field name");
+            fields.Add(new RowFieldSpec(name, ParseTypeSpec(), Nullable: true));
+        }
+        while (Peek().Kind == TokenKind.Comma);
+
+        Expect(TokenKind.RParen);
+        return new SqlTypeSpec("STRUCT", Fields: fields);
     }
 
     /// <summary>
@@ -302,6 +393,9 @@ public sealed class Parser
         var fields = new List<RowFieldSpec>();
         while (true)
         {
+            // The leaf column a table's ROW column is flattened into takes the folded name; a ROW type anywhere else is
+            // a STRUCT, whose field takes the name as DuckDB keeps it (Spelling).
+            var spelling = StructFieldName(Peek());
             var fieldName = ExpectFieldName("ROW field name");
             var fieldType = ParseTypeSpec();
 
@@ -319,7 +413,7 @@ public sealed class Parser
                 Advance();
             }
 
-            fields.Add(new RowFieldSpec(fieldName, fieldType, nullable));
+            fields.Add(new RowFieldSpec(fieldName, fieldType, nullable) { Spelling = spelling });
 
             if (Peek().Kind == TokenKind.Comma)
             {
@@ -596,7 +690,7 @@ public sealed class Parser
     // intersect_level ::= simple_select ( INTERSECT simple_select )*
     private SqlQuery ParseIntersectLevel()
     {
-        SqlQuery left = ParseSimpleSelect();
+        SqlQuery left = ParseSelectOrValues();
         while (Peek().Kind == TokenKind.Intersect)
         {
             Advance();
@@ -605,7 +699,7 @@ public sealed class Parser
                 throw Error(Peek(), "INTERSECT ALL is not supported in v1; use plain INTERSECT");
             }
 
-            var right = ParseSimpleSelect();
+            var right = ParseSelectOrValues();
             left = Append(left, SetOpKind.Intersect, right);
         }
 
@@ -643,6 +737,53 @@ public sealed class Parser
         };
     }
 
+    /// <summary>
+    /// A SELECT, or <c>VALUES (…), …</c>, which is <c>SELECT *</c> of its rows (DuckDB's columns <c>col0</c>,
+    /// <c>col1</c>, …). VALUES is contextual, so it stays usable as a name.
+    /// </summary>
+    private SelectStatement ParseSelectOrValues()
+    {
+        if (IsContextualKeyword("values") && PeekAt(1).Kind == TokenKind.LParen)
+        {
+            Advance();
+            var rows = ParseValuesRows();
+            return new SelectStatement(
+                new SelectItem[] { new StarSelectItem(null) },
+                new ValuesTableReference(rows, Alias: null, Columns: null),
+                Where: null,
+                GroupBy: Array.Empty<Expression>(),
+                Having: null,
+                Ctes: Array.Empty<CteDefinition>());
+        }
+
+        return ParseSimpleSelect();
+    }
+
+    // The rows after VALUES: ( expr, … ) [, ( expr, … ) …].
+    private List<IReadOnlyList<Expression>> ParseValuesRows()
+    {
+        var rows = new List<IReadOnlyList<Expression>>();
+        while (true)
+        {
+            Expect(TokenKind.LParen);
+            var row = new List<Expression> { ParseExpression() };
+            while (Peek().Kind == TokenKind.Comma)
+            {
+                Advance();
+                row.Add(ParseExpression());
+            }
+
+            Expect(TokenKind.RParen);
+            rows.Add(row);
+            if (Peek().Kind != TokenKind.Comma)
+            {
+                return rows;
+            }
+
+            Advance();
+        }
+    }
+
     private SelectStatement ParseSimpleSelect()
     {
         Expect(TokenKind.Select);
@@ -661,8 +802,13 @@ public sealed class Parser
         }
 
         var items = ParseSelectItems();
-        Expect(TokenKind.From);
-        var from = ParseFromClause();
+        FromClause from = NoFromClause.Instance;
+        if (Peek().Kind == TokenKind.From)
+        {
+            Advance();
+            from = ParseFromClause();
+        }
+
         Expression? where = null;
         if (Peek().Kind == TokenKind.Where)
         {
@@ -767,6 +913,8 @@ public sealed class Parser
                 return c with { Operand = SubstituteNamedWindows(c.Operand, windows) };
             case FunctionCallExpression f:
                 return f with { Arguments = f.Arguments.Select(a => SubstituteNamedWindows(a, windows)).ToList() };
+            case LambdaExpression l:
+                return l with { Body = SubstituteNamedWindows(l.Body, windows) };
             case InListExpression il:
                 return il with
                 {
@@ -789,6 +937,13 @@ public sealed class Parser
     private List<CteDefinition> ParseWithClause()
     {
         Expect(TokenKind.With);
+        if (IsContextualKeyword("mutually") && PeekAt(1).Kind == TokenKind.Recursive)
+        {
+            Advance();
+            Advance();
+            return ParseMutuallyRecursiveClause();
+        }
+
         // `WITH RECURSIVE` sets the flag on every CTE in this clause. SQL
         // standard: RECURSIVE permits self-reference; whether a CTE is
         // actually recursive is determined later by inspection.
@@ -807,6 +962,111 @@ public sealed class Parser
         }
 
         return ctes;
+    }
+
+    /// <summary>
+    /// The rest of <c>WITH MUTUALLY RECURSIVE [(option)] name (column type, …) AS (query), …</c>,
+    /// Materialize's syntax: at most one option, <c>RETURN AT RECURSION LIMIT n</c>,
+    /// <c>ERROR AT RECURSION LIMIT n</c> or <c>RECURSION LIMIT n</c> (the same as <c>ERROR AT</c>),
+    /// and every binding declares its columns with their types.
+    /// </summary>
+    private List<CteDefinition> ParseMutuallyRecursiveClause()
+    {
+        RecursionLimitOption? limit = null;
+        if (Peek().Kind == TokenKind.LParen)
+        {
+            Advance();
+            limit = ParseRecursionLimitOption();
+            if (Peek().Kind == TokenKind.Comma)
+            {
+                throw Error(
+                    Peek(),
+                    "more than one recursion limit given; give at most one of RECURSION LIMIT, ERROR AT RECURSION LIMIT, " +
+                    "RETURN AT RECURSION LIMIT");
+            }
+
+            Expect(TokenKind.RParen);
+        }
+
+        var clause = new MutuallyRecursiveClause(limit);
+        var bindings = new List<CteDefinition> { ParseMutuallyRecursiveBinding(clause) };
+        while (Peek().Kind == TokenKind.Comma)
+        {
+            Advance();
+            bindings.Add(ParseMutuallyRecursiveBinding(clause));
+        }
+
+        return bindings;
+    }
+
+    private RecursionLimitOption ParseRecursionLimitOption()
+    {
+        var action = RecursionLimitAction.Error;
+        if (IsContextualKeyword("return") || IsContextualKeyword("error"))
+        {
+            action = IsContextualKeyword("return") ? RecursionLimitAction.Return : RecursionLimitAction.Error;
+            Advance();
+            ExpectContextualKeyword("at");
+        }
+
+        ExpectContextualKeyword("recursion");
+        Expect(TokenKind.Limit);
+        var at = Peek();
+        var limit = ExpectLongLiteral("recursion limit");
+        if (limit is < 1 or > int.MaxValue)
+        {
+            throw Error(at, $"the recursion limit has to be between 1 and {int.MaxValue}, got {limit}");
+        }
+
+        return new RecursionLimitOption(action, (int)limit);
+    }
+
+    private CteDefinition ParseMutuallyRecursiveBinding(MutuallyRecursiveClause clause)
+    {
+        var name = ExpectIdentifier("binding name");
+        if (Peek().Kind != TokenKind.LParen)
+        {
+            throw Error(
+                Peek(),
+                $"WITH MUTUALLY RECURSIVE binding '{name}' must declare its columns and their types: " +
+                $"{name} (column type, ...) AS (...)");
+        }
+
+        Advance();
+        var columns = new List<CteColumn> { ParseMutuallyRecursiveColumn(name) };
+        while (Peek().Kind == TokenKind.Comma)
+        {
+            Advance();
+            columns.Add(ParseMutuallyRecursiveColumn(name));
+        }
+
+        Expect(TokenKind.RParen);
+        Expect(TokenKind.As);
+        Expect(TokenKind.LParen);
+        var query = ParseQuery();
+        Expect(TokenKind.RParen);
+        return new CteDefinition(name, query, IsRecursive: false, columns, clause);
+    }
+
+    private CteColumn ParseMutuallyRecursiveColumn(string binding)
+    {
+        var name = ExpectIdentifier("column name");
+        var type = ParseTypeSpec();
+        var t = Peek();
+        if (t.Kind == TokenKind.Not)
+        {
+            throw Error(
+                t,
+                $"column '{name}' of WITH MUTUALLY RECURSIVE binding '{binding}': the columns are nullable, NOT NULL " +
+                "is not supported");
+        }
+
+        if (t.Kind == TokenKind.Primary)
+        {
+            throw Error(t, $"column '{name}' of WITH MUTUALLY RECURSIVE binding '{binding}': keys are not supported");
+        }
+
+        return new CteColumn(name, type);
     }
 
     private CteDefinition ParseCteDefinition(bool recursive)
@@ -892,6 +1152,34 @@ public sealed class Parser
         FromClause left = ParsePrimaryTableRef();
         while (true)
         {
+            // DuckDB's SEMI JOIN and ANTI JOIN, which DbspNet does not have: named, not read as an alias (which the
+            // word was before ASOF joins came; AS makes it one again).
+            if (IsSemiOrAntiJoin(0))
+            {
+                throw Error(Peek(), $"{Peek().Text.ToUpperInvariant()} JOIN is not supported: DbspNet has no SEMI or " +
+                    $"ANTI join (an EXISTS or NOT EXISTS subquery is one); to name a table {Peek().Text}, write " +
+                    $"AS {Peek().Text}");
+            }
+
+            // DuckDB's ASOF before the join type (docs/design-asof-join.md):
+            // ASOF [INNER | LEFT [OUTER] | RIGHT [OUTER] | FULL [OUTER]] JOIN.
+            var asof = false;
+            if (IsAsofJoinStart(0))
+            {
+                Advance();
+                asof = true;
+                if (IsSemiOrAntiJoin(0))
+                {
+                    throw Error(Peek(), $"ASOF {Peek().Text.ToUpperInvariant()} JOIN is not supported: DbspNet has no " +
+                        "SEMI or ANTI join (an EXISTS or NOT EXISTS subquery is one)");
+                }
+
+                if (Peek().Kind == TokenKind.Cross)
+                {
+                    throw Error(Peek(), "syntax error at CROSS: an ASOF join takes an ON or a USING (ASOF JOIN … ON …)");
+                }
+            }
+
             var t = Peek();
             JoinType joinType;
 
@@ -917,6 +1205,14 @@ public sealed class Parser
             else if (t.Kind == TokenKind.Left)
             {
                 Advance();
+
+                // Feldera's spelling: LEFT ASOF JOIN … MATCH_CONDITION(…) ON ….
+                if (!asof && IsContextualKeyword("asof") && PeekAt(1).Kind == TokenKind.Join)
+                {
+                    Advance();
+                    asof = true;
+                }
+
                 if (Peek().Kind == TokenKind.Outer)
                 {
                     Advance();
@@ -953,12 +1249,38 @@ public sealed class Parser
                 Advance();
                 joinType = JoinType.Inner;
             }
+            else if (asof)
+            {
+                throw Error(t, $"expected JOIN after ASOF, got {Describe(t)}");
+            }
             else
             {
                 break;
             }
 
             var right = ParsePrimaryTableRef();
+
+            // Feldera's MATCH_CONDITION(l.t >= r.t) of an ASOF join, before its ON. Calcite's grammar, which Feldera's
+            // parser extends, takes ON after it and nothing else: a USING there is its syntax error, refused here by
+            // name rather than read as DuckDB's USING, whose last column is an inequality of its own.
+            Expression? match = null;
+            if (IsContextualKeyword("match_condition") && PeekAt(1).Kind == TokenKind.LParen)
+            {
+                if (!asof)
+                {
+                    throw Error(Peek(), "MATCH_CONDITION belongs to an ASOF join (LEFT ASOF JOIN … MATCH_CONDITION(…) ON …)");
+                }
+
+                Advance();
+                Expect(TokenKind.LParen);
+                match = ParseExpression();
+                Expect(TokenKind.RParen);
+                if (Peek().Kind == TokenKind.Using)
+                {
+                    throw Error(Peek(), "MATCH_CONDITION takes an ON, not a USING (LEFT ASOF JOIN … MATCH_CONDITION(…) " +
+                        "ON …): write the USING columns as equalities in the ON");
+                }
+            }
 
             // The join condition is either `ON <predicate>` or
             // `USING (col, …)`. USING is desugared by the resolver into an
@@ -975,13 +1297,13 @@ public sealed class Parser
                 }
 
                 Expect(TokenKind.RParen);
-                left = new JoinClause(left, right, joinType, OnCondition: null, cols);
+                left = new JoinClause(left, right, joinType, OnCondition: null, cols) { Asof = asof, MatchCondition = match };
             }
             else
             {
                 Expect(TokenKind.On);
                 var cond = ParseExpression();
-                left = new JoinClause(left, right, joinType, cond);
+                left = new JoinClause(left, right, joinType, cond) { Asof = asof, MatchCondition = match };
             }
         }
 
@@ -995,6 +1317,41 @@ public sealed class Parser
         if (Peek().Kind == TokenKind.Table)
         {
             return ParseWindowTableFunction();
+        }
+
+        // `(VALUES (…), …) [AS] alias [(column, …)]`: constant rows; the alias may be left out.
+        if (Peek().Kind == TokenKind.LParen && IsContextualKeywordAt(1, "values") && PeekAt(2).Kind == TokenKind.LParen)
+        {
+            Advance();
+            Advance();
+            var rows = ParseValuesRows();
+            Expect(TokenKind.RParen);
+            string? valuesAlias = null;
+            if (Peek().Kind == TokenKind.As)
+            {
+                Advance();
+                valuesAlias = ExpectIdentifier("VALUES alias");
+            }
+            else if (TakesImplicitAlias())
+            {
+                valuesAlias = Advance().Text;
+            }
+
+            List<string>? columns = null;
+            if (valuesAlias is not null && Peek().Kind == TokenKind.LParen)
+            {
+                Advance();
+                columns = new List<string> { ExpectIdentifier("VALUES column name") };
+                while (Peek().Kind == TokenKind.Comma)
+                {
+                    Advance();
+                    columns.Add(ExpectIdentifier("VALUES column name"));
+                }
+
+                Expect(TokenKind.RParen);
+            }
+
+            return new ValuesTableReference(rows, valuesAlias, columns);
         }
 
         // `( a CROSS JOIN b )` / `( a JOIN b ON … )`: a parenthesized join, which
@@ -1023,7 +1380,7 @@ public sealed class Parser
                 Advance();
                 derivedAlias = ExpectIdentifier("derived table alias");
             }
-            else if (Peek().Kind == TokenKind.Identifier)
+            else if (TakesImplicitAlias())
             {
                 derivedAlias = Advance().Text;
             }
@@ -1037,14 +1394,58 @@ public sealed class Parser
             return new DerivedTableReference(inner, derivedAlias);
         }
 
+        // UNNEST(list) [AS] alias [(column)]: a row per element, lateral.
+        if (IsContextualKeyword("unnest") && PeekAt(1).Kind == TokenKind.LParen)
+        {
+            Advance();
+            Expect(TokenKind.LParen);
+            var list = ParseExpression();
+            Expect(TokenKind.RParen);
+            string? unnestAlias = null;
+            if (Peek().Kind == TokenKind.As)
+            {
+                Advance();
+                unnestAlias = ExpectIdentifier("UNNEST alias");
+            }
+            else if (TakesImplicitAlias())
+            {
+                unnestAlias = Advance().Text;
+            }
+
+            string? column = null;
+            if (unnestAlias is not null && Peek().Kind == TokenKind.LParen)
+            {
+                Advance();
+                column = ExpectIdentifier("UNNEST column name");
+                Expect(TokenKind.RParen);
+            }
+
+            return new UnnestTableReference(list, unnestAlias, column);
+        }
+
+        // LATERAL before a subquery in FROM: DbspNet reads a row in FROM only through UNNEST.
+        if (IsContextualKeyword("lateral") && PeekAt(1).Kind is TokenKind.LParen or TokenKind.Identifier)
+        {
+            throw Error(Peek(), "LATERAL is not supported in FROM: DbspNet has no lateral subqueries " +
+                "(UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns)");
+        }
+
         var name = ExpectIdentifier("table name");
+
+        // A table function (DuckDB's generate_series(…), range(…), read_csv(…) in FROM): DbspNet has none.
+        if (Peek().Kind == TokenKind.LParen)
+        {
+            throw Error(Peek(), $"the table function '{name}' is not supported in FROM: DbspNet has no table functions " +
+                $"(UNNEST({name}(…)) reads the elements of a list function of that name)");
+        }
+
         string? alias = null;
         if (Peek().Kind == TokenKind.As)
         {
             Advance();
             alias = ExpectIdentifier("table alias");
         }
-        else if (Peek().Kind == TokenKind.Identifier)
+        else if (TakesImplicitAlias())
         {
             alias = Advance().Text;
         }
@@ -1121,7 +1522,7 @@ public sealed class Parser
             Advance();
             alias = ExpectIdentifier("table alias");
         }
-        else if (Peek().Kind == TokenKind.Identifier)
+        else if (TakesImplicitAlias())
         {
             alias = Advance().Text;
         }
@@ -1369,18 +1770,19 @@ public sealed class Parser
         Expect(TokenKind.And);
         var hi = ParseIsNull();
 
+        // The comparisons are marked: DuckDB keeps a BETWEEN whole, which its NOT NULL proof does not read.
         if (!isNegated)
         {
             return new BinaryExpression(
                 BinaryOperator.And,
-                new BinaryExpression(BinaryOperator.GreaterEqual, probe, lo),
-                new BinaryExpression(BinaryOperator.LessEqual, probe, hi));
+                new BinaryExpression(BinaryOperator.GreaterEqual, probe, lo) { Between = true },
+                new BinaryExpression(BinaryOperator.LessEqual, probe, hi) { Between = true });
         }
 
         return new BinaryExpression(
             BinaryOperator.Or,
-            new BinaryExpression(BinaryOperator.Less, probe, lo),
-            new BinaryExpression(BinaryOperator.Greater, probe, hi));
+            new BinaryExpression(BinaryOperator.Less, probe, lo) { Between = true },
+            new BinaryExpression(BinaryOperator.Greater, probe, hi) { Between = true });
     }
 
     private Expression ParseInRhs(Expression probe, bool isNegated, SourcePosition inPos)
@@ -1389,6 +1791,7 @@ public sealed class Parser
         var next = Peek().Kind;
         if (next == TokenKind.Select || next == TokenKind.With)
         {
+            RefuseSubqueryInLambda(Peek());
             var sq = ParseQuery();
             Expect(TokenKind.RParen);
             _ = inPos;
@@ -1503,6 +1906,14 @@ public sealed class Parser
             throw Error(Peek(), "a scalar subquery is not supported as an IS [NOT] DISTINCT FROM operand");
         }
 
+        // A column against NULL is IS [NOT] NULL of it, as DuckDB's ComparisonSimplificationRule writes it (the same
+        // value; DuckDB's AVG proof reads x IS DISTINCT FROM NULL as x IS NOT NULL, 2026-12-21).
+        if ((a, b) is (ColumnReference, LiteralExpression { Kind: LiteralKind.Null })
+            or (LiteralExpression { Kind: LiteralKind.Null }, ColumnReference))
+        {
+            return new IsNullExpression(a is ColumnReference ? a : b, Negated: !isNotDistinct);
+        }
+
         var bothNull = new BinaryExpression(
             BinaryOperator.And,
             new IsNullExpression(a, Negated: false),
@@ -1537,7 +1948,7 @@ public sealed class Parser
         // IS TRUE falls back to FALSE; IS FALSE falls back to TRUE.
         var fallback = new LiteralExpression(LiteralKind.Boolean, !wantTrue);
         var coalesce = new FunctionCallExpression(
-            "coalesce", new Expression[] { b, fallback }, IsStar: false);
+            "coalesce", new Expression[] { b, fallback }, IsStar: false) { TruthTest = true };
         var baseExpr = wantTrue
             ? (Expression)coalesce
             : new UnaryExpression(UnaryOperator.Not, coalesce);
@@ -1585,6 +1996,10 @@ public sealed class Parser
             {
                 op = BinaryOperator.Divide;
             }
+            else if (t.Kind == TokenKind.SlashSlash)
+            {
+                op = BinaryOperator.IntegerDivide;
+            }
             else if (t.Kind == TokenKind.Percent)
             {
                 op = BinaryOperator.Modulo;
@@ -1611,10 +2026,181 @@ public sealed class Parser
         if (Peek().Kind == TokenKind.Plus)
         {
             Advance();
-            return ParseUnary();
+
+            // A plus sign changes no value, but DuckDB keeps it as an operator: a minus sign before it does not
+            // fold into the literal after it (-(+9223372036854775808) is a HUGEINT negation).
+            var operand = ParseUnary();
+            return operand is LiteralExpression literal ? literal with { AfterPlus = true } : operand;
         }
 
-        return ParsePrimary();
+        return ParsePostfix(ParsePrimary());
+    }
+
+    /// <summary>
+    /// DuckDB's postfix operators, binding tighter than a sign: <c>x::TYPE</c> (a cast),
+    /// <c>x[i]</c> (DuckDB's <c>array_extract</c>: a struct's field by name), and <c>(x).field</c>
+    /// (<c>struct_extract</c>; a dotted name of columns is read by the identifier rule instead).
+    /// </summary>
+    private Expression ParsePostfix(Expression expr)
+    {
+        while (true)
+        {
+            switch (Peek().Kind)
+            {
+                case TokenKind.DoubleColon:
+                    Advance();
+                    expr = new CastExpression(expr, ParseTypeSpec());
+                    break;
+                case TokenKind.LBracket:
+                    {
+                        // x[i] (array_extract), or a slice x[a:b], x[:b], x[a:] (array_slice; both ends
+                        // included, an omitted one the list's first or last element).
+                        Advance();
+                        Expression? begin = Peek().Kind == TokenKind.Colon ? null : ParseExpression();
+                        if (Peek().Kind == TokenKind.Colon)
+                        {
+                            Advance();
+                            Expression? end = Peek().Kind == TokenKind.RBracket ? null : ParseExpression();
+                            Expect(TokenKind.RBracket);
+                            expr = new FunctionCallExpression(
+                                "array_slice",
+                                [
+                                    expr,
+                                    begin ?? new LiteralExpression(LiteralKind.Integer, 1L),
+                                    end ?? new LiteralExpression(LiteralKind.Integer, -1L),
+                                ],
+                                IsStar: false);
+                            break;
+                        }
+
+                        Expect(TokenKind.RBracket);
+                        expr = new FunctionCallExpression("array_extract", [expr, begin!], IsStar: false);
+                        break;
+                    }
+                case TokenKind.Dot when PeekAt(1).Kind == TokenKind.Identifier || Lexer.IsKeywordKind(PeekAt(1).Kind):
+                    Advance();
+                    var field = Advance().Text;
+                    expr = new FunctionCallExpression(
+                        "struct_extract", [expr, new LiteralExpression(LiteralKind.String, field)], IsStar: false);
+                    break;
+                case TokenKind.Arrow:
+                    throw Error(Peek(), DeprecatedArrow);
+                default:
+                    return expr;
+            }
+        }
+    }
+
+    /// <summary>
+    /// The struct constructor's call: <c>{a: x, 'b': y}</c> and <c>struct_pack(a := x)</c> are
+    /// <c>$struct('a', x, 'b', y)</c>, each field's name a string literal before its value. The name
+    /// cannot be written in SQL (<c>$</c> starts no identifier), so only these spellings reach it.
+    /// </summary>
+    internal const string StructPackName = DbspNet.Sql.Expressions.StructValues.PackName;
+
+    /// <summary>A list literal <c>[a, b, c]</c>: DuckDB's <c>list_value(a, b, c)</c>; or a list comprehension.</summary>
+    private Expression ParseListLiteral()
+    {
+        Expect(TokenKind.LBracket);
+        var items = new List<Expression>();
+        if (Peek().Kind != TokenKind.RBracket)
+        {
+            var start = _pos;
+            items.Add(ParseExpression());
+            if (IsContextualKeyword("for"))
+            {
+                return ParseListComprehension(start);
+            }
+
+            while (Peek().Kind == TokenKind.Comma)
+            {
+                Advance();
+                items.Add(ParseExpression());
+            }
+        }
+
+        Expect(TokenKind.RBracket);
+        return new FunctionCallExpression("list_value", items, IsStar: false);
+    }
+
+    /// <summary>
+    /// DuckDB's list comprehension, <c>[element FOR x[, i] IN list [IF condition]]</c>, at <c>FOR</c>, its element
+    /// parsed once from <paramref name="elementStart"/> without its names in scope: the call
+    /// <c>$list_comprehension(list, lambda x[, i]: element[, lambda x[, i]: condition])</c>. The list is read where
+    /// the comprehension stands; the element and the condition are lambdas, so the element is parsed again with the
+    /// names in scope. As in DuckDB, an element is computed only where its condition holds, and <c>i</c> is its index in
+    /// the list it comes from.
+    /// </summary>
+    private Expression ParseListComprehension(int elementStart)
+    {
+        Advance(); // for
+        var parameters = ParseLambdaParameters();
+        Expect(TokenKind.In);
+        var list = ParseExpression();
+        var condition = IsContextualKeyword("if")
+            ? ParseInLambdaScope(parameters, () =>
+            {
+                Advance(); // if
+                return ParseExpression();
+            })
+            : null;
+        Expect(TokenKind.RBracket);
+        var end = _pos;
+        _pos = elementStart;
+        var element = ParseInLambdaScope(parameters, ParseExpression);
+        _pos = end;
+        Expression[] args = condition is null
+            ? [list, new LambdaExpression(parameters, element)]
+            : [list, new LambdaExpression(parameters, element), new LambdaExpression(parameters, condition)];
+        return new FunctionCallExpression(ListComprehensionName, args, IsStar: false);
+    }
+
+    /// <summary>The call a list comprehension is; <c>$</c> starts no identifier, so no other spelling reaches it.</summary>
+    internal const string ListComprehensionName = DbspNet.Sql.Expressions.LambdaFunctions.ComprehensionName;
+
+    /// <summary>
+    /// <c>ROW(a, b, …)</c>: DuckDB's TUPLE, a struct whose fields have no names, the call
+    /// <see cref="DbspNet.Sql.Expressions.StructValues.TupleName"/> over the values. It casts to a STRUCT
+    /// by position: <c>CAST(ROW(x, y) AS ROW(a INT, b INT))</c>.
+    /// </summary>
+    private Expression ParseRowConstructor()
+    {
+        Advance(); // row
+        Expect(TokenKind.LParen);
+        var values = new List<Expression> { ParseExpression() };
+        while (Peek().Kind == TokenKind.Comma)
+        {
+            Advance();
+            values.Add(ParseExpression());
+        }
+
+        Expect(TokenKind.RParen);
+        return new FunctionCallExpression(DbspNet.Sql.Expressions.StructValues.TupleName, values, IsStar: false);
+    }
+
+    private Expression ParseStructLiteral()
+    {
+        Expect(TokenKind.LBrace);
+        var args = new List<Expression>();
+        if (Peek().Kind != TokenKind.RBrace)
+        {
+            do
+            {
+                if (args.Count > 0)
+                {
+                    Advance(); // ,
+                }
+
+                var key = Peek().Kind == TokenKind.StringLiteral ? Advance().Text : ExpectStructFieldName("struct field name");
+                Expect(TokenKind.Colon);
+                args.Add(new LiteralExpression(LiteralKind.String, key));
+                args.Add(ParseExpression());
+            }
+            while (Peek().Kind == TokenKind.Comma);
+        }
+
+        Expect(TokenKind.RBrace);
+        return new FunctionCallExpression(StructPackName, args, IsStar: false);
     }
 
     private Expression ParsePrimary()
@@ -1632,6 +2218,8 @@ public sealed class Parser
                     new Clast.DatabaseDecimal.Values.Decimal128(t.DecimalMantissa))
                 {
                     DecimalScale = t.DecimalScale,
+                    DecimalDigits = (byte)t.Text.Count(char.IsAsciiDigit),
+                    IntegerText = t.IntegerText,
                 };
             case TokenKind.FloatLiteral:
                 Advance();
@@ -1649,11 +2237,13 @@ public sealed class Parser
                 Advance();
                 return new LiteralExpression(LiteralKind.Null, null);
             case TokenKind.LParen:
+                RefuseArrowLambda();
                 Advance();
                 // Parenthesised SELECT (or WITH … SELECT) is a scalar
                 // subquery; anything else is a grouped expression.
                 if (Peek().Kind is TokenKind.Select or TokenKind.With)
                 {
+                    RefuseSubqueryInLambda(Peek());
                     var subqueryAst = ParseQuery();
                     Expect(TokenKind.RParen);
                     return new SubqueryExpression(subqueryAst);
@@ -1682,10 +2272,132 @@ public sealed class Parser
                 return ParseCaseExpression();
             case TokenKind.Exists:
                 return ParseExistsExpression();
+            case TokenKind.LBrace:
+                return ParseStructLiteral();
+            case TokenKind.Row when PeekAt(1).Kind == TokenKind.LParen:
+                return ParseRowConstructor();
+            case TokenKind.LBracket:
+                return ParseListLiteral();
+            case TokenKind.Identifier when t.Text == "array" && PeekAt(1).Kind == TokenKind.LBracket:
+                Advance(); // ARRAY[…], the standard's spelling
+                return ParseListLiteral();
+
+            // `lambda` before a name starts a lambda: DuckDB reserves the word there.
+            case TokenKind.Identifier when IsContextualKeyword("lambda") && PeekAt(1).Kind == TokenKind.Identifier:
+                return ParseLambda();
             case TokenKind.Identifier:
+                return ParseIdentifierExpression();
+
+            // LEFT(s, n) and RIGHT(s, n), DuckDB's string functions: LEFT and RIGHT are keywords of joins, which never
+            // stand where an expression does.
+            case TokenKind.Left or TokenKind.Right when PeekAt(1).Kind == TokenKind.LParen:
                 return ParseIdentifierExpression();
             default:
                 throw Error(t, $"expected expression, got {Describe(t)}");
+        }
+    }
+
+    /// <summary>
+    /// <c>lambda x, i: body</c>, DuckDB's lambda (<see cref="LambdaExpression"/>). The body is a whole expression,
+    /// parsed with the parameters in scope; DuckDB refuses a subquery or an <c>UNNEST</c> in it, and so does this.
+    /// </summary>
+    private LambdaExpression ParseLambda()
+    {
+        Advance(); // lambda
+        var parameters = ParseLambdaParameters();
+        Expect(TokenKind.Colon);
+        return new LambdaExpression(parameters, ParseInLambdaScope(parameters, ParseExpression));
+    }
+
+    /// <summary>One or more names, separated by commas, each once: a lambda's or a list comprehension's
+    /// parameters.</summary>
+    private List<string> ParseLambdaParameters()
+    {
+        var parameters = new List<string>();
+        do
+        {
+            if (parameters.Count > 0)
+            {
+                Advance(); // ,
+            }
+
+            var name = Peek();
+            var text = ExpectIdentifier("a lambda parameter's name");
+            if (parameters.Contains(text, StringComparer.OrdinalIgnoreCase))
+            {
+                throw Error(name, $"the lambda parameter '{text}' is named twice");
+            }
+
+            parameters.Add(text);
+        }
+        while (Peek().Kind == TokenKind.Comma);
+        return parameters;
+    }
+
+    /// <summary><paramref name="parse"/> with <paramref name="parameters"/> in scope.</summary>
+    private T ParseInLambdaScope<T>(IReadOnlyList<string> parameters, Func<T> parse)
+    {
+        _lambdaScopes.Add(parameters);
+        try
+        {
+            return parse();
+        }
+        finally
+        {
+            _lambdaScopes.RemoveAt(_lambdaScopes.Count - 1);
+        }
+    }
+
+    /// <summary>The parameter named <paramref name="name"/> of the innermost lambda around the parser that has one
+    /// (DuckDB's names ignore case), or null.</summary>
+    private string? LambdaParameter(string name)
+    {
+        for (var i = _lambdaScopes.Count - 1; i >= 0; i--)
+        {
+            foreach (var p in _lambdaScopes[i])
+            {
+                if (string.Equals(p, name, StringComparison.OrdinalIgnoreCase))
+                {
+                    return p;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private void RefuseSubqueryInLambda(Token at)
+    {
+        if (_lambdaScopes.Count > 0)
+        {
+            throw Error(at, "subqueries in lambda expressions are not supported");
+        }
+    }
+
+    /// <summary>DuckDB's message for its deprecated lambda arrow.</summary>
+    internal const string DeprecatedArrow =
+        "Deprecated lambda arrow (->) detected. Please transition to the new lambda syntax, i.e.., lambda x, i: x + i, " +
+        "before DuckDB's next release.";
+
+    /// <summary>At <c>(</c>: refuses <c>(x, y) -&gt; …</c>, the arrow lambda of several parameters, with DuckDB's message
+    /// (<c>x -&gt; …</c> meets the arrow in <see cref="ParsePostfix"/>).</summary>
+    private void RefuseArrowLambda()
+    {
+        var k = 1;
+        while (PeekAt(k).Kind == TokenKind.Identifier)
+        {
+            k++;
+            if (PeekAt(k).Kind != TokenKind.Comma)
+            {
+                break;
+            }
+
+            k++;
+        }
+
+        if (k > 1 && PeekAt(k).Kind == TokenKind.RParen && PeekAt(k + 1).Kind == TokenKind.Arrow)
+        {
+            throw Error(PeekAt(k + 1), DeprecatedArrow);
         }
     }
 
@@ -1700,6 +2412,7 @@ public sealed class Parser
     /// </summary>
     private Expression ParseExistsExpression()
     {
+        RefuseSubqueryInLambda(Peek());
         Expect(TokenKind.Exists);
         Expect(TokenKind.LParen);
         if (Peek().Kind is not TokenKind.Select and not TokenKind.With)
@@ -1977,6 +2690,17 @@ public sealed class Parser
         //   ident ( ... )               -> FunctionCallExpression
         //   ident ( * )                 -> FunctionCallExpression (COUNT(*))
 
+        // A lambda's parameter, by its bare name (see LambdaExpression for the dotted one).
+        if (Peek().Kind is not (TokenKind.Dot or TokenKind.LParen) && LambdaParameter(first.Text) is { } parameter)
+        {
+            return new LambdaParameterReference(parameter);
+        }
+
+        if (first.Text == "unnest" && Peek().Kind == TokenKind.LParen && _lambdaScopes.Count > 0)
+        {
+            throw Error(first, "UNNEST in lambda expressions is not supported");
+        }
+
         // NOW() / CURRENT_TIMESTAMP / CURRENT_DATE / CURRENT_TIME — the advancing
         // logical clock. A dedicated NowExpression node, never a function call:
         // the clock is not a pure scalar and must not reach the scalar-function
@@ -2044,7 +2768,7 @@ public sealed class Parser
                     var oneArm = new CaseExpression(
                         new[] { new CaseWhenClause(starFilter, new LiteralExpression(LiteralKind.Integer, 1L)) },
                         ElseResult: null);
-                    return new FunctionCallExpression(first.Text, new Expression[] { oneArm }, IsStar: false);
+                    return new FunctionCallExpression(first.Text, new Expression[] { oneArm }, IsStar: false, Filtered: true);
                 }
 
                 if (IsContextualKeyword("over"))
@@ -2073,6 +2797,28 @@ public sealed class Parser
                 return new FunctionCallExpression("position", new[] { needle, haystack }, IsStar: false);
             }
 
+            // STRUCT_PACK(a := x, b := y): DuckDB's named-field constructor, the struct literal's call.
+            if (first.Text == "struct_pack")
+            {
+                var fields = new List<Expression>();
+                do
+                {
+                    if (fields.Count > 0)
+                    {
+                        Advance(); // ,
+                    }
+
+                    var name = ExpectStructFieldName("STRUCT_PACK field name");
+                    Expect(TokenKind.ColonEquals);
+                    fields.Add(new LiteralExpression(LiteralKind.String, name));
+                    fields.Add(ParseExpression());
+                }
+                while (Peek().Kind == TokenKind.Comma);
+
+                Expect(TokenKind.RParen);
+                return ParsePostfix(new FunctionCallExpression(StructPackName, fields, IsStar: false));
+            }
+
             // DISTINCT argument modifier — COUNT(DISTINCT x). Captured here for
             // any function spelling; the resolver accepts it only on COUNT.
             // ALL is the explicit default (SUM(ALL x) = SUM(x)); the resolver
@@ -2091,13 +2837,27 @@ public sealed class Parser
             }
 
             var args = new List<Expression>();
-            if (Peek().Kind != TokenKind.RParen)
+            if (Peek().Kind is not (TokenKind.RParen or TokenKind.Order))
             {
                 args.Add(ParseExpression());
                 while (Peek().Kind == TokenKind.Comma)
                 {
                     Advance();
                     args.Add(ParseExpression());
+                }
+            }
+
+            // An ordered aggregate: STRING_AGG(x, ',' ORDER BY y DESC), DuckDB's spelling.
+            List<SortItem>? orderBy = null;
+            if (Peek().Kind == TokenKind.Order)
+            {
+                Advance();
+                Expect(TokenKind.By);
+                orderBy = [ParseSortItem()];
+                while (Peek().Kind == TokenKind.Comma)
+                {
+                    Advance();
+                    orderBy.Add(ParseSortItem());
                 }
             }
 
@@ -2130,7 +2890,17 @@ public sealed class Parser
             if (first.Text is "percentile_cont" or "percentile_disc"
                 && IsContextualKeyword("within"))
             {
+                if (orderBy is not null)
+                {
+                    throw Error(first, "ORDER BY inside the arguments and WITHIN GROUP together");
+                }
+
                 return ParseWithinGroup(first, args);
+            }
+
+            if (orderBy is not null && first.Text is "iif" or "decode")
+            {
+                throw Error(first, $"ORDER BY is not an argument of {first.Text.ToUpperInvariant()}");
             }
 
             // IIF / DECODE are conditional functions; desugar to CASE here so
@@ -2146,6 +2916,13 @@ public sealed class Parser
                 return BuildDecodeExpression(args, first);
             }
 
+            // MOD(a, b) is DuckDB's other name of a % b: the same function, types, NULLs and errors.
+            if (first.Text == "mod" && args.Count == 2 && orderBy is null && !distinct && !all
+                && !IsContextualKeyword("over") && !IsContextualKeyword("filter"))
+            {
+                return new BinaryExpression(BinaryOperator.Modulo, args[0], args[1]) { WrittenAsMod = true };
+            }
+
             // agg(x) FILTER (WHERE p) ≡ agg(CASE WHEN p THEN x END): unmatched
             // rows become NULL, which every aggregate ignores. Pure sugar — it
             // flows through the CASE + aggregate machinery unchanged (a DISTINCT
@@ -2158,7 +2935,18 @@ public sealed class Parser
                     throw Error(first, "FILTER is not supported with a window function");
                 }
 
-                if (args.Count != 1)
+                if (first.Text is "list" or "array_agg")
+                {
+                    // LIST keeps NULLs, so a filter cannot be read as a NULL value.
+                    throw Error(first, $"FILTER is not supported with {first.Text.ToUpperInvariant()}, which keeps NULL values");
+                }
+
+                // The first argument becomes NULL where the filter fails. Every aggregate ignores a
+                // NULL there: the one-argument ones, and ARG_MIN / ARG_MAX and STRING_AGG, whose
+                // first argument is the value (a row whose value or ordering argument is NULL is
+                // skipped; STRING_AGG's second is its separator).
+                if (args.Count != 1 && !(args.Count == 2 && first.Text is "arg_min" or "argmin" or "min_by" or "arg_max"
+                        or "argmax" or "max_by" or "string_agg" or "group_concat" or "listagg"))
                 {
                     throw Error(first, "FILTER requires a single-argument aggregate");
                 }
@@ -2166,7 +2954,7 @@ public sealed class Parser
                 var arm = new CaseExpression(
                     new[] { new CaseWhenClause(filter, args[0]) }, ElseResult: null);
                 return new FunctionCallExpression(
-                    first.Text, new Expression[] { arm }, IsStar: false, Distinct: distinct, All: all);
+                    first.Text, [arm, .. args.Skip(1)], IsStar: false, Distinct: distinct, All: all, OrderBy: orderBy, Filtered: true);
             }
 
             // A trailing OVER (...) turns the call into a window function. The
@@ -2180,6 +2968,11 @@ public sealed class Parser
                 if (distinct)
                 {
                     throw Error(first, "DISTINCT is not supported in a window function");
+                }
+
+                if (orderBy is not null)
+                {
+                    throw Error(first, "ORDER BY inside the arguments is not supported in a window function");
                 }
 
                 Advance();
@@ -2213,7 +3006,7 @@ public sealed class Parser
                     : start;
             }
 
-            return new FunctionCallExpression(first.Text, args, IsStar: false, Distinct: distinct, All: all);
+            return new FunctionCallExpression(first.Text, args, IsStar: false, Distinct: distinct, All: all, OrderBy: orderBy);
         }
 
         return new ColumnReference(Qualifier: null, first.Text);
@@ -2414,6 +3207,29 @@ public sealed class Parser
         throw Error(Peek(), $"expected PRECEDING or FOLLOWING after frame offset, got {Describe(Peek())}");
     }
 
+    /// <summary>Whether the token at <paramref name="offset"/> starts an ASOF join: an unquoted <c>asof</c> before a
+    /// join type, <c>JOIN</c>, <c>CROSS</c> or DuckDB's <c>SEMI</c>/<c>ANTI</c> (refused by name). DuckDB and Feldera
+    /// reserve <c>asof</c>; DbspNet keeps it a name everywhere else.</summary>
+    private bool IsAsofJoinStart(int offset) =>
+        IsContextualKeywordAt(offset, "asof")
+        && (PeekAt(offset + 1).Kind is TokenKind.Join or TokenKind.Inner or TokenKind.Left or TokenKind.Right
+            or TokenKind.Full or TokenKind.Cross
+            || IsSemiOrAntiJoin(offset + 1));
+
+    /// <summary>Whether the token at <paramref name="offset"/> is DuckDB's <c>SEMI</c> or <c>ANTI</c> before
+    /// <c>JOIN</c>.</summary>
+    private bool IsSemiOrAntiJoin(int offset) =>
+        (IsContextualKeywordAt(offset, "semi") || IsContextualKeywordAt(offset, "anti"))
+        && PeekAt(offset + 1).Kind == TokenKind.Join;
+
+    /// <summary>Whether the next token is an implicit alias of a FROM item: an identifier that does not start an
+    /// ASOF, SEMI or ANTI join or Feldera's <c>MATCH_CONDITION(…)</c>.</summary>
+    private bool TakesImplicitAlias() =>
+        Peek().Kind == TokenKind.Identifier
+        && !IsAsofJoinStart(0)
+        && !IsSemiOrAntiJoin(0)
+        && !(IsContextualKeyword("match_condition") && PeekAt(1).Kind == TokenKind.LParen);
+
     /// <summary>A non-reserved word matched by text in a position where it acts
     /// as a keyword (e.g. <c>OVER</c>, <c>PARTITION</c>). Quoted identifiers
     /// never match, so <c>"over"</c> stays usable as an ordinary name.</summary>
@@ -2442,6 +3258,16 @@ public sealed class Parser
     // ---------------- Token helpers ----------------
 
     private Token Peek() => _tokens[_pos];
+
+    private void ExpectContextualKeyword(string word)
+    {
+        if (!IsContextualKeyword(word))
+        {
+            throw Error(Peek(), $"expected {word.ToUpperInvariant()}, got {Describe(Peek())}");
+        }
+
+        Advance();
+    }
 
     private Token PeekAt(int offset)
     {
@@ -2498,6 +3324,23 @@ public sealed class Parser
 
         return Advance().Text;
     }
+
+    /// <summary>
+    /// The name of a STRUCT field written as an identifier (<c>struct_pack(Abc := x)</c>, <c>{Abc: x}</c>,
+    /// <c>STRUCT(Abc INT)</c>): under <see cref="SqlDialect.DuckDb"/>, read from the dialect in force while the
+    /// statement is parsed (<see cref="SqlDialectMode"/>, as the resolver reads it), as written, since DuckDB keeps
+    /// an unquoted name's case (<c>{'Abc': 1}</c>; it matches the name without regard to case, as
+    /// <see cref="SqlStructType.IndexOf"/> does); else folded to lower case like every unquoted identifier.
+    /// </summary>
+    private string ExpectStructFieldName(string what)
+    {
+        var name = StructFieldName(Peek());
+        ExpectFieldName(what);
+        return name;
+    }
+
+    /// <summary>A STRUCT field's name from the identifier <paramref name="t"/> (<see cref="ExpectStructFieldName"/>).</summary>
+    private static string StructFieldName(Token t) => SqlDialectMode.IsDuckDb ? t.AsWritten : t.Text;
 
     private string ExpectStringLiteral(string what)
     {

@@ -25,9 +25,42 @@ public sealed record LiteralExpression(LiteralKind Kind, object? Value) : Expres
     /// <c>DECIMAL(38, scale)</c> without re-parsing the source.
     /// </summary>
     public byte DecimalScale { get; init; }
+
+    /// <summary>
+    /// Source-text digits of a <see cref="LiteralKind.Decimal"/> literal, leading and trailing zeros included
+    /// ("0.50" → 3, ".5" → 1): DuckDB 2.0.1 types the literal <c>DECIMAL(digits, scale)</c>, which its remainder's
+    /// type reads (<c>SqlDialect.DuckDb</c>). 0 for non-decimal kinds.
+    /// </summary>
+    public byte DecimalDigits { get; init; }
+
+    /// <summary>
+    /// A <see cref="LiteralKind.Decimal"/> literal written as an integer past the range of a long: under
+    /// <c>SqlDialect.DuckDb</c> a HUGEINT, as in DuckDB; in the other dialects a <c>DECIMAL(38, 0)</c>.
+    /// </summary>
+    public bool IntegerText { get; init; }
+
+    /// <summary>
+    /// Written after a unary plus, which DuckDB keeps as an operator: a minus sign before it negates the literal's
+    /// value rather than folding into the literal (the resolver's folding of a negated integer literal).
+    /// </summary>
+    public bool AfterPlus { get; init; }
 }
 
 public sealed record ColumnReference(string? Qualifier, string Name) : Expression;
+
+/// <summary>
+/// DuckDB's lambda, <c>lambda x, i: body</c> (docs/design-lambdas.md): an argument of a function that takes one
+/// (<c>list_transform</c>, <c>list_filter</c>, <c>list_reduce</c>, <c>invoke</c>, a list comprehension), never a value
+/// of its own. The parser binds the names: in <see cref="Body"/> each unqualified name of a parameter, of this lambda
+/// or of one around it, is a <see cref="LambdaParameterReference"/>, never a <see cref="ColumnReference"/> (a parameter
+/// hides a column, an inner parameter an outer one, as in DuckDB). A dotted name stays a column reference: DuckDB
+/// reads it as a column first, and as a parameter's field only where no column answers to it.
+/// </summary>
+public sealed record LambdaExpression(IReadOnlyList<string> Parameters, Expression Body) : Expression;
+
+/// <summary>A lambda's parameter read in its body, or in the body of a lambda inside it; see
+/// <see cref="LambdaExpression"/>.</summary>
+public sealed record LambdaParameterReference(string Name) : Expression;
 
 /// <summary>Which spelling of the advancing logical clock the user wrote.</summary>
 public enum NowFunction
@@ -88,12 +121,27 @@ public enum BinaryOperator
     GreaterEqual,
     And,
     Or,
+
+    /// <summary>DuckDB's <c>//</c> (<c>SqlDialect.DuckDb</c> only): the quotient of two integers in their type, truncated
+    /// toward zero; of other numbers the quotient as <c>/</c> gives it, but a zero divisor raises. The resolver lowers it
+    /// to <see cref="Divide"/>, so no resolved expression holds it.</summary>
+    IntegerDivide,
 }
 
 public sealed record BinaryExpression(
     BinaryOperator Operator,
     Expression Left,
-    Expression Right) : Expression;
+    Expression Right) : Expression
+{
+    /// <summary><c>MOD(a, b)</c>, which the parser reads as <c>a % b</c>: DuckDB's error by zero prints it
+    /// <c>mod(a, b)</c>. Not part of <c>Resolver.AstEqual</c>, so a GROUP BY key matches either spelling.</summary>
+    public bool WrittenAsMod { get; init; }
+
+    /// <summary>A comparison the parser made of <c>[NOT] BETWEEN</c> (<c>p &gt;= lo AND p &lt;= hi</c>, or
+    /// <c>p &lt; lo OR p &gt; hi</c>). DuckDB keeps a BETWEEN whole, and its proof that a value is not NULL takes none
+    /// (<c>Resolver.MarkDuckDbAverages</c>); the resolver carries it to <c>ResolvedBinary.DuckDbBetween</c>.</summary>
+    public bool Between { get; init; }
+}
 
 public enum UnaryOperator
 {
@@ -112,14 +160,27 @@ public sealed record CastExpression(Expression Operand, SqlTypeSpec TargetType, 
 /// <c>COUNT(*)</c> (and only there in v1) and forces <see cref="Arguments"/>
 /// to be empty. <see cref="Distinct"/> is set for the <c>DISTINCT</c> argument
 /// modifier (<c>COUNT(DISTINCT x)</c>); the resolver accepts it only on
-/// <c>COUNT</c>.
+/// <c>COUNT</c>, <c>MIN</c>, <c>MAX</c> and <c>STRING_AGG</c>. <see cref="OrderBy"/>
+/// is an ordered aggregate's <c>ORDER BY</c> inside the parentheses
+/// (<c>STRING_AGG(x, ',' ORDER BY y)</c>, DuckDB's spelling); null when absent. <see cref="Filtered"/> is set
+/// for an aggregate written with <c>FILTER (WHERE p)</c>, which the parser folds into its first argument
+/// (<c>agg(CASE WHEN p THEN x END)</c>); DuckDB's optimizer leaves such a call alone, so its <c>AVG</c> of a DECIMAL
+/// is computed another way (<c>AggregateCall.SumOverCount</c>).
 /// </summary>
 public sealed record FunctionCallExpression(
     string FunctionName,
     IReadOnlyList<Expression> Arguments,
     bool IsStar,
     bool Distinct = false,
-    bool All = false) : Expression;
+    bool All = false,
+    IReadOnlyList<SortItem>? OrderBy = null,
+    bool Filtered = false) : Expression
+{
+    /// <summary>The <c>COALESCE(b, …)</c> the parser writes for <c>b IS TRUE</c> and <c>b IS FALSE</c> (2026-12-21), which
+    /// DuckDB binds as <c>b IS NOT DISTINCT FROM true</c> and reads as <c>b</c> or its negation at a filter's root; the
+    /// resolver carries it to <c>ResolvedFunctionCall.DuckDbTruthTest</c>.</summary>
+    public bool TruthTest { get; init; }
+}
 
 /// <summary>The framing mode of a window <see cref="WindowFrame"/>. Only
 /// <see cref="Range"/> is supported by the resolver in v1; <see cref="Rows"/> /

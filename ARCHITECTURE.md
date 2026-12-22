@@ -89,7 +89,7 @@ scalar-subquery-join plans, including decorrelation, and recognises the
 window, rank, TOP-K and temporal-filter shapes. Errors throw `ResolveException`.
 
 **Logical plan.** A record algebra in `LogicalPlan.cs`. It covers Scan, Filter,
-Project, Join, Aggregate, UnionAll, Distinct, Difference, SemiJoin,
+Project, Join, AsofJoin, Aggregate, UnionAll, Distinct, Difference, SemiJoin,
 (Correlated)ScalarSubqueryJoin, CteScan, RecursiveCte, TopK, PartitionedTopK,
 PartitionedRank, WindowAggregate, WindowOffset and TemporalFilter. Every node
 carries its output `Schema`.
@@ -240,14 +240,20 @@ incrementalises against it. All of them implement `ISnapshotable`.
 | `RangeRankOp` | a global rank split across workers by key range |
 | `PartitionedWindowAggregateOp` | `agg OVER (PARTITION BY … ORDER BY … RANGE …)` |
 | `PartitionedOffsetOp` | `LAG` / `LEAD` / `FIRST_VALUE` / `LAST_VALUE` |
+| `AsofJoinOp` | `ASOF [LEFT] JOIN`: per key both sides ordered by time, a right change re-matching only the left rows it can reach ([design-asof-join.md](docs/design-asof-join.md)) |
 | `TemporalFilterOp` | `NOW()` windows; rows age in and out as the clock advances |
 | `LatenessOperator` | drops late rows; advances the `LATENESS` frontier |
 | `IntegrateOp` | stored output (the full view, not just deltas) |
 
-Recursion uses the nested-circuit fixpoint primitives in `Core/Operators/Nested/`
-(`SemiNaiveFixpointOperator`, `FixpointOperator`, `NestedScopeBuilder`).
-Inserts are semi-naive and deletes use delete-and-re-derive (DRED). Only
-multiset (non-set) input deltas fall back to recompute.
+Recursion uses the nested circuit in `Core/Operators/Nested/`.
+`NestedOperators.Nested` (`NestedScope`) is DBSP's incremental recursion: a loop
+whose streams carry changes in two dimensions (outer step and iteration), with
+joins, `DISTINCT`, aggregates and differences inside and several recursive
+variables (`docs/design-nested-circuit.md`). `WITH RECURSIVE` and
+`WITH MUTUALLY RECURSIVE` compile onto it: their plan is a `RecursiveLoop` of
+one relation or of the bindings, read through `RecursivePlan`; whatever the bodies
+read beside the recursion compiles in front of the loop and enters it as an
+import, and the part that reads the recursion is built of the scope's operators.
 
 Semi-joins and anti-joins are compiled in SQL from these operators. They have
 no dedicated operator.

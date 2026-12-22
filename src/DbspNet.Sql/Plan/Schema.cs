@@ -115,8 +115,55 @@ public sealed class Schema
             found = i;
         }
 
+        if (found == -1 && qualifier is not null)
+        {
+            // The hidden copy of a USING column that the merged one replaced.
+            for (var i = 0; i < _columns.Count; i++)
+            {
+                if (IsHiddenUsingCopy(_columns[i], qualifier, name))
+                {
+                    return i;
+                }
+            }
+        }
+
         return found;
     }
+
+    /// <summary>The prefix of <see cref="HiddenUsingName"/>.</summary>
+    internal const string HiddenUsingPrefix = "$using:";
+
+    /// <summary>
+    /// The name under which a join keeps the copy of a USING column from the side qualified
+    /// <paramref name="qualifier"/> that the merged column replaced (an ASOF join's right copy,
+    /// docs/design-asof-join.md): unqualified, so <c>*</c> and an unqualified name pass it by, while
+    /// <c>qualifier.name</c> and <c>qualifier.*</c> read it, as in DuckDB.
+    /// </summary>
+    internal static string HiddenUsingName(string qualifier, string name) => $"{HiddenUsingPrefix}{qualifier}.{name}";
+
+    /// <summary>Whether <paramref name="column"/> is the hidden copy (<see cref="HiddenUsingName"/>) of
+    /// <paramref name="qualifier"/>.<paramref name="name"/>; with <paramref name="name"/> null, of any column of
+    /// <paramref name="qualifier"/>.</summary>
+    internal static bool IsHiddenUsingCopy(SchemaColumn column, string qualifier, string? name)
+    {
+        var n = column.Name.AsSpan();
+        if (column.Qualifier is not null || !n.StartsWith(HiddenUsingPrefix, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        n = n[HiddenUsingPrefix.Length..];
+        if (!n.StartsWith(qualifier, StringComparison.Ordinal) || n.Length <= qualifier.Length || n[qualifier.Length] != '.')
+        {
+            return false;
+        }
+
+        return name is null || n[(qualifier.Length + 1)..].SequenceEqual(name);
+    }
+
+    /// <summary>The column name of a hidden USING copy (<see cref="HiddenUsingName"/>) of <paramref name="qualifier"/>.</summary>
+    internal static string HiddenUsingColumnName(SchemaColumn column, string qualifier) =>
+        column.Name[(HiddenUsingPrefix.Length + qualifier.Length + 1)..];
 
     private static string Format(string? qualifier, string name) =>
         qualifier is null ? name : $"{qualifier}.{name}";
@@ -131,8 +178,21 @@ public sealed class Catalog
 {
     private readonly Dictionary<string, Schema> _tables = new(StringComparer.Ordinal);
     private readonly HashSet<string> _appendOnly = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, LogicalPlan> _views = new(StringComparer.Ordinal);
 
     public void Register(string name, Schema schema) => Register(name, schema, appendOnly: false);
+
+    /// <summary>A view, read as a table of its plan's schema; its plan is kept so the resolver can look into it where
+    /// DuckDB does (a column of it proved not NULL, <c>Resolver.ProvablyNotNull</c>).</summary>
+    public void RegisterView(string name, LogicalPlan plan)
+    {
+        ArgumentNullException.ThrowIfNull(plan);
+        Register(name, plan.Schema);
+        _views[name] = plan;
+    }
+
+    /// <summary>The plan of the view <paramref name="name"/>, registered with <see cref="RegisterView"/>.</summary>
+    internal bool TryGetView(string name, out LogicalPlan? plan) => _views.TryGetValue(name, out plan);
 
     /// <param name="appendOnly">
     /// The table's declared <c>WITH ('append_only' = 'true')</c> property: rows are
@@ -147,6 +207,7 @@ public sealed class Catalog
         ArgumentNullException.ThrowIfNull(name);
         ArgumentNullException.ThrowIfNull(schema);
         _tables[name] = schema;
+        _views.Remove(name);
         if (appendOnly)
         {
             _appendOnly.Add(name);
