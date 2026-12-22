@@ -686,11 +686,14 @@ public class LambdaTests
     /// <summary>
     /// A guard keeps an error away on every path, the typed one included (a table of scalars, which it compiles):
     /// AND and OR read their right operand only where the left does not decide, and a filter merged below another
-    /// keeps the inner one first. Without them 10 / y raises for y = 0.
+    /// keeps the inner one first. Without them 10 // y raises for y = 0; DuckDB's 10 / y is a DOUBLE division, Infinity
+    /// there, so the cases with / check the rows only.
     /// </summary>
     [Theory]
     [InlineData("SELECT k FROM w WHERE y <> 0 AND 10 / y > 1", new[] { "1", "3" })]
     [InlineData("SELECT k FROM w WHERE y = 0 OR 10 / y > 1", new[] { "1", "2", "3" })]
+    [InlineData("SELECT k FROM w WHERE y <> 0 AND 10 // y > 1", new[] { "1", "3" })]
+    [InlineData("SELECT k FROM w WHERE y = 0 OR 10 // y > 1", new[] { "1", "2", "3" })]
     [InlineData("SELECT k, q FROM (SELECT k, 10 / y AS q FROM w WHERE y <> 0) s WHERE q > 1", new[] { "1|10", "3|5" })]
     public void AGuard_KeepsAnErrorAway_OnEveryPath(string sql, string[] expected)
     {
