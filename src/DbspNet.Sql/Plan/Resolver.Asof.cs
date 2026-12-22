@@ -62,9 +62,17 @@ public sealed partial class Resolver
     }
 
     /// <summary><c>ASOF JOIN … USING (c1, …, t)</c>: each column but the last an equality, the last <c>&gt;=</c>
-    /// (DuckDB's <c>bind_joinref.cpp</c>), merged as a plain USING merges (the left copy).</summary>
+    /// (DuckDB's <c>bind_joinref.cpp</c>), merged as a plain USING merges (the left copy). The right copies stay
+    /// readable by a qualified name: <c>r.t</c> is the matched right row's time.</summary>
     private static LogicalPlan ResolveAsofUsingJoin(JoinClause join, LogicalPlan left, LogicalPlan right, int leftCount)
     {
+        // The parser refuses it (Calcite's grammar takes ON after a MATCH_CONDITION); a tree built otherwise must not
+        // lose the condition.
+        if (join.MatchCondition is not null)
+        {
+            throw new ResolveException("MATCH_CONDITION takes an ON, not a USING");
+        }
+
         var usingLeftIdx = new List<int>();
         var usingRightCombinedIdx = new List<int>();
         var mergedTypes = new List<SqlType>();
@@ -95,7 +103,8 @@ public sealed partial class Resolver
         }
 
         var joinPlan = BuildAsofJoin(left, right, join.Type, ExpressionRewriter.AndAll(conjuncts), match: null);
-        return ProjectUsing(join.Type, joinPlan, columns, usingLeftIdx, usingRightCombinedIdx, mergedTypes, leftCount);
+        return ProjectUsing(
+            join.Type, joinPlan, columns, usingLeftIdx, usingRightCombinedIdx, mergedTypes, leftCount, hideRightCopies: true);
     }
 
     /// <summary>
@@ -301,7 +310,10 @@ public sealed partial class Resolver
     /// <summary>
     /// <c>a IS NOT DISTINCT FROM b</c> of an expression of each side, as the parser spells it
     /// (<c>Parser.BuildIsDistinctFrom</c>): <c>(a IS NULL AND b IS NULL) OR (a IS NOT NULL AND b IS NOT NULL AND
-    /// a = b)</c>. Its equality's operands, left side first, in per-side index space.
+    /// a = b)</c>. Its equality's operands, left side first, in per-side index space. The equality must compare the
+    /// operands the NULL tests test, in either order (each perhaps under the cast the resolver adds to compare them):
+    /// <c>(l.k IS NULL AND r.k IS NULL) OR (l.k IS NOT NULL AND r.k IS NOT NULL AND l.id = r.v)</c> is no key but an
+    /// ordinary conjunct, a residual.
     /// </summary>
     private static (ResolvedExpression Left, ResolvedExpression Right)? TryMatchNotDistinct(ResolvedExpression e, int leftCount)
     {
@@ -335,6 +347,12 @@ public sealed partial class Resolver
             return null;
         }
 
+        if (!(Tests(equal.Left, aNull.Operand) && Tests(equal.Right, bNull.Operand))
+            && !(Tests(equal.Left, bNull.Operand) && Tests(equal.Right, aNull.Operand)))
+        {
+            return null;
+        }
+
         var sides = (SideOf(aNull.Operand, leftCount), SideOf(bNull.Operand, leftCount));
         if (sides is not ((JoinSide.Left, JoinSide.Right) or (JoinSide.Right, JoinSide.Left)))
         {
@@ -342,5 +360,9 @@ public sealed partial class Resolver
         }
 
         return AsofEquality(equal, leftCount);
+
+        // An operand of the equality is the tested one, or a cast of it (NULL exactly where the tested one is).
+        static bool Tests(ResolvedExpression compared, ResolvedExpression tested) =>
+            compared == tested || (compared is ResolvedCast { Safe: false } cast && cast.Operand == tested);
     }
 }

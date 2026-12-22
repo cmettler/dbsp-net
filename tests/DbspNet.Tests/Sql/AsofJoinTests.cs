@@ -61,18 +61,34 @@ public class AsofJoinTests
     }
 
     // The data of DuckDB's probe p1 (docs/design-asof-join.md, §1).
+    private static readonly object?[][] ProbeLeft =
+        [[1, 5, "a"], [1, 10, "b"], [1, 1, "c"], [2, 5, "d"], [null, 5, "e"], [1, null, "f"], [3, 5, "g"]];
+
+    private static readonly object?[][] ProbeRight =
+        [[1, 2, "r2"], [1, 5, "r5"], [1, 8, "r8"], [2, 6, "r6"], [null, 1, "rn"], [1, null, "rnt"]];
+
+    // The columns and rows of a query over the probe data, as a program view under a dialect.
+    private static (string Columns, List<string> Rows) InDialect(string query, SqlDialect dialect)
+    {
+        string[] statements = [.. Tables, "CREATE VIEW v AS " + query];
+        var outputs = new HashSet<string>(["v"]);
+        var plan = SqlProgram.Resolve(statements, outputs, dialect: dialect).Views.Single(v => v.ViewName == "v").Query;
+        var program = SqlProgram.Compile(statements, outputs, dialect: dialect);
+        program.Table("l").Push([.. ProbeLeft.Select(r => (SqlTestHelpers.EncodeStrings(r), 1L))]);
+        program.Table("r").Push([.. ProbeRight.Select(r => (SqlTestHelpers.EncodeStrings(r), 1L))]);
+        program.Step();
+        return (string.Join(",", plan.Schema.Columns.Select(c => c.Name)), Rows(program.Outputs["v"].CurrentView));
+    }
+
     private static CompiledQuery WithProbeData(string query)
     {
         var q = Compile(query);
-        foreach (var row in new object?[][]
-                 {
-                     [1, 5, "a"], [1, 10, "b"], [1, 1, "c"], [2, 5, "d"], [null, 5, "e"], [1, null, "f"], [3, 5, "g"],
-                 })
+        foreach (var row in ProbeLeft)
         {
             q.Table("l").Insert(SqlTestHelpers.EncodeStrings(row));
         }
 
-        foreach (var row in new object?[][] { [1, 2, "r2"], [1, 5, "r5"], [1, 8, "r8"], [2, 6, "r6"], [null, 1, "rn"], [1, null, "rnt"] })
+        foreach (var row in ProbeRight)
         {
             q.Table("r").Insert(SqlTestHelpers.EncodeStrings(row));
         }
@@ -127,6 +143,29 @@ public class AsofJoinTests
         Assert.Single(asof.Keys);
     }
 
+    /// <summary>A qualified name of a USING column reads that side's copy, as DuckDB 2.0.1 gives it (its CLI); a
+    /// plain <c>*</c> and an unqualified name the merged one, in every dialect.</summary>
+    [Theory]
+    [InlineData("SELECT l.t, r.t, t, lid FROM l ASOF JOIN r USING (k, t)", "t,t,t,lid", "10|8|10|b;5|5|5|a")]
+    [InlineData(
+        "SELECT lid, r.k, r.t, k, t FROM l ASOF LEFT JOIN r USING (k, t)",
+        "lid,k,t,k,t",
+        "a|1|5|1|5;b|1|8|1|10;c|NULL|NULL|1|1;d|NULL|NULL|2|5;e|NULL|NULL|NULL|5;f|NULL|NULL|1|NULL;g|NULL|NULL|3|5")]
+    [InlineData("SELECT r.* FROM l ASOF JOIN r USING (k, t)", "k,t,v", "1|5|r5;1|8|r8")]
+    [InlineData("SELECT l.*, r.* FROM l ASOF JOIN r USING (k, t)", "k,t,lid,k,t,v", "1|10|b|1|8|r8;1|5|a|1|5|r5")]
+    [InlineData("SELECT * FROM l ASOF JOIN r USING (k, t)", "k,t,lid,v", "1|10|b|r8;1|5|a|r5")]
+    [InlineData("SELECT r.t, count(*) AS n FROM l ASOF LEFT JOIN r USING (k, t) GROUP BY r.t", "t,n", "5|1;8|1;NULL|5")]
+    [InlineData("SELECT r.*, count(*) AS n FROM l ASOF JOIN r USING (k, t) GROUP BY r.k, r.t, r.v", "k,t,v,n", "1|5|r5|1;1|8|r8|1")]
+    public void Using_AQualifiedNameReadsThatSidesCopy(string query, string columns, string rows)
+    {
+        foreach (var dialect in new[] { SqlDialect.DuckDb, SqlDialect.Default, SqlDialect.Feldera })
+        {
+            var (names, actual) = InDialect(query, dialect);
+            Assert.Equal(columns, names);
+            Assert.Equal(rows.Split(';').Order(StringComparer.Ordinal), actual);
+        }
+    }
+
     [Fact]
     public void TheResolver_ReadsTheOnAsDuckDbDoes()
     {
@@ -143,6 +182,69 @@ public class AsofJoinTests
         var inner = Find<AsofJoinPlan>(Resolve("SELECT * FROM l ASOF JOIN r ON l.k = r.k AND l.t >= r.t AND l.lid <> 'y'"));
         Assert.Null(inner.LeftGate);
         Assert.IsType<FilterPlan>(inner.Left);
+    }
+
+    /// <summary>The parser's spelling of IS NOT DISTINCT FROM, written out, is a key only when its equality compares
+    /// the operands its NULL tests test; otherwise an ordinary conjunct (DuckDB 2.0.1: e matches rn either way).</summary>
+    [Fact]
+    public void AHandWrittenNotDistinct_IsAKeyOnlyWhereItsEqualityComparesTheTestedOperands()
+    {
+        var query = "SELECT l.lid, r.v FROM l ASOF LEFT JOIN r ON ((l.k IS NULL AND r.k IS NULL) OR " +
+            "(l.k IS NOT NULL AND r.k IS NOT NULL AND l.lid = r.v)) AND r.t <= l.t";
+        var asof = Find<AsofJoinPlan>(Resolve(query));
+        Assert.Empty(asof.Keys);
+        Assert.NotNull(asof.Residual);
+        Assert.Equal(["a|NULL", "b|NULL", "c|NULL", "d|NULL", "e|rn", "f|NULL", "g|NULL"], Rows(WithProbeData(query).Current));
+
+        // The equality's operands swapped: IS NOT DISTINCT FROM still, a key on which NULL matches NULL.
+        query = "SELECT l.lid, r.v FROM l ASOF LEFT JOIN r ON ((l.k IS NULL AND r.k IS NULL) OR " +
+            "(l.k IS NOT NULL AND r.k IS NOT NULL AND r.k = l.k)) AND r.t <= l.t";
+        Assert.True(Assert.Single(Find<AsofJoinPlan>(Resolve(query)).Keys).NullSafe);
+        Assert.Equal(["a|r5", "b|r8", "c|NULL", "d|NULL", "e|rn", "f|NULL", "g|NULL"], Rows(WithProbeData(query).Current));
+
+        // Under the cast that compares an INTEGER with a BIGINT.
+        var key = Assert.Single(Find<AsofJoinPlan>(Resolve(
+            "SELECT * FROM a ASOF JOIN b ON a.k IS NOT DISTINCT FROM b.k AND a.t >= b.t",
+            ["CREATE TABLE a (k INT, t INT)", "CREATE TABLE b (k BIGINT, t INT)"])).Keys);
+        Assert.True(key.NullSafe);
+    }
+
+    /// <summary>
+    /// LATENESS (review of 2026-12-22, lat2): a right row re-matches left rows below the left side's frontier, so the
+    /// left time is monotone only with the right time's frontier too, and the right time is not monotone at all: a new
+    /// left row matches an old right row.
+    /// </summary>
+    [Fact]
+    public void UnderLateness_TheChangesARightRowMakesToOldLeftRows_AreKept()
+    {
+        string[] sql =
+        [
+            "CREATE TABLE a (ts BIGINT NOT NULL LATENESS 2, v INT NOT NULL)",
+            "CREATE TABLE r (t BIGINT NOT NULL LATENESS 2, w INT NOT NULL)",
+            "CREATE TABLE a2 (ts BIGINT NOT NULL, v INT NOT NULL)",
+            "CREATE VIEW v AS SELECT a.ts, COUNT(*) AS c, SUM(r.w) AS s FROM a ASOF LEFT JOIN r ON a.ts >= r.t GROUP BY a.ts",
+            "CREATE VIEW g AS SELECT r.t, COUNT(*) AS c FROM a2 ASOF JOIN r ON a2.ts >= r.t GROUP BY r.t",
+        ];
+        var program = SqlProgram.Compile(sql, new HashSet<string>(["v", "g"]));
+        program.Table("a").Insert(1L, 0);
+        program.Table("a2").Insert(5L, 0);
+        program.Table("r").Insert(0L, 10);
+        program.Step();
+        program.Table("a").Insert(100L, 0);
+        program.Step();
+
+        // a's frontier is 98, r's -1: the right row at 1 is the best of the left rows at 1 and at 100.
+        program.Table("r").Insert(1L, 20);
+        program.Step();
+        Assert.Equal(["100|1|20", "1|1|20"], Rows(program.Outputs["v"].CurrentView));
+        Assert.Equal(["1|1"], Rows(program.Outputs["g"].CurrentView));
+
+        // r's frontier is 98: a new left row at 6 matches the right row at 1 too.
+        program.Table("r").Insert(100L, 30);
+        program.Step();
+        program.Table("a2").Insert(6L, 0);
+        program.Step();
+        Assert.Equal(["1|2"], Rows(program.Outputs["g"].CurrentView));
     }
 
     [Fact]
@@ -178,10 +280,23 @@ public class AsofJoinTests
     [InlineData("SELECT * FROM l ANTI JOIN r ON l.k = r.k", "ANTI JOIN is not supported")]
     [InlineData("SELECT * FROM l ASOF CROSS JOIN r", "an ASOF join takes an ON or a USING")]
     [InlineData("SELECT * FROM l JOIN r MATCH_CONDITION(l.t >= r.t) ON l.k = r.k", "MATCH_CONDITION belongs to an ASOF join")]
+    [InlineData("SELECT * FROM l LEFT ASOF JOIN r MATCH_CONDITION(l.t >= r.t) USING (k)", "MATCH_CONDITION takes an ON, not a USING")]
+    [InlineData("SELECT * FROM l LEFT ASOF JOIN r MATCH_CONDITION(l.lid < r.v) USING (k, t)", "MATCH_CONDITION takes an ON, not a USING")]
+    [InlineData("SELECT semi.k FROM l semi JOIN r ON semi.k = r.k", "to name a table semi, write AS semi")]
     public void TheParser_RefusesByName(string query, string message)
     {
         var e = Assert.Throws<ParseException>(() => Resolve(query));
         Assert.Contains(message, e.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AsofAsAnAlias_NeedsAs()
+    {
+        var e = Assert.Throws<ResolveException>(() => Resolve("SELECT * FROM l asof JOIN r ON asof.k = r.k AND asof.t >= r.t"));
+        Assert.Contains("to name a table asof, write AS asof", e.Message, StringComparison.Ordinal);
+        e = Assert.Throws<ResolveException>(() => Resolve("SELECT asof.* FROM l asof JOIN r ON l.k = r.k AND l.t >= r.t"));
+        Assert.Contains("to name a table asof, write AS asof", e.Message, StringComparison.Ordinal);
+        Assert.Equal(3, Resolve("SELECT asof.k, semi.k, r.k FROM l AS asof JOIN l AS semi ON asof.k = semi.k JOIN r ON asof.k = r.k").Schema.Count);
     }
 
     [Fact]

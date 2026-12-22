@@ -2,6 +2,7 @@
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using System.Collections.Generic;
 using System.Linq;
+using DbspNet.Core.Operators.Stateful;
 using DbspNet.Sql.Parser.Ast;
 using DbspNet.Sql.Plan;
 using DbspNet.Sql.TypeSystem;
@@ -266,5 +267,82 @@ public class MonotonicityAnalyzerTests
 
         Assert.True(info.IsMonotone(agg, 0));
         Assert.Contains(new LatenessSource("events", 0), info.Sources(agg, 0)!);
+    }
+
+    // ---- ASOF joins (docs/design-asof-join.md, LATENESS) ----
+
+    // a(k, ts, x) ASOF b(k, t, y) on k and ts against t: output [a.k, a.ts, a.x, b.k, b.t, b.y].
+    private static AsofJoinPlan Asof(ScanPlan a, ScanPlan b, AsofComparison cmp, JoinType type = JoinType.Inner, bool nullSafe = false) =>
+        new(a, b, type, [new AsofKey(0, 0, Bigint, nullSafe)], LeftTime: 1, RightTime: 1, Bigint, cmp, LeftGate: null,
+            Residual: null, a.Schema.Concat(b.Schema));
+
+    [Theory]
+    [InlineData(AsofComparison.GreaterEqual)]
+    [InlineData(AsofComparison.Greater)]
+    public void AsofJoin_UnderGreater_TheLeftTimeIsMonotoneWithBothTimesSources(AsofComparison cmp)
+    {
+        // A right row at time s re-emits the left rows at or after s: at or above the right time's frontier.
+        var a = Scan("a", new[] { "k", "ts", "x" }, 0, 1, 2);
+        var b = Scan("b", new[] { "k", "t", "y" }, 0, 1, 2);
+        var join = Asof(a, b, cmp);
+        var info = MonotonicityAnalyzer.Analyze(join);
+
+        Assert.Equal(new HashSet<LatenessSource> { new("a", 1), new("b", 1) }, info.Sources(join, 1));
+        Assert.Equal(new HashSet<LatenessSource> { new("a", 0), new("b", 0) }, info.Sources(join, 0));
+        Assert.Equal(info.Sources(join, 0), info.Sources(join, 3));
+
+        // Another left column is re-emitted at its old value; a right column pairs with new left rows.
+        Assert.False(info.IsMonotone(join, 2));
+        Assert.False(info.IsMonotone(join, 4));
+        Assert.False(info.IsMonotone(join, 5));
+    }
+
+    [Theory]
+    [InlineData(AsofComparison.LessEqual)]
+    [InlineData(AsofComparison.Less)]
+    public void AsofJoin_UnderLess_TheLeftTimeIsNotMonotone(AsofComparison cmp)
+    {
+        // A right row at time s re-emits the left rows before s, below any frontier.
+        var a = Scan("a", new[] { "k", "ts", "x" }, 0, 1);
+        var b = Scan("b", new[] { "k", "t", "y" }, 0, 1);
+        var join = Asof(a, b, cmp);
+        var info = MonotonicityAnalyzer.Analyze(join);
+
+        Assert.False(info.IsMonotone(join, 1));
+        Assert.True(info.IsMonotone(join, 0));
+    }
+
+    [Fact]
+    public void AsofJoin_WithoutBothSidesMonotone_NothingIs()
+    {
+        // Only the left side declares LATENESS: a right row re-emits left rows of any time and key.
+        var a = Scan("a", new[] { "k", "ts", "x" }, 0, 1, 2);
+        var b = Scan("b", new[] { "k", "t", "y" });
+        var join = Asof(a, b, AsofComparison.GreaterEqual);
+        var info = MonotonicityAnalyzer.Analyze(join);
+        Assert.All(Enumerable.Range(0, 6), i => Assert.False(info.IsMonotone(join, i)));
+
+        // Only the right side: a new left row is at any time.
+        join = Asof(b, a, AsofComparison.GreaterEqual);
+        info = MonotonicityAnalyzer.Analyze(join);
+        Assert.All(Enumerable.Range(0, 6), i => Assert.False(info.IsMonotone(join, i)));
+    }
+
+    [Fact]
+    public void AsofJoin_Left_KeepsTheLeftKeyOnly_AndANullSafeKeyIsNotMonotone()
+    {
+        var a = Scan("a", new[] { "k", "ts", "x" }, 0, 1);
+        var b = Scan("b", new[] { "k", "t", "y" }, 0, 1);
+        var join = Asof(a, b, AsofComparison.GreaterEqual, JoinType.LeftOuter);
+        var info = MonotonicityAnalyzer.Analyze(join);
+        Assert.True(info.IsMonotone(join, 0));
+        Assert.True(info.IsMonotone(join, 1));
+        Assert.False(info.IsMonotone(join, 3)); // NULL in a padded row
+
+        join = Asof(a, b, AsofComparison.GreaterEqual, nullSafe: true);
+        info = MonotonicityAnalyzer.Analyze(join);
+        Assert.False(info.IsMonotone(join, 0));
+        Assert.False(info.IsMonotone(join, 3));
+        Assert.True(info.IsMonotone(join, 1));
     }
 }

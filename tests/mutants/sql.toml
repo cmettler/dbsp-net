@@ -828,8 +828,8 @@ expect  = "killed"
 [[mutant]]
 id      = "grouped-star-expands-hidden-counts"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = "foreach (var c in schema.Columns)\n            {\n                if (IsHiddenSubqueryColumn(c))"
-replace = "foreach (var c in schema.Columns)\n            {\n                if (IsHiddenSubqueryColumn(c) && c.Name.StartsWith(\"$sub\", StringComparison.Ordinal))"
+find    = "                    continue;\n                }\n\n                if (IsHiddenColumn(c))"
+replace = "                    continue;\n                }\n\n                if (IsHiddenColumn(c) && c.Name.StartsWith(\"$sub\", StringComparison.Ordinal))"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NullableNotInTests"
 expect  = "killed"
 
@@ -6490,4 +6490,100 @@ file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Asof.cs"
 find    = "residual = (_, l, r) => predicate(new PairRowView(l, r));"
 replace = "residual = (_, l, r) => !predicate(new PairRowView(l, r));"
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.AsofJoinDuckDbTests"
+expect  = "killed"
+
+# IS NOT DISTINCT FROM is a key only when its equality compares the operands its NULL tests test.
+[[mutant]]
+id      = "asof-not-distinct-operands-unchecked"
+file    = "src/DbspNet.Sql/Plan/Resolver.Asof.cs"
+find    = "if (!(Tests(equal.Left, aNull.Operand) && Tests(equal.Right, bNull.Operand))"
+replace = "if (!(Tests(equal.Left, equal.Left) && Tests(equal.Right, equal.Right))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.AsofJoinTests"
+expect  = "killed"
+
+# A qualified name of a USING column reads the right side's copy, which the join keeps hidden.
+[[mutant]]
+id      = "asof-using-right-copies-dropped"
+file    = "src/DbspNet.Sql/Plan/Resolver.Asof.cs"
+find    = "hideRightCopies: true"
+replace = "hideRightCopies: false"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.AsofJoinTests"
+expect  = "killed"
+
+# Calcite takes ON after a MATCH_CONDITION: a USING there is a syntax error, not DuckDB's USING.
+[[mutant]]
+id      = "asof-match-condition-using-parsed"
+file    = "src/DbspNet.Sql/Parser/Parser.cs"
+find    = """
+                if (Peek().Kind == TokenKind.Using)
+                {
+                    throw Error(Peek(), "MATCH_CONDITION takes an ON, not a USING"""
+replace = """
+                if (Peek().Kind == TokenKind.Cross)
+                {
+                    throw Error(Peek(), "MATCH_CONDITION takes an ON, not a USING"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.AsofJoinTests"
+expect  = "killed"
+
+# Under LATENESS a right row re-emits old left rows: no column passes through (the review's g17).
+[[mutant]]
+id      = "asof-monotone-left-passes-through"
+file    = "src/DbspNet.Sql/Plan/MonotonicityAnalyzer.cs"
+find    = "var cols = new MonotoneColumn?[aj.Schema.Count];"
+replace = "var cols = ResizeTo(left, aj.Schema.Count);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.MonotonicityAnalyzerTests|FullyQualifiedName~DbspNet.Tests.Sql.AsofJoinTests"
+expect  = "killed"
+
+# A new left row matches an old right row: the right side's columns are not monotone.
+[[mutant]]
+id      = "asof-monotone-right-columns"
+file    = "src/DbspNet.Sql/Plan/MonotonicityAnalyzer.cs"
+find    = """
+            cols[aj.LeftTime] = new MonotoneColumn(Union(lt.Sources, rt.Sources), null);
+        }
+
+        return cols;"""
+replace = """
+            cols[aj.LeftTime] = new MonotoneColumn(Union(lt.Sources, rt.Sources), null);
+        }
+
+        Array.Copy(right, 0, cols, leftCount, right.Length);
+        return cols;"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.MonotonicityAnalyzerTests|FullyQualifiedName~DbspNet.Tests.Sql.AsofJoinTests"
+expect  = "killed"
+
+# The left time is bounded by the right time's frontier too.
+[[mutant]]
+id      = "asof-monotone-left-sources-only"
+file    = "src/DbspNet.Sql/Plan/MonotonicityAnalyzer.cs"
+find    = "cols[aj.LeftTime] = new MonotoneColumn(Union(lt.Sources, rt.Sources), null);"
+replace = "cols[aj.LeftTime] = new MonotoneColumn(lt.Sources, rt.FrontierTransform);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.MonotonicityAnalyzerTests|FullyQualifiedName~DbspNet.Tests.Sql.AsofJoinTests"
+expect  = "killed"
+
+# Under <= and < a right row re-emits the left rows before it.
+[[mutant]]
+id      = "asof-monotone-under-less"
+file    = "src/DbspNet.Sql/Plan/MonotonicityAnalyzer.cs"
+find    = "if (aj.Comparison is AsofComparison.GreaterEqual or AsofComparison.Greater"
+replace = "if (aj.Comparison is AsofComparison.GreaterEqual or AsofComparison.Greater or AsofComparison.LessEqual or AsofComparison.Less"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.MonotonicityAnalyzerTests"
+expect  = "killed"
+
+# A null-safe key's NULL is no time: not monotone.
+[[mutant]]
+id      = "asof-monotone-null-safe-key"
+file    = "src/DbspNet.Sql/Plan/MonotonicityAnalyzer.cs"
+find    = "if (!key.NullSafe"
+replace = "if (key.LeftIndex >= 0"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.MonotonicityAnalyzerTests"
+expect  = "killed"
+
+# Under LEFT the right copy of a key is NULL in a padded row.
+[[mutant]]
+id      = "asof-monotone-left-right-key"
+file    = "src/DbspNet.Sql/Plan/MonotonicityAnalyzer.cs"
+find    = "if (aj.JoinType == JoinType.Inner)"
+replace = "if (aj.Keys.Count > 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.MonotonicityAnalyzerTests"
 expect  = "killed"

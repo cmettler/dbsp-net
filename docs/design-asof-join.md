@@ -7,6 +7,10 @@ Status: **built** (2026-12-22) on the branch `asof-join`. Decided with the user 
 - Ties go to the greatest right row in DbspNet's row order.
 - Bounded state under LATENESS is a later step.
 
+Reviewed on 2026-12-22. Fixed after it: the monotone columns under LATENESS, MATCH_CONDITION with USING, a written-out
+IS NOT DISTINCT FROM read as a key, and USING's right copies; the alias change and the known differences below are
+recorded.
+
 The semantics were probed on DuckDB 2.0.1 (its CLI) and read in its source (`plan_joinref.cpp`, `bind_joinref.cpp`,
 `plan_asof_join.cpp`, `physical_asof_join.cpp`, the PEG grammar). Feldera's operator (`asof_join.rs`,
 `CalciteToDBSPCompiler.visitAsofJoin`, `LowerAsof`) and OpenIVM's limits were read for comparison.
@@ -44,7 +48,7 @@ ANTI or INNER. DuckDB plans an ASOF join in one of two ways:
 | errors | no inequality (only `=`, an `OR`, a left-only inequality, `5 >= r.t`, an inequality on outer columns): `Missing ASOF JOIN inequality`. Two inequalities, a `BETWEEN` included: `Multiple ASOF JOIN inequalities` |
 | no key | the whole right side is one partition |
 | expressions | a key or the inequality may compare an expression of each side (`l.k + 1 = r.k`, `l.t + 1 >= r.t`) |
-| time types | any ordered type, compared in the common type: a DATE against a TIMESTAMP as TIMESTAMP, an INTEGER against a DOUBLE as DOUBLE. VARCHAR against INTEGER: `Cannot compare values of type VARCHAR and type INTEGER - an explicit cast is required` |
+| time types | any ordered type, compared in the common type: a DATE against a TIMESTAMP as TIMESTAMP, an INTEGER against a DOUBLE as DOUBLE. VARCHAR against INTEGER: `Cannot compare values of type VARCHAR and type INTEGER - an explicit cast is required`. An INTERVAL compares normalised (DbspNet's order differs, see below) |
 | DOUBLE | DuckDB's order, as time and as key: `-inf < … < -0.0 = 0.0 < … < inf < NaN`, and NaN equals NaN |
 | CTEs, derived tables, chains | like any table |
 | recursive CTE | allowed, with the recursive table on either side |
@@ -72,12 +76,20 @@ recomputing a partition (under a window) or a group (under an aggregate), and re
 ### Spelling (`Parser.cs`, `JoinClause.Asof`, `JoinClause.MatchCondition`)
 
 - DuckDB's `ASOF [INNER | LEFT [OUTER] | RIGHT [OUTER] | FULL [OUTER]] JOIN … ON | USING`.
-- Feldera's `[LEFT] ASOF JOIN r MATCH_CONDITION(cond) ON …` (with USING too). The MATCH_CONDITION is one more
-  conjunct, and must be a `<`, `<=`, `>` or `>=` between an expression of each side.
+- Feldera's `[LEFT] ASOF JOIN r MATCH_CONDITION(cond) ON …`. The MATCH_CONDITION is one more conjunct, and must be a
+  `<`, `<=`, `>` or `>=` between an expression of each side. Calcite's grammar, which Feldera's parser extends, takes
+  only ON after a MATCH_CONDITION (`[ <MATCH_CONDITION> … ] <ON> …` is one alternative of its join condition, USING
+  another), so `MATCH_CONDITION(…) USING (…)` is a syntax error there. DbspNet refuses it by name, `MATCH_CONDITION
+  takes an ON, not a USING`, rather than read the USING as DuckDB's, whose last column is an inequality of its own.
 - `asof` and `match_condition` stay names everywhere else. Neither is taken as an implicit alias where it starts an
   ASOF join or a MATCH_CONDITION.
-- `SEMI JOIN` and `ANTI JOIN`, with or without ASOF, are refused by name (they used to be read as an alias followed by
-  a join). `ASOF CROSS JOIN` and a MATCH_CONDITION without ASOF are syntax errors.
+- `SEMI JOIN` and `ANTI JOIN`, with or without ASOF, are refused by name. `ASOF CROSS JOIN` and a MATCH_CONDITION
+  without ASOF are syntax errors.
+- **A change for implicit aliases.** Before ASOF joins, `FROM l semi JOIN r …` and `FROM l asof JOIN r …` read `semi`
+  and `asof` as l's alias, in every dialect. Now the first is refused (`SEMI JOIN is not supported: … to name a table
+  semi, write AS semi`) and the second is an ASOF join, as in DuckDB, which reserves `asof`. Nothing is misread
+  silently: a reference to `asof.k` then fails with `unknown column 'asof.k': ASOF before JOIN starts an ASOF join; to
+  name a table asof, write AS asof` (and `asof.*` likewise). With AS both are aliases as before.
 
 ### Plan (`AsofJoinPlan` in `LogicalPlan.cs`; `Resolver.Asof.cs`)
 
@@ -89,7 +101,11 @@ recomputing a partition (under a window) or a group (under an aggregate), and re
 
 The resolver reads ON as DuckDB does:
 - An equality of an expression of each side is a key.
-- The parser's expansion of `IS NOT DISTINCT FROM` is a NullSafe key (`TryMatchNotDistinct`).
+- The parser's expansion of `IS NOT DISTINCT FROM`, `(a IS NULL AND b IS NULL) OR (a IS NOT NULL AND b IS NOT NULL
+  AND a = b)`, is a NullSafe key (`TryMatchNotDistinct`) when its equality compares the operands its NULL tests test,
+  in either order and perhaps under the cast that compares them. Written out with another equality, as in
+  `(l.k IS NULL AND r.k IS NULL) OR (l.k IS NOT NULL AND r.k IS NOT NULL AND l.id = r.v)`, it is an ordinary
+  conjunct, a residual.
 - The single `<`, `<=`, `>` or `>=` of an expression of each side is the inequality.
 - A conjunct of the right side alone filters the right.
 - A conjunct of the left side alone, or a constant, filters the left under INNER and becomes the gate under LEFT.
@@ -108,14 +124,27 @@ and stripped above. Refusals, with DuckDB's text where DuckDB has one:
   An ASOF join of relations the loop does not read enters it as an import.
 
 `USING (k1, …, t)` is ON with `=` on each column but the last and `>=` on the last, merged by the shared
-`ProjectUsing`.
+`ProjectUsing`: `*` and an unqualified `t` give the left copy. The right copies stay in their places under a hidden
+name (`Schema.HiddenUsingName`), so `r.t` is the matched right row's time and `r.*` gives the right side's columns,
+copies included, as in DuckDB, in every dialect. A plain join's USING still drops them (see the differences below).
 
 The other plan walkers:
 - The optimizer treats the node as a barrier on both sides.
 - Column liveness keeps both sides whole: the right rows break ties, so narrowing the right side would change the
   pick. The left side could be narrowed, but is not yet.
 - CSE interns the children but never shares the node.
-- Weight positivity is the left side's. Monotonicity passes the left columns through; the right ones are not monotone.
+- Weight positivity is the left side's.
+- Monotonicity (LATENESS, `MonotonicityAnalyzer.ComputeAsofJoin`). The output changes where a left row changes, at
+  its values, and where a right row turns present or absent: then the left rows whose match it was or becomes are
+  emitted again, however old. So a column is monotone only where both kinds of change keep it above a frontier:
+  - a key that is not NullSafe, monotone on both sides: with the union of both sides' sources, as a plain INNER
+    join's key; under LEFT only the left copy, since the right one is NULL in a padded row;
+  - the left time under `>=` and `>`, both times monotone: with the union of both times' sources, since a right row at
+    s re-emits only left rows at or after s. Under `<=` and `<` a right row re-emits left rows before it;
+  - nothing else, the right time included: a new left row matches an old right row.
+
+  The first version passed the left columns through, so a right row at 1 that re-matched a left row at 1 after the
+  left frontier had passed 98 was dropped by a GROUP BY downstream (review of 2026-12-22).
 - The cardinality estimate is the left side's.
 - The batch oracle (`BatchPlanEvaluator.BatchAsofJoin`) states the definition directly.
 
@@ -197,20 +226,33 @@ under LATENESS yet.
 - **-0.0 as text.** DbspNet's rows hold -0.0 and 0.0 as one value and write it `0.0` (docs/design-hugeint.md). This
   is not specific to ASOF; the tests compare times as `CAST(t + 0.0 AS VARCHAR)`.
 - **Feldera's weight product is not followed.** A duplicated right row counts once, as in DuckDB.
+- **Keys of different kinds.** DuckDB casts implicitly where a key compares an INTEGER with a VARCHAR; DbspNet refuses
+  such a comparison, in any join, not only in an ASOF join.
+- **`ASOF JOIN UNNEST(…)`** on the right is refused (`an ASOF join of UNNEST is not supported`); DuckDB runs it.
+- **INTERVAL times.** DbspNet orders intervals by (months, micros); DuckDB compares them normalised (a month as 30
+  days), so `INTERVAL 1 MONTH` and `INTERVAL 30 DAYS` are one time to DuckDB and two to DbspNet, and the match of a left
+  row can differ.
+- **A plain join's USING.** `r.k` of a plain `JOIN … USING (k)` is still `unknown column 'r.k'`, and `r.*` leaves the
+  USING columns out, where DuckDB and PostgreSQL read the right copy. Under FULL, `l.*` gives the merged COALESCE
+  where DuckDB gives the left copy, NULL in a row only the right side has. Giving plain joins the ASOF join's hidden
+  copies would change `r.*` in every dialect and leave FULL's `l.*` to fix as well: that is its own change.
 
 ## Tests
 
 | Test | What it checks | Time (Windows, Release) |
 |---|---|---|
 | `AsofJoinOpTests` | hand cases (ties and deleting the winner, backfills, each comparison, duplicates, NULL times, the residual, both sides in one tick, a key across chunks), then every comparison × INNER/LEFT × residual against a recomputation after every tick of random histories; `OrderedRunTests` against a sorted list | < 1 s |
-| `AsofJoinTests` | DuckDB's rows for its probe data in every spelling, the plan the resolver builds, each refusal and its text, `asof` as a name, recursion and correlated subqueries | < 1 s |
+| `AsofJoinTests` | DuckDB's rows for its probe data in every spelling, the plan the resolver builds, each refusal and its text, `asof` as a name and the alias hints, recursion and correlated subqueries; USING's right copies (`r.t`, `r.*`, GROUP BY) in the DuckDB, default and Feldera dialects; a written-out IS NOT DISTINCT FROM; LATENESS below a GROUP BY (the review's lat2) | < 1 s |
+| `MonotonicityAnalyzerTests` | the ASOF join's monotone columns: the keys, the left time under `>=` and `>` only and with both times' sources, nothing else | < 1 s |
 | `AsofJoinDuckDbTests` | after every step of random multiset histories with ties, duplicates and NULLs, DuckDB 2.0.1's rows on every path: as written, structural, spine, optimized, typed rows, parallel structural and parallel typed (W=2), program, parallel program, and the batch oracle. Each covers the four comparisons × INNER/LEFT over INTEGER, DOUBLE (NaN, -0.0, ±inf), DATE against TIMESTAMP, two DECIMALs and VARCHAR, with keys (nullable, NOT NULL, null-safe), without a key, with a residual and with one-side conjuncts. The tie-insensitive columns must equal DuckDB's ASOF; the whole rows must equal DuckDB's LATERAL statement of DbspNet's tie rule. Also USING, Feldera's spelling, expressions, an aggregate over the join, a chain over a CTE, and a join on the join's output | about 40 s |
 | `RandomQueryPbtTests` | one more template: an ASOF join, either kind, any comparison, keyed or not, over the nullable table | — |
 | `PersistenceConformanceTests` | `asof_left` (keyless) and `asof_inner` (keyed) in the flat, spine and blocks families | < 1 s |
 | `ParallelReshardTests` | a keyed and a keyless ASOF join, re-sharded 2→3 and 3→2 | within the existing run |
 
 Mutants (`tests/mutants/core.toml`, `tests/mutants/sql.toml`) undo the semantic rules one at a time:
-- the tie order, strictness, the range end, presence, the stored match, the marked rows, the residual's pruning and
-  the restored matches;
-- the resolver's LEFT gate, the operand flip and USING's inequality;
+- the tie order, strictness, the range end, presence, the stored match, the marked rows, the residual's pruning, the
+  restored matches and a NULL left time's padding;
+- the resolver's LEFT gate, the operand flip, USING's inequality and its right copies, IS NOT DISTINCT FROM's
+  operands, and MATCH_CONDITION with USING;
+- the monotone columns under LATENESS (the right side's, the left time under `<=`, the left time's sources);
 - the NullSafe keys of the lowering, and the residual of the pair.

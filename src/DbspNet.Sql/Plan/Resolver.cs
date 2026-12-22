@@ -3367,7 +3367,10 @@ public sealed partial class Resolver
     /// <summary>
     /// The output of a <c>JOIN … USING (c1, …)</c> over <paramref name="joinPlan"/> (its left columns then its right
     /// ones): each USING column merged to one copy, in DuckDB's place or the standard's (below).
-    /// <paramref name="mergedTypes"/> are the merged columns' types, read for FULL's COALESCE.
+    /// <paramref name="mergedTypes"/> are the merged columns' types, read for FULL's COALESCE. With
+    /// <paramref name="hideRightCopies"/> (an ASOF join, whose right time differs from the left one) the right side's
+    /// copies stay in their places under a hidden name (<see cref="Schema.HiddenUsingName"/>), so a qualified reference
+    /// to one reads it, as in DuckDB; a plain join drops them (docs/design-asof-join.md, known differences).
     /// </summary>
     private static ProjectPlan ProjectUsing(
         JoinType type,
@@ -3376,7 +3379,8 @@ public sealed partial class Resolver
         List<int> usingLeftIdx,
         List<int> usingRightCombinedIdx,
         IReadOnlyList<SqlType> mergedTypes,
-        int leftCount)
+        int leftCount,
+        bool hideRightCopies = false)
     {
         var joinOutputSchema = joinPlan.Schema;
 
@@ -3445,6 +3449,12 @@ public sealed partial class Resolver
         {
             if (mergedRight.Contains(i))
             {
+                if (hideRightCopies && joinOutputSchema[i] is { Qualifier: { } qualifier } copy)
+                {
+                    projections.Add(new ProjectionItem(
+                        new ResolvedColumn(i, copy.Type), Schema.HiddenUsingName(qualifier, copy.Name), Qualifier: null));
+                }
+
                 continue;
             }
 
@@ -3631,8 +3641,8 @@ public sealed partial class Resolver
                     for (var i = 0; i < starLimit; i++)
                     {
                         var c = schema[i];
-                        // Don't expand the hidden subquery-join columns.
-                        if (IsHiddenSubqueryColumn(c))
+                        // Don't expand the hidden subquery-join columns, nor the hidden copies of USING columns.
+                        if (IsHiddenColumn(c))
                         {
                             continue;
                         }
@@ -3641,21 +3651,27 @@ public sealed partial class Resolver
                     }
 
                     break;
-                case StarSelectItem s:
+                case StarSelectItem { TableQualifier: { } table }:
                     var any = false;
                     for (var i = 0; i < starLimit; i++)
                     {
                         var c = schema[i];
-                        if (string.Equals(c.Qualifier, s.TableQualifier, StringComparison.Ordinal))
+                        if (string.Equals(c.Qualifier, table, StringComparison.Ordinal))
                         {
                             result.Add(new ProjectionItem(new ResolvedColumn(i, c.Type), c.Name, c.Qualifier));
+                            any = true;
+                        }
+                        else if (Schema.IsHiddenUsingCopy(c, table, null))
+                        {
+                            // That side's copy of a USING column, in its place among the side's columns, as in DuckDB.
+                            result.Add(new ProjectionItem(new ResolvedColumn(i, c.Type), Schema.HiddenUsingColumnName(c, table), table));
                             any = true;
                         }
                     }
 
                     if (!any)
                     {
-                        throw new ResolveException($"unknown table '{s.TableQualifier}' in SELECT {s.TableQualifier}.*");
+                        throw UnknownStarTable(table);
                     }
 
                     break;
@@ -6169,6 +6185,13 @@ public sealed partial class Resolver
         if (!NamesAColumn(cr, schema))
         {
             _ = LambdaScope.TryField(cr, strict: true);
+        }
+
+        // `FROM l asof JOIN r` is an ASOF join, where `asof` named l before ASOF joins came: say how to name it.
+        if (cr.Qualifier == "asof" && schema.TryResolve(cr.Qualifier, cr.Name) < 0)
+        {
+            throw new ResolveException(
+                $"unknown column 'asof.{cr.Name}': ASOF before JOIN starts an ASOF join; to name a table asof, write AS asof");
         }
 
         // Re-call the throwing form on the local schema so the error message
@@ -8901,6 +8924,19 @@ public sealed partial class Resolver
             || c.Name.StartsWith("$bcount", StringComparison.Ordinal)
             || c.Name.StartsWith("$nincnt", StringComparison.Ordinal));
 
+    /// <summary><c>q.*</c> where no FROM item is named q; <c>FROM l asof JOIN r</c> is an ASOF join, where <c>asof</c>
+    /// named l before ASOF joins came.</summary>
+    private static ResolveException UnknownStarTable(string qualifier) =>
+        new($"unknown table '{qualifier}' in SELECT {qualifier}.*" + (qualifier == "asof"
+            ? ": ASOF before JOIN starts an ASOF join; to name a table asof, write AS asof"
+            : ""));
+
+    /// <summary>A column <c>*</c> passes by: a hidden subquery-join column (<see cref="IsHiddenSubqueryColumn"/>), or the
+    /// hidden copy of a USING column (<see cref="Schema.HiddenUsingName"/>).</summary>
+    private static bool IsHiddenColumn(SchemaColumn c) =>
+        IsHiddenSubqueryColumn(c)
+        || (c.Qualifier is null && c.Name.StartsWith(Schema.HiddenUsingPrefix, StringComparison.Ordinal));
+
     /// <summary>A grouped SELECT's items with each star replaced by a reference to every column it names
     /// (the hidden subquery-join columns excepted, as <c>ResolveProjections</c> does).</summary>
     private static IReadOnlyList<SelectItem> ExpandStarsForGrouping(IReadOnlyList<SelectItem> items, Schema schema)
@@ -8922,7 +8958,15 @@ public sealed partial class Resolver
             var any = false;
             foreach (var c in schema.Columns)
             {
-                if (IsHiddenSubqueryColumn(c))
+                if (star.TableQualifier is not null && Schema.IsHiddenUsingCopy(c, star.TableQualifier, null))
+                {
+                    result.Add(new ExpressionSelectItem(
+                        new ColumnReference(star.TableQualifier, Schema.HiddenUsingColumnName(c, star.TableQualifier)), null));
+                    any = true;
+                    continue;
+                }
+
+                if (IsHiddenColumn(c))
                 {
                     continue;
                 }
@@ -8936,7 +8980,7 @@ public sealed partial class Resolver
 
             if (!any && star.TableQualifier is not null)
             {
-                throw new ResolveException($"unknown table '{star.TableQualifier}' in SELECT {star.TableQualifier}.*");
+                throw UnknownStarTable(star.TableQualifier);
             }
         }
 

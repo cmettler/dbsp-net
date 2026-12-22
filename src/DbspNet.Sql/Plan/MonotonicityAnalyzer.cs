@@ -2,6 +2,7 @@
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using System.Collections.Generic;
 using System.Linq;
+using DbspNet.Core.Operators.Stateful;
 using DbspNet.Sql.Expressions;
 using DbspNet.Sql.Parser.Ast;
 using DbspNet.Sql.TypeSystem;
@@ -303,9 +304,7 @@ public static class MonotonicityAnalyzer
                 return ResizeTo(Visit(wo.Input, memo), wo.Schema.Count);
 
             case AsofJoinPlan aj:
-                // A left row's columns pass through; the right ones are not monotone: a new left row can match an
-                // old right row, below any frontier of its columns.
-                return ResizeTo(Visit(aj.Left, memo), aj.Schema.Count);
+                return ComputeAsofJoin(aj, memo);
 
             default:
                 return new MonotoneColumn?[node.Schema.Count];
@@ -498,6 +497,55 @@ public static class MonotonicityAnalyzer
                     // directly, both-sides-monotone.)
                     break;
             }
+        }
+
+        return cols;
+    }
+
+    /// <summary>
+    /// An ASOF join (docs/design-asof-join.md, LATENESS). Its output changes where a left row changes, at that row's
+    /// values, and where a right row turns present or absent: then the left rows of its key whose match it was or
+    /// becomes are emitted again, however old they are. So no column passes through as under a filter:
+    /// <list type="bullet">
+    /// <item>A key (not null-safe) monotone on both sides stays monotone with the union of both sides' sources, as an
+    /// INNER join's key does: a change on either side re-emits rows of its own key only. Under LEFT only the left copy
+    /// does; the right one is NULL in a padded row.</item>
+    /// <item>The left time stays monotone with the union of both times' sources when the comparison is <c>&gt;=</c> or
+    /// <c>&gt;</c> and both times are monotone: a right row at time s re-emits only left rows at or after s, so at or
+    /// above the right time's frontier, and a left change is at or above the left time's. Under <c>&lt;=</c> and
+    /// <c>&lt;</c> a right row at s re-emits left rows before s, below any frontier.</item>
+    /// <item>No other column is monotone, the right time included: a right change re-emits old left rows, and a new
+    /// left row can match an old right row.</item>
+    /// </list>
+    /// Both sides of a key or of the times must be identity columns of their inputs: the resolver hoists a key or a
+    /// time that needs a cast into a column of its own, which is not, so the two frontiers bound one value space.
+    /// </summary>
+    private static MonotoneColumn?[] ComputeAsofJoin(AsofJoinPlan aj, AnalysisMemo memo)
+    {
+        var left = Visit(aj.Left, memo);
+        var right = Visit(aj.Right, memo);
+        var leftCount = aj.Left.Schema.Count;
+        var cols = new MonotoneColumn?[aj.Schema.Count];
+        foreach (var key in aj.Keys)
+        {
+            if (!key.NullSafe
+                && left[key.LeftIndex] is { FrontierTransform: null } lk
+                && right[key.RightIndex] is { FrontierTransform: null } rk)
+            {
+                var union = new MonotoneColumn(Union(lk.Sources, rk.Sources), null);
+                cols[key.LeftIndex] = union;
+                if (aj.JoinType == JoinType.Inner)
+                {
+                    cols[leftCount + key.RightIndex] = union;
+                }
+            }
+        }
+
+        if (aj.Comparison is AsofComparison.GreaterEqual or AsofComparison.Greater
+            && left[aj.LeftTime] is { FrontierTransform: null } lt
+            && right[aj.RightTime] is { FrontierTransform: null } rt)
+        {
+            cols[aj.LeftTime] = new MonotoneColumn(Union(lt.Sources, rt.Sources), null);
         }
 
         return cols;

@@ -1120,11 +1120,13 @@ public sealed class Parser
         FromClause left = ParsePrimaryTableRef();
         while (true)
         {
-            // DuckDB's SEMI JOIN and ANTI JOIN, which DbspNet does not have: named, not read as an alias.
+            // DuckDB's SEMI JOIN and ANTI JOIN, which DbspNet does not have: named, not read as an alias (which the
+            // word was before ASOF joins came; AS makes it one again).
             if (IsSemiOrAntiJoin(0))
             {
                 throw Error(Peek(), $"{Peek().Text.ToUpperInvariant()} JOIN is not supported: DbspNet has no SEMI or " +
-                    "ANTI join (an EXISTS or NOT EXISTS subquery is one)");
+                    $"ANTI join (an EXISTS or NOT EXISTS subquery is one); to name a table {Peek().Text}, write " +
+                    $"AS {Peek().Text}");
             }
 
             // DuckDB's ASOF before the join type (docs/design-asof-join.md):
@@ -1226,7 +1228,9 @@ public sealed class Parser
 
             var right = ParsePrimaryTableRef();
 
-            // Feldera's MATCH_CONDITION(l.t >= r.t) of an ASOF join, before its ON or USING.
+            // Feldera's MATCH_CONDITION(l.t >= r.t) of an ASOF join, before its ON. Calcite's grammar, which Feldera's
+            // parser extends, takes ON after it and nothing else: a USING there is its syntax error, refused here by
+            // name rather than read as DuckDB's USING, whose last column is an inequality of its own.
             Expression? match = null;
             if (IsContextualKeyword("match_condition") && PeekAt(1).Kind == TokenKind.LParen)
             {
@@ -1239,6 +1243,11 @@ public sealed class Parser
                 Expect(TokenKind.LParen);
                 match = ParseExpression();
                 Expect(TokenKind.RParen);
+                if (Peek().Kind == TokenKind.Using)
+                {
+                    throw Error(Peek(), "MATCH_CONDITION takes an ON, not a USING (LEFT ASOF JOIN … MATCH_CONDITION(…) " +
+                        "ON …): write the USING columns as equalities in the ON");
+                }
             }
 
             // The join condition is either `ON <predicate>` or
