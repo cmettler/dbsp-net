@@ -338,11 +338,13 @@ public class RecursiveCtePbtTests
 
     [Theory]
     [MemberData(nameof(Shapes))]
+    [Trait("Category", OracleDepth.Category)]
     public void Shape_RandomInsertDeleteTicks_EqualsBatchEachTick_Flat(string name, string[] tables, string sql) =>
         RunShapeProperty(name, tables, sql, TraceFamily.Flat, optimize: false);
 
     [Theory]
     [MemberData(nameof(Shapes))]
+    [Trait("Category", OracleDepth.Category)]
     public void Shape_RandomInsertDeleteTicks_EqualsBatchEachTick_SpineOptimized(string name, string[] tables, string sql) =>
         RunShapeProperty(name, tables, sql, TraceFamily.Spine, optimize: true);
 
@@ -412,7 +414,7 @@ public class RecursiveCtePbtTests
             }
 
             return true;
-        }, iter: 500);
+        }, iter: OracleDepth.Iterations(500));
     }
 
     // Programs whose recursive view reads a view that is no output and is read
@@ -468,11 +470,13 @@ public class RecursiveCtePbtTests
 
     [Theory]
     [MemberData(nameof(ProgramShapes))]
+    [Trait("Category", OracleDepth.Category)]
     public void ProgramShape_RandomInsertDeleteTicks_EqualsBatchEachTick_Flat(string name, string[] tables, string[] views) =>
         RunProgramProperty(name, tables, views, TraceFamily.Flat);
 
     [Theory]
     [MemberData(nameof(ProgramShapes))]
+    [Trait("Category", OracleDepth.Category)]
     public void ProgramShape_RandomInsertDeleteTicks_EqualsBatchEachTick_Spine(string name, string[] tables, string[] views) =>
         RunProgramProperty(name, tables, views, TraceFamily.Spine);
 
@@ -538,7 +542,7 @@ public class RecursiveCtePbtTests
             }
 
             return true;
-        }, iter: 300);
+        }, iter: OracleDepth.Iterations(300));
     }
 
     private static HashSet<(int, int)> BatchTransitiveClosure(IEnumerable<(int Src, int Dst)> edges)

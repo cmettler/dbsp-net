@@ -23,6 +23,7 @@ namespace DbspNet.Tests.EndToEnd;
 /// sums that can pass the range sum values of one sign, so DuckDB's running sum raises exactly when the total is past
 /// it, as DbspNet's exact sum does. Where DuckDB spells a query differently, its side gives the spelling.
 /// </summary>
+[Trait("Category", OracleDepth.Category)]
 public class HugeintDuckDbTests
 {
     private enum CompilePath
@@ -188,7 +189,7 @@ public class HugeintDuckDbTests
                     return;
                 }
             }
-        }, iter: 25);
+        }, iter: OracleDepth.Iterations(25));
     }
 
     /// <summary>The name DuckDB's <c>DESCRIBE</c> gives a type.</summary>

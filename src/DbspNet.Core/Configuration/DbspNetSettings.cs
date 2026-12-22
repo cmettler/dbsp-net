@@ -233,6 +233,10 @@ public sealed record DbspNetSettings
     /// corruption sweep; null runs the PR slice.</summary>
     public int? CorruptionFlips { get; init; }
 
+    /// <summary><c>DBSPNET_ORACLE_DEPTH</c> (test): the oracle tests run this many times each test's full
+    /// iterations; null runs a quarter of them (PR CI).</summary>
+    public int? OracleDepth { get; init; }
+
     /// <summary><c>DBSPNET_SLT_CORPUS</c> (test): the extracted sqllogictest corpus (its <c>test</c> directory)
     /// the nightly gate runs; null runs only the vendored PR slice.</summary>
     public string? SltCorpus { get; init; }
@@ -642,6 +646,8 @@ public sealed record DbspNetSettings
             (s, v) => s with { CgroupTests = Bool(v) }),
         T("CORRUPTION_FLIPS", "unset", "Byte flips per configuration in the checkpoint corruption sweep (the nightly runs thousands); unset runs the PR slice. Flip i of a configuration is seeded by i, so a failure names the flip that replays it.",
             (s, v) => s with { CorruptionFlips = Int(v, min: 1) }),
+        T("ORACLE_DEPTH", "unset", "n: the oracle tests (Category=Oracles: the DuckDB oracle classes, the recursion shapes) run n times each test's full iterations (the nightly sets 2, the weekly mutation run 1); unset runs a quarter of them, as PR CI does.",
+            (s, v) => s with { OracleDepth = Int(v, min: 1) }),
         T("SLT_CORPUS", "unset", "The extracted sqllogictest corpus's test directory, which the nightly sqllogictest gate runs (scripts/sqllogictest/fetch.sh); unset runs only the vendored PR slice.",
             (s, v) => s with { SltCorpus = v }),
         T("SLT_FILES", "unset", "Comma-separated corpus files (relative to DBSPNET_SLT_CORPUS) the nightly sqllogictest gate runs instead of the day's rotation; a failure prints the setting that replays it.",

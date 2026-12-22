@@ -21,6 +21,7 @@ namespace DbspNet.Tests.EndToEnd;
 /// DuckDB computes deterministically; the queries name their NULL order, where DuckDB's default (NULLS
 /// LAST either way) differs from DbspNet's (PostgreSQL's).
 /// </summary>
+[Trait("Category", OracleDepth.Category)]
 public class OrderedAggregatesDuckDbTests
 {
     private enum CompilePath
@@ -169,7 +170,7 @@ public class OrderedAggregatesDuckDbTests
                         $"{name}, {path} path, step {s}: expected {Show(expected)}, got {Show(actual)}\n  " + string.Join("\n  ", history));
                 }
             }
-        }, iter: 30);
+        }, iter: OracleDepth.Iterations(30));
     }
 
     private static LogicalPlan Resolve(string sql)

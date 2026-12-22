@@ -26,6 +26,7 @@ namespace DbspNet.Tests.EndToEnd;
 /// the same error, which ends the history (its values have one sign, so DuckDB's running sum raises exactly where the
 /// total does).
 /// </summary>
+[Trait("Category", OracleDepth.Category)]
 public class DecimalAggregatesDuckDbTests
 {
     private enum CompilePath
@@ -252,7 +253,7 @@ public class DecimalAggregatesDuckDbTests
                     return;
                 }
             }
-        }, iter: 25);
+        }, iter: OracleDepth.Iterations(25));
     }
 
     /// <summary>A row of <see cref="Ddl"/>'s table from <paramref name="seed"/>: each decimal a random mantissa of one

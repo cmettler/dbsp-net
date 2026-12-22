@@ -21,6 +21,7 @@ namespace DbspNet.Tests.EndToEnd;
 /// structs and NULL fields, nested, accessed and cast. A struct value is compared by its fields in
 /// order, rendered alike on both sides.
 /// </summary>
+[Trait("Category", OracleDepth.Category)]
 public class StructsDuckDbTests
 {
     private enum CompilePath
@@ -134,7 +135,7 @@ public class StructsDuckDbTests
                         $"{name}, {path} path, step {s}: expected {Show(expected)}, got {Show(actual)}\n  " + string.Join("\n  ", history));
                 }
             }
-        }, iter: 25);
+        }, iter: OracleDepth.Iterations(25));
     }
 
     private static string? Text(int v) => v < 0 ? null : ((char)('a' + v)).ToString();

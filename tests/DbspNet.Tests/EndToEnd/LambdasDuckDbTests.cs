@@ -23,6 +23,7 @@ namespace DbspNet.Tests.EndToEnd;
 /// arguments, aggregates and window functions in a lambda's body, correlated subqueries, a recursive loop, and an
 /// ORDER BY with a LIMIT. Where DuckDB's answer depends on the order it reads rows, its side spells out DbspNet's rule.
 /// </summary>
+[Trait("Category", OracleDepth.Category)]
 public class LambdasDuckDbTests
 {
     private enum CompilePath
@@ -191,7 +192,7 @@ public class LambdasDuckDbTests
                         $"{name}, {path} path, step {s}: expected {Show(expected)}, got {Show(actual)}\n  " + string.Join("\n  ", history));
                 }
             }
-        }, iter: 25);
+        }, iter: OracleDepth.Iterations(25));
     }
 
     private static string? Text(int v) => v < 0 ? null : ((char)('a' + v)).ToString();

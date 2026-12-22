@@ -29,6 +29,7 @@ namespace DbspNet.Tests.EndToEnd;
 /// and can only overflow. Table <c>u</c> holds <c>t</c>'s columns but the HUGEINT and the REAL, so its queries run on
 /// the typed path (which the queries over <c>t</c> fall back from).
 /// </summary>
+[Trait("Category", OracleDepth.Category)]
 public class DivisionDuckDbTests
 {
     private enum CompilePath
@@ -261,7 +262,7 @@ public class DivisionDuckDbTests
                     return;
                 }
             }
-        }, iter: 25);
+        }, iter: OracleDepth.Iterations(25));
     }
 
     private static object?[] NewRow(int g, int[] picks)

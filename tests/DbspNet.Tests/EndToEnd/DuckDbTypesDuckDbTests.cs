@@ -28,6 +28,7 @@ namespace DbspNet.Tests.EndToEnd;
 /// DOUBLE, a REAL and a SMALLINT or TINYINT, the messages of a cast to an integer, STRUCT field names as written, the
 /// string functions and <c>second</c>, and aggregates written with FILTER.
 /// </summary>
+[Trait("Category", OracleDepth.Category)]
 public class DuckDbTypesDuckDbTests
 {
     private enum CompilePath
@@ -309,7 +310,7 @@ public class DuckDbTypesDuckDbTests
                     engine.Dispose();
                 }
             }
-        }, iter: 20);
+        }, iter: OracleDepth.Iterations(20));
     }
 
     private static Exception Unwrap(Exception e) => e is AggregateException { InnerExceptions: [var inner] } ? Unwrap(inner) : e;

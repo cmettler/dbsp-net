@@ -15,6 +15,7 @@ namespace DbspNet.Tests.EndToEnd;
 /// in each other), NULL, and several arguments; random values of every type; and Logica's <c>Fingerprint</c> as
 /// Logicanet prints it for DbspNet. DbspNet's value is a HUGEINT holding DuckDB's UBIGINT.
 /// </summary>
+[Trait("Category", OracleDepth.Category)]
 public class HashDuckDbTests
 {
     /// <summary>The rows of <paramref name="select"/> (a select list, a FROM) on DuckDB, each as its cells joined by

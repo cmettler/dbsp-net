@@ -11,6 +11,7 @@ namespace DbspNet.Tests.EndToEnd;
 /// BOOLEAN, a LIST and a STRUCT, BOOLEAN cast to a number. Where
 /// DuckDB's answer depends on the order it reads rows (<c>any_value</c>), its side spells out DbspNet's rule.
 /// </summary>
+[Trait("Category", OracleDepth.Category)]
 public class DuckDbSemanticsDuckDbTests
 {
     public static TheoryData<string, string, string?> Queries => new()

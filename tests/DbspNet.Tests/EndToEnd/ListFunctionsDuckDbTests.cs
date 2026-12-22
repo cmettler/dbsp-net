@@ -26,6 +26,7 @@ namespace DbspNet.Tests.EndToEnd;
 /// query so that both mean the same (a type DbspNet does not have cast to the one it gives), and the variance and
 /// entropy, whose last digits differ by design, are compared to twelve digits.
 /// </summary>
+[Trait("Category", OracleDepth.Category)]
 public class ListFunctionsDuckDbTests
 {
     private enum CompilePath
@@ -255,7 +256,7 @@ public class ListFunctionsDuckDbTests
                     return;
                 }
             }
-        }, iter: 25);
+        }, iter: OracleDepth.Iterations(25));
     }
 
     /// <summary>DuckDB's error for a NULL among list_select's indexes or list_where's mask.</summary>

@@ -17,6 +17,7 @@ namespace DbspNet.Tests.EndToEnd;
 /// <see cref="SqlDialect.DuckDb"/>. Each value is computed on the typed path, the structural one and the batch oracle,
 /// which must agree.
 /// </summary>
+[Trait("Category", OracleDepth.Category)]
 public class CastsToFloatAndTextDuckDbTests
 {
     /// <summary>Random decimals of every precision from 1 to 38, each with a few scales, cast to DOUBLE and REAL.</summary>

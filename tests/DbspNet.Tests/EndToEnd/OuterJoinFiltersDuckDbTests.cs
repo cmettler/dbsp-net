@@ -21,6 +21,7 @@ namespace DbspNet.Tests.EndToEnd;
 /// often NULL, so rows match, miss and pad. The same, under DuckDB's dialect, for <c>JOIN … USING</c>'s columns and
 /// their order (2026-12-21).
 /// </summary>
+[Trait("Category", OracleDepth.Category)]
 public class OuterJoinFiltersDuckDbTests
 {
     private const string TableA = "CREATE TABLE a (g INT, v INT)";
@@ -191,7 +192,7 @@ public class OuterJoinFiltersDuckDbTests
                     engine.Dispose();
                 }
             }
-        }, iter: 30);
+        }, iter: OracleDepth.Iterations(30));
     }
 
     /// <summary>

@@ -19,6 +19,7 @@ namespace DbspNet.Tests.EndToEnd;
 /// the least fixpoint). DuckDB has no <c>WITH MUTUALLY RECURSIVE</c>: a linear mutual recursion is
 /// compared with one recursive CTE whose rows carry which relation they belong to.
 /// </summary>
+[Trait("Category", OracleDepth.Category)]
 public class RecursiveCteDuckDbTests
 {
     public static TheoryData<string, string[], string> Queries => new()
@@ -169,7 +170,7 @@ public class RecursiveCteDuckDbTests
             }
 
             return ours.SetEquals(DuckDb(tables, contents, duckDbSql));
-        }, iter: 60);
+        }, iter: OracleDepth.Iterations(60));
     }
 
     [Fact]

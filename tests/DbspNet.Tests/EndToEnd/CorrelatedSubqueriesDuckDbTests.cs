@@ -23,6 +23,7 @@ namespace DbspNet.Tests.EndToEnd;
 /// that read the result (a scalar, EXISTS, IN, NOT IN), a subquery nested in one that reads two levels out, and
 /// subqueries in the body of a recursive CTE, which the loop's own compiler builds.
 /// </summary>
+[Trait("Category", OracleDepth.Category)]
 public class CorrelatedSubqueriesDuckDbTests
 {
     private const string TableA = "CREATE TABLE a (k INT, x INT)";
@@ -205,7 +206,7 @@ public class CorrelatedSubqueriesDuckDbTests
                         $"{name}, {path} path, step {s}: expected {Show(expected)}, got {Show(actual)}\n  " + string.Join("\n  ", history));
                 }
             }
-        }, iter: 25);
+        }, iter: OracleDepth.Iterations(25));
     }
 
     private static int? Value(int v) => v < 0 ? null : v;

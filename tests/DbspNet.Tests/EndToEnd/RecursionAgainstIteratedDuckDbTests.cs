@@ -28,6 +28,7 @@ namespace DbspNet.Tests.EndToEnd;
 /// resolver's plan, so a fault in a rewrite is invisible to it; this test found the decorrelated
 /// <c>COUNT</c> that read NULL instead of 0 for an outer row with no match.</para>
 /// </summary>
+[Trait("Category", OracleDepth.Category)]
 public class RecursionAgainstIteratedDuckDbTests
 {
     private enum CompilePath
@@ -264,7 +265,7 @@ public class RecursionAgainstIteratedDuckDbTests
                         string.Join("\n  ", history));
                 }
             }
-        }, iter: 8);
+        }, iter: OracleDepth.Iterations(8));
     }
 
     /// <summary>

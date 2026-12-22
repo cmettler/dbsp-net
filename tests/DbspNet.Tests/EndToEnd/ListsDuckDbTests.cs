@@ -21,6 +21,7 @@ namespace DbspNet.Tests.EndToEnd;
 /// and <c>UNNEST</c> in a select list and in FROM (both spellings), followed by an aggregate. Where
 /// DuckDB's answer depends on the order it reads rows, its side spells out DbspNet's rule.
 /// </summary>
+[Trait("Category", OracleDepth.Category)]
 public class ListsDuckDbTests
 {
     private enum CompilePath
@@ -141,7 +142,7 @@ public class ListsDuckDbTests
                         $"{name}, {path} path, step {s}: expected {Show(expected)}, got {Show(actual)}\n  " + string.Join("\n  ", history));
                 }
             }
-        }, iter: 25);
+        }, iter: OracleDepth.Iterations(25));
     }
 
     private static string? Text(int v) => v < 0 ? null : ((char)('a' + v)).ToString();
