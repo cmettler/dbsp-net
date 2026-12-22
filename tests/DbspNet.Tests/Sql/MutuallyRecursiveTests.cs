@@ -400,7 +400,7 @@ public class MutuallyRecursiveTests
 
     // The blockers walk went through a binding's scan back into its loop, round and round, until the
     // stack overflowed (and took the process with it). Each loop is named once; a CTE read twice is
-    // looked at once.
+    // looked at once (RecursiveCteTests.ParallelBlockers_WalkACteReadTwiceOnce).
     [Theory]
     [InlineData("WITH MUTUALLY RECURSIVE n (x INT) AS (SELECT x FROM t UNION SELECT x + 1 FROM n WHERE x < 3) SELECT x FROM n")]
     [InlineData("WITH MUTUALLY RECURSIVE a (x INT) AS (SELECT x FROM t UNION SELECT x FROM b), " +
@@ -415,19 +415,5 @@ public class MutuallyRecursiveTests
         Assert.Equal("v", view.View);
         Assert.Equal(1, view.Blockers.Count(b => b == "recursive CTE"));
         Assert.False(SqlProgram.TryCompileParallel(sql, outputs, 2, out _));
-    }
-
-    // A CTE read twice is one construct: its blockers are named once.
-    [Fact]
-    public void ParallelBlockers_WalkACteReadTwiceOnce()
-    {
-        string[] sql =
-        [
-            .. Tables,
-            "CREATE VIEW v AS WITH c AS (SELECT x FROM t EXCEPT SELECT x FROM t WHERE x > 1) " +
-                "SELECT a.x FROM c AS a JOIN c AS b ON a.x = b.x",
-        ];
-        var view = Assert.Single(SqlProgram.ParallelBlockers(sql, new HashSet<string>(StringComparer.Ordinal) { "v" }));
-        Assert.Equal(["EXCEPT / set difference"], view.Blockers);
     }
 }

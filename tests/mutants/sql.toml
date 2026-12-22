@@ -804,6 +804,36 @@ tests   = "FullyQualifiedName~RandomProgramFindingsTests.RangeWindow"
 expect  = "killed"
 
 # ---------------------------------------------------------------------------------------------
+# SELECT * and the subquery columns (Plan/Resolver.cs)
+
+# SELECT * leaves out the counts a nullable NOT IN in WHERE layers...
+[[mutant]]
+id      = "star-expands-not-in-null-count"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "|| c.Name.StartsWith(\"$nullcnt\", StringComparison.Ordinal)"
+replace = "|| c.Name.StartsWith(\"$nullcnt\", StringComparison.Ordinal) && c.Qualifier is not null"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NullableNotInTests"
+expect  = "killed"
+
+# ...and the match count of an IN or EXISTS in the select list.
+[[mutant]]
+id      = "star-expands-select-list-match-count"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "|| c.Name.StartsWith(\"$bcount\", StringComparison.Ordinal)"
+replace = "|| c.Name.StartsWith(\"$bcount\", StringComparison.Ordinal) && c.Qualifier is not null"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NullableNotInTests"
+expect  = "killed"
+
+# ...also where a GROUP BY expands the star, which is a loop of its own.
+[[mutant]]
+id      = "grouped-star-expands-hidden-counts"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "foreach (var c in schema.Columns)\n            {\n                if (IsHiddenSubqueryColumn(c))"
+replace = "foreach (var c in schema.Columns)\n            {\n                if (IsHiddenSubqueryColumn(c) && c.Name.StartsWith(\"$sub\", StringComparison.Ordinal))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NullableNotInTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
 # Optimizer gates (Optimizer/PlanOptimizer.cs, Optimizer/PlanWeightPositivity.cs)
 
 # Random-program fix 9, undone: anything may be narrowed away under signed inputs.
@@ -4917,7 +4947,7 @@ id      = "blockers-cte-walked-per-read"
 file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
 find    = "return Once(c.Cte, () => Walk(c.Cte.Plan));"
 replace = "return Walk(c.Cte.Plan);"
-tests   = "FullyQualifiedName~DbspNet.Tests.Sql.MutuallyRecursiveTests.ParallelBlockers"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.MutuallyRecursiveTests.ParallelBlockers|FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests.ParallelBlockers"
 expect  = "killed"
 
 # ...and a loop once, however many of its bindings are read...
@@ -4926,7 +4956,7 @@ id      = "blockers-loop-walked-per-binding"
 file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
 find    = "return Once(r.Loop, () =>"
 replace = "return Once(new object(), () =>"
-tests   = "FullyQualifiedName~DbspNet.Tests.Sql.MutuallyRecursiveTests.ParallelBlockers"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.MutuallyRecursiveTests.ParallelBlockers|FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests.ParallelBlockers"
 expect  = "killed"
 
 # A LIST key shards...
