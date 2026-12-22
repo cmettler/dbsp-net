@@ -293,7 +293,9 @@ reflect that shape, not a backlog.
   FROM scope, under the resolver's normal aggregate / non-grouped-column rules),
   TOP-K orders by the hidden column, and a final projection strips it. NULL
   ordering follows the PostgreSQL default (`ASC` ⇒ NULLS LAST, `DESC` ⇒ NULLS
-  FIRST), overridable with `NULLS FIRST | LAST`. Notes on semantics and what is
+  FIRST; `NullCollation.High`), DuckDB 2.0.1's NULLS LAST in both directions under
+  `SqlDialect.DuckDb` (`NullCollation.Last`, since 2026-12-22), or the collation the
+  caller passes, overridable with `NULLS FIRST | LAST`. Notes on semantics and what is
   deferred:
   - A **bare** `ORDER BY` (no `LIMIT`/`OFFSET`) is a validated no-op — row order
     is unobservable in the output Z-set, so the result set equals the inner

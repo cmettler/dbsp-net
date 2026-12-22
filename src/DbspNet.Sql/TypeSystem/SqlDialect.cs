@@ -39,7 +39,7 @@ namespace DbspNet.Sql.TypeSystem;
 /// The four-argument form, with flags, is PostgreSQL's in both. Decided 2026-12-10; the resolver
 /// stamps it on the call (<c>ResolvedFunctionCall.Dialect</c>).</description></item>
 /// <item><description><b><c>CAST(DOUBLE / REAL / BOOLEAN AS VARCHAR)</c>:</b> the text.
-/// <see cref="Default"/> and <see cref="Feldera"/> write it as Feldera does (ryu: <c>1e-5</c>,
+/// <see cref="Default"/> and <see cref="Feldera"/> write it as Feldera does (ryu: <c>0.00001</c>, <c>1e-6</c>,
 /// <c>1e300</c>, <c>NaN</c>; <c>TRUE</c>); <see cref="DuckDb"/> as DuckDB does (fmt: <c>1e-05</c>,
 /// <c>1e+300</c>, <c>nan</c>, an exponent from 10^16 and below 0.0001; <c>true</c>). The resolver
 /// stamps it on the cast (<c>ResolvedCast.DuckDbText</c>).</description></item>
@@ -222,6 +222,43 @@ namespace DbspNet.Sql.TypeSystem;
 /// DuckDB's optimizer shares expressions of one SELECT that differ only in a name's case; a UNION's branch keeps its own
 /// names below the top in DuckDB; <c>t.*</c> and <c>t.k</c> of a USING join's other side, which DbspNet does not keep;
 /// and an aggregate's argument written with <c>FILTER</c> (above).</description></item>
+/// <item><description><b>Defaults that listing DuckDB's differences from upstream found</b> (issue #116, 2026-12-22;
+/// <c>EndToEnd/DialectDefaultsDuckDbTests</c> against DuckDB 2.0.1):
+/// <list type="bullet">
+/// <item><description>The NULL order. DuckDB 2.0.1 sorts a NULL last in both directions (its <c>default_null_order</c> is
+/// <c>NULLS_LAST</c>), so <see cref="DuckDb"/>'s collation, where the caller of <c>SqlProgram</c> passes none, is
+/// <see cref="NullCollation.Last"/>; it was <see cref="NullCollation.High"/>, PostgreSQL's, which put a NULL first under
+/// <c>DESC</c>. It decides every key written without <c>NULLS FIRST</c>/<c>LAST</c>: an <c>ORDER BY</c> (a TOP-K with
+/// <c>LIMIT</c>), a window's <c>ORDER BY</c> (its ranks, offsets and frames, a <c>ROW_NUMBER</c> filter), an ordered
+/// aggregate's (<c>LIST</c>, <c>STRING_AGG</c>). <c>list_sort</c> and the like sort NULLs last already, as DuckDB's;
+/// <c>ARG_MIN</c>, <c>ARG_MAX</c> and the quantiles skip them. A collation passed wins; the other dialects keep
+/// <see cref="NullCollation.High"/>.</description></item>
+/// <item><description>Text beside a number. DuckDB 2.0.1 casts a VARCHAR to the number's type where an equality compares
+/// them (its <c>TryBindComparison</c>: <c>=</c>, <c>&lt;&gt;</c>, <c>IS [NOT] DISTINCT FROM</c>, an <c>IN</c> list, and so
+/// a simple CASE, a join's ON and a correlated subquery's equality), so <c>'01' = 1</c> and <c>'1.5' = 2</c> are true (the
+/// text read as a cast reads it, rounded) and <c>'x' = 1</c> raises the cast's error; and a string literal (its
+/// STRING_LITERAL) in any comparison, so <c>i &lt; '3'</c> and <c>i BETWEEN '1' AND '3'</c>. DbspNet refused both; under
+/// <see cref="DuckDb"/> it now does the same (<c>TypeInference.EqualityComparableType</c>,
+/// <c>TypeInference.TextLiteralAsNumber</c>). Numeric-string coercion (<c>SqlProgram</c>'s switch) is not DuckDB's: it
+/// casts the text in every comparison and common type, where DuckDB refuses a VARCHAR that is no literal in an order
+/// (<c>s &lt; i</c>), a BETWEEN, an IN subquery, a CASE's, a COALESCE's, GREATEST's, LEAST's and a list's values, VALUES
+/// and arithmetic, and makes a set operation's column a VARCHAR (the number cast to text), so it stays off. Not followed:
+/// a set operation of text and a number (DuckDB's VARCHAR) is still refused, so is a <c>JOIN … USING</c> of them (DuckDB
+/// keeps one side's column as it is, and refuses FULL), NULLIF (DuckDB compares as <c>=</c> does: the common type NULLIF
+/// computes again when compiled would be the other dialects'), a string literal in an IN subquery's probe and one among a
+/// CASE's, a COALESCE's, GREATEST's, LEAST's or a list's values (DuckDB casts it to the number's type there; a set
+/// operation keeps it VARCHAR). A decimal literal's type is DbspNet's <c>DECIMAL(38, s)</c> (above), so <c>s = 1.5</c>
+/// casts <c>' 010 '</c> to 10.0 where DuckDB's <c>DECIMAL(2,1)</c> raises; a literal that is no number raises when a
+/// row reaches it, where DuckDB folds it and raises when it binds. Other types DuckDB casts text to in an equality
+/// (BOOLEAN, DATE, TIME, TIMESTAMP, INTERVAL) are not built.</description></item>
+/// <item><description><c>FLOAT</c>. DuckDB 2.0.1's <c>FLOAT</c> is its 4-byte <c>FLOAT</c> (<c>typeof</c> says so; also
+/// <c>FLOAT4</c> and <c>REAL</c>), so under <see cref="DuckDb"/> it is DbspNet's REAL; the parser read it as a DOUBLE
+/// PRECISION, PostgreSQL's and Calcite's, which the other dialects keep. In every dialect <c>FLOAT4</c> is a REAL and
+/// <c>FLOAT8</c> a DOUBLE PRECISION, and <c>FLOAT(p)</c> a REAL for p from 1 to 24 and a DOUBLE PRECISION from 25 to 53,
+/// PostgreSQL's and DuckDB's rule, with their messages for another p (<c>precision for type float must be at least 1
+/// bit</c>, <c>… must be less than 54 bits</c>); they were parse errors. <c>FLOAT4(p)</c>, <c>FLOAT8(p)</c> and
+/// <c>DOUBLE(p)</c>, which DuckDB refuses, stay parse errors.</description></item>
+/// </list></description></item>
 /// </list>
 /// <para>The first two were found by the TPC-DI re-validation against Feldera (issue #6), AVG by
 /// the sqllogictest gate, which runs under <see cref="Feldera"/>, and REGEXP_REPLACE beside the
@@ -248,7 +285,9 @@ public enum SqlDialect
     /// <c>+</c>, <c>-</c> and <c>*</c> with DuckDB's types, and DuckDB's types of DATE arithmetic, of a DECIMAL without
     /// precision, of lengths, positions, ROUND, FLOOR, CEIL, SIGN and EXTRACT(SECOND), and the text of a LIST or a
     /// STRUCT, TIMESTAMP - DATE, ROUND's precision and rounding, cast messages, STRUCT field names as written, a set
-    /// operation's common DECIMAL type, a CASE's STRUCT names, untyped NULL arguments and a JOIN USING's columns.</summary>
+    /// operation's common DECIMAL type, a CASE's STRUCT names, untyped NULL arguments and a JOIN USING's columns; NULLs
+    /// last in both directions where neither the query nor the caller says otherwise; text cast to a number beside it in
+    /// an equality, and a string literal in any comparison; and FLOAT a REAL.</summary>
     DuckDb,
 }
 

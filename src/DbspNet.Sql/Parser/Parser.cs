@@ -297,10 +297,17 @@ public sealed class Parser
                 return new SqlTypeSpec("INTERVAL", IntervalQualifier: ParseIntervalQualifier());
             case TokenKind.Identifier when t.Text == "float":
                 // FLOAT is DOUBLE PRECISION (PostgreSQL's bare FLOAT, and Calcite's,
-                // so Feldera's). A contextual word, not a keyword, so a column may
+                // so Feldera's); under SqlDialect.DuckDb a REAL, as DuckDB 2.0.1's FLOAT
+                // is its 4-byte FLOAT (2026-12-22). FLOAT(p) is PostgreSQL's and DuckDB's
+                // in every dialect. A contextual word, not a keyword, so a column may
                 // still be named float.
                 Advance();
-                return new SqlTypeSpec("DOUBLE PRECISION");
+                return ParseFloatPrecision() ?? new SqlTypeSpec(SqlDialectMode.IsDuckDb ? "REAL" : "DOUBLE PRECISION");
+            case TokenKind.Identifier when t.Text is "float4" or "float8":
+                // PostgreSQL's and DuckDB's names of REAL and DOUBLE PRECISION, in every
+                // dialect; contextual words, as FLOAT is.
+                Advance();
+                return new SqlTypeSpec(t.Text == "float4" ? "REAL" : "DOUBLE PRECISION");
             case TokenKind.Identifier when t.Text is "hugeint" or "int128":
                 // DuckDB's 128-bit integer; contextual words, as FLOAT is.
                 Advance();
@@ -321,6 +328,31 @@ public sealed class Parser
             default:
                 throw Error(t, $"expected SQL type, got {Describe(t)}");
         }
+    }
+
+    /// <summary>
+    /// The <c>(p)</c> of <c>FLOAT(p)</c>, if written: p binary digits of precision, a REAL from 1 to 24 and a DOUBLE
+    /// PRECISION from 25 to 53, as in PostgreSQL and DuckDB 2.0.1, which refuse any other p with these messages; null
+    /// where no <c>(</c> follows.
+    /// </summary>
+    private SqlTypeSpec? ParseFloatPrecision()
+    {
+        if (Peek().Kind != TokenKind.LParen)
+        {
+            return null;
+        }
+
+        Advance();
+        var at = Peek();
+        var bits = ExpectIntegerLiteral("precision");
+        Expect(TokenKind.RParen);
+        return bits switch
+        {
+            < 1 => throw Error(at, "precision for type float must be at least 1 bit"),
+            <= 24 => new SqlTypeSpec("REAL"),
+            <= 53 => new SqlTypeSpec("DOUBLE PRECISION"),
+            _ => throw Error(at, "precision for type float must be less than 54 bits"),
+        };
     }
 
     /// <summary>

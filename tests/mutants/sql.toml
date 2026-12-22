@@ -6580,3 +6580,111 @@ find    = "if (aj.JoinType == JoinType.Inner)"
 replace = "if (aj.Keys.Count > 0)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.MonotonicityAnalyzerTests"
 expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Defaults of SqlDialect.DuckDb that issue #116's list found left at the other dialects' (2026-12-22; SqlDialect's
+# remarks, EndToEnd/DialectDefaultsDuckDbTests).
+
+# The NULL order: DuckDB 2.0.1 sorts a NULL last in both directions, so its dialect's collation, where the caller passes
+# none, is NullCollation.Last (it was High, a NULL first under DESC)...
+[[mutant]]
+id      = "duckdb-null-order-high"
+file    = "src/DbspNet.Sql/TypeSystem/NullCollationMode.cs"
+find    = "dialect == SqlDialect.DuckDb ? NullCollation.Last : NullCollation.High;"
+replace = "NullCollation.High;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NullCollationTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.DialectDefaultsDuckDbTests"
+expect  = "killed"
+
+# ...and a collation the caller passes wins over the dialect's
+[[mutant]]
+id      = "duckdb-null-order-ignores-the-caller"
+file    = "src/DbspNet.Sql/Compiler/SqlProgram.cs"
+find    = "NullCollationMode.Collation = nullCollation ?? NullCollationMode.DefaultFor(dialect);"
+replace = "NullCollationMode.Collation = NullCollationMode.DefaultFor(dialect);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NullCollationTests"
+expect  = "killed"
+
+# Text beside a number: DuckDB 2.0.1 casts the text to the number's type in an equality...
+[[mutant]]
+id      = "duckdb-equality-keeps-text-apart"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "            ? TypeInference.EqualityComparableType(left.Type, right.Type)"
+replace = "            ? TypeInference.CommonComparableType(left.Type, right.Type)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.DialectDefaultsDuckDbTests"
+expect  = "killed"
+
+# ...an IN list's too...
+[[mutant]]
+id      = "duckdb-in-list-keeps-text-apart"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "            common = TypeInference.EqualityComparableType(common, v.Type);"
+replace = "            common = TypeInference.CommonComparableType(common, v.Type);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.DialectDefaultsDuckDbTests"
+expect  = "killed"
+
+# ...a string literal in an order...
+[[mutant]]
+id      = "duckdb-order-keeps-a-string-literal-apart"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '''
+            : TypeInference.TextLiteralAsNumber(left.Type, IsTextLiteral(left), right.Type, IsTextLiteral(right))
+                ?? TypeInference.CommonComparableType(left.Type, right.Type);'''
+replace = '''
+            : TypeInference.CommonComparableType(left.Type, right.Type);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.DialectDefaultsDuckDbTests"
+expect  = "killed"
+
+# ...but not a VARCHAR that is no literal, which DuckDB refuses there...
+[[mutant]]
+id      = "duckdb-order-casts-any-text"
+file    = "src/DbspNet.Sql/Plan/TypeInference.cs"
+find    = "(aIsTextLiteral && IsNumeric(b)) || (bIsTextLiteral && IsNumeric(a)) ? TextAsNumber(a, b) : null;"
+replace = "TextAsNumber(a, b);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests"
+expect  = "killed"
+
+# ...and only under its dialect
+[[mutant]]
+id      = "text-as-number-in-the-default-dialect"
+file    = "src/DbspNet.Sql/Plan/TypeInference.cs"
+find    = "        !SqlDialectMode.IsDuckDb ? null"
+replace = "        SqlDialectMode.IsFeldera ? null"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests"
+expect  = "killed"
+
+# FLOAT: a REAL under DuckDB's dialect, as DuckDB 2.0.1's FLOAT...
+[[mutant]]
+id      = "duckdb-float-a-double"
+file    = "src/DbspNet.Sql/Parser/Parser.cs"
+find    = 'return ParseFloatPrecision() ?? new SqlTypeSpec(SqlDialectMode.IsDuckDb ? "REAL" : "DOUBLE PRECISION");'
+replace = 'return ParseFloatPrecision() ?? new SqlTypeSpec("DOUBLE PRECISION");'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.DialectDefaultsDuckDbTests"
+expect  = "killed"
+
+# ...a DOUBLE PRECISION in the other dialects, as PostgreSQL's and Calcite's...
+[[mutant]]
+id      = "float-a-real-in-the-default-dialect"
+file    = "src/DbspNet.Sql/Parser/Parser.cs"
+find    = 'return ParseFloatPrecision() ?? new SqlTypeSpec(SqlDialectMode.IsDuckDb ? "REAL" : "DOUBLE PRECISION");'
+replace = 'return ParseFloatPrecision() ?? new SqlTypeSpec(!SqlDialectMode.IsFeldera ? "REAL" : "DOUBLE PRECISION");'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests"
+expect  = "killed"
+
+# ...FLOAT(p) a REAL up to 24 bits, a DOUBLE PRECISION from 25...
+[[mutant]]
+id      = "float-precision-25-a-real"
+file    = "src/DbspNet.Sql/Parser/Parser.cs"
+find    = '            <= 24 => new SqlTypeSpec("REAL"),'
+replace = '            <= 25 => new SqlTypeSpec("REAL"),'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.DialectDefaultsDuckDbTests"
+expect  = "killed"
+
+# ...and FLOAT4 a REAL
+[[mutant]]
+id      = "float4-a-double"
+file    = "src/DbspNet.Sql/Parser/Parser.cs"
+find    = 'return new SqlTypeSpec(t.Text == "float4" ? "REAL" : "DOUBLE PRECISION");'
+replace = 'return new SqlTypeSpec("DOUBLE PRECISION");'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.DialectDefaultsDuckDbTests"
+expect  = "killed"
+

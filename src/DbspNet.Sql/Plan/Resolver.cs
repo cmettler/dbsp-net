@@ -5934,12 +5934,14 @@ public sealed partial class Resolver
         }
 
         // Fold a common comparable type across probe and every value, then
-        // cast each side to it — same shape as a chain of binary equalities.
+        // cast each side to it — same shape as a chain of binary equalities
+        // (under DuckDB's dialect text beside a number takes the number's type,
+        // as DuckDB folds an IN list's with its equality rule, TryBindComparison).
         // Mismatched types fall out of CommonComparableType with a clear error.
         var common = probe.Type;
         foreach (var v in values)
         {
-            common = TypeInference.CommonComparableType(common, v.Type);
+            common = TypeInference.EqualityComparableType(common, v.Type);
         }
 
         probe = MaybeCast(probe, common);
@@ -6306,7 +6308,7 @@ public sealed partial class Resolver
             case BinaryOperator.LessEqual:
             case BinaryOperator.Greater:
             case BinaryOperator.GreaterEqual:
-                var commonType = ComparisonType(left.Type, right.Type);
+                var commonType = ComparisonType(bin.Operator, left, right);
                 left = Coerce(left, commonType);
                 right = Coerce(right, commonType);
                 return new ResolvedBinary(bin.Operator, left, right,
@@ -6330,13 +6332,21 @@ public sealed partial class Resolver
     /// The type a comparison compares in. Two untyped NULLs (NULL &lt;&gt; NULL, or NULL BETWEEN NULL AND x)
     /// give it none, and the comparison is NULL whatever it is: PostgreSQL resolves unknown against
     /// unknown as text, and so do we, so that the comparison has a compile path. Over a row and over a
-    /// group's aggregates alike.
+    /// group's aggregates alike. Under <see cref="SqlDialect.DuckDb"/> text beside a number compares as the
+    /// number where DuckDB 2.0.1 casts it (2026-12-22): in an equality (<see cref="TypeInference.EqualityComparableType"/>),
+    /// and in an order where the text is a string literal (<see cref="TypeInference.TextLiteralAsNumber"/>).
     /// </summary>
-    private static SqlType ComparisonType(SqlType left, SqlType right)
+    private static SqlType ComparisonType(BinaryOperator op, ResolvedExpression left, ResolvedExpression right)
     {
-        var common = TypeInference.CommonComparableType(left, right);
+        var common = op is BinaryOperator.Equal or BinaryOperator.NotEqual
+            ? TypeInference.EqualityComparableType(left.Type, right.Type)
+            : TypeInference.TextLiteralAsNumber(left.Type, IsTextLiteral(left), right.Type, IsTextLiteral(right))
+                ?? TypeInference.CommonComparableType(left.Type, right.Type);
         return common is SqlNullType ? new SqlVarcharType(null, true) : common;
     }
+
+    /// <summary>A string literal as written, which DuckDB binds as its STRING_LITERAL.</summary>
+    private static bool IsTextLiteral(ResolvedExpression e) => e is ResolvedLiteral { Kind: LiteralKind.String };
 
     private static ResolvedExpression MaybeCast(ResolvedExpression e, SqlType target)
     {
@@ -7608,7 +7618,7 @@ public sealed partial class Resolver
             case BinaryOperator.LessEqual:
             case BinaryOperator.Greater:
             case BinaryOperator.GreaterEqual:
-                var common = ComparisonType(l.Type, r.Type);
+                var common = ComparisonType(bin.Operator, l, r);
                 return new ResolvedBinary(bin.Operator, Coerce(l, common), Coerce(r, common),
                     new SqlBooleanType(l.Type.Nullable || r.Type.Nullable)) { DuckDbBetween = bin.Between };
             case BinaryOperator.And:
