@@ -146,7 +146,7 @@ public class AsofJoinDuckDbTests
     /// query (in DuckDB's spelling where DbspNet's differs). Each reads no right column a tie would change.</summary>
     public static TheoryData<string, string, string> Shapes => new()
     {
-        { "using", "SELECT k, t, id, v IS NULL AS padded FROM l ASOF LEFT JOIN r USING (k, t)", "" },
+        { "using", "SELECT k, t, id, r.t AS rt FROM l ASOF LEFT JOIN r USING (k, t)", "" },
         {
             "feldera",
             "SELECT l.id, l.k, l.t, r.k, r.t FROM l LEFT ASOF JOIN r MATCH_CONDITION(l.t >= r.t) ON l.k = r.k",
