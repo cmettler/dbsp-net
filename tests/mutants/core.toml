@@ -431,17 +431,84 @@ expect  = "killed"
 [[mutant]]
 id      = "asof-marked-rematched"
 file    = "src/DbspNet.Core/Operators/Stateful/AsofJoinOp.cs"
-find    = "if (entry.Marked == _tick || entry.Visited == _tick)"
-replace = "if (entry.Visited == _tick)"
+find    = """
+                if (entry.Marked == _tick)
+                {
+                    continue;
+                }
+
+                floor ??="""
+replace = """
+                floor ??="""
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.AsofJoinOpTests"
 expect  = "killed"
 
-# With a residual, a left row keeps its match only where it lies after every flipped time.
+# The flipped times are swept in order: a walk may start where the last one stopped only when that one began before it.
 [[mutant]]
-id      = "asof-residual-prune-inclusive"
+id      = "asof-flips-unsorted"
 file    = "src/DbspNet.Core/Operators/Stateful/AsofJoinOp.cs"
-find    = "CompareTimes(matchTime, last) > 0"
-replace = "CompareTimes(matchTime, last) >= 0"
+find    = """
+        if (_flipped.Count > 1)
+        {
+            _flipped.Sort(_flipOrder);
+        }
+
+        var run = state.Left;
+        var walked = run.Start;"""
+replace = """
+        var run = state.Left;
+        var walked = run.Start;"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.AsofJoinOpTests"
+expect  = "killed"
+
+# A walk never starts behind its own flipped time.
+[[mutant]]
+id      = "asof-sweep-starts-behind"
+file    = "src/DbspNet.Core/Operators/Stateful/AsofJoinOp.cs"
+find    = "if (p.Precedes(walked))"
+replace = "if (walked.Precedes(p))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.AsofJoinOpTests"
+expect  = "killed"
+
+# Nested ranges are passed once (the rows would be re-matched to the same entry, so only the work shows it).
+[[mutant]]
+id      = "asof-sweep-goes-back"
+file    = "src/DbspNet.Core/Operators/Stateful/AsofJoinOp.cs"
+find    = """
+            if (p.Precedes(walked))
+            {
+                p = walked;
+            }
+"""
+replace = """
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.AsofJoinOpTests"
+expect  = "killed"
+
+# With a residual, a left row whose match turned absent is matched again.
+[[mutant]]
+id      = "asof-residual-absent-match-kept"
+file    = "src/DbspNet.Core/Operators/Stateful/AsofJoinOp.cs"
+find    = "if (matchTime is not null && IsFlipped(_removed, matchTime, entry.Match!))"
+replace = "if (matchTime is not null && IsFlipped(_added, matchTime, entry.Match!))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.AsofJoinOpTests"
+expect  = "killed"
+
+# The rows turned present that a left row may take are within its prefix: before its time when strict.
+[[mutant]]
+id      = "asof-residual-added-not-strict"
+file    = "src/DbspNet.Core/Operators/Stateful/AsofJoinOp.cs"
+find    = "if (_strict ? c < 0 : c <= 0)"
+replace = "if (c <= 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.AsofJoinOpTests"
+expect  = "killed"
+
+# Among the rows turned present, the last that passes the residual wins.
+[[mutant]]
+id      = "asof-residual-added-first"
+file    = "src/DbspNet.Core/Operators/Stateful/AsofJoinOp.cs"
+find    = "for (var i = lo - 1; i >= 0; i--)"
+replace = "for (var i = 0; i < lo; i++)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.AsofJoinOpTests"
 expect  = "killed"
 

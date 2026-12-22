@@ -11,7 +11,11 @@ internal interface IRunProbe<in T>
 
 /// <summary>A place in an <see cref="OrderedRun{T}"/>: a chunk and an index in it. A change to the run
 /// invalidates every place taken before it.</summary>
-internal readonly record struct RunPosition(int Chunk, int Index);
+internal readonly record struct RunPosition(int Chunk, int Index)
+{
+    /// <summary>Whether this place comes before <paramref name="other"/> in the same run.</summary>
+    public bool Precedes(RunPosition other) => Chunk < other.Chunk || (Chunk == other.Chunk && Index < other.Index);
+}
 
 /// <summary>
 /// A sorted sequence, kept in chunks of at most <see cref="MaxChunk"/> items (docs/design-asof-join.md, the
@@ -26,22 +30,27 @@ internal sealed class OrderedRun<T>
     /// <summary>The most items a chunk holds; a full chunk splits in two halves.</summary>
     internal const int MaxChunk = 512;
 
-    private const int FirstCapacity = 4;
+    // A first chunk of one item, grown by doubling: many keys of an ASOF join hold one row a side.
+    private const int FirstCapacity = 1;
 
-    private readonly List<T[]> _chunks = [];
-    private readonly List<int> _counts = [];
+    // The chunks and their item counts, in plain arrays rather than two lists: a key of the ASOF join holds two
+    // runs, mostly of one chunk, and two list objects per run were most of a small key's state
+    // (docs/design-asof-join.md, the state).
+    private T[][] _chunks = [];
+    private int[] _counts = [];
+    private int _chunkCount;
 
     /// <summary>The items held.</summary>
     public int Count { get; private set; }
 
     /// <summary>The place after the last item.</summary>
-    public RunPosition End => new(_chunks.Count, 0);
+    public RunPosition End => new(_chunkCount, 0);
 
     /// <summary>The first item's place, or <see cref="End"/> when empty.</summary>
     public RunPosition Start => new(0, 0);
 
     /// <summary>Whether <paramref name="p"/> is past the last item.</summary>
-    public bool IsEnd(RunPosition p) => p.Chunk >= _chunks.Count;
+    public bool IsEnd(RunPosition p) => p.Chunk >= _chunkCount;
 
     /// <summary>The item at <paramref name="p"/>, by reference.</summary>
     public ref T At(RunPosition p) => ref _chunks[p.Chunk][p.Index];
@@ -84,16 +93,15 @@ internal sealed class OrderedRun<T>
     /// <see cref="End"/>). The caller keeps the order.</summary>
     public void InsertAt(RunPosition p, T item)
     {
-        if (_chunks.Count == 0)
+        if (_chunkCount == 0)
         {
-            _chunks.Add(new T[FirstCapacity]);
-            _counts.Add(0);
+            InsertChunk(0, new T[FirstCapacity], 0);
             p = new RunPosition(0, 0);
         }
-        else if (p.Chunk >= _chunks.Count)
+        else if (p.Chunk >= _chunkCount)
         {
             // At the end: into the last chunk.
-            var last = _chunks.Count - 1;
+            var last = _chunkCount - 1;
             p = new RunPosition(last, _counts[last]);
         }
 
@@ -106,8 +114,7 @@ internal sealed class OrderedRun<T>
             Array.Copy(_chunks[p.Chunk], half, right, 0, MaxChunk - half);
             Array.Clear(_chunks[p.Chunk], half, MaxChunk - half);
             _counts[p.Chunk] = half;
-            _chunks.Insert(p.Chunk + 1, right);
-            _counts.Insert(p.Chunk + 1, MaxChunk - half);
+            InsertChunk(p.Chunk + 1, right, MaxChunk - half);
             p = p.Index <= half ? p : new RunPosition(p.Chunk + 1, p.Index - half);
             count = _counts[p.Chunk];
         }
@@ -136,8 +143,10 @@ internal sealed class OrderedRun<T>
         Count--;
         if (count == 0)
         {
-            _chunks.RemoveAt(p.Chunk);
-            _counts.RemoveAt(p.Chunk);
+            _chunkCount--;
+            Array.Copy(_chunks, p.Chunk + 1, _chunks, p.Chunk, _chunkCount - p.Chunk);
+            Array.Copy(_counts, p.Chunk + 1, _counts, p.Chunk, _chunkCount - p.Chunk);
+            _chunks[_chunkCount] = null!;
         }
         else
         {
@@ -148,7 +157,7 @@ internal sealed class OrderedRun<T>
     /// <summary>Every item, in order.</summary>
     public IEnumerable<T> Items()
     {
-        for (var c = 0; c < _chunks.Count; c++)
+        for (var c = 0; c < _chunkCount; c++)
         {
             var items = _chunks[c];
             var count = _counts[c];
@@ -165,9 +174,9 @@ internal sealed class OrderedRun<T>
         get
         {
             long capacity = 0;
-            foreach (var chunk in _chunks)
+            for (var c = 0; c < _chunkCount; c++)
             {
-                capacity += chunk.Length;
+                capacity += _chunks[c].Length;
             }
 
             return capacity;
@@ -179,7 +188,7 @@ internal sealed class OrderedRun<T>
     private RunPosition Bound<TProbe>(in TProbe probe, bool strict)
         where TProbe : struct, IRunProbe<T>
     {
-        int lo = 0, hi = _chunks.Count;
+        int lo = 0, hi = _chunkCount;
         while (lo < hi)
         {
             var mid = (lo + hi) >>> 1;
@@ -193,7 +202,7 @@ internal sealed class OrderedRun<T>
             }
         }
 
-        if (lo == _chunks.Count)
+        if (lo == _chunkCount)
         {
             return End;
         }
@@ -217,4 +226,21 @@ internal sealed class OrderedRun<T>
     }
 
     private static bool Qualifies(int c, bool strict) => strict ? c > 0 : c >= 0;
+
+    // A chunk of `count` items at `index`, the arrays grown by doubling (a run of one chunk holds arrays of one).
+    private void InsertChunk(int index, T[] items, int count)
+    {
+        if (_chunkCount == _chunks.Length)
+        {
+            var capacity = Math.Max(1, _chunkCount * 2);
+            Array.Resize(ref _chunks, capacity);
+            Array.Resize(ref _counts, capacity);
+        }
+
+        Array.Copy(_chunks, index, _chunks, index + 1, _chunkCount - index);
+        Array.Copy(_counts, index, _counts, index + 1, _chunkCount - index);
+        _chunks[index] = items;
+        _counts[index] = count;
+        _chunkCount++;
+    }
 }

@@ -97,7 +97,8 @@ public class AsofJoinOpTests
         return b.Build();
     }
 
-    private static Harness Build(AsofComparison cmp, bool left, Func<L, R, bool>? residual = null)
+    private static Harness Build(
+        AsofComparison cmp, bool left, Func<L, R, bool>? residual = null, IComparer<object>? timeOrder = null)
     {
         InputHandle<ZSet<L, Z64>>? li = null;
         InputHandle<ZSet<R, Z64>>? ri = null;
@@ -118,7 +119,8 @@ public class AsofJoinOpTests
                 ROrder.Instance,
                 (_, l, r) => new Out(l.Id, l.T, r.T, r.V),
                 left ? (_, l) => new Out(l.Id, l.T, null, null) : null,
-                residual is null ? null : (_, l, r) => residual(l, r));
+                residual is null ? null : (_, l, r) => residual(l, r),
+                timeOrder);
             oh = b.Output(joined);
         });
         return new Harness { Circuit = c, Left = li!, Right = ri!, Output = oh! };
@@ -236,6 +238,111 @@ public class AsofJoinOpTests
         var right = rights.Where((_, i) => i % 3 != 0).ToDictionary(r => r.Item1, r => r.Item2);
         var left = lefts.ToDictionary(l => l.Item1, l => l.Item2);
         Assert.Equal(Expected(left, right, AsofComparison.LessEqual, true, null), integrated);
+    }
+
+    [Theory]
+    [InlineData(AsofComparison.GreaterEqual, false)]
+    [InlineData(AsofComparison.Greater, false)]
+    [InlineData(AsofComparison.LessEqual, false)]
+    [InlineData(AsofComparison.Less, false)]
+    [InlineData(AsofComparison.GreaterEqual, true)]
+    [InlineData(AsofComparison.Greater, true)]
+    [InlineData(AsofComparison.LessEqual, true)]
+    [InlineData(AsofComparison.Less, true)]
+    public void BlocksOfRightRows_DeletedAndInsertedInOneTick_EqualTheRecomputation(AsofComparison cmp, bool withResidual)
+    {
+        // Nested ranges (a block deleted), adjacent ones (a block inserted), and both in one tick, in a scrambled order.
+        Func<L, R, bool>? residual = withResidual ? (l, r) => (l.Id + r.V) % 4 != 0 : null;
+        var h = Build(cmp, left: true, residual);
+        var left = new Dictionary<L, long>();
+        var right = new Dictionary<R, long>();
+        var integrated = new Dictionary<Out, long>();
+        var lefts = Enumerable.Range(0, 60).Select(i => (new L(1, (long)((i * 3) + 1), i), 1L)).ToList();
+        var rights = Enumerable.Range(0, 60).Where(i => i % 5 != 4).Select(i => (new R(1, (long)(i * 3), i), 1L)).ToList();
+        lefts.ForEach(x => Add(left, x.Item1, 1));
+        rights.ForEach(x => Add(right, x.Item1, 1));
+        Accumulate(integrated, h.Step(lefts, rights));
+        Assert.Equal(Expected(left, right, cmp, true, residual), integrated);
+
+        var random = new Random(3);
+        List<List<(R, long)>> ticks =
+        [
+            [.. rights.Where(x => x.Item1.T is >= 30 and < 120).Select(x => (x.Item1, -1L))],
+            [.. rights.Where(x => x.Item1.T is >= 30 and < 120).Select(x => (x.Item1, 1L))],
+            [
+                .. rights.Where(x => x.Item1.T is >= 60 and < 150).Select(x => (x.Item1, -1L)),
+                .. Enumerable.Range(0, 60).Where(i => i % 5 == 4).Select(i => (new R(1, (long)(i * 3), i), 1L)),
+                .. Enumerable.Range(0, 20).Select(i => (new R(1, (long)((i * 9) + 2), 100 + i), 1L)),
+            ],
+        ];
+        foreach (var tick in ticks)
+        {
+            var scrambled = tick.OrderBy(_ => random.Next()).ToList();
+            scrambled.ForEach(x => Add(right, x.Item1, x.Item2));
+            Accumulate(integrated, h.Step(right: scrambled));
+            Assert.Equal(Expected(left, right, cmp, true, residual), integrated);
+        }
+    }
+
+    [Fact]
+    public void ABlockOfRightRowsDeleted_PassesEachLeftRowOnce()
+    {
+        // 200 consecutive right rows deleted in one tick: their ranges nest, all ending at the next present time.
+        // Walking each one from its own start compared some 26,000 times; one sweep some 6,000.
+        var comparisons = new CountingTimeOrder();
+        var h = Build(AsofComparison.GreaterEqual, left: true, timeOrder: comparisons);
+        var rights = Enumerable.Range(0, 400).Select(i => (new R(1, (long)(i * 2), i), 1L)).ToList();
+        h.Step(left: Enumerable.Range(0, 400).Select(i => (new L(1, (long)((i * 2) + 1), i), 1L)).ToList(), right: rights);
+        comparisons.Count = 0;
+        var o = h.Step(right: rights.GetRange(100, 200).Select(x => (x.Item1, -1L)).ToList());
+        Assert.Equal(400, o.Count);
+        Assert.InRange(comparisons.Count, 1, 12_000);
+    }
+
+    [Fact]
+    public void AResidual_TestsOnlyTheRowsThatChanged()
+    {
+        // A residual nothing passes: every left row is padded. One right row inserted in the middle is a new candidate
+        // of the left rows after it, tested once each; matching each of them again scanned the right rows below it.
+        var tests = 0;
+        var h = Build(AsofComparison.GreaterEqual, left: true, residual: (l, _) =>
+        {
+            tests++;
+            return l.Id < 0;
+        });
+        h.Step(
+            left: Enumerable.Range(0, 200).Select(i => (new L(1, (long)((i * 3) + 1), i), 1L)).ToList(),
+            right: Enumerable.Range(0, 200).Select(i => (new R(1, (long)(i * 3), i), 1L)).ToList());
+        tests = 0;
+        Assert.True(h.Step(right: [(new R(1, 302, 999), 1)]).IsEmpty);
+        Assert.InRange(tests, 1, 200);
+
+        // A residual that passes: deleting a right row rescans only the left rows it was the match of.
+        h = Build(AsofComparison.GreaterEqual, left: true, residual: (l, r) =>
+        {
+            tests++;
+            return (l.Id + r.V) % 2 == 0;
+        });
+        h.Step(
+            left: Enumerable.Range(0, 200).Select(i => (new L(1, (long)((i * 3) + 1), i), 1L)).ToList(),
+            right: Enumerable.Range(0, 200).Select(i => (new R(1, (long)(i * 3), i), 1L)).ToList());
+        tests = 0;
+        var o = h.Step(right: [(new R(1, 300, 100), -1)]);
+        Assert.Equal(new Z64(-1), o.WeightOf(new Out(100, 301, 300, 100)));
+        Assert.Equal(new Z64(1), o.WeightOf(new Out(100, 301, 294, 98)));
+        Assert.Equal(2, o.Count);
+        Assert.InRange(tests, 1, 10);
+    }
+
+    private sealed class CountingTimeOrder : IComparer<object>
+    {
+        public int Count { get; set; }
+
+        public int Compare(object? x, object? y)
+        {
+            Count++;
+            return ((long)x!).CompareTo((long)y!);
+        }
     }
 
     [Theory]

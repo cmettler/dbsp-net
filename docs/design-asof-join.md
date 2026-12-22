@@ -8,8 +8,8 @@ Status: **built** (2026-12-22) on the branch `asof-join`. Decided with the user 
 - Bounded state under LATENESS is a later step.
 
 Reviewed on 2026-12-22. Fixed after it: the monotone columns under LATENESS, MATCH_CONDITION with USING, a written-out
-IS NOT DISTINCT FROM read as a key, and USING's right copies; the alias change and the known differences below are
-recorded.
+IS NOT DISTINCT FROM read as a key, the cost of a block of right rows and of a residual, the state per key, and USING's
+right copies; the alias change and the known differences below are recorded.
 
 The semantics were probed on DuckDB 2.0.1 (its CLI) and read in its source (`plan_joinref.cpp`, `bind_joinref.cpp`,
 `plan_asof_join.cpp`, `physical_asof_join.cpp`, the PEG grammar). Feldera's operator (`asof_join.rs`,
@@ -176,17 +176,32 @@ is highest and `-0.0 = 0.0`.
   matches, since they are derived.
 
 **A tick, per touched key.**
-1. Apply the right delta, recording the times at which a row's presence flipped.
+1. Apply the right delta, recording the rows whose presence flipped: turned present or absent.
 2. Each changed left row retracts its emitted output and is marked.
-3. For each flipped time s, re-match the left rows whose match can have changed.
-   - Without a residual, that is the rows in `[s, N(s))`, or `(s, N(s)]` when strict, where N(s) is the next present
-     right time after s in D. All of them take the last present right entry at or before s.
-   - With a residual, it is every row at or after s whose match does not lie after every flipped time.
+3. Re-match the left rows whose match can have changed.
+   - Without a residual, for each flipped time s, the rows in `[s, N(s))`, or `(s, N(s)]` when strict, where N(s) is
+     the next present right time after s in D. All of them take the last present right entry at or before s. The
+     flipped times are taken in order, each once, and a walk starts where the last one stopped when that is further.
+   - With a residual, each row at or after the first flipped entry: where its match M turned absent, it is matched
+     again from its own time down; otherwise it takes the last row turned present between M and its own time that
+     passes the residual, if there is one, and keeps M if not.
 4. The marked rows are matched and emitted.
 
 Why the range is enough, for `>=`: let s* be the greatest flipped time at or below a left time lt. If a present time
 lies in `(s*, lt]`, the old and the new right runs agree there, so the best is unchanged. Otherwise lt lies in
 `[s*, N(s*))`. The other comparisons are the mirror image.
+
+Why one sweep is enough: for consecutive flipped times s < s', either s' lies at or past N(s), so R(s') starts after
+every row of R(s), or s' lies inside R(s), before N(s). Then no right time in `(s, s']` is present, N(s') = N(s), and
+R(s') is the tail of R(s), whose rows take what R(s)'s take. So no row needs a second visit, and each left row of the
+key is passed at most once per tick. Walking each flipped time's range from its own start passed the rows of nested
+ranges again and again: a block of consecutive right rows deleted in one tick was quadratic in the block.
+
+Why the residual needs only the flipped rows: a left row's candidates are the present right rows of its prefix that
+pass the residual with it, and M is the last of them. After the tick they are the old ones, less the rows turned
+absent, plus the rows turned present that pass. Where M stayed present, every candidate turned absent lay before M and
+every row M beat stays beaten, so the new match is M or a row turned present after M. Only where M itself turned
+absent does the row scan the right run again.
 
 **Cost.** In the table, L_k and R_k are the key's left and right row counts, and A is the number of left rows
 re-matched.
@@ -198,12 +213,24 @@ re-matched.
 | a right row whose presence flips | O(log R_k + log L_k + A), with A the left rows of its range; one lookup for the whole range | at most 2A |
 | both sides appending in time | a new left row: one lookup, one output; a new right row past every left row: A = 0 | — |
 | a backfill before every left row of a key | A = L_k: inherent, since every match changes | 2 L_k |
-| with a residual | a flip scans the key's left rows after it; each re-match scans down until the residual holds | at most 2A |
+| with a residual | the flips walk the key's left rows after the first of them, each at two lookups among the flipped rows and one residual test per row turned present between its match and its time; a row whose match turned absent scans down until the residual holds | at most 2A |
+| a block of B right rows flipping in one tick | O(B log B) to order them, a lookup per distinct time, and each left row of the ranges passed once | at most 2A |
 
-**State size.** The state is managed. A structural row with 4 BIGINT columns costs about 200 to 230 bytes of state per
-row: about 72 bytes per left entry object (its row, time, weight and match), about 24 bytes per right slot, and the
-row objects themselves. That is roughly four times a block-held join trace. The state neither spills nor shrinks
-under LATENESS yet.
+Measured with the review's harnesses (Windows, Release, one key; the times vary by a factor of two between runs):
+- 40,000 rows a side, a block of 20,000 consecutive right rows deleted in one step: 4.7 s before the sweep, 0.16 to
+  0.2 s after; a block of 5,000: 0.39 s, then 0.07 s.
+- 10,000 rows a side, `ON l.k = r.k AND l.t >= r.t AND l.a + r.b = -1` (a residual nothing passes): one right row
+  inserted in the middle and deleted again, 3.3 s a step before, 2.5 ms after; one right row before every left row,
+  3.8 s, then 3.4 ms. At 20,000 rows a side: 14.5 s and 1.7 ms a step.
+
+**State size.** The state is managed. Where keys hold many rows, a structural row with 4 BIGINT columns costs about
+220 bytes of state: about 64 bytes per left entry object (its row, time, weight, match and stamp), 24 bytes per right
+slot, and the row objects themselves. That is roughly four times a block-held join trace. Each key costs about 420
+bytes more: its dictionary entry and key, the `KeyState`, two `OrderedRun`s with their chunk and count arrays, and
+each side's first chunk. Measured with one row a side per key (100,000 keys): 432 bytes per row structural and 330
+typed, against 302 and 167 for an equi-join of the same rows. The first version held each run's chunks and counts in
+two lists and started a chunk at four items: 580 and 514 bytes per row, some 700 bytes per key. The state neither
+spills nor shrinks under LATENESS yet.
 
 **Snapshots.**
 - The two integrals are saved as indexed Z-set traces, `left.arrows` and `right.arrows`.
@@ -241,7 +268,7 @@ under LATENESS yet.
 
 | Test | What it checks | Time (Windows, Release) |
 |---|---|---|
-| `AsofJoinOpTests` | hand cases (ties and deleting the winner, backfills, each comparison, duplicates, NULL times, the residual, both sides in one tick, a key across chunks), then every comparison × INNER/LEFT × residual against a recomputation after every tick of random histories; `OrderedRunTests` against a sorted list | < 1 s |
+| `AsofJoinOpTests` | hand cases (ties and deleting the winner, backfills, each comparison, duplicates, NULL times, the residual, both sides in one tick, a key across chunks, blocks of right rows turned absent and present in one tick in a scrambled order), then every comparison × INNER/LEFT × residual against a recomputation after every tick of random histories; the work a block takes (time comparisons) and a residual takes (residual tests); `OrderedRunTests` against a sorted list | < 1 s |
 | `AsofJoinTests` | DuckDB's rows for its probe data in every spelling, the plan the resolver builds, each refusal and its text, `asof` as a name and the alias hints, recursion and correlated subqueries; USING's right copies (`r.t`, `r.*`, GROUP BY) in the DuckDB, default and Feldera dialects; a written-out IS NOT DISTINCT FROM; LATENESS below a GROUP BY (the review's lat2) | < 1 s |
 | `MonotonicityAnalyzerTests` | the ASOF join's monotone columns: the keys, the left time under `>=` and `>` only and with both times' sources, nothing else | < 1 s |
 | `AsofJoinDuckDbTests` | after every step of random multiset histories with ties, duplicates and NULLs, DuckDB 2.0.1's rows on every path: as written, structural, spine, optimized, typed rows, parallel structural and parallel typed (W=2), program, parallel program, and the batch oracle. Each covers the four comparisons × INNER/LEFT over INTEGER, DOUBLE (NaN, -0.0, ±inf), DATE against TIMESTAMP, two DECIMALs and VARCHAR, with keys (nullable, NOT NULL, null-safe), without a key, with a residual and with one-side conjuncts. The tie-insensitive columns must equal DuckDB's ASOF; the whole rows must equal DuckDB's LATERAL statement of DbspNet's tie rule. Also USING, Feldera's spelling, expressions, an aggregate over the join, a chain over a CTE, and a join on the join's output | about 40 s |
@@ -250,8 +277,10 @@ under LATENESS yet.
 | `ParallelReshardTests` | a keyed and a keyless ASOF join, re-sharded 2→3 and 3→2 | within the existing run |
 
 Mutants (`tests/mutants/core.toml`, `tests/mutants/sql.toml`) undo the semantic rules one at a time:
-- the tie order, strictness, the range end, presence, the stored match, the marked rows, the residual's pruning, the
-  restored matches and a NULL left time's padding;
+- the tie order, strictness, the range end, presence, the stored match, the marked rows, the restored matches and a
+  NULL left time's padding;
+- the sweep over the flipped times (their order, a walk that goes back), the residual's re-match of a row whose
+  match turned absent, its strictness and its order among the rows turned present;
 - the resolver's LEFT gate, the operand flip, USING's inequality and its right copies, IS NOT DISTINCT FROM's
   operands, and MATCH_CONDITION with USING;
 - the monotone columns under LATENESS (the right side's, the left time under `<=`, the left time's sources);

@@ -40,17 +40,19 @@ public enum AsofComparison
 /// times at or before its own in D, strictly before for <c>&gt;</c> and <c>&lt;</c>) and its match is the last
 /// present entry of that prefix: the best time, and among its rows the greatest. Each left entry also holds
 /// the match it was last emitted with, so a retraction never recomputes it.</para>
-/// <para><b>A tick, per touched key.</b> The right delta is applied first, recording the times at which a row's
-/// presence flipped. The left delta retracts each changed left row's emitted output and marks the row to be
-/// matched again. Then, for each flipped time s, the left rows whose match can have changed are matched again:
-/// without a residual those in <c>[s, N(s))</c> (<c>(s, N(s)]</c> when strict), N(s) the next present right time
-/// after s, all of which take the last present right entry at or before s; with one, every row at or after s
-/// (after s when strict) whose match does not lie after every flipped time. Last, the marked left rows are
-/// matched and emitted. Outside those ranges a left row's candidates did not change below its best, so neither
-/// did its match (the proof is in the design).</para>
+/// <para><b>A tick, per touched key.</b> The right delta is applied first, recording the rows whose presence
+/// flipped. The left delta retracts each changed left row's emitted output and marks the row to be matched again.
+/// Then the left rows whose match can have changed are matched again. Without a residual, for each flipped time s,
+/// those in <c>[s, N(s))</c> (<c>(s, N(s)]</c> when strict), N(s) the next present right time after s, all of which
+/// take the last present right entry at or before s; the flipped times are taken in order and no row is passed
+/// twice. With one, each row at or after the first flipped entry whose match turned absent is matched again, and
+/// each other one takes the last row turned present between its match and its time that passes the residual, if
+/// any. Last, the marked left rows are matched and emitted. Outside those rows a left row's candidates did not
+/// change above its match, so neither did the match (the proof is in the design).</para>
 /// <para><b>Cost.</b> A left change is one lookup; a right change whose presence flips re-matches the left rows
-/// of its range, at one lookup for the whole range. A residual makes a flip scan the key's left rows after it
-/// and each re-match scan down until the residual holds.</para>
+/// of its range, at one lookup for the whole range. A residual makes a flip walk the key's left rows after it, at
+/// two lookups among the flipped rows each and one residual test per row turned present above its match; a row
+/// whose match turned absent scans down until the residual holds.</para>
 /// </remarks>
 internal sealed class AsofJoinOp<TKey, TLeft, TRight, TOut> : IOperator, ISnapshotable, IIntrospectable
     where TKey : notnull
@@ -61,9 +63,9 @@ internal sealed class AsofJoinOp<TKey, TLeft, TRight, TOut> : IOperator, ISnapsh
     private const string LeftFile = "left.arrows";
     private const string RightFile = "right.arrows";
 
-    // Per entry besides the row: a left entry's object (header, row, time, weight, match, stamps), a right
+    // Per entry besides the row: a left entry's object (header, row, time, weight, match, stamp), a right
     // entry's slot. A ranking estimate for the memory report, not a measurement.
-    private const int LeftEntryBytes = 72 + MemoryEstimate.DefaultEntryBytes;
+    private const int LeftEntryBytes = 64 + MemoryEstimate.DefaultEntryBytes;
     private const int RightEntryBytes = 24 + MemoryEstimate.DefaultEntryBytes;
 
     private readonly Stream<IndexedZSet<TKey, TLeft, Z64>> _leftIn;
@@ -85,7 +87,10 @@ internal sealed class AsofJoinOp<TKey, TLeft, TRight, TOut> : IOperator, ISnapsh
     private readonly IIndexedZSetTraceCodec<TKey, TRight, Z64>? _rightCodec;
 
     private readonly Dictionary<TKey, KeyState> _keys;
-    private readonly List<object> _flipped = [];
+    private readonly List<Flip> _flipped = [];
+    private readonly List<Flip> _added = [];
+    private readonly List<Flip> _removed = [];
+    private readonly FlipOrder _flipOrder;
     private readonly List<LeftEntry> _marked = [];
     private int _tick;
     private long _leftRows;
@@ -126,6 +131,7 @@ internal sealed class AsofJoinOp<TKey, TLeft, TRight, TOut> : IOperator, ISnapsh
         _leftCodec = leftCodec;
         _rightCodec = rightCodec;
         _keys = new Dictionary<TKey, KeyState>(keyComparer);
+        _flipOrder = new FlipOrder(this);
     }
 
     /// <summary>Keys held (tests).</summary>
@@ -206,7 +212,7 @@ internal sealed class AsofJoinOp<TKey, TLeft, TRight, TOut> : IOperator, ISnapsh
         _output.SetCurrent(result);
     }
 
-    // A right row's weight changes; record its time when its presence (weight > 0) flips.
+    // A right row's weight changes; record it when its presence (weight > 0) flips.
     private void ApplyRight(KeyState state, TRight row, long w)
     {
         if (w == 0 || _rightTime(row) is not { } time)
@@ -237,7 +243,7 @@ internal sealed class AsofJoinOp<TKey, TLeft, TRight, TOut> : IOperator, ISnapsh
 
         if ((old > 0) != (old + w > 0))
         {
-            _flipped.Add(time);
+            _flipped.Add(new Flip(time, row, old + w > 0));
         }
     }
 
@@ -283,16 +289,44 @@ internal sealed class AsofJoinOp<TKey, TLeft, TRight, TOut> : IOperator, ISnapsh
         _marked.Add(created);
     }
 
-    // No residual: the left rows each flipped time s can reach, [s, N(s)) or (s, N(s)] in D, take the last
+    // No residual: the left rows each flipped time s can reach, R(s) = [s, N(s)) or (s, N(s)] in D, take the last
     // present right entry at or before s.
+    //
+    // The flipped times are taken in D, each once, and a walk never goes back: it starts where the last one stopped
+    // when that is further. Nothing is lost. For consecutive flipped times s < s', either s' lies at or past N(s), so
+    // R(s') starts after every row of R(s); or s' lies inside R(s), before N(s), so no right time in (s, s'] is
+    // present: then N(s') = N(s), R(s') is the tail of R(s), and its rows take what R(s)'s take, the last present
+    // entry at or before s. The rows of R(s') that the walk over R(s) passed are re-matched already. So each left row
+    // of the key is passed at most once per tick, at a lookup per distinct flipped time; a walk per flipped time
+    // passed the rows of nested ranges again and again, quadratic in a block of consecutive right rows deleted in one
+    // tick.
     private void Rematch(ZSetBuilder<TOut, Z64> output, TKey key, KeyState state)
     {
-        foreach (var s in _flipped)
+        if (_flipped.Count > 1)
         {
-            var next = NextPresentTime(state.Right, s);
-            var (has, match) = Floor(key, state.Right, s, strict: false, left: default, useResidual: false);
-            var run = state.Left;
+            _flipped.Sort(_flipOrder);
+        }
+
+        var run = state.Left;
+        var walked = run.Start;
+        object? previous = null;
+        foreach (var flip in _flipped)
+        {
+            var s = flip.Time;
+            if (previous is not null && CompareTimes(s, previous) == 0)
+            {
+                continue;
+            }
+
+            previous = s;
             var p = _strict ? run.UpperBound(new LeftTime(this, s)) : run.LowerBound(new LeftTime(this, s));
+            if (p.Precedes(walked))
+            {
+                p = walked;
+            }
+
+            var next = NextPresentTime(state.Right, s);
+            (bool Has, TRight? Match)? floor = null;
             for (; !run.IsEnd(p); run.Next(ref p))
             {
                 var entry = run.At(p);
@@ -305,36 +339,42 @@ internal sealed class AsofJoinOp<TKey, TLeft, TRight, TOut> : IOperator, ISnapsh
                     }
                 }
 
-                if (entry.Marked == _tick || entry.Visited == _tick)
+                if (entry.Marked == _tick)
                 {
                     continue;
                 }
 
-                entry.Visited = _tick;
-                Rematched(output, key, entry, has, match);
+                floor ??= Floor(key, state.Right, s, strict: false, left: default, useResidual: false);
+                Rematched(output, key, entry, floor.Value.Has, floor.Value.Match);
             }
+
+            walked = p;
         }
     }
 
-    // A residual: a flipped right row can be the match of any left row at or after its time; a left row
-    // whose match lies after every flipped time keeps it (only flipped rows changed, all before its match).
+    // A residual. A left row's candidates are the present right rows of its prefix that pass the residual with it,
+    // and its match M is the last of them. After the tick they are the old ones, less the rows turned absent, plus
+    // the rows turned present that pass. Where M stayed present, the candidates turned absent lay before it, and the
+    // rows it beat stay beaten: the new match is the last row turned present after M within the prefix that passes
+    // the residual, or M. Where M turned absent, the row is matched again from its own time down, as a new row is. Only
+    // the left rows at or after the first flipped entry can be touched. Each costs two lookups among the flipped rows
+    // and one residual test per row turned present between its match and its time; matching every row there again
+    // scanned the right run below each, O(L_k × R_k) for one right row inserted in the middle.
     private void RematchWithResidual(ZSetBuilder<TOut, Z64> output, TKey key, KeyState state)
     {
-        var first = _flipped[0];
-        var last = _flipped[0];
-        foreach (var s in _flipped)
+        if (_flipped.Count > 1)
         {
-            if (CompareTimes(s, first) < 0)
-            {
-                first = s;
-            }
-
-            if (CompareTimes(s, last) > 0)
-            {
-                last = s;
-            }
+            _flipped.Sort(_flipOrder);
         }
 
+        _added.Clear();
+        _removed.Clear();
+        foreach (var flip in _flipped)
+        {
+            (flip.Present ? _added : _removed).Add(flip);
+        }
+
+        var first = _flipped[0].Time;
         var run = state.Left;
         var p = _strict ? run.UpperBound(new LeftTime(this, first)) : run.LowerBound(new LeftTime(this, first));
         for (; !run.IsEnd(p); run.Next(ref p))
@@ -345,14 +385,90 @@ internal sealed class AsofJoinOp<TKey, TLeft, TRight, TOut> : IOperator, ISnapsh
                 continue;
             }
 
-            if (entry.HasMatch && _rightTime(entry.Match!) is { } matchTime && CompareTimes(matchTime, last) > 0)
+            var matchTime = entry.HasMatch ? _rightTime(entry.Match!) : null;
+            if (matchTime is not null && IsFlipped(_removed, matchTime, entry.Match!))
             {
+                var (has, match) = Match(key, state, entry.Row, entry.Time);
+                Rematched(output, key, entry, has, match);
                 continue;
             }
 
-            var (has, match) = Match(key, state, entry.Row, entry.Time);
-            Rematched(output, key, entry, has, match);
+            if (LastAddedCandidate(key, entry, matchTime) is { Has: true } better)
+            {
+                Rematched(output, key, entry, true, better.Match);
+            }
         }
+
+        _added.Clear();
+        _removed.Clear();
+    }
+
+    // The last row turned present that is a candidate of a left entry: within its prefix, after its match M (at
+    // matchTime) when it has one, and passing the residual with it.
+    private (bool Has, TRight? Match) LastAddedCandidate(TKey key, LeftEntry entry, object? matchTime)
+    {
+        // The rows turned present within the prefix: at or before the left time in D, before it when strict.
+        int lo = 0, hi = _added.Count;
+        while (lo < hi)
+        {
+            var mid = (lo + hi) >>> 1;
+            var c = CompareTimes(_added[mid].Time, entry.Time);
+            if (_strict ? c < 0 : c <= 0)
+            {
+                lo = mid + 1;
+            }
+            else
+            {
+                hi = mid;
+            }
+        }
+
+        for (var i = lo - 1; i >= 0; i--)
+        {
+            var flip = _added[i];
+            if (matchTime is not null && _flipOrder.Compare(flip, matchTime, entry.Match!) < 0)
+            {
+                break;
+            }
+
+            if (_residual!(key, entry.Row, flip.Row))
+            {
+                return (true, flip.Row);
+            }
+        }
+
+        return (false, default);
+    }
+
+    // Whether the right entry (time, row) is among the flips, sorted in the right run's order.
+    private bool IsFlipped(List<Flip> flips, object time, TRight row)
+    {
+        if (flips.Count == 0 || CompareTimes(time, flips[0].Time) < 0 || CompareTimes(time, flips[^1].Time) > 0)
+        {
+            return false;
+        }
+
+        int lo = 0, hi = flips.Count - 1;
+        while (lo <= hi)
+        {
+            var mid = (lo + hi) >>> 1;
+            var c = _flipOrder.Compare(flips[mid], time, row);
+            if (c == 0)
+            {
+                return true;
+            }
+
+            if (c < 0)
+            {
+                lo = mid + 1;
+            }
+            else
+            {
+                hi = mid - 1;
+            }
+        }
+
+        return false;
     }
 
     private void Rematched(ZSetBuilder<TOut, Z64> output, TKey key, LeftEntry entry, bool has, TRight? match)
@@ -560,9 +676,28 @@ internal sealed class AsofJoinOp<TKey, TLeft, TRight, TOut> : IOperator, ISnapsh
         public bool HasMatch;
         public TRight? Match;
 
-        // The tick it was marked to be matched again in, and the tick a flipped range last re-matched it in.
+        // The tick it was marked to be matched again in.
         public int Marked;
-        public int Visited;
+    }
+
+    // A right row whose presence flipped in this tick: its time, the row, and whether it is present now.
+    private readonly struct Flip(object time, TRight row, bool present)
+    {
+        public readonly object Time = time;
+        public readonly TRight Row = row;
+        public readonly bool Present = present;
+    }
+
+    // Flips in the right run's order: time in D, then the right row.
+    private sealed class FlipOrder(AsofJoinOp<TKey, TLeft, TRight, TOut> op) : IComparer<Flip>
+    {
+        public int Compare(Flip x, Flip y) => Compare(x, y.Time, y.Row);
+
+        public int Compare(Flip x, object time, TRight row)
+        {
+            var c = op.CompareTimes(x.Time, time);
+            return c != 0 ? c : op._rightOrder.Compare(x.Row, row);
+        }
     }
 
     // Probes: an entry against a (time, row) or a time, in D.
