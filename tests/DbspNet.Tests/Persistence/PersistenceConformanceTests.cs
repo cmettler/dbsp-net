@@ -294,6 +294,7 @@ public class PersistenceConformanceTests : IDisposable
                               "re-sharded, and continues it against the serial program",
             ["PartitionedTopKOp"] = "the Legacy state arm (PartitionedTopKStateMode); the default is " +
                                     "PartitionedTopKCompactOp. PartitionedTopKSnapshotTests restores across both arms",
+            ["AsofJoinOp"] = "not yet reachable from SQL (docs/design-asof-join.md); the SQL step adds its shapes",
         };
 
         var snapshotable = typeof(RootCircuit).Assembly
