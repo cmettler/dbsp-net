@@ -39,7 +39,7 @@ namespace DbspNet.Sql.TypeSystem;
 /// The four-argument form, with flags, is PostgreSQL's in both. Decided 2026-12-10; the resolver
 /// stamps it on the call (<c>ResolvedFunctionCall.Dialect</c>).</description></item>
 /// <item><description><b><c>CAST(DOUBLE / REAL / BOOLEAN AS VARCHAR)</c>:</b> the text.
-/// <see cref="Default"/> and <see cref="Feldera"/> write it as Feldera does (ryu: <c>1e-5</c>,
+/// <see cref="Default"/> and <see cref="Feldera"/> write it as Feldera does (ryu: <c>0.00001</c>, <c>1e-6</c>,
 /// <c>1e300</c>, <c>NaN</c>; <c>TRUE</c>); <see cref="DuckDb"/> as DuckDB does (fmt: <c>1e-05</c>,
 /// <c>1e+300</c>, <c>nan</c>, an exponent from 10^16 and below 0.0001; <c>true</c>). The resolver
 /// stamps it on the cast (<c>ResolvedCast.DuckDbText</c>).</description></item>
