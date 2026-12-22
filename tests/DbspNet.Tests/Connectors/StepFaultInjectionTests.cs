@@ -620,6 +620,7 @@ public sealed class StepFaultInjectionTests : IDisposable
             ["PartitionedTopKOp"] = "the Legacy state arm of PartitionedTopKStateMode, off by default; its step and state are the compact op's",
             ["PartitionedTopKNarrowOp"] = "a narrowed variant the planner picks by shape, not selectable from SQL directly",
             ["DelayOp"] = "the z^-1 primitive; no SQL plan builds it (integration and differentiation are their own operators)",
+            ["AsofJoinOp"] = "not yet reachable from SQL (docs/design-asof-join.md); the SQL step adds its case",
         };
 
         var kinds = typeof(RootCircuit).Assembly.GetTypes()
