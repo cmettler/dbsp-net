@@ -6508,3 +6508,39 @@ replace = "        SqlDialectMode.IsFeldera ? null"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests"
 expect  = "killed"
 
+# FLOAT: a REAL under DuckDB's dialect, as DuckDB 2.0.1's FLOAT...
+[[mutant]]
+id      = "duckdb-float-a-double"
+file    = "src/DbspNet.Sql/Parser/Parser.cs"
+find    = 'return ParseFloatPrecision() ?? new SqlTypeSpec(SqlDialectMode.IsDuckDb ? "REAL" : "DOUBLE PRECISION");'
+replace = 'return ParseFloatPrecision() ?? new SqlTypeSpec("DOUBLE PRECISION");'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.DialectDefaultsDuckDbTests"
+expect  = "killed"
+
+# ...a DOUBLE PRECISION in the other dialects, as PostgreSQL's and Calcite's...
+[[mutant]]
+id      = "float-a-real-in-the-default-dialect"
+file    = "src/DbspNet.Sql/Parser/Parser.cs"
+find    = 'return ParseFloatPrecision() ?? new SqlTypeSpec(SqlDialectMode.IsDuckDb ? "REAL" : "DOUBLE PRECISION");'
+replace = 'return ParseFloatPrecision() ?? new SqlTypeSpec(!SqlDialectMode.IsFeldera ? "REAL" : "DOUBLE PRECISION");'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests"
+expect  = "killed"
+
+# ...FLOAT(p) a REAL up to 24 bits, a DOUBLE PRECISION from 25...
+[[mutant]]
+id      = "float-precision-25-a-real"
+file    = "src/DbspNet.Sql/Parser/Parser.cs"
+find    = '            <= 24 => new SqlTypeSpec("REAL"),'
+replace = '            <= 25 => new SqlTypeSpec("REAL"),'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.DialectDefaultsDuckDbTests"
+expect  = "killed"
+
+# ...and FLOAT4 a REAL
+[[mutant]]
+id      = "float4-a-double"
+file    = "src/DbspNet.Sql/Parser/Parser.cs"
+find    = 'return new SqlTypeSpec(t.Text == "float4" ? "REAL" : "DOUBLE PRECISION");'
+replace = 'return new SqlTypeSpec("DOUBLE PRECISION");'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbValuesTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.DialectDefaultsDuckDbTests"
+expect  = "killed"
+

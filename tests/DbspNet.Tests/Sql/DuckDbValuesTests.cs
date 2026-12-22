@@ -21,8 +21,8 @@ namespace DbspNet.Tests.Sql;
 /// <c>right</c> and <c>second</c>; an aggregate's argument computed only where its FILTER holds (2026-12-21, DuckDB's rows
 /// where it does not compute the argument for a row the filter drops); the cast checks of an
 /// aggregate query's SELECT list in every dialect; and text beside a number, which issue #116's list found refused
-/// (2026-12-22): cast to the number's type in an equality, and a string literal in an order. The other dialects keep
-/// their behaviour. Every result is computed on
+/// (2026-12-22): cast to the number's type in an equality, and a string literal in an order; and DuckDB's FLOAT, a REAL.
+/// The other dialects keep their behaviour. Every result is computed on
 /// six engines (the typed-first query, the structural, spine and optimized ones, the batch oracle, and a program), which
 /// must agree. Random histories against DuckDB are in <c>EndToEnd/DuckDbTypesDuckDbTests</c>.
 /// </summary>
@@ -765,4 +765,49 @@ public class DuckDbValuesTests
         Assert.Contains("are not comparable", Refusal("SELECT k FROM t WHERE i < '3'", dialect), StringComparison.Ordinal);
         Assert.Contains("are not comparable", Refusal("SELECT k FROM t WHERE s IN (1, 2)", dialect), StringComparison.Ordinal);
     }
+
+    // ---- FLOAT (issue #116's list, 2026-12-22) ----
+
+    /// <summary>DuckDB 2.0.1's FLOAT and FLOAT4 are its 4-byte FLOAT, DbspNet's REAL, under its dialect; FLOAT8, DOUBLE and
+    /// DOUBLE PRECISION its DOUBLE; FLOAT(p) a REAL for p from 1 to 24 and a DOUBLE from 25 to 53, in every dialect, as in
+    /// PostgreSQL. A bare FLOAT stays a DOUBLE PRECISION in the other dialects, as in PostgreSQL and Calcite.</summary>
+    [Theory]
+    [InlineData("CAST(i AS FLOAT)", SqlDialect.DuckDb, "REAL")]
+    [InlineData("CAST(i AS FLOAT4)", SqlDialect.DuckDb, "REAL")]
+    [InlineData("CAST(i AS REAL)", SqlDialect.DuckDb, "REAL")]
+    [InlineData("i::float", SqlDialect.DuckDb, "REAL")]
+    [InlineData("CAST(i AS FLOAT(1))", SqlDialect.DuckDb, "REAL")]
+    [InlineData("CAST(i AS FLOAT(24))", SqlDialect.DuckDb, "REAL")]
+    [InlineData("CAST(i AS FLOAT(25))", SqlDialect.DuckDb, "DOUBLE PRECISION")]
+    [InlineData("CAST(i AS FLOAT(53))", SqlDialect.DuckDb, "DOUBLE PRECISION")]
+    [InlineData("CAST(i AS FLOAT8)", SqlDialect.DuckDb, "DOUBLE PRECISION")]
+    [InlineData("CAST(i AS DOUBLE)", SqlDialect.DuckDb, "DOUBLE PRECISION")]
+    [InlineData("CAST(i AS DOUBLE PRECISION)", SqlDialect.DuckDb, "DOUBLE PRECISION")]
+    [InlineData("CAST(i AS FLOAT)", SqlDialect.Default, "DOUBLE PRECISION")]
+    [InlineData("CAST(i AS FLOAT)", SqlDialect.Feldera, "DOUBLE PRECISION")]
+    [InlineData("CAST(i AS FLOAT4)", SqlDialect.Default, "REAL")]
+    [InlineData("CAST(i AS FLOAT8)", SqlDialect.Feldera, "DOUBLE PRECISION")]
+    [InlineData("CAST(i AS FLOAT(24))", SqlDialect.Default, "REAL")]
+    [InlineData("CAST(i AS FLOAT(25))", SqlDialect.Feldera, "DOUBLE PRECISION")]
+    public void FloatTypeNames(string expression, SqlDialect dialect, string type) => Assert.Equal(type, TypeOf(expression, dialect));
+
+    /// <summary>Under DuckDB's dialect a FLOAT holds DuckDB's 4-byte values, a column so declared too.</summary>
+    [Fact]
+    public void AFloat_UnderDuckDb_HoldsAReal()
+    {
+        Assert.Equal("0.10000000149011612", One("CAST(CAST(0.1 AS FLOAT) AS DOUBLE)"));
+        Assert.Equal("16777216", One("CAST(CAST(16777217 AS FLOAT) AS BIGINT)"));
+        Assert.Equal("0.1", One("CAST(CAST(0.1 AS FLOAT) AS VARCHAR)"));
+        var program = SqlProgram.Compile(
+            ["CREATE TABLE x (a FLOAT, b FLOAT4, c FLOAT8, d FLOAT(10), e FLOAT(40))", "CREATE VIEW v AS SELECT * FROM x"],
+            new HashSet<string>(["v"]), dialect: SqlDialect.DuckDb);
+        Assert.Equal(["REAL", "REAL", "DOUBLE PRECISION", "REAL", "DOUBLE PRECISION"], program.Outputs["v"].Schema.Columns.Select(c => c.Type.Name));
+    }
+
+    /// <summary>A FLOAT's precision outside 1 to 53 bits is refused with PostgreSQL's and DuckDB's message.</summary>
+    [Theory]
+    [InlineData("FLOAT(0)", "precision for type float must be at least 1 bit")]
+    [InlineData("FLOAT(54)", "precision for type float must be less than 54 bits")]
+    public void AFloatsPrecision_OutOfRange_IsRefused(string type, string message) =>
+        Assert.Contains(message, Assert.IsType<DbspNet.Sql.Parser.ParseException>(Record.Exception(() => Plan($"SELECT CAST(i AS {type}) FROM t", SqlDialect.DuckDb))).Message, StringComparison.Ordinal);
 }

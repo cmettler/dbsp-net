@@ -14,6 +14,8 @@ namespace DbspNet.Tests.EndToEnd;
 /// filter and an ordered aggregate. Text beside a number: DuckDB casts the text to the number's type in an equality
 /// (<c>=</c>, <c>&lt;&gt;</c>, <c>IS DISTINCT FROM</c>, a simple CASE, an IN list, a join's ON, a correlated subquery's
 /// equality, a HAVING), and a string literal so in an order too (<c>v &lt; '2'</c>, <c>BETWEEN</c>); DbspNet refused both.
+/// <c>FLOAT</c>: DuckDB's is a 4-byte FLOAT, DbspNet's REAL (a DOUBLE PRECISION before); <c>FLOAT4</c>, <c>FLOAT8</c> and
+/// <c>FLOAT(p)</c> as DuckDB reads them.
 /// </summary>
 [Trait("Category", OracleDepth.Category)]
 public class DialectDefaultsDuckDbTests
@@ -45,6 +47,14 @@ public class DialectDefaultsDuckDbTests
         { "having", "SELECT g, COUNT(*) FROM a GROUP BY g HAVING CAST(MAX(v) AS VARCHAR) = g" },
     };
 
+    public static TheoryData<string, string> FloatQueries => new()
+    {
+        { "float-type-names", "SELECT g, v, CAST(v AS FLOAT) / 3, CAST(v AS FLOAT4) / 3, CAST(v AS FLOAT8) / 3, CAST(v AS FLOAT(24)) / 3, CAST(v AS FLOAT(25)) / 3, " +
+            "CAST(CAST(v AS FLOAT) / 3 AS VARCHAR), CAST(CAST(v AS FLOAT) / 3 AS DOUBLE), v::float / 7 FROM a" },
+        { "float-aggregates", "SELECT g, SUM(CAST(v AS FLOAT) / 3), MIN(CAST(v AS FLOAT) / 3), MAX(v::float4 / 7) FROM a GROUP BY g" },
+        { "float-comparisons", "SELECT g, v, CAST(v AS FLOAT) / 10 = 0.1, CAST(v AS FLOAT) / 10 + CAST(0.2 AS FLOAT) = 0.3 FROM a" },
+    };
+
     [Theory]
     [MemberData(nameof(NullOrderQueries))]
     public void NullOrder_EveryStep_EqualsDuckDb(string name, string sql) =>
@@ -53,5 +63,10 @@ public class DialectDefaultsDuckDbTests
     [Theory]
     [MemberData(nameof(TextBesideANumberQueries))]
     public void TextBesideANumber_EveryStep_EqualsDuckDb(string name, string sql) =>
+        OuterJoinFiltersDuckDbTests.EveryStep(name, sql, SqlDialect.DuckDb);
+
+    [Theory]
+    [MemberData(nameof(FloatQueries))]
+    public void Float_EveryStep_EqualsDuckDb(string name, string sql) =>
         OuterJoinFiltersDuckDbTests.EveryStep(name, sql, SqlDialect.DuckDb);
 }

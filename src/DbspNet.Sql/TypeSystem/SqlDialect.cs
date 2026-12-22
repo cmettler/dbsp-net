@@ -251,6 +251,13 @@ namespace DbspNet.Sql.TypeSystem;
 /// casts <c>' 010 '</c> to 10.0 where DuckDB's <c>DECIMAL(2,1)</c> raises; a literal that is no number raises when a
 /// row reaches it, where DuckDB folds it and raises when it binds. Other types DuckDB casts text to in an equality
 /// (BOOLEAN, DATE, TIME, TIMESTAMP, INTERVAL) are not built.</description></item>
+/// <item><description><c>FLOAT</c>. DuckDB 2.0.1's <c>FLOAT</c> is its 4-byte <c>FLOAT</c> (<c>typeof</c> says so; also
+/// <c>FLOAT4</c> and <c>REAL</c>), so under <see cref="DuckDb"/> it is DbspNet's REAL; the parser read it as a DOUBLE
+/// PRECISION, PostgreSQL's and Calcite's, which the other dialects keep. In every dialect <c>FLOAT4</c> is a REAL and
+/// <c>FLOAT8</c> a DOUBLE PRECISION, and <c>FLOAT(p)</c> a REAL for p from 1 to 24 and a DOUBLE PRECISION from 25 to 53,
+/// PostgreSQL's and DuckDB's rule, with their messages for another p (<c>precision for type float must be at least 1
+/// bit</c>, <c>… must be less than 54 bits</c>); they were parse errors. <c>FLOAT4(p)</c>, <c>FLOAT8(p)</c> and
+/// <c>DOUBLE(p)</c>, which DuckDB refuses, stay parse errors.</description></item>
 /// </list></description></item>
 /// </list>
 /// <para>The first two were found by the TPC-DI re-validation against Feldera (issue #6), AVG by
@@ -280,7 +287,7 @@ public enum SqlDialect
     /// STRUCT, TIMESTAMP - DATE, ROUND's precision and rounding, cast messages, STRUCT field names as written, a set
     /// operation's common DECIMAL type, a CASE's STRUCT names, untyped NULL arguments and a JOIN USING's columns; NULLs
     /// last in both directions where neither the query nor the caller says otherwise; text cast to a number beside it in
-    /// an equality, and a string literal in any comparison.</summary>
+    /// an equality, and a string literal in any comparison; and FLOAT a REAL.</summary>
     DuckDb,
 }
 
