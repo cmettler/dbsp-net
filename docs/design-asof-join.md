@@ -229,8 +229,9 @@ slot, and the row objects themselves. That is roughly four times a block-held jo
 bytes more: its dictionary entry and key, the `KeyState`, two `OrderedRun`s with their chunk and count arrays, and
 each side's first chunk. Measured with one row a side per key (100,000 keys): 432 bytes per row structural and 330
 typed, against 302 and 167 for an equi-join of the same rows. The first version held each run's chunks and counts in
-two lists and started a chunk at four items: 580 and 514 bytes per row, some 700 bytes per key. The state neither
-spills nor shrinks under LATENESS yet.
+two lists and started a chunk at four items: 580 and 514 bytes per row, some 700 bytes per key. A tick's scratch
+lists (the rows that flipped, the left rows marked) are emptied after it, and one a burst grew past 1,024 entries is
+released, so a large tick leaves no buffer behind. The state neither spills nor shrinks under LATENESS yet.
 
 **Snapshots.**
 - The two integrals are saved as indexed Z-set traces, `left.arrows` and `right.arrows`.

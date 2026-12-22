@@ -68,6 +68,9 @@ internal sealed class AsofJoinOp<TKey, TLeft, TRight, TOut> : IOperator, ISnapsh
     private const int LeftEntryBytes = 64 + MemoryEstimate.DefaultEntryBytes;
     private const int RightEntryBytes = 24 + MemoryEstimate.DefaultEntryBytes;
 
+    // The most entries a tick's scratch list keeps between ticks; one a burst grew past it goes back to empty.
+    private const int ScratchKept = 1024;
+
     private readonly Stream<IndexedZSet<TKey, TLeft, Z64>> _leftIn;
     private readonly Stream<IndexedZSet<TKey, TRight, Z64>> _rightIn;
     private readonly Stream<ZSet<TOut, Z64>> _output;
@@ -205,11 +208,23 @@ internal sealed class AsofJoinOp<TKey, TLeft, TRight, TOut> : IOperator, ISnapsh
             }
         }
 
-        _flipped.Clear();
-        _marked.Clear();
+        Release(_flipped);
+        Release(_added);
+        Release(_removed);
+        Release(_marked);
         var result = output.Build();
         _lastOutputSize = result.Count;
         _output.SetCurrent(result);
+    }
+
+    // A scratch list emptied for the next tick; a burst's capacity is not kept as state.
+    private static void Release<T>(List<T> scratch)
+    {
+        scratch.Clear();
+        if (scratch.Capacity > ScratchKept)
+        {
+            scratch.TrimExcess();
+        }
     }
 
     // A right row's weight changes; record it when its presence (weight > 0) flips.
@@ -606,7 +621,7 @@ internal sealed class AsofJoinOp<TKey, TLeft, TRight, TOut> : IOperator, ISnapsh
             }
         }
 
-        _flipped.Clear();
+        Release(_flipped);
         foreach (var (key, group) in left)
         {
             var state = StateOf(key);
