@@ -25,7 +25,7 @@ namespace DbspNet.Core.Circuit.Operators;
 /// the barrier, then reads its column (every worker's shard) and unions. A given
 /// input row lives on exactly one worker, so the union never double-counts.</para>
 /// </remarks>
-internal sealed class BroadcastExchangeOp<TRow, TWeight> : IOperator
+internal sealed class BroadcastExchangeOp<TRow, TWeight> : ExchangingOperator<IReadOnlyList<KeyValuePair<TRow, TWeight>>>
     where TRow : notnull
     where TWeight : struct, IZRing<TWeight>
 {
@@ -34,7 +34,6 @@ internal sealed class BroadcastExchangeOp<TRow, TWeight> : IOperator
     private readonly ExchangeCoordinator<IReadOnlyList<KeyValuePair<TRow, TWeight>>> _coordinator;
     private readonly int _worker;
     private readonly int _workers;
-    private readonly CancellationToken _abort;
 
     internal BroadcastExchangeOp(
         Stream<ZSet<TRow, TWeight>> input,
@@ -42,17 +41,24 @@ internal sealed class BroadcastExchangeOp<TRow, TWeight> : IOperator
         ExchangeCoordinator<IReadOnlyList<KeyValuePair<TRow, TWeight>>> coordinator,
         int worker,
         CancellationToken abort)
+        : base(coordinator, worker, abort)
     {
         _input = input;
         _output = output;
         _coordinator = coordinator;
         _worker = worker;
         _workers = coordinator.Workers;
-        _abort = abort;
     }
 
-    public void Step()
+    protected override bool HasPhases => false;
+
+    public override void Send()
     {
+        if (SendsNothing(_input.Current.IsEmpty))
+        {
+            return;
+        }
+
         var workers = _workers;
         var profile = StepProfiler.Active;
         var t0 = profile ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
@@ -80,17 +86,20 @@ internal sealed class BroadcastExchangeOp<TRow, TWeight> : IOperator
         {
             var t1 = System.Diagnostics.Stopwatch.GetTimestamp();
             StepProfiler.RecordSplit(_worker, t1 - t0, shard!.Count);
-            t0 = t1;
         }
+    }
 
-        _coordinator.Wait(_abort);
-
-        if (profile)
+    public override void Receive()
+    {
+        if (ReceivesNothing())
         {
-            var t2 = System.Diagnostics.Stopwatch.GetTimestamp();
-            StepProfiler.RecordWait(_worker, t2 - t0);
-            t0 = t2;
+            _output.SetCurrent(ZSet<TRow, TWeight>.Empty);
+            return;
         }
+
+        var workers = _workers;
+        var profile = StepProfiler.Active;
+        var t0 = profile ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
 
         // Gather every worker's shard from our column into the full replica. Each
         // input row lives on one worker, so the union is a concatenation; the

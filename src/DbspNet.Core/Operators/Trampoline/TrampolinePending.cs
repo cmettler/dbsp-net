@@ -20,6 +20,9 @@ internal interface ITrampolinePending<TRow>
     /// <summary>Rows held now.</summary>
     long Count { get; }
 
+    /// <summary>The rows <see cref="Take"/> would give for <paramref name="stage"/>, or somewhat more.</summary>
+    long RowsAt(long stage);
+
     /// <summary>Add a tick's output. <paramref name="after"/> is what the tick was fed at
     /// (<see cref="long.MinValue"/>: the imports' tick).</summary>
     void Add(ZSet<TRow, Z64> rows, long after);
@@ -104,6 +107,8 @@ internal sealed class StagedPending<TRow>(Func<TRow, long> stageOf, Func<object?
             return count;
         }
     }
+
+    public long RowsAt(long stage) => _stages.TryGetValue(stage, out var there) ? there.Count : 0;
 
     public void Add(ZSet<TRow, Z64> rows, long after)
     {
@@ -243,6 +248,22 @@ internal sealed class LinearPending<TRow>(int tickRows, Func<object?> format) : 
     public long Next => _blocks.TryPeek(out var deepest) ? deepest.Stage : TrampolinePending.None;
 
     public long Count { get; private set; }
+
+    public long RowsAt(long stage)
+    {
+        long rows = 0;
+        foreach (var block in _blocks)
+        {
+            if (block.Stage != stage || rows >= tickRows)
+            {
+                break;
+            }
+
+            rows += block.Rows.Count;
+        }
+
+        return Math.Min(rows, tickRows);
+    }
 
     public void Add(ZSet<TRow, Z64> rows, long after)
     {

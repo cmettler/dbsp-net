@@ -34,8 +34,11 @@ internal enum TrampolineFeed
 /// <summary>An outer stream fed into the inner circuit.</summary>
 internal interface ITrampolineImport
 {
-    /// <summary>Hand the inner circuit's next tick <paramref name="part"/> of the change; whether there was any.</summary>
-    bool Feed(TrampolineFeed part);
+    /// <summary>The rows of the change.</summary>
+    long Rows { get; }
+
+    /// <summary>Hand the inner circuit's next tick <paramref name="part"/> of the change; how many rows it is.</summary>
+    long Feed(TrampolineFeed part);
 }
 
 /// <summary>Rows that go round: read by the body, written by it.</summary>
@@ -44,6 +47,8 @@ internal interface ITrampolineVariable
     long Next { get; }
 
     long Count { get; }
+
+    long RowsAt(long stage);
 
     void DropEmpty();
 
@@ -71,12 +76,14 @@ internal sealed class TrampolineImport<TRow>(
     Stream<ZSet<TRow, Z64>> outer, InnerInput<TRow> inner, TrampolinePolarity polarity) : ITrampolineImport
     where TRow : notnull
 {
-    public bool Feed(TrampolineFeed part)
+    public long Rows => outer.Current.Count;
+
+    public long Feed(TrampolineFeed part)
     {
         var change = outer.Current;
         if (change.IsEmpty)
         {
-            return false;
+            return 0;
         }
 
         if (part != TrampolineFeed.All)
@@ -84,12 +91,12 @@ internal sealed class TrampolineImport<TRow>(
             change = Signed(change, positive: part == TrampolineFeed.Up == (polarity == TrampolinePolarity.Monotone));
             if (change.IsEmpty)
             {
-                return false;
+                return 0;
             }
         }
 
         inner.Push(change);
-        return true;
+        return change.Count;
     }
 
     // The rows of one sign; the change itself when it has only those.
@@ -154,6 +161,8 @@ internal sealed class TrampolineVariable<TRow> : ITrampolineVariable
     public long Next => _pending.Next;
 
     public long Count => _pending.Count;
+
+    long ITrampolineVariable.RowsAt(long stage) => _pending.RowsAt(stage);
 
     /// <summary>Close the loop: what the inner stream <paramref name="written"/> holds after a tick is in flight.</summary>
     public void Define(Stream<ZSet<TRow, Z64>> written)

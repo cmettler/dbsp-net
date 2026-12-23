@@ -130,6 +130,9 @@ internal sealed class WorkerProgress
         Volatile.Write(ref _version, _version + 2);
     }
 
+    /// <summary>Further on in the operator in flight, which is a long one.</summary>
+    internal void Moved() => Volatile.Write(ref _version, _version + 2);
+
     /// <summary>Between steps.</summary>
     internal void End()
     {
@@ -183,7 +186,7 @@ internal sealed class WorkerProgress
         }
 
         StepFaults.InRelief(_circuit, _op);
-        relief.AtBoundary();
+        relief.WhileWaiting();
         var now = status is null
             ? Running
             : finished

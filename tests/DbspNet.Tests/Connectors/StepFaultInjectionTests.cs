@@ -114,7 +114,8 @@ public sealed class StepFaultInjectionTests : IDisposable
             "CREATE VIEW reach AS WITH RECURSIVE r AS (SELECT src, dst FROM edges UNION ALL SELECT r.src, e.dst FROM r JOIN edges e ON r.dst = e.src) SELECT src, dst FROM r",
         ]),
 
-        // Rows one by one past a join, round by round past a barrier, and without looking anything up.
+        // Rows one by one past a join, round by round past a barrier, and without looking anything up. With so few of
+        // them one thread runs the ticks of all workers.
         new("trampoline", ["CREATE TABLE edges (src INT NOT NULL, dst INT NOT NULL)"],
         [
             "CREATE VIEW walk AS WITH RECURSIVE t(b, x) USING TRAMPOLINE (b) AS (SELECT 1, src FROM edges BRANCH 1: SELECT 0, x FROM t UNION ALL SELECT 1, e.dst FROM t JOIN edges e ON t.x = e.src) SELECT x FROM t",
@@ -124,13 +125,17 @@ public sealed class StepFaultInjectionTests : IDisposable
         ]),
     ];
 
-    // The relational and window cases again in the other trace families.
+    // The relational and window cases again in the other trace families, the trampolines with every worker at its part.
     private static IEnumerable<Case> AllCases() =>
         Cases.Concat(Cases.Where(c => c.Name is "relational" or "windows" or "shared").SelectMany(c => new[]
         {
             c with { Name = c.Name + "/spine", Family = "spine" },
             c with { Name = c.Name + "/blocks", Family = "blocks" },
-        })).Concat(Cases.Where(c => c.Name is "relational").Select(c => c with { Name = c.Name + "/spill", Family = "spill" }));
+        })).Concat(Cases.Where(c => c.Name is "relational").Select(c => c with { Name = c.Name + "/spill", Family = "spill" }))
+        .Concat(Cases.Where(c => c.Name is "trampoline").Select(c => c with { Name = c.Name + "/apart", Options = new CompileOptions { TrampolineTogether = null } }));
+
+    /// <summary>Whether one thread steps the circuits in trampolines for all workers, which then do not meet in them.</summary>
+    private static bool Together(string name) => name == "trampoline";
 
     public static TheoryData<string, int> Runs()
     {
@@ -351,11 +356,16 @@ public sealed class StepFaultInjectionTests : IDisposable
             .Select((o, i) => (In: t, Op: i, Kind: Strip(o.GetType().Name)))
             .GroupBy(x => x.Kind).Select(g => g.First()))];
 
+    /// <summary>Whether the workers wait for each other in such an operator: at an exchange, and at a trampoline, which
+    /// they run together.</summary>
+    private static bool Meets(string name, int @in, string kind) =>
+        kind == nameof(TrampolineOp) || (kind.Contains("Exchange", StringComparison.Ordinal) && !(@in >= 0 && Together(name)));
+
     private static readonly string[] PolicyCycle = ["batch", "journal", "none"];
 
     /// <summary>
     /// For each operator kind in the case's circuit (its first instance), and at W&gt;1 for each
-    /// exchange kind inside the exchange too: worker W−1 (or the serial circuit) throws in the first
+    /// kind at which workers meet inside the meeting too: worker W−1 (or the serial circuit) throws in the first
     /// step of batch <see cref="FaultBatch"/>. The run must refuse the next batch, recover, finish,
     /// and equal the uninterrupted serial run. Checkpoint policies rotate over the kinds.
     /// </summary>
@@ -380,12 +390,12 @@ public sealed class StepFaultInjectionTests : IDisposable
         {
             var first = Kinds(shape.Circuits()[0]);
             targets = [.. first.Select(x => (x.In, x.Op, x.Kind, StepFaultPoint.BeforeOperator)),
-                .. first.Where(x => workers > 1 && x.Kind.Contains("Exchange", StringComparison.Ordinal))
+                .. first.Where(x => workers > 1 && Meets(name, x.In, x.Kind))
                     .Select(x => (x.In, x.Op, x.Kind, StepFaultPoint.InExchange))];
         }
 
         Assert.NotEmpty(targets);
-        Assert.True(name != "trampoline" || workers == 1 || targets.Any(t => t.In >= 0 && t.Point == StepFaultPoint.InExchange), "no exchange in a trampoline");
+        Assert.True(name != "trampoline/apart" || workers == 1 || targets.Any(t => t.In >= 0 && t.Point == StepFaultPoint.InExchange), "no exchange in a trampoline");
         var k = 0;
         foreach (var (@in, op, kind, point) in targets)
         {
@@ -436,7 +446,8 @@ public sealed class StepFaultInjectionTests : IDisposable
     /// Hang detection (docs/design-robustness.md, Phase 3) at every exchange kind the case builds (its
     /// first instance; a global rank's exchanges are inside its operator): worker W−1 deadlocks (it leaves
     /// its step inside the exchange, its peers waiting there) and, separately, stalls (it blocks before the
-    /// exchange operator, with a stall timeout on the test's clock). Each fails the batch with
+    /// exchange operator, with a stall timeout on the test's clock; in a trampoline whichever worker steps the circuit
+    /// for all blocks there, and there is no deadlock). Each fails the batch with
     /// <see cref="DbspHangException"/>, recovers, and ends equal to the uninterrupted serial run; a stalled
     /// worker is abandoned, and exits once released. Checkpoint policies rotate.
     /// </summary>
@@ -459,7 +470,7 @@ public sealed class StepFaultInjectionTests : IDisposable
         await using (var shape = await Driver.CreateAsync(c, workers, "none"))
         {
             exchanges = Kinds(shape.Circuits()[0])
-                .Where(x => x.Kind.Contains("Exchange", StringComparison.Ordinal) || x.Kind == "RangeRankOp")
+                .Where(x => x.Kind.Contains("Exchange", StringComparison.Ordinal) || x.Kind is "RangeRankOp" or nameof(TrampolineOp))
                 .ToList();
         }
 
@@ -471,7 +482,7 @@ public sealed class StepFaultInjectionTests : IDisposable
         var k = 0;
         foreach (var (@in, op, kind) in exchanges)
         {
-            foreach (var stall in new[] { false, true })
+            foreach (var stall in Meets(name, @in, kind) || kind == "RangeRankOp" ? new[] { false, true } : [true])
             {
                 var policy = c.Codecs ? PolicyCycle[k++ % PolicyCycle.Length] : "none";
                 var what = $"{name} W={workers} {kind} (op {op}{(@in < 0 ? "" : $" in trampoline {@in}")}, {(stall ? "stall" : "deadlock")}, policy {policy})";
@@ -485,6 +496,7 @@ public sealed class StepFaultInjectionTests : IDisposable
                 }
 
                 Exception? e;
+                var stuck = workers - 1;
                 var victim = CircuitAt(d.Circuits()[^1], @in);
                 var (tick, operators) = (victim.TickCount, victim.Operators.Count);
                 if (stall)
@@ -494,7 +506,9 @@ public sealed class StepFaultInjectionTests : IDisposable
                     var batch = Task.Run(d.NextAsync);
                     block.WaitEntered();
                     var circuit = d.Runner.ParallelProgram!.Circuit;
-                    HangHarness.WaitUntil(() => circuit.Progress.Take(workers - 1).All(HangHarness.Waiting), what + ": the peers to wait");
+                    HangHarness.WaitUntil(() => circuit.Progress.Count(HangHarness.Waiting) == workers - 1, what + ": the peers to wait");
+                    stuck = circuit.Progress.Single(p => !HangHarness.Waiting(p)).Worker;
+                    Assert.True(stuck == workers - 1 || (@in >= 0 && Together(name)), $"{what}: worker {stuck} is stuck");
                     harness.MoveClock();
                     e = await Record.ExceptionAsync(() => HangHarness.Bounded(batch));
                 }
@@ -507,7 +521,7 @@ public sealed class StepFaultInjectionTests : IDisposable
 
                 var hang = e is null ? null : Root(e) as DbspHangException;
                 Assert.True(hang is not null, $"{what}: threw {e}");
-                Assert.Equal(stall ? [workers - 1] : [], hang.Abandoned);
+                Assert.Equal(stall ? [stuck] : [], hang.Abandoned);
                 Assert.True(d.Runner.Poisoned, what);
                 StepFaults.Hook = null;
 

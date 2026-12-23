@@ -17,7 +17,7 @@ namespace DbspNet.Core.Circuit.Operators;
 /// <see cref="IndexedZSetBuilder{TKey,TValue,TWeight}"/>, which accumulates weight per
 /// (key, row) and drops zeros. Coordination is identical to the plain operator.
 /// </remarks>
-internal sealed class ExchangeIndexStepOp<TKey, TIn, TRow, TWeight> : IOperator
+internal sealed class ExchangeIndexStepOp<TKey, TIn, TRow, TWeight> : ExchangingOperator<IReadOnlyList<KeyValuePair<TRow, TWeight>>>
     where TKey : notnull
     where TIn : notnull
     where TRow : notnull
@@ -32,7 +32,6 @@ internal sealed class ExchangeIndexStepOp<TKey, TIn, TRow, TWeight> : IOperator
     private readonly ExchangeCoordinator<IReadOnlyList<KeyValuePair<TRow, TWeight>>> _coordinator;
     private readonly int _worker;
     private readonly int _workers;
-    private readonly CancellationToken _abort;
 
     internal ExchangeIndexStepOp(
         Stream<ZSet<TIn, TWeight>> input,
@@ -43,6 +42,7 @@ internal sealed class ExchangeIndexStepOp<TKey, TIn, TRow, TWeight> : IOperator
         ExchangeCoordinator<IReadOnlyList<KeyValuePair<TRow, TWeight>>> coordinator,
         int worker,
         CancellationToken abort)
+        : base(coordinator, worker, abort)
     {
         _input = input;
         _output = output;
@@ -53,11 +53,15 @@ internal sealed class ExchangeIndexStepOp<TKey, TIn, TRow, TWeight> : IOperator
         _coordinator = coordinator;
         _worker = worker;
         _workers = coordinator.Workers;
-        _abort = abort;
     }
 
-    public void Step()
+    public override void Send()
     {
+        if (SendsNothing(_input.Current.IsEmpty))
+        {
+            return;
+        }
+
         var workers = _workers;
         var profile = StepProfiler.Active;
         var t0 = profile ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
@@ -103,18 +107,21 @@ internal sealed class ExchangeIndexStepOp<TKey, TIn, TRow, TWeight> : IOperator
             var t1 = System.Diagnostics.Stopwatch.GetTimestamp();
             StepProfiler.RecordSplit(_worker, t1 - t0, splitRows);
             StepProfiler.RecordPhase(StepProfiler.XPhase.Split, ref mark);
-            t0 = t1;
         }
+    }
 
-        _coordinator.Wait(_abort);
-
-        if (profile)
+    public override void Receive()
+    {
+        if (ReceivesNothing())
         {
-            var t2 = System.Diagnostics.Stopwatch.GetTimestamp();
-            StepProfiler.RecordWait(_worker, t2 - t0);
-            StepProfiler.RecordPhase(StepProfiler.XPhase.Wait, ref mark);
-            t0 = t2;
+            _output.SetCurrent(IndexedZSet<TKey, TRow, TWeight>.Empty);
+            return;
         }
+
+        var workers = _workers;
+        var profile = StepProfiler.Active;
+        var t0 = profile ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
+        var mark = profile ? StepProfiler.PhaseMark.Now() : default;
 
         // Block backed past the step threshold when the consumer gave the output a format, as the
         // single-worker StepGroupProject does (D4; docs/design-bounded-memory.md §5.32).

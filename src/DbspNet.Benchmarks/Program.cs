@@ -63,6 +63,12 @@ if (args.Length > 0 && args[0] == "trampoline")
     return DbspNet.Benchmarks.TrampolineBenchmark.Run(args);
 }
 
+// What it costs that workers meet: `dotnet run -c Release -- rendezvous [W,W,..]`
+if (args.Length > 0 && args[0] == "rendezvous")
+{
+    return DbspNet.Benchmarks.RendezvousBenchmark.Run(args);
+}
+
 // State-variant census of an ivm-bench program spec: `dotnet run -- statecensus program.json`
 if (args.Length > 0 && args[0] == "statecensus")
 {

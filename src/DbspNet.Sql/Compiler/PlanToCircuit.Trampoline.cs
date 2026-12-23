@@ -33,6 +33,7 @@ public static partial class PlanToCircuit
             Name = loop.Relations[^1].Ref.Name,
             MaxRounds = trampoline.MaxRounds ?? ctx.Options.ResolvedRecursionLimit,
             TickRows = ctx.Options.TrampolineTickRows,
+            Together = ctx.Options.TrampolineTogether,
         };
 
         if (ctx.Options.TrampolineRuns is { } runs && TrampolineRun.Of(program) is { } run)

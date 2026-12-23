@@ -198,7 +198,22 @@ public class TrampolinePbtTests
         Check(name, query, linear: true);
     }
 
-    private sealed record Way(string Name, Func<string, LogicalPlan> Plan, CompileOptions Options, int Workers = 1);
+    /// <param name="Name">What a failure calls it.</param>
+    /// <param name="Plan">The query's plan.</param>
+    /// <param name="Options">How it is compiled.</param>
+    /// <param name="Workers">On how many workers it runs.</param>
+    /// <param name="GoOnAfter">The thread that runs a tick for all workers stops at every so many places where it can.</param>
+    private sealed record Way(string Name, Func<string, LogicalPlan> Plan, CompileOptions Options, int Workers = 1, int? GoOnAfter = null)
+    {
+        public TrampolineRunning Run(LogicalPlan plan)
+        {
+            var asked = 0;
+            var options = GoOnAfter is { } n
+                ? Options with { TrampolineTogether = new(int.MaxValue) { Enough = () => ++asked % n == 0 } }
+                : Options;
+            return new TrampolineRunning(plan, options, Workers, Name);
+        }
+    }
 
     private static List<Way> Ways(bool linear, bool asRecursion, bool parallel, bool runs)
     {
@@ -214,6 +229,8 @@ public class TrampolinePbtTests
         if (parallel)
         {
             ways.Add(new("two workers", Own, new CompileOptions(), Workers: 2));
+            ways.Add(new("two workers, each at its part", Optimized, new CompileOptions { TrampolineTogether = null }, Workers: 2));
+            ways.Add(new("three workers, one for all now and then", Own, new CompileOptions(), Workers: 3, GoOnAfter: 7));
             ways.Add(new("five workers", Optimized, new CompileOptions { TrampolineTickRows = 2 }, Workers: 5));
         }
 
@@ -297,7 +314,7 @@ public class TrampolinePbtTests
             {
                 // What a step holds goes to blocks two rows at a time, as it does when there is too much of it.
                 using var spill = spilling ? SpillSettings.UseStepSpill(rows: 0, forcedChunk: 2) : null;
-                var queries = plans.Zip(ways, (p, w) => new TrampolineRunning(p, w.Options, w.Workers, w.Name)).ToList();
+                var queries = plans.Zip(ways, (p, w) => w.Run(p)).ToList();
                 using var all = new Together(queries);
                 var tables = new Dictionary<string, ZSet<StructuralRow, Z64>>(StringComparer.Ordinal);
                 foreach (var step in steps)

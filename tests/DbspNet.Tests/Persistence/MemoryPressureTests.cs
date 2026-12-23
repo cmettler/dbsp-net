@@ -414,6 +414,32 @@ public class MemoryPressureTests
         Assert.Equal(high ? 0 : 1, relief.Listed);
     }
 
+    [Fact]
+    public void A_waiting_worker_whose_circuit_another_thread_steps_leaves_the_push_to_that_one()
+    {
+        using var low = MemoryPressure.Use(PressureLevel.Low);
+        var relief = new PressureRelief();
+        var trace = new BlockedIndexedTrace(RowFormat, freezeEntries: 1 << 20);
+        var outer = PressureRelief.Current;
+        PressureRelief.Current = relief;
+        try
+        {
+            trace.IntegrateRows(new ZSet<StructuralRow, Z64>(new Dictionary<StructuralRow, Z64> { [new StructuralRow(1L)] = new Z64(1) }));
+        }
+        finally
+        {
+            PressureRelief.Current = outer;
+        }
+
+        using var level = MemoryPressure.Use(PressureLevel.High);
+        relief.Lend(true);
+        relief.WhileWaiting();
+        Assert.Equal(1, trace.ManagedEntries);
+        relief.Lend(false);
+        relief.WhileWaiting();
+        Assert.Equal(0, trace.ManagedEntries);
+    }
+
     [Theory]
     [InlineData((int)PressureLevel.Low)]
     [InlineData((int)PressureLevel.High)]

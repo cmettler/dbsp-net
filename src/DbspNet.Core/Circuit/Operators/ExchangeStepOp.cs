@@ -16,7 +16,7 @@ namespace DbspNet.Core.Circuit.Operators;
 /// (a column-dropping map upstream of a plain exchange can place one row on two source workers). Coordination
 /// is identical to the plain operator.
 /// </remarks>
-internal sealed class ExchangeStepOp<TIn, TKey, TWeight> : IOperator
+internal sealed class ExchangeStepOp<TIn, TKey, TWeight> : ExchangingOperator<IReadOnlyList<KeyValuePair<TKey, TWeight>>>
     where TIn : notnull
     where TKey : notnull
     where TWeight : struct, IZRing<TWeight>
@@ -28,7 +28,6 @@ internal sealed class ExchangeStepOp<TIn, TKey, TWeight> : IOperator
     private readonly ExchangeCoordinator<IReadOnlyList<KeyValuePair<TKey, TWeight>>> _coordinator;
     private readonly int _worker;
     private readonly int _workers;
-    private readonly CancellationToken _abort;
 
     internal ExchangeStepOp(
         Stream<ZSet<TIn, TWeight>> input,
@@ -38,6 +37,7 @@ internal sealed class ExchangeStepOp<TIn, TKey, TWeight> : IOperator
         ExchangeCoordinator<IReadOnlyList<KeyValuePair<TKey, TWeight>>> coordinator,
         int worker,
         CancellationToken abort)
+        : base(coordinator, worker, abort)
     {
         _input = input;
         _output = output;
@@ -46,11 +46,15 @@ internal sealed class ExchangeStepOp<TIn, TKey, TWeight> : IOperator
         _coordinator = coordinator;
         _worker = worker;
         _workers = coordinator.Workers;
-        _abort = abort;
     }
 
-    public void Step()
+    public override void Send()
     {
+        if (SendsNothing(_input.Current.IsEmpty))
+        {
+            return;
+        }
+
         var workers = _workers;
         var profile = StepProfiler.Active;
         var t0 = profile ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
@@ -100,18 +104,21 @@ internal sealed class ExchangeStepOp<TIn, TKey, TWeight> : IOperator
             var t1 = System.Diagnostics.Stopwatch.GetTimestamp();
             StepProfiler.RecordSplit(_worker, t1 - t0, splitRows);
             StepProfiler.RecordPhase(StepProfiler.XPhase.Split, ref mark);
-            t0 = t1;
         }
+    }
 
-        _coordinator.Wait(_abort);
-
-        if (profile)
+    public override void Receive()
+    {
+        if (ReceivesNothing())
         {
-            var t2 = System.Diagnostics.Stopwatch.GetTimestamp();
-            StepProfiler.RecordWait(_worker, t2 - t0);
-            StepProfiler.RecordPhase(StepProfiler.XPhase.Wait, ref mark);
-            t0 = t2;
+            _output.SetCurrent(ZSet<TKey, TWeight>.Empty);
+            return;
         }
+
+        var workers = _workers;
+        var profile = StepProfiler.Active;
+        var t0 = profile ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
+        var mark = profile ? StepProfiler.PhaseMark.Now() : default;
 
         // Gather our column: the buckets every worker addressed to us, summed (the step can map two
         // rows to one, within a source or across sources).
@@ -128,6 +135,7 @@ internal sealed class ExchangeStepOp<TIn, TKey, TWeight> : IOperator
             gatherRows += _coordinator.Read(src, _worker)?.Count ?? 0;
         }
 
+        var format = _output.DeltaFormat;
         // With a block format the gather spills past the step threshold like any delta builder
         // (§5.27): a skewed key can land most of a large delta on one worker.
         var column = new IReadOnlyList<KeyValuePair<TKey, TWeight>>?[workers];

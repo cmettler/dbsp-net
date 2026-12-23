@@ -76,7 +76,8 @@ internal sealed class ParallelBuildContext
     /// <paramref name="factory"/>; subsequent replicas reuse it. Not
     /// thread-safe — replicas are built sequentially.
     /// </summary>
-    internal ExchangeCoordinator<T> NextCoordinator<T>(Func<ExchangeCoordinator<T>> factory)
+    internal TCoordinator NextCoordinator<TCoordinator>(Func<TCoordinator> factory)
+        where TCoordinator : class, IExchangeCoordinator
     {
         var index = _nextExchange++;
         if (index == _coordinators.Count)
@@ -86,6 +87,6 @@ internal sealed class ParallelBuildContext
             _coordinators.Add(created);
         }
 
-        return (ExchangeCoordinator<T>)_coordinators[index];
+        return (TCoordinator)_coordinators[index];
     }
 }

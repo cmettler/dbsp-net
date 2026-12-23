@@ -235,9 +235,9 @@ The inner circuit is built with the outer circuit's `ParallelBuildContext`, so i
 their keys like any others. **The dispatcher is the exchange**: a row in flight travels to the worker that holds the key
 its next branch looks up. This is what the nested circuit does not have: `WITH RECURSIVE` keeps a program on one worker.
 
-**Agreement.** Every worker runs the same ticks in step. After each tick the workers agree on one number, the least stage
-in flight over all of them (`TrampolinePeers`), and those who have rows of it feed them. There are two mailboxes, used in
-turn, since a fast worker may write its next number before a slow one has read the last.
+**Agreement.** Every worker runs the same ticks in step. What comes next, one sequential program says for all of them
+(`TrampolineDriver.Control`): the least stage in flight at any worker, and those who have rows of it feed them. The worker
+that comes last to a meeting runs that program, since the others wait for it anyway. The meeting is the end of a tick, too.
 
 **No agreement where no row moves.** A trampoline whose inner circuit has no exchange (runs, and branches that look
 nothing up) runs its ticks alone on each worker.
@@ -257,8 +257,41 @@ Settled also makes a worker's own look at the rows in flight exact: at the limit
 have cancelled, and if none has any left the step has ended.
 
 **What it costs.** A worker without rows of the agreed stage waits for those who have some; in linear mode that is the
-price of exact depth. A tick costs a rendezvous, so a step of many small rounds is slower on several workers than on one,
-and such steps are what an incremental engine mostly sees (§ Status and next steps, 1).
+price of exact depth. A tick that all workers run costs a meeting per exchange and one to agree, which is most of a small
+tick, and small ticks are what an incremental engine mostly sees. So those are run otherwise:
+
+### Small ticks on one thread
+
+The worker that decides what comes next runs a small tick itself, for all workers, while they wait. It goes on from tick
+to tick and wakes the others only where all of them have to work, or when the step has ended.
+
+**It is the same tick.** The state stays divided among the workers as it was. An exchange is written in halves
+(`IMeetingOperator`): send, meet, receive. The one thread steps each worker's circuit up to where it has sent, then each
+from where it receives to the next exchange (`RootCircuit.StepTogether`). Nobody receives before all have sent, and more a
+meeting does not do. Every circuit computes the same from the same rows in the same order, so results, state and
+checkpoints are the same to the byte, and no fingerprint knows of it.
+
+**Who runs it** (`TrampolineTogether`):
+
+1. Every worker, from the start, if the workers other than the one with most have 256 rows or more to feed. That is work
+   that one thread would hardly be done with before the workers have met.
+2. Else one thread, for 100 µs. If the tick is not done by then, every worker goes on with its own circuit from where it is.
+
+There is no estimate in this, on purpose. How many rows a join gives is not known before it has run; a wrong guess costs a
+lot in either direction. Stopping after about what the tick's meetings would have cost means that a tick takes at most about
+twice what the better way takes, whatever it turns out to be (the argument of renting skis). The thread looks at the clock
+before each circuit's way to its next exchange, so what it cannot leave is one worker's part of the work, which takes as
+long on that worker's own thread. The two numbers are not sensitive (§ Measurements), so they are no option of the user's.
+
+**Where it cannot.** Not on a circuit's first tick, which learns when each stream can be let go, and not while operators are
+timed. An operator that meets its other replicas without saying so (`RangeRankOp`) would wait for them for ever: the
+circuit counts what its operators own up to against what the build has made, and if that differs, every tick is run by all
+workers. A trampoline in a branch says it too: the one thread runs its ticks as part of the outer one, and if it hands one
+of them over, the outer one goes with it.
+
+**What waiting workers do meanwhile.** Under memory pressure they freeze their own traces; while another thread steps their
+circuits they leave that to it (`PressureRelief.Lend`). For the hang watch the one that steps is the one that runs, and it
+gives a sign of life with every tick. If a tick fails, the circuits of all workers are poisoned, as when each runs its own.
 
 ## Memory
 
@@ -312,6 +345,9 @@ all of it data in batches already, so it is possible. It is not built.
   interrupted, with flat traces, spines and blocks; the re-shard suite restores with another number of workers. Both have
   trampolines of either mode, with a loop inside a branch, and for each row of a query around them. (A recursion inside a
   branch runs on one worker, so only the first suite has it.)
+- **Who runs a tick.** One thread hands over at every place there is, one run for each; every worker's checkpoint is the same
+  to the byte whoever ran the ticks; the random programs once with every worker at its part and once handed over now and
+  then; faults and hangs in each operator, both ways (`TrampolineTogetherTests`, `StepFaultInjectionTests`).
 - **By hand.** The cycles that a one-phase linear mode gets wrong; exact limits; errors by name.
 
 ## Measurements
@@ -345,7 +381,42 @@ is what that circuit is for, and still the better way to write it.
 | `reach` | 756 | 446 | 311 | 251 |
 | `labels` | 1,358 | 937 | 617 | 494 |
 
-One changed row on 8 workers costs 0.6 to 2 ms where rows are exchanged, against 50 to 500 µs on one worker.
+One changed row, the median of 400 steps in µs, the same sizes; before, every worker ran its part of every tick:
+
+| program | ticks | 1 | 2 | 4 | 8 | before: 2 | 4 | 8 |
+|---|---|---|---|---|---|---|---|---|
+| `climb`, linear | 23 | 95 | 205 | 278 | 554 | 230 | 338 | 4,620 |
+| `reach` | 4 | 52 | 146 | 207 | 378 | 215 | 243 | 1,123 |
+| `labels` | 10 | 555 | 652 | 721 | 1,060 | 710 | 1,175 | 3,453 |
+
+All these ticks are one thread's. What is left over one worker is mostly not theirs: of 396 µs of a step of `climb` on 8
+workers (over 5,000 rows), 181 were the trampoline's shared part, and most of the rest is waking the workers for the circuit around it.
+
+What it costs that workers meet (`DbspNet.Benchmarks rendezvous`), in µs, by how long the last one lets the others wait, and
+for a step of an empty circuit after a pause of 2 ms:
+
+| workers | 0 | 5 µs | 20 µs | 100 µs | 500 µs | empty step |
+|---|---|---|---|---|---|---|
+| 2 | 0.2 | 0.6 | 2.5 | 3.3 | 3.9 | 50 |
+| 4 | 0.4 | 0.3 | 7.3 | 20 | 8.5 | 81 |
+| 8 | 1.8 | 3.1 | 24 | 21 | 19 | 171 |
+| 12 | 119 | 127 | 103 | 49 | 136 | 288 |
+
+Threads that still spin meet for next to nothing, parked ones do not, and with 12 of them on 10 cores some always are.
+
+Which numbers for the rule: `climb` over 40,000 rows on 8 workers, the median step in ms, by the rows it changes:
+
+| rows, µs | 1 | 8 | 32 | 128 | 512 | 2,048 |
+|---|---|---|---|---|---|---|
+| every worker, always | 4.0 | 4.8 | 6.2 | 7.5 | 11.5 | 24.7 |
+| 64, 100 | 0.6 | 1.2 | 2.5 | 5.5 | 9.7 | 24.2 |
+| **256, 100** | 0.5 | 1.0 | 2.0 | 5.3 | 10.3 | 21.5 |
+| 256, 300 | 0.4 | 0.9 | 2.1 | 5.7 | 9.7 | 24.0 |
+| 1,024, 100 | 0.4 | 0.9 | 2.4 | 5.2 | 10.7 | 23.7 |
+| 1,024, 1,000 | 0.4 | 0.9 | 2.0 | 5.6 | 17.5 | 22.8 |
+| one worker | 0.2 | 0.6 | 1.7 | 4.5 | 17.0 | 58.3 |
+
+Only a budget of 1,000 µs shows (512 rows). The others differ by less than two runs of one of them.
 
 Programs that a compiler wrote, against mutual recursion in Materialize's form: docs/design-flummi.md, Measurements.
 
@@ -370,15 +441,16 @@ and no code or program of it is here. The language has a compiler of our own (do
 ## Status and next steps
 
 Built: both syntaxes, DuckDB's semantics, both modes, runs, several workers, checkpoints and re-sharding, outer rows read from
-inside, loops inside branches, and Flummi in front (docs/design-flummi.md).
+inside, loops inside branches, small ticks on one thread, and Flummi in front (docs/design-flummi.md).
 
-Of DuckDB's own tests 239 statements give DuckDB's result and none another; the rest use something else that is not here
+Of DuckDB's own tests 240 statements give DuckDB's result and none another; the rest use something else that is not here
 (`outcomes.txt` says what, statement by statement).
 
 Next, in the order of what they give:
 
-1. **Small ticks inline.** One thread runs a tick for all shards while the workers are parked, unless the tick's rows pay
-   for a rendezvous. The rule is the nested circuit's too (docs/design-nested-circuit-optimizations.md, N9).
+1. **Small steps on one thread.** Of a step that changes one row, most of the time now goes into waking the workers for the
+   circuit around the trampoline. The thread that starts the step could run it for all workers in the same way. That is
+   about every parallel circuit, not only these.
 2. **A lookup operator.** `LEFT JOIN`, a scalar subquery and `NOT IN` over a nullable column are linear in the rows in
    flight while the import stands still, but their incremental operators are not, so today they put a program into rounds.
 3. **One arrangement per import and key**, for all branches and the outer circuit.

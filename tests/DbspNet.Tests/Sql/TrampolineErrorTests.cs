@@ -64,11 +64,13 @@ public class TrampolineErrorTests
         return Record.Exception(q.Step);
     }
 
-    // Rows that look nothing up run many rounds at a time, interpreted or compiled, or go round one by one.
+    // Rows that look nothing up run many rounds at a time, interpreted or compiled, or go round one by one; with so few
+    // of them one thread runs the ticks of all workers, or does not.
     private static readonly CompileOptions[] Ways =
     [
         new(),
         new() { TrampolineRuns = null },
+        new() { TrampolineRuns = null, TrampolineTogether = null },
         new() { TrampolineRuns = new(3, 0) },
         new() { TrampolineRuns = new(BurstsBeforeFaster: 0) },
     ];

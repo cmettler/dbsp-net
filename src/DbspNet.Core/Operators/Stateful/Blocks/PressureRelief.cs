@@ -67,6 +67,31 @@ internal sealed class PressureRelief
         Push();
     }
 
+    // Another thread steps this worker's circuits while it waits: only that one may freeze their traces then.
+    private bool _lent;
+
+    /// <summary>Say, from another thread, that it steps this worker's circuits, or that it no longer does
+    /// (<see cref="Circuit.RootCircuit.StepTogether"/>). A freeze the waiting worker is in ends first.</summary>
+    internal void Lend(bool lent)
+    {
+        lock (_traces)
+        {
+            _lent = lent;
+        }
+    }
+
+    /// <summary><see cref="AtBoundary"/> of a worker that waits, unless another thread steps for it.</summary>
+    internal void WhileWaiting()
+    {
+        lock (_traces)
+        {
+            if (!_lent)
+            {
+                AtBoundary();
+            }
+        }
+    }
+
     /// <summary>How often a worker waiting at a barrier looks at the pressure (ms).</summary>
     internal const int WaitSliceMs = 100;
 
@@ -98,7 +123,7 @@ internal sealed class PressureRelief
             WaitChecks++;
             if (progress is null)
             {
-                relief.AtBoundary();
+                relief.WhileWaiting();
             }
             else if (!progress.Relieve(relief, barrier))
             {

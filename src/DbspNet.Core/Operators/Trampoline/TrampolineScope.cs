@@ -18,6 +18,9 @@ internal sealed record TrampolineOptions
     /// flight is then a block per hop, not a whole round.</summary>
     public int TickRows { get; init; } = 1 << 16;
 
+    /// <summary>When one thread runs a tick for all workers; null: never.</summary>
+    public TrampolineTogether? Together { get; init; } = new();
+
     /// <summary>The name errors give it.</summary>
     public string? Name { get; init; }
 
@@ -99,17 +102,19 @@ internal sealed class TrampolineScope
     }
 
     /// <param name="circuit">The inner circuit.</param>
-    /// <param name="peers">The other workers' replicas, if rows move between them: a trampoline whose rows all stay
-    /// where they are runs its ticks alone.</param>
-    internal TrampolineOp Seal(RootCircuit circuit, TrampolinePeers? peers)
+    /// <param name="exchanges">The coordinators its operators share with the other workers' replicas.</param>
+    /// <param name="builder">The outer circuit's builder.</param>
+    internal TrampolineOp Seal(RootCircuit circuit, int exchanges, CircuitBuilder builder)
     {
         if (_variables.Count == 0)
         {
             throw new InvalidOperationException("a trampoline needs a variable");
         }
 
-        return new TrampolineOp(
-            circuit, [.. _imports], [.. _variables], [.. _exports], _staged!.Value, _options, peers);
+        // A trampoline whose rows all stay where they are runs its ticks alone.
+        var (driver, worker, _) = (exchanges > 0 ? builder.Shared((workers, abort) => new TrampolineDriver(workers, _options, abort)) : null)
+            ?? (new TrampolineDriver(1, _options, CancellationToken.None), 0, default);
+        return new TrampolineOp(circuit, [.. _imports], [.. _variables], [.. _exports], _staged!.Value, driver, worker, exchanges);
     }
 
     private InnerInput<TRow> Input<TRow>()
@@ -142,7 +147,7 @@ internal static class TrampolineOperators
             scope = new TrampolineScope(inner, options);
             result = body(scope);
         });
-        builder.AddRawOperator(scope!.Seal(circuit, builder.Exchanges > exchanges ? TrampolinePeers.Of(builder) : null));
+        builder.AddRawOperator(scope!.Seal(circuit, builder.Exchanges - exchanges, builder));
         return result;
     }
 }

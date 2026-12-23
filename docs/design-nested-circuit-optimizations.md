@@ -96,6 +96,10 @@ that can deliver by a call instead of a mailbox. DuckDB measured the same from t
 small wave made programs up to 4.8 times slower (duckdb#28461). Whoever computes a round, the result is the same, so none
 of this is part of snapshots or fingerprints.
 
+Built for trampolines, by a simpler rule (docs/design-trampoline.md, Small ticks on one thread): one thread begins, and
+after 100 µs hands over to all. That bounds the loss of each round by itself, without tokens and without a calibrated count
+of work. The exchanges are written in halves (send, meet, receive), which the nested circuit could use as they are.
+
 **N10. Linear bindings need no iterations.** A binding whose body is linear in the recursive references, with `UNION ALL`
 and without a bound, is a trampoline in linear mode with one branch: `X = q0 + A·X`. The nested circuit keeps its history
 by iteration; the trampoline's driver needs `X` alone, spills, and runs on several workers. The condition is that the loop

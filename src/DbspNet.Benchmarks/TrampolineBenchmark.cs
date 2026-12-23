@@ -15,8 +15,8 @@ namespace DbspNet.Benchmarks;
 /// <summary>
 /// Trampolines (docs/design-trampoline.md) against the nested circuit that runs the same loop as a recursion: the first
 /// step over all rows, the median of steps that change one row, and the live bytes after a full GC.
-/// <c>dotnet run -c Release -- trampoline [rows] [program,..|all] [arm,..|all] [W,W,..] [ops]</c>, the last to list what the
-/// inner circuit's operators cost on one worker.
+/// <c>dotnet run -c Release -- trampoline [rows] [program,..|all] [arm,..|all] [W,W,..] [ops] [rows,µs|never]</c>: <c>ops</c> to list
+/// what the inner circuit's operators cost on one worker, the last to say when one thread runs a tick for all.
 /// </summary>
 internal static class TrampolineBenchmark
 {
@@ -134,6 +134,11 @@ internal static class TrampolineBenchmark
         }
     }
 
+    // Enough of them that the median one runs compiled code.
+    private const int SmallSteps = 400;
+
+    private static TrampolineTogether? _together = new();
+
     private const string ReachRecursive =
         "WITH RECURSIVE r AS (SELECT id AS at FROM s UNION SELECT e.dst AS at FROM r JOIN e ON r.at = e.src) SELECT at FROM r";
 
@@ -143,8 +148,14 @@ internal static class TrampolineBenchmark
         var rows = int.Parse(Arg(1, "20000"), CultureInfo.InvariantCulture);
         var programs = Arg(2, "all");
         var arms = Arg(3, "all") is var a && a == "all" ? ["linear", "rounds", "nested", "recursive", "mutual"] : a.Split(',');
+        _together = Arg(6, "") switch
+        {
+            "" => new(),
+            "never" => null,
+            var s => new(int.Parse(s.Split(',')[0], CultureInfo.InvariantCulture), double.Parse(s.Split(',')[1], CultureInfo.InvariantCulture)),
+        };
         var workers = Arg(4, "1").Split(',').Select(s => int.Parse(s, CultureInfo.InvariantCulture)).ToArray();
-        Console.WriteLine($"{"program",-10}{"arm",-10}{"W",3}{"first step ms",15}{"one row µs",13}{"live KB",10}{"alloc MB",10}{"rows out",10}");
+        Console.WriteLine($"{"program",-10}{"arm",-10}{"W",3}{"first step ms",15}{"one row µs",13}{"live KB",10}{"alloc MB",10}{"rows out",10}{"ticks",7}{"exch.",7}{"one th.",8}");
         foreach (var program in Programs.Where(p => programs == "all" || programs.Split(',').Contains(p.Name)))
         {
             foreach (var arm in arms)
@@ -207,16 +218,16 @@ internal static class TrampolineBenchmark
         double Median(Func<Numbers, double> of) => runs.Select(of).Order().ElementAt(runs.Count / 2);
         Console.WriteLine(string.Create(
             CultureInfo.InvariantCulture,
-            $"{program.Name,-10}{arm,-10}{workers,3}{Median(r => r.FirstMs),15:F1}{Median(r => r.StepUs),13:F0}{Median(r => r.Live) / 1024,10:F0}{Median(r => r.Allocated) / 1048576,10:F1}{runs[0].RowsOut,10}"));
+            $"{program.Name,-10}{arm,-10}{workers,3}{Median(r => r.FirstMs),15:F1}{Median(r => r.StepUs),13:F0}{Median(r => r.Live) / 1024,10:F0}{Median(r => r.Allocated) / 1048576,10:F1}{runs[0].RowsOut,10}{runs[0].Ticks,7:F1}{runs[0].Exchanges,7}{runs[0].Together,8:F1}"));
     }
 
-    private sealed record Numbers(double FirstMs, double StepUs, long Live, long Allocated, int RowsOut);
+    private sealed record Numbers(double FirstMs, double StepUs, long Live, long Allocated, int RowsOut, double Ticks, int Exchanges, double Together);
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static Numbers RunOnce(Program program, string arm, LogicalPlan plan, int workers, int rows, bool profile)
     {
         var before = GC.GetTotalMemory(forceFullCollection: true);
-        var options = new CompileOptions { TrampolinesAsRecursion = arm == "nested" };
+        var options = new CompileOptions { TrampolinesAsRecursion = arm == "nested", TrampolineTogether = _together };
         ParallelStructuralCompiledQuery? many = null;
         var one = workers == 1 ? PlanToCircuit.Compile(plan, options: options) : null;
         if (one is null && !PlanToCircuit.TryCompileParallel(plan, workers, out many, options: options))
@@ -271,29 +282,42 @@ internal static class TrampolineBenchmark
 
         var random = new Random(3);
         var small = new List<double>();
+        var ops = (one?.Circuit ?? many!.Circuit.Replicas[0]).Operators.OfType<TrampolineOp>().ToList();
+        double ticks = 0;
+        var together = ops.Sum(t => t.Driver.TicksTogether);
         var moved = new HashSet<int>();
-        for (var i = 0; i < 40; i++)
+        for (var i = 0; i < SmallSteps; i++)
         {
             var (table, old, now) = program.Name switch
             {
                 "climb" or "f-climb" or "f-gather" => MoveNode(rows, random, moved),
                 "collatz" or "f-collatz" => program.Change(rows, random),
-                _ => MoveEdge(rows, random),
+                _ => MoveEdge(rows, random, moved),
             };
             Push(table, [(old, -1), (now, 1)]);
             small.Add(Step());
+            ticks += ops.Sum(t => t.LastTicks) / (double)SmallSteps;
         }
 
         small.Sort();
         var live = GC.GetTotalMemory(forceFullCollection: true) - before;
         GC.KeepAlive(one);
         GC.KeepAlive(many);
-        return new Numbers(first, small[small.Count / 2] * 1000, live, allocated, count);
+        return new Numbers(first, small[small.Count / 2] * 1000, live, allocated, count, ticks,
+            ops.Sum(t => t.Circuit.Operators.Count(o => o.GetType().Name.Contains("Exchange", StringComparison.Ordinal))),
+            ops.Sum(t => t.Driver.TicksTogether - together) / (double)SmallSteps);
     }
 
-    private static (string, object?[], object?[]) MoveEdge(int n, Random random)
+    // An edge that is there: one of the first ones, not moved before.
+    private static (string, object?[], object?[]) MoveEdge(int n, Random random, HashSet<int> moved)
     {
-        var (src, dst) = Graph(n).ElementAt(random.Next(2 * n));
+        int edge;
+        do
+        {
+            edge = random.Next(2 * n);
+        }
+        while (!moved.Add(edge));
+        var (src, dst) = Graph(n).ElementAt(edge);
         return ("e", [src, dst], [random.Next(n), random.Next(n)]);
     }
 }

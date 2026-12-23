@@ -348,14 +348,17 @@ public sealed class CircuitBuilder
     /// </summary>
     internal (ExchangeCoordinator<T> Coordinator, int Worker, CancellationToken Abort)? Rendezvous<T>(string label = "rendezvous")
     {
-        if (_parallel is null || _parallel.Workers <= 1)
-        {
-            return null;
-        }
-
-        var workers = _parallel.Workers;
-        return (_parallel.NextCoordinator(() => new ExchangeCoordinator<T>(workers, label)), _parallel.WorkerId, _parallel.Abort);
+        return Shared((workers, _) => new ExchangeCoordinator<T>(workers, label));
     }
+
+    /// <summary>
+    /// A coordinator that all replicas share, for so many workers and with the circuit's abort signal, made by the first
+    /// that asks, and this replica's worker id. Null outside a parallel build or at W ≤ 1. Like
+    /// <see cref="Exchange{TKey,TWeight}"/>, every replica must ask at the same point of its build.
+    /// </summary>
+    internal (T Coordinator, int Worker, CancellationToken Abort)? Shared<T>(Func<int, CancellationToken, T> create)
+        where T : class, IExchangeCoordinator =>
+        _parallel is { Workers: > 1 } p ? (p.NextCoordinator(() => create(p.Workers, p.Abort)), p.WorkerId, p.Abort) : null;
 
     /// <summary>
     /// The all-gather (broadcast) exchange: replicate a sharded Z-set stream so

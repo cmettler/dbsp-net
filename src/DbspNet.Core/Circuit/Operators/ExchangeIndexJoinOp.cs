@@ -31,7 +31,8 @@ namespace DbspNet.Core.Circuit.Operators;
 /// self-synchronising mailbox grid, the publish-then-<see cref="ExchangeCoordinator{T}.Wait"/>,
 /// the column gather. See that type for the rendezvous contract.</para>
 /// </remarks>
-internal sealed class ExchangeIndexJoinOp<TKey, TLeftRow, TRightRow, TWeight> : IOperator
+internal sealed class ExchangeIndexJoinOp<TKey, TLeftRow, TRightRow, TWeight>
+    : ExchangingOperator<ExchangeIndexJoinOp<TKey, TLeftRow, TRightRow, TWeight>.DualBucket>
     where TKey : notnull
     where TLeftRow : notnull
     where TRightRow : notnull
@@ -50,7 +51,6 @@ internal sealed class ExchangeIndexJoinOp<TKey, TLeftRow, TRightRow, TWeight> : 
     private readonly ExchangeCoordinator<DualBucket> _coordinator;
     private readonly int _worker;
     private readonly int _workers;
-    private readonly CancellationToken _abort;
 
     internal ExchangeIndexJoinOp(
         Stream<ZSet<TLeftRow, TWeight>> leftInput,
@@ -64,6 +64,7 @@ internal sealed class ExchangeIndexJoinOp<TKey, TLeftRow, TRightRow, TWeight> : 
         ExchangeCoordinator<DualBucket> coordinator,
         int worker,
         CancellationToken abort)
+        : base(coordinator, worker, abort)
     {
         _leftInput = leftInput;
         _rightInput = rightInput;
@@ -78,7 +79,6 @@ internal sealed class ExchangeIndexJoinOp<TKey, TLeftRow, TRightRow, TWeight> : 
         _coordinator = coordinator;
         _worker = worker;
         _workers = coordinator.Workers;
-        _abort = abort;
     }
 
     /// <summary>The pair of per-destination buckets one worker sends another in a tick.</summary>
@@ -86,8 +86,15 @@ internal sealed class ExchangeIndexJoinOp<TKey, TLeftRow, TRightRow, TWeight> : 
         IReadOnlyList<KeyValuePair<TLeftRow, TWeight>>? Left,
         IReadOnlyList<KeyValuePair<TRightRow, TWeight>>? Right);
 
-    public void Step()
+    protected override bool HasPhases => false;
+
+    public override void Send()
     {
+        if (SendsNothing(_leftInput.Current.IsEmpty && _rightInput.Current.IsEmpty))
+        {
+            return;
+        }
+
         var workers = _workers;
         var profile = StepProfiler.Active;
         var t0 = profile ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
@@ -129,17 +136,21 @@ internal sealed class ExchangeIndexJoinOp<TKey, TLeftRow, TRightRow, TWeight> : 
         {
             var t1 = System.Diagnostics.Stopwatch.GetTimestamp();
             StepProfiler.RecordSplit(_worker, t1 - t0, splitRows);
-            t0 = t1;
         }
+    }
 
-        _coordinator.Wait(_abort);
-
-        if (profile)
+    public override void Receive()
+    {
+        if (ReceivesNothing())
         {
-            var t2 = System.Diagnostics.Stopwatch.GetTimestamp();
-            StepProfiler.RecordWait(_worker, t2 - t0);
-            t0 = t2;
+            _leftOutput.SetCurrent(IndexedZSet<TKey, TLeftRow, TWeight>.Empty);
+            _rightOutput.SetCurrent(IndexedZSet<TKey, TRightRow, TWeight>.Empty);
+            return;
         }
+
+        var workers = _workers;
+        var profile = StepProfiler.Active;
+        var t0 = profile ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
 
         // Gather our column for each side straight into indexed form (each full row
         // hashed once; the builder merges a row arriving from two sources, as with

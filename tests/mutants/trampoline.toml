@@ -7,24 +7,17 @@
 # Fed at once, a row that is taken back can keep itself alive by a way round that only the new input closes.
 [[mutant]]
 id      = "trampoline-one-phase"
-file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineOp.cs"
-find    = '''
-                Run(TrampolineFeed.Down);
-                Run(TrampolineFeed.Up);'''
-replace = '''
-                Run(TrampolineFeed.All);'''
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineDriver.cs"
+find    = '[TrampolineFeed.Down, TrampolineFeed.Up]'
+replace = '[TrampolineFeed.All]'
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineTests"
 expect  = "killed"
 
 [[mutant]]
 id      = "trampoline-phases-in-the-wrong-order"
-file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineOp.cs"
-find    = '''
-                Run(TrampolineFeed.Down);
-                Run(TrampolineFeed.Up);'''
-replace = '''
-                Run(TrampolineFeed.Up);
-                Run(TrampolineFeed.Down);'''
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineDriver.cs"
+find    = '[TrampolineFeed.Down, TrampolineFeed.Up]'
+replace = '[TrampolineFeed.Up, TrampolineFeed.Down]'
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolinePbtTests"
 expect  = "killed"
 
@@ -39,19 +32,77 @@ expect  = "killed"
 
 [[mutant]]
 id      = "trampoline-limit-one-round-late"
-file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineOp.cs"
-find    = 'if ((_staged ? next : -next) >= _options.MaxRounds)'
-replace = 'if ((_staged ? next : -next) > _options.MaxRounds)'
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineDriver.cs"
+find    = 'RoundsBefore(stage) >= _options.MaxRounds'
+replace = 'RoundsBefore(stage) > _options.MaxRounds'
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineErrorTests"
 expect  = "killed"
 
 # Rows that cancelled are not in flight.
 [[mutant]]
 id      = "trampoline-limit-counts-nothing"
-file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineOp.cs"
-find    = 'if (Next() == TrampolinePending.None)'
-replace = 'if (_variables.Length == 0)'
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineDriver.cs"
+find    = 'if (Least() == TrampolinePending.None)'
+replace = 'if (_replicas.Length == 0)'
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineTests"
+expect  = "killed"
+
+# Small ticks on one thread. (Not listed: what would leave workers waiting for each other for ever.)
+[[mutant]]
+id      = "together-however-many-rows"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineDriver.cs"
+find    = 'return sum - most >= together.Rows;'
+replace = 'return sum >= together.Rows;'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineThreadsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "together-without-a-sign-of-life"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineDriver.cs"
+find    = 'WorkerProgress.Current?.Moved();'
+replace = ''
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineThreadsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "together-on-the-first-tick"
+file    = "src/DbspNet.Core/Circuit/RootCircuit.cs"
+find    = 'return _meetings is not [-1] && !IsFirstTick && !ProfileOperators;'
+replace = 'return _meetings is not [-1] && !ProfileOperators;'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineTogetherTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "together-with-a-meeting-unsaid"
+file    = "src/DbspNet.Core/Circuit/RootCircuit.cs"
+find    = '.Coordinators) == coordinators ? meetings : [-1];'
+replace = '.Coordinators) <= coordinators ? meetings : [-1];'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineTogetherTests"
+expect  = "killed"
+
+# A trampoline in a branch says that it meets others, and in its circuit too.
+[[mutant]]
+id      = "together-without-the-nested-driver"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineOp.cs"
+find    = '_exchanges == 0 ? 0 : _exchanges + 1;'
+replace = '_exchanges;'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineTogetherTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "exchange-of-nothing-asks-one-worker"
+file    = "src/DbspNet.Core/Circuit/Operators/ExchangingOperator.cs"
+find    = 'for (var from = 0; from < coordinator.Workers; from++)'
+replace = 'for (var from = 0; from < 1; from++)'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineTogetherTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "relief-while-another-thread-steps"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/PressureRelief.cs"
+find    = 'if (!_lent)'
+replace = 'if (!_lent || _pruneAt > 0)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MemoryPressureTests"
 expect  = "killed"
 
 # Every tick gives results, not only the last.

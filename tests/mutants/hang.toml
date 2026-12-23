@@ -437,12 +437,12 @@ file    = "src/DbspNet.Core/Operators/Stateful/Blocks/PressureRelief.cs"
 find    = """
             if (progress is null)
             {
-                relief.AtBoundary();
+                relief.WhileWaiting();
 """
 replace = """
             if (progress is null || Environment.ProcessorCount > 0)
             {
-                relief.AtBoundary();
+                relief.WhileWaiting();
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
 expect  = "killed"

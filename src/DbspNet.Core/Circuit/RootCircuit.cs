@@ -1,5 +1,6 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
+using DbspNet.Core.Circuit.Operators;
 using DbspNet.Core.Collections;
 using DbspNet.Core.Operators.Stateful;
 using DbspNet.Core.Operators.Stateful.Blocks;
@@ -573,7 +574,7 @@ public sealed class RootCircuit
 
         var release = StreamRelease.Enabled;
         var plan = release ? _release : null;
-        var first = release && plan is null && !_learning
+        var first = IsFirstTick
             ? new StreamRelease.FirstTick(StreamRelease.ScanReaders(_operators), _operators.Count)
             : null;
         first?.QueueInputs();
@@ -651,6 +652,236 @@ public sealed class RootCircuit
             _learning = true;
             _release = StreamRelease.Plan(_operators, first?.Readers);
         }
+    }
+
+    // Whether the next tick is the one that says who writes each stream.
+    private bool IsFirstTick => StreamRelease.Enabled && _release is null && !_learning;
+
+    // ---- Replicas of an inner circuit stepped by one thread (docs/design-trampoline.md, Small ticks on one thread) ----
+
+    // How far a tick has come that one thread began for all replicas: this one is at operator _at.
+    private int _at;
+    private Meeting _meeting;
+
+    // The operators at which the replicas meet.
+    private int[]? _meetings;
+
+    private enum Meeting
+    {
+        /// <summary>Not in one: the operator is still to be stepped.</summary>
+        None,
+
+        /// <summary>This replica has sent, others may not have.</summary>
+        Sent,
+
+        /// <summary>All have sent.</summary>
+        Met,
+    }
+
+    /// <summary>
+    /// Whether <see cref="StepTogether"/> can step this circuit's replicas now. Not on the first tick, which learns the
+    /// release plan on each replica's own; not while its operators are timed; and not if its build has made other
+    /// <paramref name="coordinators"/> than its operators own up to, since some operator would then wait for the other
+    /// replicas in the middle of its step, and for ever.
+    /// </summary>
+    internal bool CanStepTogether(int coordinators)
+    {
+        if (_meetings is null)
+        {
+            var meetings = Enumerable.Range(0, _operators.Count).Where(i => _operators[i] is IMeetingOperator { Coordinators: > 0 }).ToArray();
+            _meetings = meetings.Sum(i => ((IMeetingOperator)_operators[i]).Coordinators) == coordinators ? meetings : [-1];
+        }
+
+        return _meetings is not [-1] && !IsFirstTick && !ProfileOperators;
+    }
+
+    /// <summary>
+    /// Advance all <paramref name="replicas"/> of an inner circuit by one tick on this thread, one after the other from
+    /// meeting to meeting, while their own threads wait. What a replica computes, and from what, is the same as on its own
+    /// thread. False when <paramref name="enough"/> said so on the way: then every replica has to
+    /// <see cref="GoOn"/> on its own thread from where it is.
+    /// </summary>
+    internal static bool StepTogether(RootCircuit[] replicas, Func<bool> enough)
+    {
+        var outerRelief = PressureRelief.Current;
+        var outerFirst = StreamRelease.CurrentFirstTick;
+        var outerOp = StreamRelease.CurrentOp;
+        StreamRelease.CurrentFirstTick = null;
+        var at = 0;
+        try
+        {
+            foreach (var replica in replicas)
+            {
+                replica.BeginTogether();
+            }
+
+            var meetings = replicas[0]._meetings!;
+            for (var m = 0; m <= meetings.Length; m++)
+            {
+                var until = m < meetings.Length ? meetings[m] : replicas[0]._operators.Count;
+                for (at = 0; at < replicas.Length; at++)
+                {
+                    // What one replica does up to its next meeting is one thread's in any case.
+                    if (at + m > 0 && enough())
+                    {
+                        return false;
+                    }
+
+                    replicas[at].Advance(until);
+                }
+
+                at = 0;
+                if (m < meetings.Length)
+                {
+                    if (!((IMeetingOperator)replicas[0]._operators[until]).MeetHere())
+                    {
+                        return false;
+                    }
+
+                    foreach (var replica in replicas)
+                    {
+                        replica._meeting = Meeting.Met;
+                    }
+                }
+            }
+
+            foreach (var replica in replicas)
+            {
+                replica.EndTogether();
+            }
+
+            return true;
+        }
+        catch (Exception e)
+        {
+            replicas[at].CaptureFaultSite(e);
+            foreach (var replica in replicas)
+            {
+                replica.Poison(e);
+            }
+
+            throw;
+        }
+        finally
+        {
+            PressureRelief.Current = outerRelief;
+            StreamRelease.CurrentFirstTick = outerFirst;
+            StreamRelease.CurrentOp = outerOp;
+            StepFaults.EndStep();
+        }
+    }
+
+    /// <summary>The rest of a tick that <see cref="StepTogether"/> has begun, on this replica's own thread.</summary>
+    internal void GoOn()
+    {
+        var outerFirst = StreamRelease.CurrentFirstTick;
+        var outerOp = StreamRelease.CurrentOp;
+        StreamRelease.CurrentFirstTick = null;
+        try
+        {
+            if (_meeting == Meeting.Sent)
+            {
+                Before(_at);
+                ((IMeetingOperator)_operators[_at]).Meet();
+                _meeting = Meeting.Met;
+            }
+
+            ReceiveIfMet();
+            for (; _at < _operators.Count; _at++)
+            {
+                Before(_at);
+                _operators[_at].Step();
+                After(_at);
+            }
+
+            EndTogether();
+        }
+        catch (Exception e)
+        {
+            CaptureFaultSite(e);
+            Poison(e);
+            throw;
+        }
+        finally
+        {
+            StreamRelease.CurrentFirstTick = outerFirst;
+            StreamRelease.CurrentOp = outerOp;
+            StepFaults.EndStep();
+        }
+    }
+
+    private void BeginTogether()
+    {
+        ThrowIfPoisoned();
+        Progress.Begin();
+        foreach (var input in _inputs)
+        {
+            input.Commit();
+        }
+
+        _at = 0;
+        _meeting = Meeting.None;
+    }
+
+    private void EndTogether()
+    {
+        Interlocked.Increment(ref _tickCount);
+        Progress.End();
+    }
+
+    // On to the meeting at operator `until`, and into it, or to the end.
+    private void Advance(int until)
+    {
+        PressureRelief.Current = _relief;
+        ReceiveIfMet();
+        for (; _at < until; _at++)
+        {
+            Before(_at);
+            _operators[_at].Step();
+            After(_at);
+        }
+
+        if (until < _operators.Count)
+        {
+            Before(until);
+            ((IMeetingOperator)_operators[until]).Send();
+            _meeting = Meeting.Sent;
+        }
+    }
+
+    private void ReceiveIfMet()
+    {
+        if (_meeting != Meeting.Met)
+        {
+            return;
+        }
+
+        Before(_at);
+        ((IMeetingOperator)_operators[_at]).Receive();
+        After(_at);
+        _meeting = Meeting.None;
+        _at++;
+    }
+
+    private void Before(int op)
+    {
+        StreamRelease.CurrentOp = op;
+        Progress.Operator(op);
+        StepFaults.BeforeOperator(this, op);
+    }
+
+    private void After(int op)
+    {
+        if (StreamRelease.Enabled && _release is { } plan)
+        {
+            foreach (var stream in plan[op])
+            {
+                stream.Release();
+            }
+        }
+
+        _relief.AtBoundary();
+        AfterOperatorStep?.Invoke(this, op);
     }
 
     // One operator's step, measured — one GetTimestamp each side, accumulated into _opCumTicks (and

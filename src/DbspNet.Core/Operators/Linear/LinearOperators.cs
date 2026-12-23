@@ -83,6 +83,11 @@ public static class LinearOperators
         Stream<ZSet<TOut, TWeight>>? output = null;
         output = builder.Apply(input, z =>
         {
+            if (z.IsEmpty)
+            {
+                return ZSet<TOut, TWeight>.Empty;
+            }
+
             if (output!.DeltaFormat is not { } format)
             {
                 return z.MapKeys(projection);
@@ -115,9 +120,10 @@ public static class LinearOperators
         Stream<ZSet<TRow, TWeight>>? output = null;
         output = builder.Apply(input, z =>
         {
-            return output!.DeltaFormat is { } format && !z.IsExternal
-                ? z.Filter(predicate, () => Stateful.Blocks.DeltaSpill.For<TRow, TWeight>(format, 0))
-                : z.Filter(predicate);
+            return z.IsEmpty ? ZSet<TRow, TWeight>.Empty
+                : output!.DeltaFormat is { } format && !z.IsExternal
+                    ? z.Filter(predicate, () => Stateful.Blocks.DeltaSpill.For<TRow, TWeight>(format, 0))
+                    : z.Filter(predicate);
         });
         return output;
     }
@@ -194,6 +200,12 @@ public static class LinearOperators
         Stream<ZSet<TOut, TWeight>>? output = null;
         output = builder.Apply(input, z =>
         {
+            if (z.IsEmpty)
+            {
+                lastSize = 0;
+                return ZSet<TOut, TWeight>.Empty;
+            }
+
             var b = Stateful.Blocks.DeltaSpill.For<TOut, TWeight>(output!.DeltaFormat, lastSize);
             foreach (var (row, w) in z)
             {
@@ -231,6 +243,12 @@ public static class LinearOperators
         Stream<ZSet<TOut, TWeight>>? output = null;
         output = builder.Apply(input, z =>
         {
+            if (z.IsEmpty)
+            {
+                lastSize = 0;
+                return ZSet<TOut, TWeight>.Empty;
+            }
+
             var b = Stateful.Blocks.DeltaSpill.For<TOut, TWeight>(output!.DeltaFormat, lastSize);
             foreach (var (row, w) in z)
             {

@@ -3,56 +3,71 @@
 using System.Globalization;
 using System.Text;
 using DbspNet.Core.Circuit;
+using DbspNet.Core.Circuit.Operators;
 using DbspNet.Core.Operators.Stateful;
 
 namespace DbspNet.Core.Operators.Trampoline;
 
 /// <summary>
-/// Runs a trampoline (docs/design-trampoline.md): one step of the outer circuit steps the inner circuit
-/// until none of its rows are in flight. Every tick is fed the least stage in flight. In the rounds mode that is
-/// the first round not run yet, whose change is complete then. In the linear mode any order will do, and the least
-/// stage is the deepest (<see cref="LinearPending{TRow}"/>); the step has two phases there, first what takes rows
-/// away, then what adds some, so that a row taken back cannot keep itself alive by a loop that only the new input
-/// closes.
+/// A trampoline (docs/design-trampoline.md): one step of the outer circuit steps the inner circuit until none of its rows
+/// are in flight. This is one worker's part of it. What it does when, the <see cref="TrampolineDriver"/> says, which it
+/// shares with its replicas on the other workers if rows move between them.
 /// </summary>
-/// <remarks>
-/// On several workers every replica runs the same ticks: after each the workers agree on the least stage in
-/// flight anywhere. Where no operator of the inner circuit exchanges rows, each runs its own. State is the inner operators' and nothing else, since a step ends with nothing in flight.
-/// </remarks>
-internal sealed class TrampolineOp : IOperator, ISnapshotable, ISnapshotOwner, IIntrospectable
+/// <remarks>State is the inner operators' and nothing else, since a step ends with nothing in flight.</remarks>
+internal sealed class TrampolineOp : IMeetingOperator, ISnapshotable, ISnapshotOwner, IIntrospectable
 {
+    /// <summary>The stage of what the imports are fed: before all others.</summary>
+    internal const long Imports = long.MinValue;
+
     private readonly RootCircuit _circuit;
     private readonly ITrampolineImport[] _imports;
     private readonly ITrampolineVariable[] _variables;
     private readonly ITrampolineExport[] _exports;
     private readonly bool _staged;
-    private readonly TrampolineOptions _options;
-    private readonly TrampolinePeers? _peers;
+    private readonly TrampolineDriver _driver;
+    private readonly int _worker;
+    private readonly int _exchanges;
+    private long _imported;
     private string? _fingerprint;
 
+    /// <param name="circuit">The inner circuit.</param>
+    /// <param name="imports">What it is fed from outside.</param>
+    /// <param name="variables">What it is fed of its own.</param>
+    /// <param name="exports">What it gives.</param>
+    /// <param name="staged">Whether it runs by stages (the rounds mode).</param>
+    /// <param name="driver">Its control.</param>
+    /// <param name="worker">Which of the driver's replicas this is.</param>
+    /// <param name="exchanges">The coordinators that the inner circuit's operators share with their replicas; 0 when no row
+    /// moves between workers.</param>
     internal TrampolineOp(
         RootCircuit circuit,
         ITrampolineImport[] imports,
         ITrampolineVariable[] variables,
         ITrampolineExport[] exports,
         bool staged,
-        TrampolineOptions options,
-        TrampolinePeers? peers)
+        TrampolineDriver driver,
+        int worker,
+        int exchanges)
     {
         _circuit = circuit;
         _imports = imports;
         _variables = variables;
         _exports = exports;
         _staged = staged;
-        _options = options;
-        _peers = peers;
+        _driver = driver;
+        _worker = worker;
+        _exchanges = exchanges;
+        driver.Join(worker, this);
     }
 
-    /// <summary>The inner circuit (tests, diagnostics).</summary>
+    /// <summary>The inner circuit.</summary>
     internal RootCircuit Circuit => _circuit;
 
     /// <summary>Whether it runs by stages (the rounds mode).</summary>
     internal bool Staged => _staged;
+
+    /// <summary>Its control (tests, diagnostics).</summary>
+    internal TrampolineDriver Driver => _driver;
 
     /// <summary>The ticks of the last step.</summary>
     internal int LastTicks { get; private set; }
@@ -62,102 +77,149 @@ internal sealed class TrampolineOp : IOperator, ISnapshotable, ISnapshotOwner, I
 
     public void Step()
     {
+        Send();
+        Meet();
+        Receive();
+    }
+
+    // ---- Its step in halves: a trampoline in a branch of one whose replicas one thread steps. ----
+
+    // The inner circuit's and the driver.
+    int IMeetingOperator.Coordinators => _exchanges == 0 ? 0 : _exchanges + 1;
+
+    public void Send()
+    {
         LastTicks = 0;
         LastPeakInFlight = 0;
         foreach (var export in _exports)
         {
             export.Start();
         }
+    }
 
+    public void Meet()
+    {
         try
         {
-            if (_staged)
+            while (true)
             {
-                Run(TrampolineFeed.All);
-            }
-            else
-            {
-                Run(TrampolineFeed.Down);
-                Run(TrampolineFeed.Up);
+                var turn = _driver.Next(_worker);
+                switch (turn.Work)
+                {
+                    case TrampolineWork.Done:
+                        return;
+                    case TrampolineWork.Import:
+                        Import(turn.Feed);
+                        break;
+                    case TrampolineWork.Tick:
+                        Feed(turn.Stage);
+                        _circuit.Step();
+                        Collect(turn.Stage);
+                        break;
+                    case TrampolineWork.RestOfTick:
+                        _circuit.GoOn();
+                        Collect(turn.Stage);
+                        break;
+                }
             }
         }
-        finally
+        catch (Exception e) when (e is not OperationCanceledException)
         {
-            foreach (var variable in _variables)
-            {
-                variable.Clear();
-            }
+            // Not when another worker has failed: a thread that steps for this one may still be at it.
+            Forget();
+            throw;
         }
+    }
 
+    bool IMeetingOperator.MeetHere() => _driver.GoOnHere();
+
+    public void Receive()
+    {
         foreach (var export in _exports)
         {
             export.Publish();
         }
     }
 
-    // Feed the imports' part, then what goes round, until nothing does.
-    private void Run(TrampolineFeed part)
+    // ---- What the driver asks and does, on the thread of whichever worker decides. ----
+
+    /// <summary>Whether one thread can run a tick for all replicas now.</summary>
+    internal bool CanTickTogether => _circuit.CanStepTogether(_exchanges);
+
+    /// <summary>The rows of the imports' change, all parts of it.</summary>
+    internal long ImportRows
     {
-        var changed = false;
-        foreach (var import in _imports)
+        get
         {
-            changed |= import.Feed(part);
+            long rows = 0;
+            foreach (var import in _imports)
+            {
+                rows += import.Rows;
+            }
+
+            return rows;
+        }
+    }
+
+    /// <summary>The least stage in flight here.</summary>
+    internal long Next
+    {
+        get
+        {
+            var next = TrampolinePending.None;
+            foreach (var variable in _variables)
+            {
+                next = Math.Min(next, variable.Next);
+            }
+
+            return next;
+        }
+    }
+
+    /// <summary>About how many rows <see cref="Feed"/> has for a tick at <paramref name="stage"/>.</summary>
+    internal long RowsAt(long stage)
+    {
+        if (stage == Imports)
+        {
+            return _imported;
         }
 
-        if (Agreed(changed ? 0 : TrampolinePending.None) == TrampolinePending.None)
+        long rows = 0;
+        foreach (var variable in _variables)
+        {
+            rows += variable.RowsAt(stage);
+        }
+
+        return rows;
+    }
+
+    /// <summary>Hand the next tick <paramref name="part"/> of the imports' change.</summary>
+    internal void Import(TrampolineFeed part)
+    {
+        _imported = 0;
+        foreach (var import in _imports)
+        {
+            _imported += import.Feed(part);
+        }
+    }
+
+    /// <summary>Hand the next tick the rows in flight at <paramref name="stage"/>.</summary>
+    internal void Feed(long stage)
+    {
+        if (stage == Imports)
         {
             return;
         }
 
-        Tick(long.MinValue);
-        while (true)
-        {
-            var next = Next();
-            if (next == TrampolinePending.None)
-            {
-                return;
-            }
-
-            if ((_staged ? next : -next) >= _options.MaxRounds)
-            {
-                // Unless there is nothing in flight after all.
-                foreach (var variable in _variables)
-                {
-                    variable.DropEmpty();
-                }
-
-                if (Next() == TrampolinePending.None)
-                {
-                    return;
-                }
-
-                throw _options.DidNotEnd();
-            }
-
-            foreach (var variable in _variables)
-            {
-                variable.Feed(next);
-            }
-
-            Tick(next);
-        }
-    }
-
-    // The least stage in flight, of all workers.
-    private long Next()
-    {
-        var next = TrampolinePending.None;
         foreach (var variable in _variables)
         {
-            next = Math.Min(next, variable.Next);
+            variable.Feed(stage);
         }
-
-        return Agreed(next);
     }
 
-    private void Tick(long stage)
+    /// <summary>Take what the tick at <paramref name="stage"/> gave.</summary>
+    internal void Collect(long stage)
     {
-        _circuit.Step();
         LastTicks++;
         long inFlight = 0;
         foreach (var variable in _variables)
@@ -173,7 +235,22 @@ internal sealed class TrampolineOp : IOperator, ISnapshotable, ISnapshotOwner, I
         }
     }
 
-    private long Agreed(long mine) => _peers?.Least(mine) ?? mine;
+    internal void DropEmpty()
+    {
+        foreach (var variable in _variables)
+        {
+            variable.DropEmpty();
+        }
+    }
+
+    /// <summary>Drop the rows in flight (a step that failed).</summary>
+    internal void Forget()
+    {
+        foreach (var variable in _variables)
+        {
+            variable.Clear();
+        }
+    }
 
     // ---- Checkpoints: between steps nothing is in flight, so the state is the inner operators'. ----
 
