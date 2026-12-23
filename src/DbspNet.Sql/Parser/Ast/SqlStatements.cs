@@ -201,17 +201,40 @@ public sealed record CteDefinition(
 /// <param name="Branches">The branches, in the order written.</param>
 /// <param name="Limit">The recursion limit option, as a <c>WITH MUTUALLY RECURSIVE</c> clause has it, counting
 /// rounds of the branches.</param>
+/// <param name="EmitDistinct">Whether equal results are given once (<c>EMIT DISTINCT</c>).</param>
+/// <param name="NamesProducer">Whether the branch column of a result names the branch that gave it, as the paper has
+/// it; otherwise it is 0, as in DuckDB's <c>WITH RECURSIVE name(…) USING TRAMPOLINE (b) AS (…)</c>.</param>
 public sealed record TrampolineClause(
     IReadOnlyList<TrampolineColumn> Columns,
     string BranchColumn,
     IReadOnlyList<TrampolineBranch> Branches,
-    RecursionLimitOption? Limit);
+    RecursionLimitOption? Limit = null,
+    bool EmitDistinct = false,
+    bool NamesProducer = false);
 
 /// <summary>A column of a trampoline: a name and, optionally, a type.</summary>
 public sealed record TrampolineColumn(string Name, SqlTypeSpec? Type);
 
-/// <summary>A branch of a trampoline: <c>BRANCH label: query</c>.</summary>
-public sealed record TrampolineBranch(int Label, SqlQuery Query);
+/// <summary>A branch of a trampoline: <c>BRANCH label [DISTINCT | MERGE] [TEE]: query</c>.</summary>
+/// <param name="Label">What the branch column of a row for the branch holds.</param>
+/// <param name="Query">The query over the rows that arrive.</param>
+/// <param name="Arrival">Which rows it sees at once.</param>
+/// <param name="Tee">Whether a row that arrives is a result too.</param>
+public sealed record TrampolineBranch(
+    long Label, SqlQuery Query, TrampolineArrival Arrival = TrampolineArrival.Wave, bool Tee = false);
+
+/// <summary>Which rows a branch of a trampoline sees at once.</summary>
+public enum TrampolineArrival
+{
+    /// <summary>A wave: the rows that one run of a branch sends it.</summary>
+    Wave,
+
+    /// <summary><c>MERGE</c>: all that a round sends it.</summary>
+    Merge,
+
+    /// <summary><c>DISTINCT</c>: all that a round sends it, each once, without those it was sent before.</summary>
+    Distinct,
+}
 
 /// <summary>One declared column of a <c>WITH MUTUALLY RECURSIVE</c> binding: a name and a type.</summary>
 public sealed record CteColumn(string Name, SqlTypeSpec Type);
@@ -250,7 +273,11 @@ public sealed record StarSelectItem(string? TableQualifier) : SelectItem;
 
 public abstract record FromClause;
 
-public sealed record TableReference(string TableName, string? Alias) : FromClause;
+/// <param name="TableName">The table's or CTE's name.</param>
+/// <param name="Alias">Its alias.</param>
+/// <param name="Frontier">Whether it is <c>frontier.name</c>: every row in flight in the round of a branch of the
+/// trampoline <c>name</c>.</param>
+public sealed record TableReference(string TableName, string? Alias, bool Frontier = false) : FromClause;
 
 /// <summary>
 /// <c>UNNEST(list) [AS] alias [(column)]</c> in FROM: a row per element of the list, read over the FROM items

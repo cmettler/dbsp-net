@@ -23,39 +23,51 @@ public sealed partial class Resolver
 
     private const string FromName = "$from";
 
+    /// <summary>The name in scope of the rows in flight around a branch of the trampoline <paramref name="name"/>.</summary>
+    private static string FrontierOf(string name) => "frontier." + name;
+
     /// <summary>
-    /// Resolve a trampoline <c>T(b, …) BRANCH(b) AS (q0 BRANCH 1: q1 …)</c>. With <c>hop = q0 ∪ q1(T where b = 1) ∪ …</c>,
-    /// each row beside the branch that wrote it, the rows in flight are <c>T = hop where b names a branch</c> and the
-    /// result is <c>hop where b = 0</c>, <c>b</c> then the branch that wrote it. A trampoline with a branch that
-    /// looks at several rows at once keeps the rounds apart by a column of <c>hop</c> and <c>T</c>, 0 for q0 and
-    /// one more for each hop (<see cref="PerRound"/>).
+    /// Resolve a trampoline, <c>T(b, …) BRANCH(b) AS (q0 BRANCH 1: q1 …)</c> or DuckDB's <c>T(b, …) USING TRAMPOLINE
+    /// (b) AS (…)</c>. With <c>hop = q0 ∪ q1(T where b = 1) ∪ …</c>, the rows in flight are <c>T = hop where b &lt;&gt;
+    /// 0</c> and the result is <c>hop where b = 0</c>. A trampoline with a branch that looks at several rows at once
+    /// keeps the rounds apart by a column of <c>hop</c> and <c>T</c>, 0 for q0 and one more for each hop, and, if two
+    /// waves can meet at such a branch, the waves of a round by another (<see cref="PerRound"/>).
     /// </summary>
     private CteRef ResolveTrampoline(CteDefinition cte, IReadOnlyDictionary<string, CteRef> outerScope)
     {
         var clause = cte.Trampoline!;
-        if (QueryReferencesName(cte.Query, cte.Name))
+        if (QueryReferencesName(cte.Query, cte.Name) && !outerScope.ContainsKey(cte.Name) && !_catalog.TryGet(cte.Name, out _))
         {
             throw new ResolveException(
                 $"trampoline '{cte.Name}': the initial query reads '{cte.Name}', which only the branches can");
         }
 
-        var initial = ResolveQuery(cte.Query, outerScope);
-        var names = clause.Columns.Select(c => c.Name).ToList();
+        var start = new Dictionary<string, CteRef>(outerScope, System.StringComparer.Ordinal);
+        start.Remove(FrontierOf(cte.Name));
+        var initial = ResolveQuery(cte.Query, start);
+        var columns = clause.Columns.Count > 0
+            ? clause.Columns
+            : [.. initial.Schema.Columns.Select(c => new TrampolineColumn(c.Name, null))];
+        var names = columns.Select(c => c.Name).ToList();
         CheckTrampolineColumns(cte.Name, names, initial, "the initial query");
         var branchColumn = names.IndexOf(clause.BranchColumn);
+        if (branchColumn < 0)
+        {
+            throw new ResolveException($"trampoline '{cte.Name}' has no column '{clause.BranchColumn}' to branch on");
+        }
 
         // The columns' types: as declared, else what the queries give, resolved again until they settle.
-        var schema = TrampolineSchema(cte.Name, clause.Columns, [initial]);
-        List<(CteRef Working, LogicalPlan Query)> branches;
+        var schema = TrampolineSchema(cte.Name, columns, branchColumn, [initial]);
+        List<ResolvedBranch> branches;
         for (var pass = 1; ; pass++)
         {
             branches = [.. clause.Branches.Select(branch => ResolveTrampolineBranch(cte.Name, branch, schema, outerScope))];
-            for (var i = 0; i < branches.Count; i++)
+            foreach (var branch in branches)
             {
-                CheckTrampolineColumns(cte.Name, names, branches[i].Query, $"branch {clause.Branches[i].Label}");
+                CheckTrampolineColumns(cte.Name, names, branch.Query, $"branch {branch.Label}");
             }
 
-            var settled = TrampolineSchema(cte.Name, clause.Columns, [initial, .. branches.Select(b => b.Query)]);
+            var settled = TrampolineSchema(cte.Name, columns, branchColumn, [initial, .. branches.Select(b => b.Query)]);
             if (SameTypes(settled, schema))
             {
                 break;
@@ -78,113 +90,274 @@ public sealed partial class Resolver
                 schema[branchColumn].Type.Display);
         }
 
+        if (schema[branchColumn].Type is SqlIntegerType && branches.FirstOrDefault(b => b.Label > int.MaxValue) is { } tooLarge)
+        {
+            throw new ResolveException(
+                $"trampoline '{cte.Name}': the branch column '{clause.BranchColumn}' is an INTEGER, which cannot name branch {tooLarge.Label}");
+        }
+
         // RETURN AT RECURSION LIMIT n keeps rows by their round.
-        var rounds = clause.Limit is { Action: RecursionLimitAction.Return } r ? r.Limit : (int?)null;
-        var staged = ForceTrampolineRounds || rounds is not null
-            || branches.Any(b => !new TrampolineReads(b.Working).IsLinear(b.Query));
-        return BuildTrampoline(cte.Name, schema, branchColumn, staged, rounds, clause, initial, branches);
+        var staged = ForceTrampolineRounds
+            || clause.Limit is { Action: RecursionLimitAction.Return }
+            || branches.Any(b => !b.IsOneByOne || b.Arrival == TrampolineArrival.Distinct);
+        return new TrampolineBuilder(cte.Name, schema, branchColumn, staged, clause, initial, branches).Build();
     }
 
-    private (CteRef Working, LogicalPlan Query) ResolveTrampolineBranch(
+    /// <summary>A branch, resolved over <paramref name="Working"/>, the rows that arrive, and <paramref name="Frontier"/>,
+    /// all rows of the round.</summary>
+    private sealed record ResolvedBranch(
+        long Label, TrampolineArrival Arrival, bool Tee, CteRef Working, CteRef Frontier, LogicalPlan Query)
+    {
+        public bool IsOneByOne { get; } = new TrampolineReads(Working, Frontier).IsLinear(Query);
+
+        public bool ReadsFrontier { get; } = new TrampolineReads(Frontier).Reads(Query);
+    }
+
+    private ResolvedBranch ResolveTrampolineBranch(
         string name, TrampolineBranch branch, Schema schema, IReadOnlyDictionary<string, CteRef> outerScope)
     {
-        // The working table of the branch. What it scans is known once the loop is built.
+        // What the two scan is known once the loop is built.
         var working = new CteRef(name, new UnionAllPlan([], schema));
-        var scope = new Dictionary<string, CteRef>(outerScope, System.StringComparer.Ordinal) { [name] = working };
-        return (working, ResolveQuery(branch.Query, scope));
+        var frontier = new CteRef(name, new UnionAllPlan([], schema));
+        var scope = new Dictionary<string, CteRef>(outerScope, System.StringComparer.Ordinal)
+        {
+            [name] = working,
+            [FrontierOf(name)] = frontier,
+        };
+        return new ResolvedBranch(branch.Label, branch.Arrival, branch.Tee, working, frontier, ResolveQuery(branch.Query, scope));
     }
 
-    private static CteRef BuildTrampoline(
-        string name,
-        Schema schema,
-        int branchColumn,
-        bool staged,
-        int? rounds,
-        TrampolineClause clause,
-        LogicalPlan initial,
-        List<(CteRef Working, LogicalPlan Query)> branches)
+    /// <summary>Builds the loop of a trampoline whose queries are resolved.</summary>
+    private sealed class TrampolineBuilder
     {
-        var labelType = schema[branchColumn].Type;
-        var fromType = labelType.WithNullable(false);
-        var front = staged ? 1 : 0;
-        var inFlight = staged ? PerRound.Widen(schema) : schema;
+        private static readonly ResolvedLiteral NoWave = new(LiteralKind.Integer, System.Int128.Zero, PerRound.WaveType);
 
-        // hop: [round,] the branch that wrote the row, its columns.
-        var hopSchema = new Schema([.. inFlight.Columns.Take(front), new SchemaColumn(FromName, fromType), .. schema.Columns]);
-        ProjectPlan Hop(LogicalPlan query, int label, ResolvedExpression? round) => new(
-            query,
+        private readonly string _name;
+        private readonly Schema _schema;
+        private readonly int _branchColumn;
+        private readonly SqlType _labelType;
+        private readonly bool _staged;
+        private readonly TrampolineClause _clause;
+        private readonly LogicalPlan _initial;
+        private readonly List<ResolvedBranch> _branches;
+
+        // The labels of the branches at which waves are kept apart; null if there is no column for them.
+        private readonly HashSet<long>? _tracked;
+
+        // The columns in front of a trampoline's own: the round and the wave, where they are kept.
+        private readonly Schema _key;
+
+        public TrampolineBuilder(
+            string name, Schema schema, int branchColumn, bool staged, TrampolineClause clause, LogicalPlan initial, List<ResolvedBranch> branches)
+        {
+            _name = name;
+            _schema = schema;
+            _branchColumn = branchColumn;
+            _labelType = schema[branchColumn].Type;
+            _staged = staged;
+            _clause = clause;
+            _initial = initial;
+            _branches = branches;
+            _tracked = staged ? Tracked() : null;
+            _key = staged ? PerRound.Key(_tracked is not null) : Schema.Empty;
+        }
+
+        public CteRef Build()
+        {
+            var inFlight = _key.Concat(_schema);
+            var flight = new CteRef(_name, new UnionAllPlan([], inFlight));
+            var tables = _branches.ConvertAll(b => new CteRef(_name, Arrivals(b, flight, inFlight)));
+            var frontier = new CteRef(_name, Frontier(flight, inFlight, tables));
+            var hopSchema = new Schema(
+                [.. _key.Columns, .. _clause.NamesProducer ? new[] { new SchemaColumn(FromName, _labelType) } : [], .. _schema.Columns]);
+            var hop = new CteRef("$hop", new UnionAllPlan(
+                [Hop(_initial, 0, hopSchema), .. _branches.Select((b, i) => Hop(Run(b, tables[i], frontier, inFlight), b.Label, hopSchema))],
+                hopSchema));
+
+            // What goes on, and what has arrived. A result says which branch gave it, or 0.
+            var own = hopSchema.Count - _schema.Count;
+            var label = new ResolvedColumn(own + _branchColumn, _labelType);
+            LogicalPlan Rows(ResolvedExpression kept, Schema columns, System.Func<int, ResolvedExpression> value) => new ProjectPlan(
+                new FilterPlan(new CteScanPlan(hop, hopSchema), kept),
+                [.. columns.Columns.Select((c, i) => new ProjectionItem(value(i), c.Name))],
+                columns);
+            LogicalPlan Results(ResolvedExpression kept) => Rows(kept, _schema, i =>
+                i != _branchColumn ? new ResolvedColumn(own + i, _schema[i].Type)
+                : _clause.NamesProducer ? new ResolvedColumn(own - 1, _labelType)
+                : Integer(0, _labelType));
+
+            var goesOn = Compare(BinaryOperator.NotEqual, label, 0);
+            if (_clause.Limit is { Action: RecursionLimitAction.Return, Limit: var most })
+            {
+                goesOn = new ResolvedBinary(
+                    BinaryOperator.And, goesOn, Compare(BinaryOperator.Less, new ResolvedColumn(0, PerRound.RoundType), most), goesOn.Type);
+            }
+
+            var results = Results(Compare(BinaryOperator.Equal, label, 0));
+            if (_branches.Any(b => b.Tee))
+            {
+                results = new UnionAllPlan([results, Results(IsOneOf(label, _branches.Where(b => b.Tee)))], _schema);
+            }
+
+            var result = new CteRef(_name, new UnionAllPlan([], _schema));
+            RecursiveRelation[] relations =
             [
-                .. round is null ? [] : new[] { new ProjectionItem(round, PerRound.RoundName) },
-                new ProjectionItem(Integer(label, fromType), FromName),
-                .. schema.Columns.Select((c, i) => new ProjectionItem(ColumnAs(query.Schema, query.Schema.Count - schema.Count + i, c.Type), c.Name)),
-            ],
-            hopSchema);
+                new(flight, Rows(goesOn, inFlight, i => new ResolvedColumn(i < _key.Count ? i : own - _key.Count + i, inFlight[i].Type))),
+                new(result, results),
+            ];
 
-        var flight = new CteRef(name, new UnionAllPlan([], inFlight));
-        var queries = new List<LogicalPlan> { Hop(initial, 0, staged ? Integer(0, PerRound.RoundType) : null) };
-        for (var i = 0; i < branches.Count; i++)
-        {
-            var (working, query) = branches[i];
-            LogicalPlan own = new FilterPlan(
-                new CteScanPlan(flight, inFlight), Is(new ResolvedColumn(front + branchColumn, labelType), clause.Branches[i].Label));
-            if (staged)
-            {
-                var table = new CteRef(name, own);
-                query = new PerRound(working, new CteScanPlan(table, inFlight)).Lift(query);
-            }
-            else
-            {
-                working.Plan = own;
-            }
-
-            queries.Add(Hop(
-                query,
-                clause.Branches[i].Label,
-                staged ? new ResolvedBinary(BinaryOperator.Add, new ResolvedColumn(0, PerRound.RoundType), Integer(1, PerRound.RoundType), PerRound.RoundType) : null));
+            // Read as a recursion, the loop needs an iteration for each round of the branches, one for their last
+            // results and one that changes nothing.
+            var errorAt = _clause.Limit is { Action: RecursionLimitAction.Error } e ? e.Limit : (int?)null;
+            var loop = new RecursiveLoop(
+                relations,
+                errorLimit: errorAt is { } n ? (int)System.Math.Min(n + 2L, int.MaxValue) : null,
+                trampoline: new TrampolineLoop(_staged, errorAt));
+            flight.Plan = new RecursivePlan(loop, 0, inFlight);
+            result.Plan = new RecursivePlan(loop, 1, _schema);
+            return _clause.EmitDistinct ? new CteRef(_name, new DistinctPlan(new CteScanPlan(result, _schema))) : result;
         }
 
-        var hop = new CteRef("$hop", new UnionAllPlan(queries, hopSchema));
-        var label = new ResolvedColumn(front + 1 + branchColumn, labelType);
-        ProjectPlan From(ResolvedExpression kept, Schema columns, System.Func<int, int> of) => new(
-            new FilterPlan(new CteScanPlan(hop, hopSchema), kept),
-            [.. columns.Columns.Select((c, i) => new ProjectionItem(new ResolvedColumn(of(i), c.Type), c.Name))],
-            columns);
-
-        ResolvedExpression goesOn = new ResolvedInList(
-            label, [.. clause.Branches.Select(b => Integer(b.Label, fromType))], IsNegated: false, new SqlBooleanType(labelType.Nullable));
-        if (rounds is { } most)
+        // The rows a branch works on, of every round.
+        private LogicalPlan Arrivals(ResolvedBranch branch, CteRef flight, Schema inFlight)
         {
-            goesOn = new ResolvedBinary(
-                BinaryOperator.And,
-                goesOn,
-                new ResolvedBinary(BinaryOperator.Less, new ResolvedColumn(0, PerRound.RoundType), Integer(most, PerRound.RoundType), new SqlBooleanType(false)),
-                goesOn.Type);
+            LogicalPlan rows = new FilterPlan(
+                new CteScanPlan(flight, inFlight), Compare(BinaryOperator.Equal, new ResolvedColumn(_key.Count + _branchColumn, _labelType), branch.Label));
+            if (branch.Arrival != TrampolineArrival.Distinct)
+            {
+                return rows;
+            }
+
+            // Each row in the first round it arrives in.
+            var first = new AggregatePlan(
+                rows,
+                [.. _schema.Columns.Select((c, i) => new ResolvedColumn(_key.Count + i, c.Type))],
+                [new AggregateCall(AggregateKind.Min, new ResolvedColumn(0, PerRound.RoundType), PerRound.RoundType)],
+                _schema.Concat(PerRound.Key(waves: false)));
+            return new ProjectPlan(
+                first,
+                [
+                    new ProjectionItem(new ResolvedColumn(_schema.Count, PerRound.RoundType), PerRound.RoundName),
+                    .. _tracked is null ? [] : new[] { new ProjectionItem(NoWave, PerRound.WaveName) },
+                    .. _schema.Columns.Select((c, i) => new ProjectionItem(new ResolvedColumn(i, c.Type), c.Name)),
+                ],
+                inFlight);
         }
 
-        var result = new CteRef(name, new UnionAllPlan([], schema));
-        RecursiveRelation[] relations =
-        [
-            new(flight, From(goesOn, inFlight, i => i < front ? i : i + 1)),
-            new(result, From(Is(label, 0), schema, i => i == branchColumn ? front : front + 1 + i)),
-        ];
+        // Everything the branches work on.
+        private LogicalPlan Frontier(CteRef flight, Schema inFlight, List<CteRef> tables)
+        {
+            LogicalPlan all = new CteScanPlan(flight, inFlight);
+            var distinct = _branches.Where(b => b.Arrival == TrampolineArrival.Distinct).ToList();
+            if (distinct.Count == 0)
+            {
+                return all;
+            }
 
-        // Read as a recursion, the loop needs an iteration for each round of the branches, one for their last
-        // results and one that changes nothing.
-        var errorAt = clause.Limit is { Action: RecursionLimitAction.Error } e ? e.Limit : (int?)null;
-        var loop = new RecursiveLoop(
-            relations,
-            errorLimit: errorAt is { } n ? (int)System.Math.Min(n + 2L, int.MaxValue) : null,
-            trampoline: new TrampolineLoop(staged, errorAt));
-        flight.Plan = new RecursivePlan(loop, 0, inFlight);
-        result.Plan = new RecursivePlan(loop, 1, schema);
-        return result;
+            var label = new ResolvedColumn(_key.Count + _branchColumn, _labelType);
+            return new UnionAllPlan(
+                [
+                    new FilterPlan(all, IsOneOf(label, distinct, isNegated: true)),
+                    .. distinct.Select(b => new CteScanPlan(tables[_branches.IndexOf(b)], inFlight)),
+                ],
+                inFlight);
+        }
+
+        // The branch's query over the rows of every round, the round (and wave) in front.
+        private LogicalPlan Run(ResolvedBranch branch, CteRef table, CteRef frontier, Schema inFlight)
+        {
+            if (!_staged)
+            {
+                branch.Working.Plan = table.Plan;
+                return branch.Query;
+            }
+
+            return new PerRound(
+                branch.Working,
+                new CteScanPlan(table, inFlight),
+                _tracked is not null,
+                branch.Frontier,
+                new CteScanPlan(frontier, inFlight)).Lift(branch.Query);
+        }
+
+        // What a query sends out: [the next round, [the wave,]] [the branch,] the columns.
+        private ProjectPlan Hop(LogicalPlan query, long label, Schema schema)
+        {
+            var before = query.Schema.Count - _schema.Count;
+            ResolvedExpression Value(int i) => ColumnAs(query.Schema, before + i, _schema[i].Type);
+            var to = BranchTargets.Of(query, before + _branchColumn);
+            var next = Value(_branchColumn);
+            if (to.CanBeNull || to.Labels is null || to.Labels.Any(l => l != 0 && _branches.All(b => b.Label != l)))
+            {
+                next = new ResolvedFunctionCall(
+                    TrampolineBranchFunction.FunctionName, [next, .. _branches.Select(b => Integer(b.Label, _labelType))], _labelType);
+            }
+
+            var items = new List<ProjectionItem>();
+            if (_staged)
+            {
+                ResolvedExpression one = Integer(1, PerRound.RoundType);
+                items.Add(new ProjectionItem(
+                    label == 0
+                        ? Integer(0, PerRound.RoundType)
+                        : new ResolvedBinary(BinaryOperator.Add, new ResolvedColumn(0, PerRound.RoundType), one, PerRound.RoundType),
+                    PerRound.RoundName));
+            }
+
+            if (_tracked is not null)
+            {
+                items.Add(new ProjectionItem(Wave(label, to, Value(_branchColumn)), PerRound.WaveName));
+            }
+
+            if (_clause.NamesProducer)
+            {
+                items.Add(new ProjectionItem(Integer(label, _labelType), FromName));
+            }
+
+            items.AddRange(_schema.Columns.Select((c, i) => new ProjectionItem(i == _branchColumn ? next : Value(i), c.Name)));
+            return new ProjectPlan(query, items, schema);
+        }
+
+        // The wave of a row that branch `label` sends to `to`: only where it matters, else rows of all waves are alike.
+        private ResolvedExpression Wave(long label, BranchTargets to, ResolvedExpression next)
+        {
+            if (label == 0 || (to.Labels is { } all && !all.Overlaps(_tracked!)))
+            {
+                return NoWave;
+            }
+
+            var wave = new ResolvedFunctionCall(
+                TrampolineWaveFunction.FunctionName, [new ResolvedColumn(1, PerRound.WaveType), Integer(label, _labelType)], PerRound.WaveType);
+            return to.Labels is { } some && !to.CanBeNull && some.All(l => l == 0 || _tracked!.Contains(l))
+                ? wave
+                : new ResolvedCaseWhen([new ResolvedCaseClause(IsOneOf(next, _branches.Where(b => _tracked!.Contains(b.Label))), wave)], NoWave, PerRound.WaveType);
+        }
+
+        private HashSet<long>? Tracked()
+        {
+            IReadOnlyList<int>? Indices(LogicalPlan query)
+            {
+                var to = BranchTargets.Of(query, _branchColumn).Labels;
+                return to is null ? null : [.. Enumerable.Range(0, _branches.Count).Where(i => to.Contains(_branches[i].Label))];
+            }
+
+            var tracked = TrampolineRoutes.Tracked(
+                Indices(_initial),
+                _branches.ConvertAll(b => Indices(b.Query)),
+                _branches.ConvertAll(b => b.Arrival),
+                _branches.ConvertAll(b => b.IsOneByOne));
+            return tracked is null ? null : [.. _branches.Where((_, i) => tracked[i]).Select(b => b.Label)];
+        }
+
+        private ResolvedInList IsOneOf(ResolvedExpression label, IEnumerable<ResolvedBranch> branches, bool isNegated = false) => new(
+            label, [.. branches.Select(b => Integer(b.Label, _labelType))], isNegated, new SqlBooleanType(label.Type.Nullable));
+
+        private static ResolvedBinary Compare(BinaryOperator op, ResolvedColumn column, long value) =>
+            new(op, column, Integer(value, column.Type), new SqlBooleanType(false));
     }
 
-    private static ResolvedLiteral Integer(int value, SqlType type) =>
-        new(LiteralKind.Integer, type is SqlIntegerType ? value : (object)(long)value, type);
-
-    private static ResolvedBinary Is(ResolvedExpression label, int value) =>
-        new(BinaryOperator.Equal, label, Integer(value, label.Type.WithNullable(false)), new SqlBooleanType(label.Type.Nullable));
+    private static ResolvedLiteral Integer(long value, SqlType type) =>
+        new(LiteralKind.Integer, type is SqlIntegerType ? (object)(int)value : value, type);
 
     private static ResolvedExpression ColumnAs(Schema schema, int index, SqlType type)
     {
@@ -207,18 +380,20 @@ public sealed partial class Resolver
     }
 
     /// <summary>A trampoline's columns: each of its declared type (nullable), or of the type that
-    /// <paramref name="queries"/> give it together, nullable if one of them can give NULL.</summary>
-    private static Schema TrampolineSchema(string name, IReadOnlyList<TrampolineColumn> declared, IReadOnlyList<LogicalPlan> queries)
+    /// <paramref name="queries"/> give it together, nullable if one of them can give NULL. The branch column never is: a
+    /// NULL there fails the step.</summary>
+    private static Schema TrampolineSchema(
+        string name, IReadOnlyList<TrampolineColumn> declared, int branchColumn, IReadOnlyList<LogicalPlan> queries)
     {
         var columns = new List<SchemaColumn>(declared.Count);
         for (var c = 0; c < declared.Count; c++)
         {
             if (declared[c].Type is { } spec)
             {
-                var type = TypeInference.FromSpec(spec, nullable: true);
+                var type = TypeInference.FromSpec(spec, nullable: c != branchColumn);
                 foreach (var query in queries)
                 {
-                    if (!WidensTo(query.Schema[c].Type, type))
+                    if (!WidensTo(query.Schema[c].Type, type.WithNullable(true)))
                     {
                         throw new ResolveException(
                             $"trampoline '{name}': column '{declared[c].Name}' is declared {type.Display}, a query gives " +
@@ -236,7 +411,7 @@ public sealed partial class Resolver
                 common = TypeInference.CommonComparableType(common, query.Schema[c].Type);
             }
 
-            columns.Add(new SchemaColumn(declared[c].Name, common.WithNullable(queries.Any(q => q.Schema[c].Type.Nullable))));
+            columns.Add(new SchemaColumn(declared[c].Name, common.WithNullable(c != branchColumn && queries.Any(q => q.Schema[c].Type.Nullable))));
         }
 
         return new Schema(columns);

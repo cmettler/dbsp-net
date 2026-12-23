@@ -11,7 +11,9 @@ namespace DbspNet.Sql.Plan;
 /// How plans read the rows in flight of a trampoline, a CTE: whether at all, and whether one by one
 /// (docs/design-trampoline.md, the linear mode).
 /// </summary>
-internal sealed class TrampolineReads(CteRef rows)
+/// <param name="rows">The rows in flight that a branch works on.</param>
+/// <param name="frontier">All rows in flight in the round, as a branch reads them; null if none can.</param>
+internal sealed class TrampolineReads(CteRef rows, CteRef? frontier = null)
 {
     private readonly Dictionary<LogicalPlan, bool> _reads = new(ReferenceEqualityComparer.Instance);
 
@@ -28,7 +30,7 @@ internal sealed class TrampolineReads(CteRef rows)
         var reads = false;
         if (plan is CteScanPlan c)
         {
-            reads = ReferenceEquals(c.Cte, rows) || Reads(c.Cte.Plan);
+            reads = ReferenceEquals(c.Cte, rows) || ReferenceEquals(c.Cte, frontier) || Reads(c.Cte.Plan);
         }
         else
         {
@@ -46,7 +48,8 @@ internal sealed class TrampolineReads(CteRef rows)
     /// </summary>
     public bool IsLinear(LogicalPlan plan) => plan switch
     {
-        CteScanPlan c => ReferenceEquals(c.Cte, rows) || (Reads(c) && IsLinear(c.Cte.Plan)),
+        CteScanPlan c => ReferenceEquals(c.Cte, rows)
+            || (!ReferenceEquals(c.Cte, frontier) && Reads(c) && IsLinear(c.Cte.Plan)),
         FilterPlan f => IsLinear(f.Input),
         ProjectPlan p => IsLinear(p.Input),
         UnnestPlan u => IsLinear(u.Input),

@@ -1021,7 +1021,7 @@ public sealed class Parser
         var ctes = new List<CteDefinition>();
         while (true)
         {
-            ctes.Add(PeekAt(1).Kind == TokenKind.As ? ParseCteDefinition(recursive: false) : ParseTrampolineDefinition(limit));
+            ctes.Add(PeekAt(1).Kind == TokenKind.As ? ParseCteDefinition(recursive: false) : ParsePaperTrampoline(limit));
             if (Peek().Kind != TokenKind.Comma)
             {
                 return ctes;
@@ -1031,7 +1031,8 @@ public sealed class Parser
         }
     }
 
-    private CteDefinition ParseTrampolineDefinition(RecursionLimitOption? limit)
+    /// <summary>The paper's form (Lambrecht, Birler, Grust, Neumann, CIDR 2025): <c>name(b, …) BRANCH(b) AS (…)</c>.</summary>
+    private CteDefinition ParsePaperTrampoline(RecursionLimitOption? limit)
     {
         var name = ExpectIdentifier("trampoline name");
         if (Peek().Kind != TokenKind.LParen)
@@ -1039,7 +1040,42 @@ public sealed class Parser
             throw Error(Peek(), $"trampoline '{name}' must name its columns: {name}(b, ...) BRANCH(b) AS (...)");
         }
 
-        Advance();
+        var columns = ParseTrampolineColumns();
+        ExpectContextualKeyword("branch");
+        return ParseTrampoline(name, columns, new TrampolineClause(columns, "", [], limit, NamesProducer: true));
+    }
+
+    /// <summary>At <c>name [(column, …)] USING TRAMPOLINE</c>.</summary>
+    private bool AtUsingTrampoline()
+    {
+        var at = 1;
+        if (PeekAt(at).Kind == TokenKind.LParen)
+        {
+            while (PeekAt(at).Kind is not (TokenKind.RParen or TokenKind.EndOfInput))
+            {
+                at++;
+            }
+
+            at++;
+        }
+
+        return PeekAt(at).Kind == TokenKind.Using
+            && PeekAt(at + 1) is { Kind: TokenKind.Identifier, Text: "trampoline" };
+    }
+
+    /// <summary>DuckDB's form: <c>name [(b, …)] USING TRAMPOLINE (b) [EMIT DISTINCT] AS (…)</c>.</summary>
+    private CteDefinition ParseUsingTrampoline()
+    {
+        var name = ExpectIdentifier("trampoline name");
+        List<TrampolineColumn> columns = Peek().Kind == TokenKind.LParen ? ParseTrampolineColumns() : [];
+        Expect(TokenKind.Using);
+        ExpectContextualKeyword("trampoline");
+        return ParseTrampoline(name, columns, new TrampolineClause(columns, "", []));
+    }
+
+    private List<TrampolineColumn> ParseTrampolineColumns()
+    {
+        Expect(TokenKind.LParen);
         var columns = new List<TrampolineColumn> { ParseTrampolineColumn() };
         while (Peek().Kind == TokenKind.Comma)
         {
@@ -1048,25 +1084,37 @@ public sealed class Parser
         }
 
         Expect(TokenKind.RParen);
-        ExpectContextualKeyword("branch");
+        return columns;
+    }
+
+    // From (b) on, which both forms share. Without names the columns are the initial query's.
+    private CteDefinition ParseTrampoline(string name, List<TrampolineColumn> columns, TrampolineClause clause)
+    {
         Expect(TokenKind.LParen);
         var at = Peek();
         var branchColumn = ExpectIdentifier("branch column");
-        if (columns.All(c => c.Name != branchColumn))
+        if (columns.Count > 0 && columns.All(c => c.Name != branchColumn))
         {
             throw Error(at, $"trampoline '{name}' has no column '{branchColumn}' to branch on");
         }
 
         Expect(TokenKind.RParen);
+        var emitDistinct = IsContextualKeyword("emit") && PeekAt(1).Kind == TokenKind.Distinct;
+        if (emitDistinct)
+        {
+            Advance();
+            Advance();
+        }
+
         Expect(TokenKind.As);
         Expect(TokenKind.LParen);
-        var initial = ParseQuery();
+        var initial = ParseTrampolineQuery();
         var branches = new List<TrampolineBranch>();
         while (AtBranch())
         {
             Advance();
             at = Peek();
-            var label = ExpectIntegerLiteral("branch number");
+            var label = ExpectLongLiteral("branch number");
             if (label < 1)
             {
                 throw Error(at, "a branch number has to be positive: a row that names branch 0 is a result");
@@ -1077,8 +1125,9 @@ public sealed class Parser
                 throw Error(at, $"trampoline '{name}' has two branches {label}");
             }
 
+            var (arrival, tee) = ParseBranchModifiers();
             Expect(TokenKind.Colon);
-            branches.Add(new TrampolineBranch(label, ParseQuery()));
+            branches.Add(new TrampolineBranch(label, ParseTrampolineQuery(), arrival, tee));
         }
 
         if (branches.Count == 0)
@@ -1087,7 +1136,51 @@ public sealed class Parser
         }
 
         Expect(TokenKind.RParen);
-        return new CteDefinition(name, initial, Trampoline: new TrampolineClause(columns, branchColumn, branches, limit));
+        return new CteDefinition(
+            name,
+            initial,
+            Trampoline: clause with { BranchColumn = branchColumn, Branches = branches, EmitDistinct = emitDistinct });
+    }
+
+    // [DISTINCT | MERGE] [TEE], in any order.
+    private (TrampolineArrival Arrival, bool Tee) ParseBranchModifiers()
+    {
+        var arrival = TrampolineArrival.Wave;
+        var tee = false;
+        while (Peek().Kind != TokenKind.Colon)
+        {
+            var at = Peek();
+            if (IsContextualKeyword("tee") && !tee)
+            {
+                tee = true;
+            }
+            else if ((at.Kind == TokenKind.Distinct || IsContextualKeyword("merge")) && arrival == TrampolineArrival.Wave)
+            {
+                arrival = at.Kind == TokenKind.Distinct ? TrampolineArrival.Distinct : TrampolineArrival.Merge;
+            }
+            else
+            {
+                throw Error(at, $"expected ':' after BRANCH n [DISTINCT | MERGE] [TEE], got {Describe(at)}");
+            }
+
+            Advance();
+        }
+
+        return (arrival, tee);
+    }
+
+    // A query of a trampoline, in parentheses or without.
+    private SqlQuery ParseTrampolineQuery()
+    {
+        if (Peek().Kind != TokenKind.LParen)
+        {
+            return ParseQuery();
+        }
+
+        Advance();
+        var query = ParseTrampolineQuery();
+        Expect(TokenKind.RParen);
+        return query;
     }
 
     private TrampolineColumn ParseTrampolineColumn()
@@ -1096,10 +1189,9 @@ public sealed class Parser
         return new TrampolineColumn(name, Peek().Kind is TokenKind.Comma or TokenKind.RParen ? null : ParseTypeSpec());
     }
 
-    /// <summary>At <c>BRANCH n:</c>, which ends the query before it. The three tokens together are nothing else in
-    /// SQL, so <c>branch</c> stays an ordinary name everywhere else.</summary>
-    private bool AtBranch() =>
-        IsContextualKeyword("branch") && PeekAt(1).Kind == TokenKind.IntegerLiteral && PeekAt(2).Kind == TokenKind.Colon;
+    /// <summary>At <c>BRANCH n</c>, which ends the query before it. A name before a number is nothing else in SQL, so
+    /// <c>branch</c> stays an ordinary name everywhere else.</summary>
+    private bool AtBranch() => IsContextualKeyword("branch") && PeekAt(1).Kind == TokenKind.IntegerLiteral;
 
     /// <summary>At a name that can be an alias written without AS.</summary>
     private bool AtImplicitAlias() => Peek().Kind == TokenKind.Identifier && !AtBranch();
@@ -1176,8 +1268,21 @@ public sealed class Parser
 
     private CteDefinition ParseCteDefinition(bool recursive)
     {
+        if (recursive && AtUsingTrampoline())
+        {
+            return ParseUsingTrampoline();
+        }
+
         var name = ExpectIdentifier("CTE name");
         Expect(TokenKind.As);
+
+        // AS [NOT] MATERIALIZED is a hint about how to run it; a CTE read twice is computed once here anyway.
+        var negated = Peek().Kind == TokenKind.Not ? 1 : 0;
+        if (PeekAt(negated) is { Kind: TokenKind.Identifier, Text: "materialized" } && PeekAt(negated + 1).Kind == TokenKind.LParen)
+        {
+            _pos += negated + 1;
+        }
+
         Expect(TokenKind.LParen);
         var inner = ParseQuery();
         Expect(TokenKind.RParen);
@@ -1474,6 +1579,12 @@ public sealed class Parser
         }
 
         var name = ExpectIdentifier("table name");
+        var frontier = name == "frontier" && Peek().Kind == TokenKind.Dot;
+        if (frontier)
+        {
+            Advance();
+            name = ExpectIdentifier("trampoline name");
+        }
 
         // A table function (DuckDB's generate_series(…), range(…), read_csv(…) in FROM): DbspNet has none.
         if (Peek().Kind == TokenKind.LParen)
@@ -1493,7 +1604,7 @@ public sealed class Parser
             alias = Advance().Text;
         }
 
-        return new TableReference(name, alias);
+        return new TableReference(name, alias, frontier);
     }
 
     /// <summary>

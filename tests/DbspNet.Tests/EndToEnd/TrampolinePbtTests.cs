@@ -143,13 +143,32 @@ public class TrampolinePbtTests
             """
         },
         {
-            // A label no branch has, and none, end a row without a result.
-            "labels",
+            // Labels the text of the query does not tell.
+            "computed-labels",
             """
             WITH TRAMPOLINE w(b, n, v) BRANCH(b) AS (
-              SELECT y, 4, id FROM t
+              SELECT COALESCE(y % 3, 0), 4, id FROM t
               BRANCH 2: SELECT v % 3, n - 1, v + 1 FROM w WHERE n > 0
-              BRANCH 1: SELECT CASE WHEN v = 2 THEN NULL ELSE 2 END, n - 1, v FROM w WHERE n > 0)
+              BRANCH 1: SELECT 2 * (n % 2), n - 1, v FROM w WHERE n > 0)
+            SELECT * FROM w
+            """
+        },
+        {
+            "tee",
+            """
+            WITH RECURSIVE w(b, n, at) USING TRAMPOLINE (b) AS (
+              (SELECT id % 3, 3, x FROM t)
+              BRANCH 1 TEE: (SELECT CASE WHEN w.n > 1 THEN 1 ELSE 0 END, w.n - 1, e.dst FROM w JOIN e ON w.at = e.src)
+              BRANCH 2 MERGE: (SELECT 1, w.n, w.at + 1 FROM w))
+            SELECT * FROM w
+            """
+        },
+        {
+            "emit-distinct",
+            """
+            WITH RECURSIVE w(b, n, at) USING TRAMPOLINE (b) EMIT DISTINCT AS (
+              (SELECT 1, 3, src FROM e)
+              BRANCH 1 TEE: (SELECT CASE WHEN w.n > 1 THEN 1 ELSE 0 END, w.n - 1, e.dst FROM w JOIN e ON w.at = e.src))
             SELECT * FROM w
             """
         },
@@ -303,7 +322,7 @@ public class TrampolinePbtTests
             "constant-branch",
             """
             WITH TRAMPOLINE w(b, n) BRANCH(b) AS (
-              SELECT x, y FROM t
+              SELECT COALESCE(x % 4, 0), y FROM t
               BRANCH 1: SELECT 2, 7
               BRANCH 2: SELECT 0, n FROM w
               BRANCH 3: SELECT v.a, v.c FROM (VALUES (1, 1), (2, 5), (0, 9)) v(a, c))
@@ -331,6 +350,123 @@ public class TrampolinePbtTests
             """
         },
         {
+            // Two ways of the same length lead to a branch that counts: it counts each wave.
+            "two-waves-meet",
+            """
+            WITH TRAMPOLINE w(b, n, v) BRANCH(b) AS (
+              SELECT CASE WHEN id > 1 THEN 1 ELSE 2 END, 2, x FROM t
+              BRANCH 1: SELECT 3, n, v FROM w
+              BRANCH 2: SELECT 3, n, v FROM w
+              BRANCH 3: SELECT CASE WHEN n < 1 THEN 0 WHEN v % 2 = 0 THEN 1 ELSE 2 END, MAX(n) - 1, CAST(COUNT(*) AS INT) FROM w GROUP BY n, v)
+            SELECT * FROM w
+            """
+        },
+        {
+            // The same waves through a linear branch, and with a query that does not read them.
+            "waves-pass-through",
+            """
+            WITH TRAMPOLINE w(b, n) BRANCH(b) AS (
+              SELECT 1 + id % 2, COALESCE(x, 0) FROM t
+              BRANCH 1: SELECT 3, n FROM w
+              BRANCH 2: SELECT 3, n FROM w
+              BRANCH 3: SELECT CASE WHEN n > 2 THEN 0 ELSE 4 END, n + 1 FROM w
+              BRANCH 4: SELECT 0, CAST(COUNT(*) AS INT) FROM w UNION ALL SELECT 0, 99 UNION ALL SELECT 5, 1
+              BRANCH 5: SELECT 0, a.n + b.n FROM w a, w b)
+            SELECT * FROM w
+            """
+        },
+        {
+            "waves-in-joins",
+            """
+            WITH TRAMPOLINE w(b, n, x, y) BRANCH(b) AS (
+              SELECT 1 + id % 2, 1, x, y FROM t
+              BRANCH 1: SELECT 3, n, x, y FROM w
+              BRANCH 2: SELECT 3, n, y, x FROM w
+              BRANCH 3: SELECT 4, l.n, l.x, r.y FROM w l LEFT JOIN w r ON l.x = r.y
+              BRANCH 4: SELECT CASE WHEN w.n > 0 THEN 1 ELSE 0 END, COALESCE(w.n, 1) - 1, f.k, w.y FROM w FULL JOIN f ON w.x = f.k)
+            SELECT * FROM w
+            """
+        },
+        {
+            "waves-in-subqueries",
+            """
+            WITH TRAMPOLINE w(b, n, v) BRANCH(b) AS (
+              SELECT 1 + id % 2, 2, x FROM t
+              BRANCH 1: SELECT 3, n, v FROM w
+              BRANCH 2: SELECT 3, n, v FROM w
+              BRANCH 3: SELECT 4, n, v - (SELECT MIN(v) FROM w) FROM w WHERE v IN (SELECT dst FROM e) OR v >= (SELECT MAX(o.v) FROM w o WHERE o.n = w.n)
+              BRANCH 4: SELECT CASE WHEN n > 0 THEN 1 + v % 2 ELSE 0 END, n - 1, v FROM (SELECT n, v FROM w WHERE v IS NOT NULL ORDER BY v DESC, n LIMIT 1) l)
+            SELECT * FROM w
+            """
+        },
+        {
+            "merge",
+            """
+            WITH RECURSIVE w(b, n, v) USING TRAMPOLINE (b) AS (
+              (SELECT 1 + id % 2, 2, x FROM t)
+              BRANCH 1: (SELECT 3, n, v FROM w)
+              BRANCH 2: (SELECT 3, n, v FROM w)
+              BRANCH 3 MERGE: (SELECT CASE WHEN n > 0 THEN 1 + n % 2 ELSE 0 END, n - 1, CAST(COUNT(*) AS INT) FROM w GROUP BY n, v))
+            SELECT * FROM w
+            """
+        },
+        {
+            // Which nodes are reached, on graphs with cycles.
+            "distinct",
+            """
+            WITH RECURSIVE w(b, at) USING TRAMPOLINE (b) AS (
+              (SELECT 1, id FROM t)
+              BRANCH 1 DISTINCT: (SELECT 0, at FROM w UNION ALL SELECT 1, e.dst FROM w JOIN e ON w.at = e.src))
+            SELECT * FROM w
+            """
+        },
+        {
+            "distinct-tee",
+            """
+            WITH RECURSIVE w(b, start, at) USING TRAMPOLINE (b) EMIT DISTINCT AS (
+              (SELECT 1, src, dst FROM e)
+              BRANCH 1 DISTINCT TEE: (SELECT 1, w.start, e.dst FROM w JOIN e ON w.at = e.src))
+            SELECT * FROM w
+            """
+        },
+        {
+            // How many rows are new in a round, beside a bag of the same ones.
+            "distinct-round-by-round",
+            """
+            WITH RECURSIVE w(b, at) USING TRAMPOLINE (b) AS (
+              (SELECT 1, id FROM t)
+              BRANCH 1 DISTINCT: (SELECT 1, e.dst FROM w JOIN e ON w.at = e.src UNION ALL SELECT 2, at FROM w)
+              BRANCH 2: (SELECT 0, CAST(COUNT(*) AS INT) FROM w))
+            SELECT * FROM w
+            """
+        },
+        {
+            // A branch that waits until the others are done.
+            "barrier",
+            """
+            WITH RECURSIVE w(b, n, v) USING TRAMPOLINE (b) AS (
+              (SELECT 1 + id % 2, id, x FROM t)
+              BRANCH 1: (SELECT CASE WHEN n > 0 THEN 1 ELSE 2 END, n - 1, v FROM w)
+              BRANCH 2 MERGE: (SELECT CASE WHEN EXISTS (SELECT 1 FROM frontier.w f WHERE f.b <> 2) THEN 2 ELSE 3 END, 0, v FROM w)
+              BRANCH 3: (SELECT 0, CAST(COUNT(*) AS INT), v FROM w GROUP BY v))
+            SELECT * FROM w
+            """
+        },
+        {
+            // Two waves of a round over the same frontier, which holds what DISTINCT admits.
+            "frontier-of-waves",
+            """
+            WITH RECURSIVE w(b, n, v) USING TRAMPOLINE (b) AS (
+              (SELECT 1 + id % 3, 2, x FROM t)
+              BRANCH 1: (SELECT 4, n, v FROM w)
+              BRANCH 2: (SELECT 4, n, v FROM w)
+              BRANCH 3 DISTINCT: (SELECT CASE WHEN n > 0 THEN 3 ELSE 0 END, n - 1, v FROM w)
+              BRANCH 4: (SELECT 0, (SELECT CAST(COUNT(*) AS INT) FROM frontier.w), (SELECT SUM(f.v) FROM frontier.w f JOIN w ON f.n <= w.n)
+                         UNION ALL SELECT 0, f.b, f.v FROM frontier.w f))
+            SELECT * FROM w
+            """
+        },
+        {
             "values-once",
             """
             WITH TRAMPOLINE (RETURN AT RECURSION LIMIT 3) w(b, start, at) BRANCH(b) AS (
@@ -354,7 +490,7 @@ public class TrampolinePbtTests
     public void InRounds_EveryStep_IsTheDefinition(string name, string query)
     {
         Assert.True(Assert.Single(TrampolineHarness.Loops(TrampolineHarness.Resolve(query))).Trampoline!.Staged, name);
-        Check(query, linear: false, asRecursion: name is not ("windows" or "lag" or "top-k"));
+        Check(query, linear: false, asRecursion: name is not ("windows" or "lag" or "top-k" or "waves-in-subqueries"));
     }
 
     private sealed record Way(string Name, Func<string, LogicalPlan> Plan, CompileOptions Options);
@@ -439,11 +575,11 @@ public class TrampolinePbtTests
                             {
                                 if (add)
                                 {
-                                    input.Insert(Values(row));
+                                    input.Insert(TrampolineHarness.Values(row));
                                 }
                                 else
                                 {
-                                    input.Delete(Values(row));
+                                    input.Delete(TrampolineHarness.Values(row));
                                 }
                             }
                         }
@@ -463,5 +599,4 @@ public class TrampolinePbtTests
             iter: 100);
     }
 
-    private static object?[] Values(StructuralRow row) => [.. Enumerable.Range(0, row.Count).Select(i => row[i])];
 }

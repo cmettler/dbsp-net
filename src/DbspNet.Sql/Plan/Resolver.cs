@@ -1018,7 +1018,7 @@ public sealed partial class Resolver
     private static bool FromReferencesName(FromClause? from, string name) => from switch
     {
         null => false,
-        TableReference tr => string.Equals(tr.TableName, name, StringComparison.Ordinal),
+        TableReference tr => !tr.Frontier && string.Equals(tr.TableName, name, StringComparison.Ordinal),
         DerivedTableReference d => QueryReferencesName(d.Query, name),
         UnnestTableReference u => ExpressionReferencesName(u.List, name),
         ValuesTableReference v => v.Rows.Any(r => r.Any(e => ExpressionReferencesName(e, name))),
@@ -2960,6 +2960,18 @@ public sealed partial class Resolver
 
     private LogicalPlan ResolveTableReference(TableReference tr, IReadOnlyDictionary<string, CteRef> cteScope)
     {
+        if (tr.Frontier)
+        {
+            // Not a branch of the trampoline: the table frontier.name, if there is one.
+            if (!cteScope.ContainsKey(FrontierOf(tr.TableName)) && !_catalog.TryGet(FrontierOf(tr.TableName), out _))
+            {
+                throw new ResolveException(
+                    $"{FrontierOf(tr.TableName)} can only be read in a branch of the trampoline '{tr.TableName}'");
+            }
+
+            return ResolveTableReference(new TableReference(FrontierOf(tr.TableName), tr.Alias ?? tr.TableName), cteScope);
+        }
+
         if (cteScope.TryGetValue(tr.TableName, out var cteRef))
         {
             var qualifier = tr.Alias ?? tr.TableName;

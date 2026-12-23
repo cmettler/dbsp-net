@@ -73,8 +73,9 @@ internal static class TrampolineHarness
     public static ZSet<StructuralRow, Z64> Batch(LogicalPlan plan, IReadOnlyDictionary<string, ZSet<StructuralRow, Z64>> tables) =>
         BatchPlanEvaluator.Evaluate(plan, new BatchEvalContext(tables, []));
 
-    /// <summary>The rows of the trampoline of <paramref name="query"/>, <c>WITH TRAMPOLINE t(…) … SELECT * FROM t</c>;
-    /// null if it still has rows in flight after <paramref name="maxRounds"/>.</summary>
+    /// <summary>The rows of the trampoline of <paramref name="query"/>, <c>WITH … t(…) … SELECT * FROM t</c>; null if it
+    /// still has rows in flight after <paramref name="maxRounds"/>. A round runs every wave that has arrived, each on
+    /// its own: the rows that one run of a query sent to one branch.</summary>
     public static ZSet<StructuralRow, Z64>? ByDefinition(
         string query, IReadOnlyDictionary<string, ZSet<StructuralRow, Z64>> tables, int maxRounds = 1000)
     {
@@ -83,37 +84,48 @@ internal static class TrampolineHarness
         var clause = cte.Trampoline!;
         var schema = Resolve(query).Schema;
         var b = clause.Columns.Select(c => c.Name).ToList().IndexOf(clause.BranchColumn);
+        var frontierName = "frontier." + cte.Name;
         var catalog = Catalog();
         catalog.Register(cte.Name, schema);
+        catalog.Register(frontierName, schema);
         LogicalPlan Plan(SqlQuery q) => ((SelectPlan)new Resolver(catalog).Resolve(q)).Query;
 
-        var branches = clause.Branches.ToDictionary(x => (long)x.Label, x => Plan(x.Query));
+        var plans = clause.Branches.ToDictionary(x => x.Label, x => Plan(x.Query));
+        var branches = clause.Branches.ToDictionary(x => x.Label);
+        var seen = clause.Branches.ToDictionary(x => x.Label, _ => new HashSet<StructuralRow>());
         var result = ZSet<StructuralRow, Z64>.Empty;
-        var flight = new Dictionary<long, ZSet<StructuralRow, Z64>>();
-        void Take(ZSet<StructuralRow, Z64> rows, long from, Dictionary<long, ZSet<StructuralRow, Z64>> next)
+        void Emit(StructuralRow row, Z64 w, long from)
         {
+            var values = Values(row);
+            values[b] = As(clause.NamesProducer ? from : 0L, schema[b].Type);
+            result += ZSet.Singleton(new StructuralRow(values), w);
+        }
+
+        // What one run of a query sends out: a wave for each branch.
+        void Send(ZSet<StructuralRow, Z64> rows, long from, List<(long Label, ZSet<StructuralRow, Z64> Rows)> next)
+        {
+            var waves = new Dictionary<long, ZSet<StructuralRow, Z64>>();
             foreach (var (row, w) in rows)
             {
                 var values = Enumerable.Range(0, schema.Count).Select(i => As(row[i], schema[i].Type)).ToArray();
-                if (values[b] is null)
+                var sent = new StructuralRow(values);
+                var to = Convert.ToInt64(values[b], CultureInfo.InvariantCulture);
+                if (to == 0 || branches[to].Tee)
                 {
-                    continue;
+                    Emit(sent, w, from);
                 }
 
-                var to = Convert.ToInt64(values[b], CultureInfo.InvariantCulture);
-                if (to == 0)
+                if (to != 0)
                 {
-                    values[b] = As(from, schema[b].Type);
-                    result += ZSet.Singleton(new StructuralRow(values), w);
-                }
-                else if (branches.ContainsKey(to))
-                {
-                    next[to] = next.GetValueOrDefault(to, ZSet<StructuralRow, Z64>.Empty) + ZSet.Singleton(new StructuralRow(values), w);
+                    waves[to] = waves.GetValueOrDefault(to, ZSet<StructuralRow, Z64>.Empty) + ZSet.Singleton(sent, w);
                 }
             }
+
+            next.AddRange(waves.Select(w => (w.Key, w.Value)));
         }
 
-        Take(Batch(Plan(cte.Query), tables), 0, flight);
+        var flight = new List<(long Label, ZSet<StructuralRow, Z64> Rows)>();
+        Send(Batch(Plan(cte.Query), tables), 0, flight);
         for (var round = 0; flight.Count > 0; round++)
         {
             if (round == maxRounds)
@@ -126,18 +138,44 @@ internal static class TrampolineHarness
                 break;
             }
 
-            var next = new Dictionary<long, ZSet<StructuralRow, Z64>>();
-            foreach (var (label, rows) in flight)
+            var waves = flight.Where(w => branches[w.Label].Arrival == TrampolineArrival.Wave).ToList();
+            foreach (var arrived in flight.Where(w => branches[w.Label].Arrival != TrampolineArrival.Wave).GroupBy(w => w.Label))
             {
-                var over = new Dictionary<string, ZSet<StructuralRow, Z64>>(tables, StringComparer.Ordinal) { [cte.Name] = rows };
-                Take(Batch(branches[label], over), label, next);
+                var all = arrived.Aggregate(ZSet<StructuralRow, Z64>.Empty, (sum, w) => sum + w.Rows);
+                if (branches[arrived.Key].Arrival == TrampolineArrival.Distinct)
+                {
+                    all = ZSet.FromEntries(all.Select(r => r.Key).Where(seen[arrived.Key].Add).ToList().Select(r => (r, Z64.One)));
+                }
+
+                if (all.Count > 0)
+                {
+                    waves.Add((arrived.Key, all));
+                }
+            }
+
+            var frontier = waves.Aggregate(ZSet<StructuralRow, Z64>.Empty, (sum, w) => sum + w.Rows);
+            var next = new List<(long Label, ZSet<StructuralRow, Z64> Rows)>();
+            foreach (var (label, rows) in waves)
+            {
+                var over = new Dictionary<string, ZSet<StructuralRow, Z64>>(tables, StringComparer.Ordinal)
+                {
+                    [cte.Name] = rows,
+                    [frontierName] = frontier,
+                };
+                Send(Batch(plans[label], over), label, next);
             }
 
             flight = next;
         }
 
-        return result;
+        return clause.EmitDistinct ? ZSet.FromEntries(result.Select(r => (r.Key, Z64.One))) : result;
     }
+
+    public static object?[] Values(StructuralRow row) => [.. Enumerable.Range(0, row.Count).Select(i => row[i])];
+
+    /// <summary><paramref name="row"/> with its integers in the types of <paramref name="schema"/>.</summary>
+    public static StructuralRow As(StructuralRow row, Schema schema) =>
+        new([.. Enumerable.Range(0, schema.Count).Select(i => As(row[i], schema[i].Type))]);
 
     private static object? As(object? value, SqlType type) => value is null ? null : type switch
     {

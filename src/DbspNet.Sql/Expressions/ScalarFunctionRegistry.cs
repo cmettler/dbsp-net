@@ -129,6 +129,8 @@ internal static class ScalarFunctionRegistry
 
             // General.
             new DbspNet.Sql.Plan.AssertSingleRowFunction(),
+            new DbspNet.Sql.Plan.TrampolineBranchFunction(),
+            new DbspNet.Sql.Plan.TrampolineWaveFunction(),
             new CoalesceFunction(),
             new NullIfFunction(),
             new GreatestLeastFunction("greatest", greatest: true),
