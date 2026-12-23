@@ -523,7 +523,8 @@ replica's shard from the gathered delta fails every incremental case; dropping o
 from the view fails every case; keeping only a batch's last tick fails every incremental case (serial
 and parallel). `DbspNetEngineTests` covers the server: W=4 runs a shardable program in parallel; an
 `EXCEPT` view falls back to serial and names itself; a snapshot directory forces serial. All three
-stay equal to a batch re-computation over three Delta batches.
+stay equal to a batch re-computation over three Delta batches. (`EXCEPT` shards since 2026-12-23, with
+scalar subqueries and constant relations; the fallback test uses a recursion now.)
 
 **For a newly-shardable construct:** nothing in the runner changes. It needs only what every view
 already gets from `TryCompileProgramParallel`: a view whose gathered delta and summed integral equal

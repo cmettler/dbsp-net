@@ -87,10 +87,8 @@ public static partial class PlanToCircuit
     /// <see cref="Compile(LogicalPlan, ISqlSnapshotCodecs, CompileOptions)"/> for
     /// every W (docs/design-structural-parallel.md). Returns <c>false</c> (and the
     /// caller should fall back to the serial compile) when the plan uses a
-    /// construct this pass does not shard soundly — a broadcast / correlated /
-    /// scalar-subquery join, a semi-join, a global (un-partitioned) window or
-    /// top-K / rank, a set difference, a recursive CTE, a temporal filter, a
-    /// LATENESS-GC'd input, or a partition key outside the stable-hash surface.
+    /// construct this pass does not shard soundly — a recursive CTE (a trampoline
+    /// shards), or a partition key outside the stable-hash surface.
     /// </summary>
     /// <remarks>
     /// At <paramref name="workers"/> == 1 the emitted graph is byte-identical to
@@ -1249,9 +1247,8 @@ public static partial class PlanToCircuit
     /// pass can shard soundly. A key-sensitive node is admissible only when its
     /// shard key is hashable (<see cref="IsHashableType"/>); a node with no key at
     /// all (a global window / top-K / rank, a cross join) gathers onto one worker.
-    /// Everything not explicitly handled — a broadcast / correlated /
-    /// scalar-subquery join, a set difference, a recursive CTE, a temporal
-    /// filter — is refused so the caller falls back to the serial single circuit.
+    /// Everything not explicitly handled — a recursive CTE, a trampoline aside — is
+    /// refused so the caller falls back to the serial single circuit.
     /// </summary>
     private static bool CanCompileParallel(LogicalPlan plan) =>
         CollectParallelBlockers(plan, blockers: null, new Dictionary<object, bool>(ReferenceEqualityComparer.Instance));
@@ -1330,9 +1327,9 @@ public static partial class PlanToCircuit
             case ScanPlan:
                 return true;
 
-            // Its rows enter on one replica, the first tick's emitter; nothing routes them yet.
+            // Its rows enter on one replica, the first tick's emitter, and go where a key sends them.
             case ValuesPlan:
-                return Block("a constant relation (VALUES, or a SELECT without FROM)");
+                return true;
 
             // A per-row filter over a clock every replica shares; its state sits where its input's
             // partition puts each row (docs/design-program-temporal.md §2 Q3).
@@ -1356,6 +1353,14 @@ public static partial class PlanToCircuit
             case RecursivePlan r:
                 return Once(r.Loop, () =>
                 {
+                    // A trampoline runs an ordinary circuit, which shards if its program does
+                    // (docs/design-trampoline.md, Scaling out).
+                    if (r.Loop.Trampoline is not null)
+                    {
+                        var program = new TrampolineProgram(r.Loop);
+                        return Then(true, [.. program.Imports.Select(i => i.Plan), .. program.Bodies.Select(DbspNet.Sql.Optimizer.PlanOptimizer.Optimize)]);
+                    }
+
                     Block("recursive CTE");
                     if (blockers is not null)
                     {
@@ -1453,6 +1458,23 @@ public static partial class PlanToCircuit
                 return Then(ok, d.Input);
             }
 
+            // Linear: each worker subtracts what it holds. In a trampoline the two sides meet by the whole
+            // row, so it must hash.
+            case DifferencePlan diff:
+                return Then(
+                    diff.Schema.Columns.All(c => IsHashableType(c.Type)) || Block("EXCEPT over a non-hashable column type"),
+                    diff.Left, diff.Right);
+
+            // The one row of each subquery goes to every worker.
+            case ScalarSubqueryJoinPlan s:
+                return Then(true, [s.Input, .. s.Subqueries]);
+
+            // Both sides shard on the correlation key.
+            case CorrelatedScalarSubqueryJoinPlan cs:
+                return Then(
+                    cs.CorrelationKeys.All(k => IsHashableType(k.Type)) || Block("correlated scalar subquery on a non-hashable key type"),
+                    cs.Input, cs.Subquery);
+
             case PartitionedTopKPlan pt:
                 return Then(Partitioned("TOP-K (ROW_NUMBER/RANK filter)", pt.PartitionKeys), pt.Input);
 
@@ -1471,14 +1493,7 @@ public static partial class PlanToCircuit
 
             default:
             {
-                var why = plan switch
-                {
-                    ScalarSubqueryJoinPlan => "scalar subquery",
-                    CorrelatedScalarSubqueryJoinPlan => "correlated scalar subquery",
-                    DifferencePlan => "EXCEPT / set difference",
-                    _ => plan.GetType().Name,
-                };
-                Block(why);
+                Block(plan.GetType().Name);
                 if (blockers is not null)
                 {
                     ForEachChild(plan, child => Walk(child));
@@ -1684,6 +1699,12 @@ public static partial class PlanToCircuit
         /// </summary>
         private readonly Dictionary<Stream<ZSet<StructuralRow, Z64>>, PartitionInfo> _partition =
             new(ReferenceEqualityComparer.Instance);
+
+        /// <summary>
+        /// The circuit runs inside a trampoline: a row and what takes it back must meet on one worker before
+        /// the row goes round, or both go round for ever (docs/design-trampoline.md, Scaling out).
+        /// </summary>
+        public bool InTrampoline { get; init; }
 
         /// <summary>Record the partition state a compiled stream carries.</summary>
         public void SetPartition(Stream<ZSet<StructuralRow, Z64>> stream, PartitionInfo info) =>
@@ -3086,7 +3107,16 @@ public static partial class PlanToCircuit
                 {
                     var l = CompilePlan(builder, diff.Left, ctx);
                     var r = CompilePlan(builder, diff.Right, ctx);
-                    return builder.Difference(l, r);
+                    if (!ctx.InTrampoline || ctx.Workers <= 1)
+                    {
+                        return builder.Difference(l, r);
+                    }
+
+                    var byRow = WholeRowPartition(diff.Schema);
+                    var difference = builder.Difference(builder.Exchange(l, byRow), builder.Exchange(r, byRow));
+                    ctx.SetPartition(difference, new PartitionInfo(ShardDisjoint: true, PartitionKey: null));
+                    ctx.WholeRowStreams[difference] = diff.Schema;
+                    return difference;
                 }
 
             case RecursivePlan rp:
@@ -5060,11 +5090,12 @@ public static partial class PlanToCircuit
         // copy of a row) and `side` into the semi-join below, so a preserved row meets
         // its distinct match on one worker. NULLs hash to a fixed sentinel, consistent
         // with the NULL = NULL row identity this anti-join needs. Identity / GroupProject
-        // at W<=1. The final Difference subtracts the semi rows from the UNshuffled
-        // `side`; it is linear, so a row and its cancelling semi row may sit on
-        // different workers.
+        // at W<=1. The final Difference subtracts from the shuffled `side` too, so a row and
+        // what takes it back meet here: any later worker would do for the sum, but a row that
+        // goes round a trampoline must not go round without it (docs/design-trampoline.md).
         var wholeRowPart = StablePartitionHash.WholeRow(sideSchema);
         projected = builder.Exchange(projected, wholeRowPart);
+        var shuffledSide = builder.Exchange(side, wholeRowPart);
 
         // Collapse the per-match multiplicity: a preserved row that matched k
         // rows must be subtracted exactly once, not k times. Weights here are
@@ -5078,7 +5109,7 @@ public static partial class PlanToCircuit
         // Both sides are keyed by the whole row with an empty value: the row is the key, so each
         // trace holds it once (docs/design-flat-trace-state.md §3.26).
         var sideIndexed = builder.GroupProject<StructuralRow, StructuralRow, StructuralRow, Z64>(
-            builder.Exchange(side, wholeRowPart), static row => row, static _ => s_noValue);
+            shuffledSide, static row => row, static _ => s_noValue);
         var distinctIndexed = builder.GroupProject<StructuralRow, StructuralRow, StructuralRow, Z64>(
             distinct, static row => row, static _ => s_noValue);
 
@@ -5096,7 +5127,7 @@ public static partial class PlanToCircuit
             rightReshard: sidePlace,
             blocked: BlockedJoin(ctx, (sideSchema, Schema.Empty), (sideSchema, Schema.Empty), sideSchema, output: BlockedJoinOutput.Key));
 
-        return builder.Difference(side, semi);
+        return builder.Difference(shuffledSide, semi);
     }
 
     private static Stream<ZSet<StructuralRow, Z64>> CompileRightOuterJoin(
@@ -5314,6 +5345,11 @@ public static partial class PlanToCircuit
         if (loop.Trampoline is not null && !ctx.Options.TrampolinesAsRecursion)
         {
             return CompileTrampoline(builder, loop, ctx);
+        }
+
+        if (ctx.Workers > 1)
+        {
+            throw new InvalidOperationException("internal: a nested circuit on several workers");
         }
 
         var reads = new LoopReads(loop);
@@ -6064,6 +6100,14 @@ public static partial class PlanToCircuit
         // Filter NULL probes (NULL = anything is NULL, never TRUE in WHERE)
         // and NULL inner-key tuples (same reason).
         var nullSafe = NullSafeKeys(plan.EquiKeys);
+        // In a trampoline an anti-join's outer rows move to their key's worker first, NULL keys to a
+        // fixed one, so that the Difference below leaves no row apart from what takes it back.
+        var settled = plan.IsAnti && ctx.InTrampoline && ctx.Workers > 1;
+        if (settled)
+        {
+            outer = builder.Exchange(outer, row => keyPart(ProbeKeyOf(row)));
+        }
+
         var outerNonNull = builder.Filter(outer, row => HasNoNullProbe(probeFns, nullSafe, row));
         var subqNonNull = builder.Filter(subqueryDistinct, row => HasNoNullKeyRow(row, nullSafe));
 
@@ -6078,8 +6122,9 @@ public static partial class PlanToCircuit
             return codec.AdoptRow(keySchema, vs);
         }
 
-        var outerIndexed = builder.ExchangeIndex<StructuralRow, StructuralRow, Z64>(
-            outerNonNull, row => keyPart(ProbeKeyOf(row)), ProbeKeyOf);
+        var outerIndexed = settled
+            ? builder.GroupProject<StructuralRow, StructuralRow, StructuralRow, Z64>(outerNonNull, ProbeKeyOf, static row => row)
+            : builder.ExchangeIndex<StructuralRow, StructuralRow, Z64>(outerNonNull, row => keyPart(ProbeKeyOf(row)), ProbeKeyOf);
         // The subquery's distinct key tuples are the keys; the value would repeat them, so it is
         // empty (docs/design-flat-trace-state.md §3.26).
         var subqIndexed = builder.GroupProject<StructuralRow, StructuralRow, StructuralRow, Z64>(
@@ -6109,10 +6154,14 @@ public static partial class PlanToCircuit
             // LayerNullCountAndFilter) decides a NULL probe by whether the subquery is empty.
             // Difference is linear, so at W>1 the unshuffled outer and the key-sharded matched rows
             // need not share a worker; the result is unpartitioned.
-            return builder.Difference(outer, matched);
+            matched = builder.Difference(outer, matched);
+            if (!settled)
+            {
+                return matched;
+            }
         }
 
-        // A semi-join emits each outer row on the worker its probe tuple hashed to.
+        // A semi-join (and a settled anti-join) emits each outer row on the worker its probe tuple hashed to.
         // When every probe is a bare outer column, that is an honest partition on
         // those columns (the output schema is the outer schema).
         if (ctx.Workers > 1 && BareProbeIndices(plan.EquiKeys) is { } probeIndices)
@@ -6232,10 +6281,13 @@ public static partial class PlanToCircuit
         // is empty (NULL-padded). Using a 0-column StructuralRow keeps the
         // operator's TKey aligned with StructuralRow throughout the SQL
         // layer, so the snapshot codec factory works uniformly.
+        //
+        // Parallel: the subquery's row goes to every worker and the outer rows stay where they are, as in a
+        // broadcast join.
         var outerIndexed = builder.GroupProject<StructuralRow, StructuralRow, StructuralRow, Z64>(
             outer, _ => s_unitKey, r => r);
         var subqIndexed = builder.GroupProject<StructuralRow, StructuralRow, StructuralRow, Z64>(
-            subq, _ => s_unitKey, r => r);
+            builder.BroadcastExchange(subq), _ => s_unitKey, r => r);
 
         var leftCodec = snapshotCodecs?.CreateIndexedZSetTraceCodec(Schema.Empty, outerSchema);
         var rightCodec = snapshotCodecs?.CreateIndexedZSetTraceCodec(Schema.Empty, subqSchema);
@@ -6243,14 +6295,22 @@ public static partial class PlanToCircuit
         // ScalarSubqueryJoin appends one column per subquery; the per-iteration
         // schema isn't readily available here, so we let the codec fall back to
         // its untyped path (passing null). Not on the Joined GROUP BY hot path.
-        return EmitLeftJoin(
+        var result = EmitLeftJoin(
             builder, ctx,
             outerIndexed,
             subqIndexed,
             joinCombine: (_, outerRow, scalarRow) => AppendColumn(codec, null, outerRow, scalarRow[0]),
             nullPadCombine: (_, outerRow) => AppendColumn(codec, null, outerRow, null),
             leftCodec, rightCodec,
+            leftReshard: ctx.Workers > 1 ? ReshardPlacement.Anywhere : null,
+            rightReshard: ctx.Workers > 1 ? ReshardPlacement.OnEveryWorker : null,
             leftShape: (Schema.Empty, outerSchema), rightShape: (Schema.Empty, subqSchema));
+        if (ctx.Workers > 1)
+        {
+            ctx.SetPartition(result, ctx.GetPartition(outer) with { ShardDisjoint = false });
+        }
+
+        return result;
     }
 
     /// <summary>
@@ -6295,6 +6355,33 @@ public static partial class PlanToCircuit
         var scalarColumnIndex = plan.ScalarColumnIndex;
         var empty = EmptyScalar(plan);
 
+        StructuralRow ProbeKeyOf(StructuralRow row)
+        {
+            var vs = new object?[probeFns.Length];
+            for (var i = 0; i < probeFns.Length; i++)
+            {
+                vs[i] = probeFns[i](row);
+            }
+
+            return codec.AdoptRow(keySchema, vs);
+        }
+
+        StructuralRow InnerKeyOf(StructuralRow row)
+        {
+            var vs = new object?[innerIndices.Length];
+            for (var i = 0; i < innerIndices.Length; i++)
+            {
+                vs[i] = row[innerIndices[i]];
+            }
+
+            return codec.AdoptRow(keySchema, vs);
+        }
+
+        // Parallel: both sides shard on the key tuple, the outer rows with a NULL in it too (it hashes to a
+        // fixed value), so that every output row sits where its key does. Identity at W<=1.
+        var keyPart = StablePartitionHash.WholeRow(keySchema);
+        outer = builder.Exchange(outer, row => keyPart(ProbeKeyOf(row)));
+
         // Outer rows with a NULL component in the correlation key tuple
         // can never match (NULL = anything is NULL); route them to the
         // padded branch directly rather than through the join.
@@ -6307,32 +6394,9 @@ public static partial class PlanToCircuit
         var validInner = builder.Filter(subqueryStream, row => HasNoNullKey(row, innerIndices, nullSafe));
 
         var outerIndexed = builder.GroupProject<StructuralRow, StructuralRow, StructuralRow, Z64>(
-            validKeyOuter,
-            row =>
-            {
-                var vs = new object?[probeFns.Length];
-                for (var i = 0; i < probeFns.Length; i++)
-                {
-                    vs[i] = probeFns[i](row);
-                }
-
-                return codec.AdoptRow(keySchema, vs);
-            },
-            row => row);
-
+            validKeyOuter, ProbeKeyOf, static row => row);
         var innerIndexed = builder.GroupProject<StructuralRow, StructuralRow, StructuralRow, Z64>(
-            validInner,
-            row =>
-            {
-                var vs = new object?[innerIndices.Length];
-                for (var i = 0; i < innerIndices.Length; i++)
-                {
-                    vs[i] = row[innerIndices[i]];
-                }
-
-                return codec.AdoptRow(keySchema, vs);
-            },
-            row => row);
+            builder.Exchange(validInner, row => keyPart(InnerKeyOf(row))), InnerKeyOf, static row => row);
 
         var leftCodec = ctx.SnapshotCodecs?.CreateIndexedZSetTraceCodec(keySchema, outerSchema);
         var rightCodec = ctx.SnapshotCodecs?.CreateIndexedZSetTraceCodec(keySchema, plan.Subquery.Schema);
@@ -6346,6 +6410,8 @@ public static partial class PlanToCircuit
             nullPadCombine: (_, outerRow) =>
                 AppendColumn(codec, joinedSchema, outerRow, empty()),
             leftCodec, rightCodec,
+            leftReshard: ctx.Workers > 1 ? ReshardPlacement.WholeRow(keySchema) : null,
+            rightReshard: ctx.Workers > 1 ? ReshardPlacement.WholeRow(keySchema) : null,
             leftShape: (keySchema, outerSchema), rightShape: (keySchema, plan.Subquery.Schema));
 
         // NULL-key outer rows bypass the join: no inner row matches them, so they are padded too.

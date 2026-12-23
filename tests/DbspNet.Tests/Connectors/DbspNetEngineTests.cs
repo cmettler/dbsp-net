@@ -152,19 +152,20 @@ public sealed class DbspNetEngineTests : IDisposable
         Assert.Null(deploy.SerialFallback);
     }
 
-    /// <summary>A program with a view the parallel compile refuses (EXCEPT) falls back to the
+    /// <summary>A program with a view the parallel compile refuses (a recursion) falls back to the
     /// serial program, says which view and construct blocked it, and stays correct.</summary>
     [Fact]
     public async Task Workers4_UnshardableProgram_FallsBackToSerial_AndMatchesBatch()
     {
         var sql = ProgramSql.Append(
-            "CREATE VIEW traded_only AS SELECT company_id FROM trade EXCEPT SELECT company_id FROM company").ToArray();
+            "CREATE VIEW traded_only AS WITH RECURSIVE r AS (SELECT company_id FROM trade "
+            + "UNION SELECT r.company_id FROM r JOIN company c ON c.company_id = r.company_id) SELECT company_id FROM r").ToArray();
         var deploy = await RunTwoBatches(
             new DbspNetEngine(workers: 4), sql, "fallback", storedViews: new[] { "traded_only" });
         Assert.Equal(1, deploy.Workers);
         Assert.NotNull(deploy.SerialFallback);
         Assert.Contains("traded_only", deploy.SerialFallback, StringComparison.Ordinal);
-        Assert.Contains("EXCEPT", deploy.SerialFallback, StringComparison.Ordinal);
+        Assert.Contains("recursive CTE", deploy.SerialFallback, StringComparison.Ordinal);
     }
 
     /// <summary>

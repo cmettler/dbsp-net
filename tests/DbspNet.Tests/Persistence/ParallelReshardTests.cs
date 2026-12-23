@@ -43,17 +43,36 @@ public class ParallelReshardTests
         // gathered to worker 0: a global TOP-K and an unpartitioned window
         "CREATE VIEW best AS SELECT a, b FROM t ORDER BY b DESC, a LIMIT 3",
         "CREATE VIEW grun AS SELECT a, b, SUM(b) OVER (ORDER BY b) AS rs FROM t",
+        "CREATE VIEW exc AS SELECT a FROM t EXCEPT SELECT a FROM u",
+        // a scalar on every worker, its outer rows anywhere; a correlated one by its key
+        "CREATE VIEW scal AS SELECT a, b, (SELECT MAX(c) FROM u) AS m FROM t",
+        "CREATE VIEW corr AS SELECT a, b, (SELECT COUNT(*) FROM u WHERE u.a = t.b) AS n FROM t",
+        "CREATE VIEW vals AS SELECT t.a, t.b, f.n FROM t JOIN (VALUES (1, 'one'), (3, 'three')) f(k, n) ON f.k = t.a",
+        // trampolines: the state of the operators inside, placed like any other
+        "CREATE VIEW walk AS WITH TRAMPOLINE w(b, n, start, at) BRANCH(b) AS (SELECT 1, 3, a, a FROM t " +
+        "BRANCH 1: SELECT CASE WHEN w.n > 1 THEN 1 ELSE 0 END, w.n - 1, w.start, u.c % 6 FROM w JOIN u ON w.at = u.a " +
+        "WHERE NOT EXISTS (SELECT 1 FROM d WHERE d.a = u.c)) SELECT start, at FROM w",
+        "CREATE VIEW rounds AS WITH RECURSIVE w(b, n, a, v) USING TRAMPOLINE (b) AS ((SELECT 1 + b % 2, 3, a, b FROM t) " +
+        "BRANCH 1: (SELECT 3, n, a, CAST(SUM(v) AS INT) FROM w GROUP BY n, a) " +
+        "BRANCH 2: (SELECT 3, w.n, w.a, u.c FROM w LEFT JOIN u ON w.v = u.c) " +
+        "BRANCH 3 MERGE: (SELECT CASE WHEN n > 0 THEN 1 + n % 2 ELSE 0 END, n - 1, a, v % 10 FROM w)) SELECT a, v FROM w",
+        "CREATE VIEW reach AS WITH RECURSIVE w(b, start, at) USING TRAMPOLINE (b) AS ((SELECT 1, a, a FROM t) " +
+        "BRANCH 1 DISTINCT: (SELECT 0, start, at FROM w UNION ALL SELECT 1, w.start, u.c FROM w JOIN u ON w.at = u.a)) SELECT start, at FROM w",
     ];
 
     private static readonly HashSet<string> Views =
         new(["by_c", "by_a", "nested", "dist", "lo", "ro", "fo", "lor", "semi", "anti", "total", "share", "top2", "ranked",
-             "running", "prev", "best", "grun"], StringComparer.Ordinal);
+             "running", "prev", "best", "grun", "exc", "scal", "corr", "vals", "walk", "rounds", "reach"], StringComparer.Ordinal);
 
-    private static ParallelCompiledProgram Compile(int workers, TraceFamily family = TraceFamily.Flat)
+    // Enough of them for a rewrite of many files: crashing at every write costs the square of their number.
+    private static readonly HashSet<string> CrashedViews =
+        new(["by_c", "nested", "dist", "lo", "lor", "anti", "total", "share", "ranked", "best", "scal", "walk"], StringComparer.Ordinal);
+
+    private static ParallelCompiledProgram Compile(int workers, TraceFamily family = TraceFamily.Flat, HashSet<string>? views = null)
     {
         Assert.True(
             SqlProgram.TryCompileParallel(
-                Sql, Views, workers, out var p, ArrowSqlSnapshotCodecs.Instance,
+                Sql, views ?? Views, workers, out var p, ArrowSqlSnapshotCodecs.Instance,
                 new CompileOptions { TraceFamily = family }),
             "parallel compile refused: " + string.Join("; ", SqlProgram.ParallelBlockers(Sql, Views)
                 .Select(b => b.View + " [" + string.Join(", ", b.Blockers) + "]")));
@@ -133,10 +152,10 @@ public class ParallelReshardTests
             .Select(v => v + ": " + string.Join("; ", rows(v).OrderBy(s => s, StringComparer.Ordinal))));
 
     private static string Digest(ParallelCompiledProgram p) =>
-        Digest(Views, v => p.Outputs[v].CurrentView.Select(e => Row(e.Key, p.Outputs[v].Schema.Count) + "#" + e.Value.Value));
+        Digest(p.Outputs.Keys, v => p.Outputs[v].CurrentView.Select(e => Row(e.Key, p.Outputs[v].Schema.Count) + "#" + e.Value.Value));
 
     private static string Digest(CompiledProgram p) =>
-        Digest(Views, v => p.Outputs[v].CurrentView.Select(e => Row(e.Key, p.Outputs[v].Schema.Count) + "#" + e.Value.Value));
+        Digest(p.Outputs.Keys, v => p.Outputs[v].CurrentView.Select(e => Row(e.Key, p.Outputs[v].Schema.Count) + "#" + e.Value.Value));
 
     private static string Row(DbspNet.Core.Collections.StructuralRow r, int n) =>
         string.Join("|", Enumerable.Range(0, n).Select(i => FormattableString.Invariant($"{r[i]}")));
@@ -318,10 +337,10 @@ public class ParallelReshardTests
         // each crash (process crash and power loss), the store must restore either at the old W
         // (before the commit) or at the new W (after it), and either way equal the reference.
         var source = new CrashSimulatingFileSystem();
-        var reference = SqlProgram.Compile(Sql, Views, ArrowSqlSnapshotCodecs.Instance);
+        var reference = SqlProgram.Compile(Sql, CrashedViews, ArrowSqlSnapshotCodecs.Instance);
         var refFeed = new Feed(21);
         var feed = new Feed(21);
-        using (var producer = Compile(3))
+        using (var producer = Compile(3, views: CrashedViews))
         {
             for (var tick = 0; tick < 3; tick++)
             {
@@ -339,7 +358,7 @@ public class ParallelReshardTests
         {
             var fs = await source.AfterProcessCrashAsync();
             fs.CrashAt = fs.Mutations + k;
-            using var target = Compile(2);
+            using var target = Compile(2, views: CrashedViews);
             var completed = true;
             try
             {
@@ -356,7 +375,7 @@ public class ParallelReshardTests
                 Assert.True(w is 3 or 2, $"crash point {k}: recorded W {w}");
                 sawOld |= w == 3;
                 sawNew |= w == 2;
-                using var restored = Compile(w!.Value);
+                using var restored = Compile(w!.Value, views: CrashedViews);
                 await ParallelSnapshot.ReadAsync(restored.Circuit, after);
                 Assert.True(expected == Digest(restored), $"crash point {k}: restored state differs (W={w})");
             }

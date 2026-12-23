@@ -101,7 +101,7 @@ internal sealed class TrampolineScope
 
         return new TrampolineOp(
             circuit, [.. _imports], [.. _variables], [.. _exports], _staged!.Value, _options,
-            outer.Rendezvous<long>("trampoline"));
+            TrampolinePeers.Of(outer));
     }
 
     private InnerInput<TRow> Input<TRow>()

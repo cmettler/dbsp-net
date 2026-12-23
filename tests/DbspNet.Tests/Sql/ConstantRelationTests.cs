@@ -207,8 +207,10 @@ public class ConstantRelationTests
         Assert.Equal(Rows(q.Current), Rows(batch));
     }
 
-    [Fact]
-    public void InAProgram_FactsAsAView_AndNoParallelCompile()
+    [Theory]
+    [InlineData(1)]
+    [InlineData(3)]
+    public void InAProgram_FactsAsAView(int workers)
     {
         string[] sql =
         [
@@ -217,7 +219,8 @@ public class ConstantRelationTests
             "CREATE VIEW q AS SELECT t.g, f.col1 AS name FROM t JOIN facts f ON t.g = f.col0",
         ];
         var outputs = new HashSet<string>(["facts", "q"], StringComparer.Ordinal);
-        var program = SqlProgram.Compile(sql, outputs);
+        Assert.True(SqlProgram.TryCompileParallel(sql, outputs, workers, out var compiled));
+        using var program = compiled!;
         program.Table("t").Insert(2);
         program.Step();
         Assert.Equal(["1|one", "2|two"], Rows(program.Outputs["facts"].CurrentView));
@@ -227,11 +230,6 @@ public class ConstantRelationTests
         program.Step();
         Assert.Equal(["1|one", "2|two"], Rows(program.Outputs["facts"].CurrentView));
         Assert.Equal(["1|one", "2|two"], Rows(program.Outputs["q"].CurrentView));
-
-        Assert.False(SqlProgram.TryCompileParallel(sql, outputs, 2, out _));
-        Assert.Contains(
-            SqlProgram.ParallelBlockers(sql, outputs).SelectMany(b => b.Blockers),
-            b => b.Contains("a constant relation", StringComparison.Ordinal));
     }
 
     [Theory]

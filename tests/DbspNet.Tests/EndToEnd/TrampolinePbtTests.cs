@@ -74,16 +74,6 @@ public class TrampolinePbtTests
             """
         },
         {
-            "not-in",
-            """
-            WITH TRAMPOLINE w(b, n, at) BRANCH(b) AS (
-              SELECT 1, 3, src FROM e
-              BRANCH 1: SELECT CASE WHEN w.n > 0 THEN 1 ELSE 0 END, w.n - 1, e.dst FROM w JOIN e ON w.at = e.src
-                          WHERE e.dst NOT IN (SELECT k FROM f))
-            SELECT * FROM w
-            """
-        },
-        {
             // What the branches read is a query itself, an aggregate among them.
             "derived-lookup",
             """
@@ -174,6 +164,173 @@ public class TrampolinePbtTests
         },
     };
 
+    [Theory]
+    [MemberData(nameof(Linear))]
+    public void Linear_EveryStep_IsTheDefinition(string name, string query)
+    {
+        Assert.False(Assert.Single(TrampolineHarness.Loops(TrampolineHarness.Resolve(query))).Trampoline!.Staged, name);
+        Check(name, query, linear: true);
+    }
+
+    private sealed record Way(string Name, Func<string, LogicalPlan> Plan, CompileOptions Options, int Workers = 1);
+
+    /// <summary>A compiled query on one worker or several.</summary>
+    private sealed class Running : IDisposable
+    {
+        private readonly CompiledQuery? _one;
+        private readonly ParallelStructuralCompiledQuery? _many;
+
+        public Running(LogicalPlan plan, Way way)
+        {
+            if (way.Workers == 1)
+            {
+                _one = PlanToCircuit.Compile(plan, options: way.Options);
+                return;
+            }
+
+            Assert.True(PlanToCircuit.TryCompileParallel(plan, way.Workers, out _many, options: way.Options), way.Name + " refused");
+        }
+
+        public ZSet<StructuralRow, Z64> Sum { get; private set; } = ZSet<StructuralRow, Z64>.Empty;
+
+        public void Change(string table, StructuralRow row, bool add)
+        {
+            var values = TrampolineHarness.Values(row);
+            if (_one is not null && _one.Inputs.TryGetValue(table, out var input))
+            {
+                input.Push([(values, add ? 1 : -1)]);
+            }
+            else if (_many is not null && _many.Inputs.TryGetValue(table, out var sharded))
+            {
+                sharded.Push([(values, add ? 1 : -1)]);
+            }
+        }
+
+        public void Step()
+        {
+            _one?.Step();
+            _many?.Step();
+            Sum += _one?.Current ?? _many!.Current;
+        }
+
+        public void Dispose() => _many?.Dispose();
+    }
+
+    private static List<Way> Ways(bool linear, bool asRecursion, bool parallel)
+    {
+        LogicalPlan Own(string q) => TrampolineHarness.Resolve(q);
+        LogicalPlan Optimized(string q) => PlanOptimizer.Optimize(Own(q));
+        List<Way> ways =
+        [
+            new("own mode", Own, new CompileOptions()),
+            new("own mode, structural", Own, new CompileOptions { ShareArrangements = true }),
+            new("own mode, optimized", Optimized, new CompileOptions()),
+            new("own mode, spine", Optimized, new CompileOptions { TraceFamily = TraceFamily.Spine }),
+        ];
+        if (parallel)
+        {
+            ways.Add(new("two workers", Own, new CompileOptions(), Workers: 2));
+            ways.Add(new("five workers", Optimized, new CompileOptions { TrampolineTickRows = 2 }, Workers: 5));
+        }
+
+        if (asRecursion)
+        {
+            ways.Add(new("recursion", Own, new CompileOptions { TrampolinesAsRecursion = true }));
+        }
+
+        if (linear)
+        {
+            ways.Add(new("one row a tick", Optimized, new CompileOptions { TrampolineTickRows = 1 }));
+            ways.Add(new("three rows a tick", Own, new CompileOptions { TrampolineTickRows = 3 }));
+            ways.Add(new("rounds", q => TrampolineHarness.Resolve(q, rounds: true), new CompileOptions()));
+            ways.Add(new("rounds, optimized", q => PlanOptimizer.Optimize(TrampolineHarness.Resolve(q, rounds: true)), new CompileOptions()));
+            ways.Add(new("rounds, recursion", q => TrampolineHarness.Resolve(q, rounds: true), new CompileOptions { TrampolinesAsRecursion = true }));
+        }
+
+        return ways;
+    }
+
+    private sealed class Together(List<Running> queries) : IDisposable
+    {
+        public void Dispose() => queries.ForEach(q => q.Dispose());
+    }
+
+    /// <summary>The programs that do not run on several workers, and why.</summary>
+    private static readonly Dictionary<string, string> OnOneWorker = new(StringComparer.Ordinal);
+
+    private static readonly Gen<int?> Value = Gen.Int[0, 5].Select(n => n == 5 ? (int?)null : n);
+
+    // A table, a row of it and whether it is added; a row that is not there is not taken away.
+    private static readonly Gen<(string Table, StructuralRow Row, bool Add)> Change = Gen.Select(
+        Gen.Int[0, 2], Value, Value, Value, Gen.Int[0, 4],
+        (table, a, b, c, add) => table switch
+        {
+            0 => ("e", new StructuralRow(a ?? 0, b ?? 1), add < 3),
+            1 => ("f", new StructuralRow(a, b), add < 3),
+            _ => ("t", new StructuralRow(a ?? 0, b, c), add < 3),
+        });
+
+    // The nested circuit has no windows (asRecursion false).
+    internal static void Check(string name, string query, bool linear, bool asRecursion = true)
+    {
+        var blockers = PlanToCircuit.ParallelBlockers(TrampolineHarness.Resolve(query)).Distinct().Order(StringComparer.Ordinal);
+        var actual = string.Join("; ", blockers);
+        Assert.True(OnOneWorker.GetValueOrDefault(name, string.Empty) == actual, actual);
+        var parallel = !OnOneWorker.ContainsKey(name);
+        var ways = Ways(linear, asRecursion, parallel);
+        var plans = ways.Select(w => w.Plan(query)).ToList();
+        Change.Array[0, 6].Array[1, 6].Sample(
+            steps =>
+            {
+                var queries = plans.Zip(ways, (p, w) => new Running(p, w)).ToList();
+                using var all = new Together(queries);
+                var tables = new Dictionary<string, ZSet<StructuralRow, Z64>>(StringComparer.Ordinal);
+                foreach (var step in steps)
+                {
+                    var after = new Dictionary<string, ZSet<StructuralRow, Z64>>(tables, StringComparer.Ordinal);
+                    var changes = new List<(string Table, StructuralRow Row, bool Add)>();
+                    foreach (var (table, row, add) in step)
+                    {
+                        var rows = after.GetValueOrDefault(table, ZSet<StructuralRow, Z64>.Empty);
+                        if (add || rows.WeightOf(row).Value > 0)
+                        {
+                            after[table] = rows + ZSet.Singleton(row, add ? Z64.One : new Z64(-1));
+                            changes.Add((table, row, add));
+                        }
+                    }
+
+                    // A step after which the program does not end is not taken.
+                    if (TrampolineHarness.ByDefinition(query, after, maxRounds: 30) is not { } expected)
+                    {
+                        continue;
+                    }
+
+                    tables = after;
+                    foreach (var (table, row, add) in changes)
+                    {
+                        foreach (var q in queries)
+                        {
+                            q.Change(table, row, add);
+                        }
+                    }
+
+                    Assert.Equal(TrampolineHarness.Show(expected), TrampolineHarness.Show(TrampolineHarness.Batch(plans[0], tables)));
+                    for (var i = 0; i < queries.Count; i++)
+                    {
+                        queries[i].Step();
+                        Assert.True(
+                            TrampolineHarness.Show(expected) == TrampolineHarness.Show(queries[i].Sum),
+                            $"{ways[i].Name}: expected {TrampolineHarness.Show(expected)}, got {TrampolineHarness.Show(queries[i].Sum)}");
+                    }
+                }
+            },
+            iter: 100);
+    }
+}
+
+/// <summary><see cref="TrampolinePbtTests"/> for programs that run round by round.</summary>
+public class TrampolineRoundsPbtTests
+{
     /// <summary>Programs with a branch that looks at several rows of a round.</summary>
     public static TheoryData<string, string> InRounds => new()
     {
@@ -297,6 +454,28 @@ public class TrampolinePbtTests
             """
         },
         {
+            // Over a column that may be NULL, NOT IN asks whether the table holds a NULL at all.
+            "not-in",
+            """
+            WITH TRAMPOLINE w(b, n, at) BRANCH(b) AS (
+              SELECT 1, 3, src FROM e
+              BRANCH 1: SELECT CASE WHEN w.n > 0 THEN 1 ELSE 0 END, w.n - 1, e.dst FROM w JOIN e ON w.at = e.src
+                          WHERE e.dst NOT IN (SELECT k FROM f))
+            SELECT * FROM w
+            """
+        },
+        {
+            "until-not-padded",
+            """
+            WITH TRAMPOLINE w(b, at) BRANCH(b) AS (
+              SELECT 1, id FROM t
+              BRANCH 1: SELECT 0, at FROM w
+                        UNION ALL
+                        SELECT 1, (at + 1) % 5 FROM w LEFT JOIN f ON f.k = w.at AND f.v >= w.at WHERE f.k IS NULL)
+            SELECT * FROM w
+            """
+        },
+        {
             "outer-joins",
             """
             WITH TRAMPOLINE w(b, n, x, y) BRANCH(b) AS (
@@ -349,6 +528,24 @@ public class TrampolinePbtTests
             SELECT * FROM w
             """
         },
+    };
+
+    [Theory]
+    [MemberData(nameof(InRounds))]
+    public void InRounds_EveryStep_IsTheDefinition(string name, string query)
+    {
+        Assert.True(Assert.Single(TrampolineHarness.Loops(TrampolineHarness.Resolve(query))).Trampoline!.Staged, name);
+        TrampolinePbtTests.Check(name, query, linear: false, asRecursion: name is not ("windows" or "lag" or "top-k"));
+    }
+}
+
+/// <summary><see cref="TrampolinePbtTests"/> for programs whose branches tell waves apart, coalesce them, admit a row
+/// once, or look at the frontier.</summary>
+public class TrampolineWavesPbtTests
+{
+    /// <summary>The programs.</summary>
+    public static TheoryData<string, string> InWaves => new()
+    {
         {
             // Two ways of the same length lead to a branch that counts: it counts each wave.
             "two-waves-meet",
@@ -478,125 +675,10 @@ public class TrampolinePbtTests
     };
 
     [Theory]
-    [MemberData(nameof(Linear))]
-    public void Linear_EveryStep_IsTheDefinition(string name, string query)
-    {
-        Assert.False(Assert.Single(TrampolineHarness.Loops(TrampolineHarness.Resolve(query))).Trampoline!.Staged, name);
-        Check(query, linear: true);
-    }
-
-    [Theory]
-    [MemberData(nameof(InRounds))]
-    public void InRounds_EveryStep_IsTheDefinition(string name, string query)
+    [MemberData(nameof(InWaves))]
+    public void InWaves_EveryStep_IsTheDefinition(string name, string query)
     {
         Assert.True(Assert.Single(TrampolineHarness.Loops(TrampolineHarness.Resolve(query))).Trampoline!.Staged, name);
-        Check(query, linear: false, asRecursion: name is not ("windows" or "lag" or "top-k" or "waves-in-subqueries"));
+        TrampolinePbtTests.Check(name, query, linear: false, asRecursion: name != "waves-in-subqueries");
     }
-
-    private sealed record Way(string Name, Func<string, LogicalPlan> Plan, CompileOptions Options);
-
-    private static List<Way> Ways(bool linear, bool asRecursion)
-    {
-        LogicalPlan Own(string q) => TrampolineHarness.Resolve(q);
-        LogicalPlan Optimized(string q) => PlanOptimizer.Optimize(Own(q));
-        List<Way> ways =
-        [
-            new("own mode", Own, new CompileOptions()),
-            new("own mode, structural", Own, new CompileOptions { ShareArrangements = true }),
-            new("own mode, optimized", Optimized, new CompileOptions()),
-            new("own mode, spine", Optimized, new CompileOptions { TraceFamily = TraceFamily.Spine }),
-        ];
-        if (asRecursion)
-        {
-            ways.Add(new("recursion", Own, new CompileOptions { TrampolinesAsRecursion = true }));
-        }
-
-        if (linear)
-        {
-            ways.Add(new("one row a tick", Optimized, new CompileOptions { TrampolineTickRows = 1 }));
-            ways.Add(new("three rows a tick", Own, new CompileOptions { TrampolineTickRows = 3 }));
-            ways.Add(new("rounds", q => TrampolineHarness.Resolve(q, rounds: true), new CompileOptions()));
-            ways.Add(new("rounds, optimized", q => PlanOptimizer.Optimize(TrampolineHarness.Resolve(q, rounds: true)), new CompileOptions()));
-            ways.Add(new("rounds, recursion", q => TrampolineHarness.Resolve(q, rounds: true), new CompileOptions { TrampolinesAsRecursion = true }));
-        }
-
-        return ways;
-    }
-
-    private static readonly Gen<int?> Value = Gen.Int[0, 5].Select(n => n == 5 ? (int?)null : n);
-
-    // A table, a row of it and whether it is added; a row that is not there is not taken away.
-    private static readonly Gen<(string Table, StructuralRow Row, bool Add)> Change = Gen.Select(
-        Gen.Int[0, 2], Value, Value, Value, Gen.Int[0, 4],
-        (table, a, b, c, add) => table switch
-        {
-            0 => ("e", new StructuralRow(a ?? 0, b ?? 1), add < 3),
-            1 => ("f", new StructuralRow(a, b), add < 3),
-            _ => ("t", new StructuralRow(a ?? 0, b, c), add < 3),
-        });
-
-    // The nested circuit has no windows (asRecursion false).
-    private static void Check(string query, bool linear, bool asRecursion = true)
-    {
-        var ways = Ways(linear, asRecursion);
-        var plans = ways.Select(w => w.Plan(query)).ToList();
-        Change.Array[0, 6].Array[1, 6].Sample(
-            steps =>
-            {
-                var queries = plans.Zip(ways, (p, w) => PlanToCircuit.Compile(p, options: w.Options)).ToList();
-                var sums = queries.Select(_ => ZSet<StructuralRow, Z64>.Empty).ToList();
-                var tables = new Dictionary<string, ZSet<StructuralRow, Z64>>(StringComparer.Ordinal);
-                foreach (var step in steps)
-                {
-                    var after = new Dictionary<string, ZSet<StructuralRow, Z64>>(tables, StringComparer.Ordinal);
-                    var changes = new List<(string Table, StructuralRow Row, bool Add)>();
-                    foreach (var (table, row, add) in step)
-                    {
-                        var rows = after.GetValueOrDefault(table, ZSet<StructuralRow, Z64>.Empty);
-                        if (add || rows.WeightOf(row).Value > 0)
-                        {
-                            after[table] = rows + ZSet.Singleton(row, add ? Z64.One : new Z64(-1));
-                            changes.Add((table, row, add));
-                        }
-                    }
-
-                    // A step after which the program does not end is not taken.
-                    if (TrampolineHarness.ByDefinition(query, after, maxRounds: 30) is not { } expected)
-                    {
-                        continue;
-                    }
-
-                    tables = after;
-                    foreach (var (table, row, add) in changes)
-                    {
-                        foreach (var q in queries)
-                        {
-                            if (q.Inputs.TryGetValue(table, out var input))
-                            {
-                                if (add)
-                                {
-                                    input.Insert(TrampolineHarness.Values(row));
-                                }
-                                else
-                                {
-                                    input.Delete(TrampolineHarness.Values(row));
-                                }
-                            }
-                        }
-                    }
-
-                    Assert.Equal(TrampolineHarness.Show(expected), TrampolineHarness.Show(TrampolineHarness.Batch(plans[0], tables)));
-                    for (var i = 0; i < queries.Count; i++)
-                    {
-                        queries[i].Step();
-                        sums[i] += queries[i].Current;
-                        Assert.True(
-                            TrampolineHarness.Show(expected) == TrampolineHarness.Show(sums[i]),
-                            $"{ways[i].Name}: expected {TrampolineHarness.Show(expected)}, got {TrampolineHarness.Show(sums[i])}");
-                    }
-                }
-            },
-            iter: 100);
-    }
-
 }

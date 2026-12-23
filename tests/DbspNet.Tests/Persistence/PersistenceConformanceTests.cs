@@ -96,6 +96,20 @@ public class PersistenceConformanceTests : IDisposable
                                "b (k INT, g INT) AS (SELECT a.k, a.g FROM a JOIN u ON a.g = u.k), " +
                                "c (k INT, g INT) AS (SELECT k, MIN(g) FROM b GROUP BY k) " +
                                "SELECT k, g FROM c",
+        // Trampolines (docs/design-trampoline.md): rows fed one by one past a join and an anti-join, and round by
+        // round into an aggregate, a rank and a DISTINCT, each an operator of the trampoline's own circuit.
+        ["trampoline"] = "WITH TRAMPOLINE w(b, n, k, at) BRANCH(b) AS (SELECT 1, 4, k, k FROM t " +
+                         "BRANCH 1: SELECT CASE WHEN w.n > 1 THEN 1 ELSE 0 END, w.n - 1, w.k, w.at + 1 FROM w JOIN u ON w.at = u.k " +
+                         "WHERE NOT EXISTS (SELECT 1 FROM t WHERE t.k = w.at + 1 AND t.g > 25) " +
+                         "UNION ALL SELECT 0, w.n, w.k, w.at FROM w) SELECT k, at, n FROM w",
+        ["trampoline_rounds"] = "WITH RECURSIVE w(b, n, g, v) USING TRAMPOLINE (b) AS ((SELECT 1 + k % 2, 3, g, v FROM t) " +
+                                "BRANCH 1: (SELECT 3, n, g, SUM(v) FROM w GROUP BY n, g) " +
+                                "BRANCH 2: (SELECT 3, n, g, v + RANK() OVER (PARTITION BY g ORDER BY v) FROM w) " +
+                                "BRANCH 3 MERGE: (SELECT CASE WHEN n > 0 THEN 1 + n % 2 ELSE 0 END, n - 1, g, v / 2 FROM w)) " +
+                                "SELECT g, v FROM w",
+        ["trampoline_distinct"] = "WITH RECURSIVE w(b, start, at) USING TRAMPOLINE (b) AS ((SELECT 1, k, k FROM t) " +
+                                  "BRANCH 1 DISTINCT: (SELECT 0, start, at FROM w UNION ALL SELECT 1, w.start, (w.at * 2) % 7 FROM w JOIN u ON w.at = u.k)) " +
+                                  "SELECT start, at FROM w",
         ["topk_partitioned"] = "SELECT k, g, v FROM (" +
                                "SELECT k, g, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY v DESC, k) AS rn FROM t" +
                                ") AS ranked WHERE rn <= 2",

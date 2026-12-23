@@ -57,4 +57,47 @@ public class TrampolineTests
         q.Step();
         Assert.Equal("(2)*-1 (3)*-1 (4)*1", TrampolineHarness.Show(q.Current));
     }
+
+    public static TheoryData<string, bool, int> Stops
+    {
+        get
+        {
+            var data = new TheoryData<string, bool, int>();
+            foreach (var workers in new[] { 2, 5 })
+            {
+                data.Add("w WHERE NOT EXISTS (SELECT 1 FROM f WHERE f.k = w.at)", false, workers);
+                data.Add("w WHERE NOT EXISTS (SELECT 1 FROM f WHERE f.k = w.at)", true, workers);
+                data.Add("w LEFT JOIN f ON f.k = w.at AND f.v > w.at WHERE f.k IS NULL", true, workers);
+            }
+
+            return data;
+        }
+    }
+
+    /// <summary>On several workers the row that does not go on and what takes it out meet before the next round: on
+    /// two workers both would go round for ever.</summary>
+    [Theory]
+    [MemberData(nameof(Stops))]
+    public void ARowThatStops_StopsOnEveryWorker(string from, bool rounds, int workers)
+    {
+        var plan = TrampolineHarness.Resolve(
+            $"WITH TRAMPOLINE w(b, at) BRANCH(b) AS (SELECT 1, id FROM t BRANCH 1: SELECT 0, at FROM w UNION ALL SELECT 1, (at + 1) % 5 FROM {from}) SELECT at FROM w",
+            rounds);
+        Assert.Equal(rounds, Assert.Single(TrampolineHarness.Loops(plan)).Trampoline!.Staged);
+        for (var stop = 0; stop < 5; stop++)
+        {
+            Assert.True(PlanToCircuit.TryCompileParallel(plan, workers, out var compiled));
+            using var q = compiled!;
+            q.Table("f").Insert(stop, 9);
+            q.Table("t").Insert(stop, 0, 0);
+            q.Table("t").Insert((stop + 1) % 5, 0, 0);
+            q.Step();
+            Assert.Equal(6, q.Current.Sum(r => r.Value.Value));
+            Assert.Equal(2, q.Current.WeightOf(new StructuralRow(stop)).Value);
+
+            q.Table("t").Delete((stop + 1) % 5, 0, 0);
+            q.Step();
+            Assert.Equal(-5, q.Current.Sum(r => r.Value.Value));
+        }
+    }
 }

@@ -10,8 +10,9 @@ namespace DbspNet.Tests.Sql;
 /// <summary>
 /// Parallel ≡ serial for the joins the structural parallel program compile used to
 /// refuse: equi LEFT / RIGHT / FULL outer joins, outer joins with a residual (the
-/// anti-join lowering keyed on the whole preserved row), and semi / anti joins
-/// (EXISTS / IN / NOT EXISTS / NOT IN). The same program is compiled serially
+/// anti-join lowering keyed on the whole preserved row), semi / anti joins
+/// (EXISTS / IN / NOT EXISTS / NOT IN), scalar subqueries, set operations and constant
+/// relations. The same program is compiled serially
 /// (<see cref="SqlProgram.Compile"/>) and at W = 1/2/4
 /// (<see cref="SqlProgram.TryCompileParallel"/>), driven with the same random
 /// <b>arbitrary signed</b> deltas (weights ±1/±2, including deletes of rows never
@@ -91,6 +92,30 @@ public class ParallelOuterSemiJoinTests
         ("nex_trunc", "SELECT e.dt FROM e WHERE NOT EXISTS (SELECT 1 FROM f WHERE CAST(f.ts AS DATE) = e.dt)"),
         ("real_agg", "SELECT e.r, COUNT(*) AS n FROM e GROUP BY e.r"),
         ("nex_direct", "SELECT a.k1, COUNT(*) AS n, SUM(a.v) AS sv, MIN(a.k2) AS mk, SUM(a.ts) AS st FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.k1 = a.k1) GROUP BY a.k1"),
+
+        // Scalar subqueries: the one row goes to every worker; correlated, both sides go by the key, a NULL
+        // key among them (COUNT over no rows is 0, not NULL).
+        ("scalar", "SELECT a.k1, a.v, (SELECT MAX(w) FROM b) AS m, (SELECT COUNT(*) FROM d WHERE g > 3) AS n FROM a"),
+        ("scalar_where", "SELECT a.k1, a.ts FROM a WHERE a.v > (SELECT MIN(w) FROM b WHERE b.k2 = 'x')"),
+        ("scalar_direct", "SELECT s.k1, s.m, COUNT(*) AS n FROM (SELECT a.k1, (SELECT MAX(w) FROM b) AS m FROM a) s GROUP BY s.k1, s.m"),
+        ("corr", "SELECT a.k1, a.v, (SELECT SUM(b.w) FROM b WHERE b.k1 = a.k1) AS s FROM a"),
+        ("corr_count", "SELECT a.k1, a.k2, (SELECT COUNT(*) FROM b WHERE b.k1 = a.k1 AND b.k2 = a.k2) AS n FROM a"),
+        ("corr_mixed", "SELECT c.x, (SELECT MAX(d.g) FROM d WHERE d.y = c.x) AS g FROM c"),
+        ("corr_agg", "SELECT q.k1, COUNT(*) AS n, SUM(q.s) AS s FROM (SELECT a.k1, (SELECT SUM(b.w) FROM b WHERE b.k1 = a.k1) AS s FROM a) q GROUP BY q.k1"),
+        // NOT IN over a column with NULLs counts them in a scalar subquery.
+        ("notin_null", "SELECT a.k1, a.v FROM a WHERE a.k1 NOT IN (SELECT k1 FROM b WHERE b.w = 6 AND b.eff = 1)"),
+        ("notin_null_corr", "SELECT a.k1, a.v FROM a WHERE a.k1 NOT IN (SELECT k1 FROM b WHERE b.k2 = a.k2)"),
+
+        // Set operations, whose rows have weight one.
+        ("except_set", "SELECT k1, k2 FROM a EXCEPT SELECT k1, k2 FROM b"),
+        ("intersect_set", "SELECT k1, k2 FROM a INTERSECT SELECT k1, k2 FROM b"),
+        ("except_agg", "SELECT s.k2, COUNT(*) AS n FROM (SELECT k1, k2 FROM a EXCEPT SELECT k1, k2 FROM b) s GROUP BY s.k2"),
+
+        // Constant relations, which are there from the first tick, alone and in a join.
+        ("values", "SELECT a.k1, a.v, f.n FROM a JOIN (VALUES (1, 'one'), (2, 'two'), (2, 'deux')) f(k, n) ON f.k = a.k1"),
+        ("values_cross", "SELECT a.k1, a.v, f.n FROM a, (VALUES (1), (2)) f(n)"),
+        ("values_union", "SELECT 1 AS k1, 7 AS ts UNION ALL SELECT k1, ts FROM a"),
+        ("values_agg", "SELECT f.k, COUNT(a.v) AS n FROM (VALUES (1), (2), (9)) f(k) LEFT JOIN a ON a.k1 = f.k GROUP BY f.k"),
     ];
 
     private static string[] Program(params (string Name, string Sql)[] views) =>
@@ -230,9 +255,10 @@ public class ParallelOuterSemiJoinTests
         }
 
         Assert.True(sawRows.SetEquals(outputs), "some view never produced a row: " + string.Join(", ", outputs.Except(sawRows)));
-        // An aggregate emits each group at weight +1 (its COUNT/SUM carry the sign), so
-        // only the non-aggregate views must surface a negative row weight.
-        var signed = outputs.Where(o => !o.EndsWith("_agg", StringComparison.Ordinal) && !o.EndsWith("_direct", StringComparison.Ordinal) && o != "top").ToArray();
+        // An aggregate emits each group at weight +1 (its COUNT/SUM carry the sign), a set
+        // operation its rows, so only the other views must surface a negative row weight.
+        var signed = outputs.Where(o => !o.EndsWith("_agg", StringComparison.Ordinal) && !o.EndsWith("_direct", StringComparison.Ordinal)
+            && !o.EndsWith("_set", StringComparison.Ordinal) && o != "top").ToArray();
         Assert.True(
             sawNegative.IsSupersetOf(signed),
             "some view never held a negative weight: " + string.Join(", ", signed.Except(sawNegative)));
@@ -292,33 +318,6 @@ public class ParallelOuterSemiJoinTests
         for (var seed = 1; seed <= 5; seed++)
         {
             AssertParallelMatchesSerial(program, ["base_lj", "top"], workers, seed);
-        }
-    }
-
-    /// <summary>
-    /// NOT IN over NULLable operands still falls back to the serial compile: the
-    /// resolver layers SQL's three-valued NOT IN as a hidden NULL-count column joined
-    /// in by a (correlated) scalar subquery, and those plans are not sharded yet. The
-    /// anti-join itself no longer blocks.
-    /// </summary>
-    [Fact]
-    public void NotIn_OverNullableOperands_StillRefusedByScalarSubquery()
-    {
-        foreach (var sql in new[]
-                 {
-                     "SELECT a.k1, a.v FROM a WHERE a.k1 NOT IN (SELECT k1 FROM b)",
-                     "SELECT a.k1, a.v FROM a WHERE a.k1 NOT IN (SELECT k1 FROM b WHERE b.k2 = a.k2)",
-                 })
-        {
-            var outputs = new HashSet<string>(["v"], StringComparer.Ordinal);
-            var program = Program(("v", sql));
-            Assert.False(SqlProgram.TryCompileParallel(program, outputs, 2, out _));
-
-            var resolved = SqlProgram.Resolve(program, outputs);
-            var blockers = PlanToCircuit.ParallelBlockers(
-                DbspNet.Sql.Optimizer.PlanOptimizer.Optimize(resolved.Views.Single().Query));
-            Assert.Contains(blockers, b => b.Contains("scalar subquery", StringComparison.Ordinal));
-            Assert.DoesNotContain(blockers, b => b.Contains("anti-join", StringComparison.Ordinal));
         }
     }
 }

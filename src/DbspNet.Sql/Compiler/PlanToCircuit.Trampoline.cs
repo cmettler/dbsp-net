@@ -64,19 +64,29 @@ public static partial class PlanToCircuit
                     ctx.Options,
                     MonotonicityAnalyzer.Analyze(whole),
                     ImmutableDictionary<LatenessSource, IFrontier>.Empty,
-                    ctx.Options.ShareArrangements ? CollectShareableArrangements(whole) : ImmutableHashSet<ArrangementKey>.Empty,
+                    ctx.Options.ShareArrangements && ctx.Workers == 1 ? CollectShareableArrangements(whole) : ImmutableHashSet<ArrangementKey>.Empty,
                     ctx.Workers)
                 {
                     SingleUseCtes = SingleUseCtes(whole),
                     SharedPlans = SharedPlanNodes(whole),
                     Reshard = inner,
+                    InTrampoline = true,
                 };
+
+                // A row enters where it is outside, and leaves where the branch gave it.
+                for (var i = 0; i < imports.Count; i++)
+                {
+                    context.SetPartition(streams[program.Imports[i].Name], ctx.GetPartition(imports[i]));
+                }
 
                 rows.Define(CompilePlan(scope.Inner, bodies[0], context));
                 var exports = new Stream<ZSet<StructuralRow, Z64>>?[bodies.Count];
                 for (var i = 1; i < bodies.Count; i++)
                 {
-                    exports[i] = scope.Export(CompilePlan(scope.Inner, bodies[i], context));
+                    var result = CompilePlan(scope.Inner, bodies[i], context);
+                    var export = scope.Export(result);
+                    ctx.SetPartition(export, context.GetPartition(result));
+                    exports[i] = export;
                 }
 
                 return exports;

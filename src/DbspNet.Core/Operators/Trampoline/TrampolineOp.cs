@@ -24,7 +24,7 @@ internal sealed class TrampolineOp : IOperator, ISnapshotable, IIntrospectable
     private readonly ITrampolineExport[] _exports;
     private readonly bool _staged;
     private readonly TrampolineOptions _options;
-    private readonly (ExchangeCoordinator<long> Coordinator, int Worker, CancellationToken Abort)? _peers;
+    private readonly TrampolinePeers? _peers;
     private string? _fingerprint;
 
     internal TrampolineOp(
@@ -34,7 +34,7 @@ internal sealed class TrampolineOp : IOperator, ISnapshotable, IIntrospectable
         ITrampolineExport[] exports,
         bool staged,
         TrampolineOptions options,
-        (ExchangeCoordinator<long> Coordinator, int Worker, CancellationToken Abort)? peers)
+        TrampolinePeers? peers)
     {
         _circuit = circuit;
         _imports = imports;
@@ -101,7 +101,7 @@ internal sealed class TrampolineOp : IOperator, ISnapshotable, IIntrospectable
             changed |= import.Feed(part);
         }
 
-        if (Least(changed ? 0 : TrampolinePending.None) == TrampolinePending.None)
+        if (Agreed(changed ? 0 : TrampolinePending.None) == TrampolinePending.None)
         {
             return;
         }
@@ -115,7 +115,7 @@ internal sealed class TrampolineOp : IOperator, ISnapshotable, IIntrospectable
                 next = Math.Min(next, variable.Next);
             }
 
-            next = Least(next);
+            next = Agreed(next);
             if (next == TrampolinePending.None)
             {
                 return;
@@ -152,28 +152,7 @@ internal sealed class TrampolineOp : IOperator, ISnapshotable, IIntrospectable
         }
     }
 
-    // The least of the workers' values.
-    private long Least(long mine)
-    {
-        if (_peers is not var (coordinator, worker, abort))
-        {
-            return mine;
-        }
-
-        for (var to = 0; to < coordinator.Workers; to++)
-        {
-            coordinator.Publish(worker, to, mine);
-        }
-
-        coordinator.Wait(abort);
-        var least = mine;
-        for (var from = 0; from < coordinator.Workers; from++)
-        {
-            least = Math.Min(least, coordinator.Read(from, worker));
-        }
-
-        return least;
-    }
+    private long Agreed(long mine) => _peers?.Least(mine) ?? mine;
 
     private InvalidOperationException DidNotEnd() => new(
         (_options.Name is null ? "a trampoline" : $"trampoline '{_options.Name}'")
