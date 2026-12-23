@@ -8,9 +8,11 @@ namespace DbspNet.Core.Operators.Trampoline;
 
 /// <summary>
 /// Runs a trampoline (docs/design-trampoline.md): one step of the outer circuit steps the inner circuit
-/// until none of its rows are in flight. With stages, every tick is fed the least stage in flight, whose
-/// change is complete then. Without, the step has two phases, first what takes rows away, then what adds
-/// some, so that a row taken back cannot keep itself alive by a loop that only the new input closes.
+/// until none of its rows are in flight. Every tick is fed the least stage in flight. In the rounds mode that is
+/// the first round not run yet, whose change is complete then. In the linear mode any order will do, and the least
+/// stage is the deepest (<see cref="LinearPending{TRow}"/>); the step has two phases there, first what takes rows
+/// away, then what adds some, so that a row taken back cannot keep itself alive by a loop that only the new input
+/// closes.
 /// </summary>
 /// <remarks>
 /// On several workers every replica runs the same ticks: after each the workers agree on the least stage in
@@ -121,13 +123,14 @@ internal sealed class TrampolineOp : IOperator, ISnapshotable, IIntrospectable
                 return;
             }
 
+            if ((_staged ? next : -next) >= _options.MaxRounds)
+            {
+                throw DidNotEnd();
+            }
+
             foreach (var variable in _variables)
             {
                 variable.Feed(next);
-                if (variable.Rounds > _options.MaxRounds)
-                {
-                    throw DidNotEnd();
-                }
             }
 
             Tick(next);

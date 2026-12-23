@@ -45,10 +45,6 @@ internal interface ITrampolineVariable
 
     long Count { get; }
 
-    /// <summary>The rounds this step has fed so far: the last stage fed plus one, or without stages the
-    /// most hops a row has made.</summary>
-    long Rounds { get; }
-
     void Feed(long stage);
 
     void Collect(long after);
@@ -140,7 +136,6 @@ internal sealed class TrampolineVariable<TRow> : ITrampolineVariable
     private readonly ITrampolinePending<TRow> _pending;
     private readonly bool _clone = DeltaPoolMode.Enabled;
     private InnerOutput<TRow>? _output;
-    private long _lastStage = -1;
 
     internal TrampolineVariable(InnerInput<TRow> input, Func<TRow, long>? stageOf, int tickRows)
     {
@@ -157,8 +152,6 @@ internal sealed class TrampolineVariable<TRow> : ITrampolineVariable
     public long Next => _pending.Next;
 
     public long Count => _pending.Count;
-
-    public long Rounds => _pending is LinearPending<TRow> linear ? linear.Hops : _lastStage + 1;
 
     /// <summary>Close the loop: what the inner stream <paramref name="written"/> holds after a tick is in flight.</summary>
     public void Define(Stream<ZSet<TRow, Z64>> written)
@@ -177,7 +170,6 @@ internal sealed class TrampolineVariable<TRow> : ITrampolineVariable
         var rows = _pending.Take(stage);
         if (!rows.IsEmpty)
         {
-            _lastStage = Math.Max(_lastStage, stage);
             _input.Push(rows);
         }
     }
@@ -191,11 +183,7 @@ internal sealed class TrampolineVariable<TRow> : ITrampolineVariable
         }
     }
 
-    void ITrampolineVariable.Clear()
-    {
-        _pending.Clear();
-        _lastStage = -1;
-    }
+    void ITrampolineVariable.Clear() => _pending.Clear();
 }
 
 /// <inheritdoc cref="ITrampolineExport"/>

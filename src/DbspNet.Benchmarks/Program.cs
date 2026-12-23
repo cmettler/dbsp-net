@@ -57,6 +57,12 @@ if (args.Length > 0 && args[0] == "starjoin")
     return DbspNet.Benchmarks.StarJoinStandIn.Run(args);
 }
 
+// Trampolines against the nested circuit: `dotnet run -c Release -- trampoline [rows] [programs] [arms] [W,W,..]`
+if (args.Length > 0 && args[0] == "trampoline")
+{
+    return DbspNet.Benchmarks.TrampolineBenchmark.Run(args);
+}
+
 // State-variant census of an ivm-bench program spec: `dotnet run -- statecensus program.json`
 if (args.Length > 0 && args[0] == "statecensus")
 {

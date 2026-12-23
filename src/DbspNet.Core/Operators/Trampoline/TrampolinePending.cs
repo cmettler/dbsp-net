@@ -13,8 +13,8 @@ namespace DbspNet.Core.Operators.Trampoline;
 internal interface ITrampolinePending<TRow>
     where TRow : notnull
 {
-    /// <summary>The stage the next <see cref="Take"/> at this worker would feed; <see cref="None"/> when
-    /// nothing is in flight.</summary>
+    /// <summary>The stage this worker would feed next, of the stages here the least;
+    /// <see cref="TrampolinePending.None"/> when nothing is in flight.</summary>
     long Next { get; }
 
     /// <summary>Rows held now.</summary>
@@ -193,25 +193,21 @@ internal sealed class StagedPending<TRow>(Func<TRow, long> stageOf, Func<object?
 }
 
 /// <summary>
-/// Rows in flight without a stage (the linear mode, docs/design-trampoline.md): the order of feeding does
-/// not change the sum, so it is chosen for memory. As long as a tick can take everything, it does (breadth
-/// first: rows that meet are fed as one); past <c>tickRows</c> a tick takes the newest block only (depth
-/// first), which keeps what is in flight to a block per hop, not a whole round.
+/// Rows in flight that a tick may take in any order (the linear mode, docs/design-trampoline.md): the order does
+/// not change the sum, so it is chosen for memory. The rows that have gone round most often go first, at most
+/// <c>tickRows</c> of them a tick. While a round fits into a tick this is round by round; past that it keeps a
+/// block or so per round in flight, not a whole round.
 /// </summary>
-/// <remarks>The stage of a block is the hops its rows have made; it serves the limit only.</remarks>
+/// <remarks>The stage of a row is how often it has gone round, negated, so that the least stage is the deepest.
+/// A tick that feeds it writes rows one deeper, so the blocks lie on the stack in the order of their stages.</remarks>
 internal sealed class LinearPending<TRow>(int tickRows, Func<object?> format) : ITrampolinePending<TRow>
     where TRow : notnull
 {
-    private readonly Stack<(ZSet<TRow, Z64> Rows, long Hops)> _blocks = [];
-    private long _count;
-    private long _fedHops;
+    private readonly Stack<(ZSet<TRow, Z64> Rows, long Stage)> _blocks = [];
 
-    public long Next => _blocks.Count == 0 ? TrampolinePending.None : 0;
+    public long Next => _blocks.TryPeek(out var deepest) ? deepest.Stage : TrampolinePending.None;
 
-    public long Count => _count;
-
-    /// <summary>The most hops a row in flight has made.</summary>
-    public long Hops { get; private set; }
+    public long Count { get; private set; }
 
     public void Add(ZSet<TRow, Z64> rows, long after)
     {
@@ -220,70 +216,80 @@ internal sealed class LinearPending<TRow>(int tickRows, Func<object?> format) : 
             return;
         }
 
-        var hops = after == long.MinValue ? 0 : _fedHops + 1;
-        Hops = Math.Max(Hops, hops);
-        _count += rows.Count;
+        var stage = after == long.MinValue ? 0 : after - 1;
+        Count += rows.Count;
         if (rows.Count <= tickRows)
         {
-            _blocks.Push((rows, hops));
+            _blocks.Push((rows, stage));
             return;
         }
 
-        var block = new ZSetBuilder<TRow, Z64>(tickRows);
+        // Blocks of one size: a small rest would go all the way round on its own.
+        var blocks = ((rows.Count - 1) / tickRows) + 1;
+        var size = ((rows.Count - 1) / blocks) + 1;
+        ZSetBuilder<TRow, Z64>? block = null;
         var inBlock = 0;
         foreach (var (row, weight) in rows)
         {
+            block ??= new ZSetBuilder<TRow, Z64>(size);
             block.Add(row, weight);
-            if (++inBlock == tickRows)
+            if (++inBlock == size)
             {
-                _blocks.Push((block.Build(), hops));
-                block = new ZSetBuilder<TRow, Z64>(tickRows);
+                _blocks.Push((block.Build(), stage));
+                block = null;
                 inBlock = 0;
             }
         }
 
-        if (inBlock > 0)
+        if (block is not null)
         {
-            _blocks.Push((block.Build(), hops));
+            _blocks.Push((block.Build(), stage));
         }
     }
 
     public ZSet<TRow, Z64> Take(long stage)
     {
-        if (_blocks.Count == 0)
+        if (!At(stage, tickRows))
         {
             return ZSet<TRow, Z64>.Empty;
         }
 
-        if (_blocks.Count == 1 || _count > tickRows)
+        var rows = _blocks.Pop().Rows;
+        if (At(stage, tickRows - rows.Count))
         {
-            var (rows, hops) = _blocks.Pop();
-            _count -= rows.Count;
-            _fedHops = hops;
-            return rows;
-        }
-
-        var all = DeltaSpill.For<TRow, Z64>(format(), (int)_count);
-        _fedHops = 0;
-        while (_blocks.TryPop(out var block))
-        {
-            foreach (var (row, weight) in block.Rows)
+            var all = DeltaSpill.For<TRow, Z64>(format(), 2 * rows.Count);
+            var count = rows.Count;
+            AddTo(all, rows);
+            do
             {
-                all.Add(row, weight);
+                rows = _blocks.Pop().Rows;
+                count += rows.Count;
+                AddTo(all, rows);
             }
-
-            _fedHops = Math.Max(_fedHops, block.Hops);
+            while (At(stage, tickRows - count));
+            Count -= count;
+            return all.Build();
         }
 
-        _count = 0;
-        return all.Build();
+        Count -= rows.Count;
+        return rows;
     }
 
     public void Clear()
     {
         _blocks.Clear();
-        _count = 0;
-        _fedHops = 0;
-        Hops = 0;
+        Count = 0;
+    }
+
+    // Whether the next block is of this stage and has no more than so many rows.
+    private bool At(long stage, int most) =>
+        _blocks.TryPeek(out var next) && next.Stage == stage && next.Rows.Count <= most;
+
+    private static void AddTo(ZSetBuilder<TRow, Z64> all, ZSet<TRow, Z64> rows)
+    {
+        foreach (var (row, weight) in rows)
+        {
+            all.Add(row, weight);
+        }
     }
 }

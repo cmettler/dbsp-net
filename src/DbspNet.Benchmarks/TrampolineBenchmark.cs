@@ -1,0 +1,242 @@
+// Copyright (c) clast-project. All rights reserved.
+// Licensed under the MIT License. See LICENSE in the project root for license information.
+using System.Diagnostics;
+using System.Globalization;
+using DbspNet.Sql.Compiler;
+using DbspNet.Sql.Optimizer;
+using DbspNet.Sql.Parser;
+using DbspNet.Sql.Plan;
+
+namespace DbspNet.Benchmarks;
+
+/// <summary>
+/// Trampolines (docs/design-trampoline.md) against the nested circuit that runs the same loop as a recursion: the first
+/// step over all rows, the median of steps that change one row, and the live bytes after a full GC.
+/// <c>dotnet run -c Release -- trampoline [rows] [program,..|all] [arm,..|all] [W,W,..]</c>
+/// </summary>
+internal static class TrampolineBenchmark
+{
+    private sealed record Program(string Name, string[] Tables, string Query, Func<int, IEnumerable<(string, object?[])>> Rows,
+        Func<int, Random, (string, object?[] Old, object?[] New)> Change);
+
+    private const string Edges = "CREATE TABLE e (src INT NOT NULL, dst INT NOT NULL)";
+
+    // A tree: the parent of a node is a smaller one, so a way to the root 0 is about 2 ln n long.
+    private static int Parent(int node) => new Random(node).Next(node);
+
+    private static (string, object?[], object?[]) MoveNode(int n, Random random, HashSet<int> moved)
+    {
+        int node;
+        do
+        {
+            node = random.Next(n / 2, n);
+        }
+        while (!moved.Add(node));
+        return ("e", [node, Parent(node)], [node, random.Next(node)]);
+    }
+
+    private static readonly Program[] Programs =
+    [
+        // No lookup: about a hundred rounds of arithmetic a row, nothing kept.
+        new("collatz", ["CREATE TABLE t (id INT NOT NULL)"],
+            """
+            WITH TRAMPOLINE w(b, id, n, k) BRANCH(b) AS (
+              SELECT 1, id, CAST(id AS BIGINT), 0 FROM t
+              BRANCH 1: SELECT CASE WHEN n = 1 THEN 0 ELSE 1 END, id, CASE WHEN n % 2 = 0 THEN n / 2 ELSE 3 * n + 1 END, k + 1 FROM w)
+            SELECT id, k FROM w
+            """,
+            n => Enumerable.Range(1, n).Select(i => ("t", new object?[] { i })),
+            (n, random) => ("t", [random.Next(1, n)], [n + random.Next(1, n)])),
+
+        // One lookup a round: every node climbs to the root.
+        new("climb", [Edges],
+            """
+            WITH TRAMPOLINE w(b, start, at) BRANCH(b) AS (
+              SELECT 1, src, src FROM e
+              BRANCH 1: SELECT CASE WHEN e.dst = 0 THEN 0 ELSE 1 END, w.start, e.dst FROM w JOIN e ON w.at = e.src)
+            SELECT start, at FROM w
+            """,
+            n => Enumerable.Range(1, n - 1).Select(i => ("e", new object?[] { i, Parent(i) })),
+            null!),
+
+        // A set: the nodes from which a tenth of the nodes can be reached, with cycles.
+        new("reach", [Edges, "CREATE TABLE s (id INT NOT NULL)"],
+            """
+            WITH RECURSIVE w(b, at) USING TRAMPOLINE (b) AS (
+              (SELECT 1, id FROM s)
+              BRANCH 1 DISTINCT TEE: (SELECT 1, e.dst FROM w JOIN e ON w.at = e.src))
+            SELECT at FROM w
+            """,
+            n => Graph(n).Select(e => ("e", new object?[] { e.Src, e.Dst }))
+                .Concat(Enumerable.Range(0, 1 + (n / 1000)).Select(i => ("s", new object?[] { i }))),
+            null!),
+
+        // A round is grouped: twelve rounds of label propagation.
+        new("labels", [Edges],
+            """
+            WITH TRAMPOLINE w(b, r, v, l) BRANCH(b) AS (
+              SELECT DISTINCT 1, 0, src, src FROM e
+              BRANCH 1: SELECT CASE WHEN r = 12 THEN 0 ELSE 1 END, r + 1, v, MIN(l)
+                        FROM (SELECT r, v, l FROM w UNION ALL SELECT w.r, e.dst, w.l FROM w JOIN e ON w.v = e.src) c GROUP BY r, v)
+            SELECT v, l FROM w
+            """,
+            n => Graph(n).Select(e => ("e", new object?[] { e.Src, e.Dst })),
+            null!),
+    ];
+
+    private static IEnumerable<(int Src, int Dst)> Graph(int n)
+    {
+        var random = new Random(7);
+        for (var i = 0; i < 2 * n; i++)
+        {
+            yield return (random.Next(n), random.Next(n));
+        }
+    }
+
+    private const string ReachRecursive =
+        "WITH RECURSIVE r AS (SELECT id AS at FROM s UNION SELECT e.dst AS at FROM r JOIN e ON r.at = e.src) SELECT at FROM r";
+
+    public static int Run(string[] args)
+    {
+        string Arg(int i, string fallback) => args.Length > i ? args[i] : fallback;
+        var rows = int.Parse(Arg(1, "20000"), CultureInfo.InvariantCulture);
+        var programs = Arg(2, "all");
+        var arms = Arg(3, "all") is var a && a == "all" ? ["linear", "rounds", "nested", "recursive"] : a.Split(',');
+        var workers = Arg(4, "1").Split(',').Select(s => int.Parse(s, CultureInfo.InvariantCulture)).ToArray();
+        Console.WriteLine($"{"program",-9}{"arm",-10}{"W",3}{"first step ms",15}{"one row µs",13}{"live KB",10}{"alloc MB",10}{"rows out",10}");
+        foreach (var program in Programs.Where(p => programs == "all" || programs.Split(',').Contains(p.Name)))
+        {
+            foreach (var arm in arms)
+            {
+                foreach (var w in workers)
+                {
+                    if (Plan(program, arm) is { } plan && (arm is "linear" or "rounds" || w == 1))
+                    {
+                        Measure(program, arm, plan, w, rows);
+                    }
+                }
+            }
+        }
+
+        return 0;
+    }
+
+    // An arm that does not exist for a program is null.
+    private static LogicalPlan? Plan(Program program, string arm)
+    {
+        if (arm == "recursive" && program.Name != "reach")
+        {
+            return null;
+        }
+
+        var catalog = new Catalog();
+        foreach (var table in program.Tables)
+        {
+            new Resolver(catalog).Resolve(Parser.ParseStatement(table));
+        }
+
+        var resolver = new Resolver(catalog) { ForceTrampolineRounds = arm == "rounds" };
+        var plan = ((SelectPlan)resolver.Resolve(Parser.ParseStatement(arm == "recursive" ? ReachRecursive : program.Query))).Query;
+        return arm == "linear" && IsStaged(plan) ? null : PlanOptimizer.Optimize(plan);
+    }
+
+    private static bool IsStaged(LogicalPlan plan)
+    {
+        while (plan is ProjectPlan p)
+        {
+            plan = p.Input;
+        }
+
+        return plan is CteScanPlan { Cte.Plan: RecursivePlan { Loop.Trampoline.Staged: true } } or RecursivePlan { Loop.Trampoline.Staged: true };
+    }
+
+    private static void Measure(Program program, string arm, LogicalPlan plan, int workers, int rows)
+    {
+        var options = new CompileOptions { TrampolinesAsRecursion = arm == "nested" };
+        var times = new List<double>();
+        double first = 0, steps = 0;
+        long live = 0, allocated = 0, count = 0;
+        for (var run = 0; run < 3; run++)
+        {
+            GC.Collect();
+            var before = GC.GetTotalMemory(forceFullCollection: true);
+            ParallelStructuralCompiledQuery? many = null;
+            var one = workers == 1 ? PlanToCircuit.Compile(plan, options: options) : null;
+            if (one is null && !PlanToCircuit.TryCompileParallel(plan, workers, out many, options: options))
+            {
+                throw new InvalidOperationException("not parallel: " + string.Join("; ", PlanToCircuit.ParallelBlockers(plan)));
+            }
+
+            using var _ = many;
+            void Push(string table, object?[] row, long weight)
+            {
+                if (one is not null)
+                {
+                    one.Table(table).Push([(row, weight)]);
+                }
+                else
+                {
+                    many!.Table(table).Push([(row, weight)]);
+                }
+            }
+
+            double Step()
+            {
+                var watch = Stopwatch.StartNew();
+                one?.Step();
+                many?.Step();
+                return watch.Elapsed.TotalMilliseconds;
+            }
+
+            foreach (var table in program.Rows(rows).GroupBy(r => r.Item1))
+            {
+                var all = table.Select(r => (r.Item2, 1L));
+                if (one is not null)
+                {
+                    one.Table(table.Key).Push(all);
+                }
+                else
+                {
+                    many!.Table(table.Key).Push(all);
+                }
+            }
+
+            var allocatedBefore = GC.GetTotalAllocatedBytes(precise: true);
+            times.Add(Step());
+            allocated = GC.GetTotalAllocatedBytes(precise: true) - allocatedBefore;
+            count = (one?.Current ?? many!.Current).Count;
+            var random = new Random(3);
+            var small = new List<double>();
+            var moved = new HashSet<int>();
+            for (var i = 0; i < 40; i++)
+            {
+                var (table, old, now) = program.Name switch
+                {
+                    "climb" => MoveNode(rows, random, moved),
+                    "collatz" => program.Change(rows, random),
+                    _ => MoveEdge(rows, random),
+                };
+                Push(table, old, -1);
+                Push(table, now, 1);
+                small.Add(Step());
+            }
+
+            small.Sort();
+            steps = small[small.Count / 2] * 1000;
+            live = GC.GetTotalMemory(forceFullCollection: true) - before;
+            GC.KeepAlive(one);
+        }
+
+        times.Sort();
+        first = times[times.Count / 2];
+        Console.WriteLine(string.Create(
+            CultureInfo.InvariantCulture,
+            $"{program.Name,-9}{arm,-10}{workers,3}{first,15:F1}{steps,13:F0}{live / 1024.0,10:F0}{allocated / 1048576.0,10:F1}{count,10}"));
+    }
+
+    private static (string, object?[], object?[]) MoveEdge(int n, Random random)
+    {
+        var (src, dst) = Graph(n).ElementAt(random.Next(2 * n));
+        return ("e", [src, dst], [random.Next(n), random.Next(n)]);
+    }
+}
