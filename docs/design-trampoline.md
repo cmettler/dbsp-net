@@ -1,15 +1,16 @@
 # Trampolines: iteration as an ordinary circuit fed back into itself
 
-Status: **draft** (branch `trampoline`); § Status at the end says what is built.
+Status: built, on branch `trampoline` (§ Status and next steps says what is not).
 
-`WITH TRAMPOLINE` (Lambrecht, Birler, Grust, Neumann, "Trampoline-Style Queries for SQL", CIDR 2025) iterates by
-dispatching rows: every row names the branch query that works on it next, and a row that names branch 0 is a result.
-This document is about running it incrementally, with little memory, on many workers, and checkpointed like any other
-state.
+A trampoline iterates by dispatching rows: every row names the branch query that works on it next, and a row that names
+branch 0 is a result. `WITH TRAMPOLINE` is from Lambrecht, Birler, Grust, Neumann, "Trampoline-Style Queries for SQL"
+(CIDR 2025); DuckDB's `WITH RECURSIVE … USING TRAMPOLINE` is pull request
+[duckdb#28461](https://github.com/duckdb/duckdb/pull/28461). This document is about running trampolines
+incrementally, with little memory, on many workers, and checkpointed like any other state.
 
-The nested circuit (docs/design-nested-circuit.md) already runs any recursion. It keeps its state per iteration in
-memory (`TimedTrace`), on one worker, without spilling. A trampoline does not need that machinery, and what it does
-without is what this design is about.
+The nested circuit (docs/design-nested-circuit.md) already runs any recursion. It keeps its state per iteration in memory
+(`TimedTrace`), on one worker, without spilling. A trampoline does not need that machinery, and what it does without is
+what this design is about.
 
 ## The idea
 
@@ -25,41 +26,87 @@ Two sentences carry the design.
 From this follows, without further work: spilling, block traces, run-chain checkpoints, exchanges between workers. An
 inner join is `BlockedJoinOp`, not a nested join.
 
-## Meaning
+Why this is no trick for every recursion: a row of a trampoline lives for one hop, so "the rows of round r" is a relation
+of its own. A recursion that accumulates (`x ← f(x)` with `DISTINCT`) holds the whole relation at every round; with the
+round as a column that is rounds × size, which is what DBSP's second time dimension avoids.
+
+## Syntax
+
+DuckDB's form, and the paper's:
 
 ```sql
-WITH TRAMPOLINE T(b, c1, …, cm) BRANCH(b) AS (
+WITH RECURSIVE t(b, x, y) USING TRAMPOLINE (b) [EMIT DISTINCT] AS (
   q0
-  BRANCH 1: q1
-  …
-  BRANCH n: qn
+  BRANCH 1 [MERGE | DISTINCT] [TEE]: q1
+  BRANCH 2: q2
 )
-SELECT … FROM T
+SELECT … FROM t
+
+WITH TRAMPOLINE [(ERROR | RETURN AT RECURSION LIMIT n)]
+  t(b INTEGER, x BIGINT, y VARCHAR) BRANCH(b) AS (q0 BRANCH 1: q1 BRANCH 2: q2)
+SELECT … FROM t
 ```
 
-Round 0 is `q0`. Round `r+1` is the union (all rows, with multiplicity) of `q_t(T_r,t)` over the branches `t`, where
-`T_r,t` are the rows of round `r` with `b = t`, and a branch without such rows does not run. A row with `b = 0` is a
-result, with `b` set to the branch that emitted it (0 for `q0`). A row whose `b` names no branch, or is NULL, ends without
-a result. The trampoline is done when a round has no rows for any branch.
+They mean the same but for two things: `b` in the result is 0 in DuckDB's form, and the branch that sent the row (0 for
+`q0`) in the paper's; and a limit of its own can be given in the paper's only. The branch modifiers are allowed in both.
+Column types may be declared; else they are what the queries give together, resolved until they settle (a `DECIMAL` that
+grows with every hop never does, which is an error that asks for a type).
 
-One deviation from the paper, which keeps the working tables of a round apart by the branch that wrote them and evaluates
-a branch once per table: here a branch sees all rows of the round directed to it, once. For a branch that treats rows
-one by one (linear, below) there is no difference. For the others, "all rows that arrive together" is what `GATHER`
-in Flummi and a barrier need, and it does not depend on how the program was cut into branches.
+## Meaning
 
-**In terms of what exists.** Give `T` a column `$round`. Then the trampoline is one binding of `WITH MUTUALLY RECURSIVE`:
+`q0` runs once. Each row it gives goes to the branch its `b` names; a branch's query reads the rows sent to it as `t`;
+each row it gives goes on in the same way. A row with `b = 0` is a result. The trampoline ends when no row is in flight.
+Rows are a multiset throughout. A NULL in `b`, or a number that names no branch, fails the step.
+
+**What a branch sees at once is a wave**: the rows that one run of one query sent to it. A branch runs once per wave,
+never on none. For a branch that treats rows one by one there is no difference between one wave and another. A branch
+that aggregates, deduplicates, joins the rows with themselves or ranks them sees one wave at a time. This is DuckDB's
+rule; it keeps the rows of two senders apart that happen to arrive at a branch at the same moment.
+
+| | |
+|---|---|
+| `BRANCH k MERGE` | the branch sees all rows sent to it in a round at once (a barrier; `GATHER` in Flummi) |
+| `BRANCH k DISTINCT` | as `MERGE`, and a row is admitted only the first time it is sent to `k` (semi-naive evaluation) |
+| `BRANCH k TEE` | each row sent to `k` is also a result, before admission |
+| `EMIT DISTINCT` | the results are a set |
+| `frontier.t` | in a branch: every row the branches work on in this round |
+
+A **round** is what one hop leads from: `q0`'s rows are of round 0, and what a branch gives for rows of round `r` is of
+round `r + 1`.
+
+**The limit.** A trampoline need not end. The limit is on rounds: the global recursion limit unless the query says `ERROR
+AT RECURSION LIMIT n`; exceeding it fails the step and names the trampoline. `RETURN AT RECURSION LIMIT n` instead drops
+what is still in flight after `n` rounds.
+
+### In terms of what exists
+
+Give the rows in flight a column `$round`. Then a trampoline is a `RecursiveLoop` of two relations:
 
 ```
-B      = SELECT 0 AS $round, 0 AS $from, q0.*
-         UNION ALL SELECT $round + 1, t, q_t.*  FROM (q_t evaluated per $round over T where b = t)     -- each t
-T      = SELECT * FROM B WHERE b IN (1, …, n)         -- in flight
-result = SELECT $from AS b, c1, …, cm FROM B WHERE b = 0
+hop    = SELECT 0 AS $round, q0.*
+         UNION ALL SELECT $round + 1, q_k.* FROM (q_k evaluated per $round over T where b = k)     -- each k
+T      = SELECT * FROM hop WHERE b <> 0        -- in flight
+result = SELECT * FROM hop WHERE b = 0
 ```
 
-`$round` strictly increases along every way round the loop, so the equations have exactly one solution, computed round
-by round, whatever the branches do (negation and aggregation included). So a trampoline is not a new kind of recursion
-in the plan: it is a `RecursiveLoop` with a **stage column**, and the batch evaluator and the nested circuit already know
-what it means. They are the oracle and the baseline.
+`$round` strictly increases along every way round the loop, so the equations have exactly one solution, computed round by
+round, whatever the branches do (negation and aggregation included). So a trampoline is not a new kind of recursion in
+the plan: it is a `RecursiveLoop` with a marker (`TrampolineLoop`), and the batch evaluator and the nested circuit know
+what it means without knowing the word. They are the oracle and the baseline.
+
+"Evaluated per `$round`" is a rewrite of the branch's plan (`PerRound`): the round joins the keys of joins, `GROUP BY`,
+`DISTINCT` and windows. `DISTINCT` on a branch is `SELECT MIN($round), row … GROUP BY row` over what was sent to it.
+
+### Waves
+
+Two waves that reach a branch in the same round have to be told apart only if the branch, or one after it, would notice.
+They are the ends of two different ways of the same length through the branches. `TrampolineRoutes` searches the pairs of
+branches that two such ways can be at, from what the text of each query says about `b` (constants, `CASE` arms, NULL; a
+computed `b` can go anywhere). Usually there are none: one loop, or branches that treat rows one by one.
+
+Where there are, rows get a column `$wave`, a 128-bit hash of the way they came, and it joins the keys next to the round.
+The number of waves can be exponential in the rounds; here each costs the hash in its rows and no more. DuckDB's pull
+request reports that program class as its memory failure: there a wave is a buffer.
 
 ## Two modes
 
@@ -81,7 +128,9 @@ it is fed once, consolidated. Hence:
 
 - the output is exact: the driver never derives a row it takes back in the same step;
 - a change that evens out stops: rows that arrive the same by another way cancel in `pending` and cost nothing further;
-- the step ends after at most the larger of the old and new number of rounds, on cyclic data too.
+- the step ends after at most the larger of the old and new number of rounds, on cyclic data too. "Nothing is pending" is
+  an exact test: there is no history by iteration from which a later change could still come, which is why stopping at the
+  first empty change is wrong for a nested circuit (docs/design-nested-circuit-optimizations.md, N2).
 
 A step costs the ticks for the rounds it changes, each tick what it changes. The price of the mode is the column: a run
 that takes one hop more than before has all its later rows at another round, and they are taken back and derived again.
@@ -104,74 +153,199 @@ The rounds were also what made the solution unique. Without them, feeding all ch
 With ordinary operators the phases are a matter of *what is fed when*. An import used monotonically (a join, a semi-join)
 has the negative part of its change fed in the first phase, the positive part in the second; one used the other way round
 (the right side of `NOT EXISTS`) positive first. Within a phase the order of feeding does not matter: the operators are
-bilinear, and any order gives the same sum. So the driver may feed `pending` in portions (§ Memory).
+bilinear, and any order gives the same sum.
 
 The price is that a changed lookup takes its runs back to the start of the change and derives them again, even if both
 ends agree.
 
 ### Which mode
 
-Linear when every branch is; rounds otherwise. A program can be forced into rounds (`CompileOptions`), which is how each
-mode checks the other.
+Linear when every branch is; rounds otherwise. A program can be forced into rounds (`Resolver.ForceTrampolineRounds`),
+which is how each mode checks the other.
+
+### One rule for the next tick
+
+In both modes the driver feeds **the least stage in flight**. In rounds mode the stage of a row is its round. In linear
+mode it is minus how often the row has gone round, so the least is the deepest. That is a choice for memory (§ Memory),
+free there because any order gives the same sum.
+
+## Runs
+
+If every branch looks nothing up and gives at most one row for a row (a chain of filters and projections over the rows in
+flight: Collatz, `gcd`, a parser over a string column, most loops written as a program), a row needs no company at all.
+Then there is no inner circuit. `TrampolineRunOp` takes each row through up to 64 rounds at a time, in place; rows that go
+on after that are consolidated, so two runs that have met cost one from there. Round by round they could have been merged
+up to 63 rounds earlier, so the loss is bounded by the burst, and a hash table per round is saved.
+
+The operator is linear: what is taken back runs with its weight. It has no state, needs no phases, and is the same in both
+modes.
+
+After 256 bursts it is compiled (`TrampolineBurstCompiler`): a loop over one local variable per column, so a round is
+arithmetic on registers and allocates nothing; a row is built when it leaves. Interpreted first because compiling costs
+more than a small first step. A program with a type or function the typed compiler does not know stays interpreted.
 
 ## The driver
 
 One operator of the outer circuit, `TrampolineOp`, owns the inner `RootCircuit` and steps it. The inner circuit is built by
 the ordinary compiler from a closed program: its tables are the loop's **imports** (the largest subplans that do not read
-`T`, compiled in the outer circuit) and its **variables** (`T`); its views are the loop's relations. The optimizer
-runs on that program like on any other, so predicates and projections reach the joins inside a branch.
+`T`, compiled in the outer circuit) and `T`; its views are the loop's relations. The optimizer runs on that program like on
+any other, so predicates and projections reach the joins inside a branch.
 
 - `Import(stream, polarity)`: an outer stream, fed in the first tick (by sign in the linear mode).
 - `Variable(stage)`: rows in flight; `stage` reads the round column, or is absent in the linear mode.
 - `Export(stream)`: an outer stream of what the inner stream summed to over the step's ticks.
 
-A result row (`b = 0`) is only exported. It is never fed back, and no trace holds it.
+A result row is only exported. It is never fed back, and no trace holds it.
 
 An idle step (no import changed) costs one test per import, no tick.
-
-**Divergence.** A trampoline need not end. The limit is on rounds (hops in the linear mode), the recursion limit unless the
-query says `ERROR AT RECURSION LIMIT n`, and names the trampoline.
 
 ## Scaling out
 
 The inner circuit is built with the outer circuit's `ParallelBuildContext`, so its joins and aggregates exchange rows by
 their keys like any others. **The dispatcher is the exchange**: a row in flight travels to the worker that holds the key
-its next branch looks up. Every worker runs the same ticks in step. After each tick the workers agree on one number, the
-smallest pending round over all of them (whether anything is pending, in the linear mode), through one all-gather
-(`CircuitBuilder.Rendezvous`); the loop ends for all when there is none.
+its next branch looks up. This is what the nested circuit does not have: `WITH RECURSIVE` keeps a program on one worker.
 
-This is what the nested circuit does not have: `WITH RECURSIVE` keeps a program on one worker.
+**Agreement.** Every worker runs the same ticks in step. After each tick the workers agree on one number, the least stage
+in flight over all of them (`TrampolinePeers`), and those who have rows of it feed them. There are two mailboxes, used in
+turn, since a fast worker may write its next number before a slow one has read the last.
+
+**No agreement where no row moves.** A trampoline whose inner circuit has no exchange (runs, and branches that look
+nothing up) runs its ticks alone on each worker.
+
+**A row and what takes it back must meet before the row goes round.** Between two exchanges an operator may write +1 for a
+row on one worker and −1 on another. In a circuit without a loop that is fine: they meet at the next exchange or in the
+output. Fed back, both would go round, on two workers, and in linear mode for ever. So where an operator of the inner
+circuit can do that (an anti-join, an outer join with a residual, `EXCEPT`), its inputs are exchanged by the whole row
+before they are subtracted.
+
+**What it costs.** A worker without rows of the agreed stage waits for those who have some; in linear mode that is the
+price of exact depth. A tick costs a rendezvous, so a step of many small rounds is slower on several workers than on one,
+and such steps are what an incremental engine mostly sees (§ Status and next steps, 1).
 
 ## Memory
 
 What is held between steps:
 
-| state | rounds | linear |
-|---|---|---|
-| rows in flight (`pending`) | none: a step ends when there are none | none |
-| a branch's rows `T_t`, at a join with an import that can change | every row with its round | every row |
-| the import, by its key | once, as in any join | once |
-| aggregates, windows on `T` | per round and group | not possible |
-| results | none (exported) | none |
+| state | rounds | linear | runs |
+|---|---|---|---|
+| rows in flight | none: a step ends when there are none | none | none |
+| a branch's rows, at a join with an import that can change | every row with its round | every row | – |
+| the import, by its key | once per join | once per join | – |
+| aggregates, windows on `T` | per round and group | – | – |
+| results | none (exported) | none | none |
 
 Principles, each a decision the plan can carry:
 
 1. **A row is kept only where a later change could need it.** A branch that looks nothing up keeps nothing.
 2. **Only live columns.** The optimizer prunes a branch's rows before its join.
-3. **In flight is bounded.** In the linear mode the driver feeds at most a block of rows per tick when more are pending,
-   the newest first. Depth first, rows in flight are at most the block times the fan-out times the depth, instead of a
-   whole round. Below that size it feeds everything pending, breadth first, where equal rows still meet and merge.
+3. **In flight is bounded.** In linear mode a tick is fed at most a block of rows (65,536), the deepest first. More than a
+   block is cut into blocks of one size (a small rest would go all the way round on its own), and blocks of the same stage
+   are put together while they fit a tick, so that equal rows still meet. Rows in flight are then at most the block times
+   the fan-out times the depth, instead of a whole round. Rounds mode cannot do this: a round is fed whole.
 4. **Traces spill** as everywhere (blocks, runs, memory pressure).
+5. **Nothing is copied that does not change.** A union with an empty side and a filter that drops nothing hand on their
+   input. Most branches of a tick get no row, so in a loop this is the common case.
 
 ## Checkpoints
 
 A checkpoint is taken between outer steps, when nothing is in flight. So the state of a trampoline is the state of its
-inner operators and nothing else: `TrampolineOp.SaveAsync` saves each inner operator under a name of its own
-(`inner{i}.`), through the same codecs and run chains; unchanged runs are not written again. The fingerprint covers the
-inner operators, the mode, imports and variables: a trampoline whose program changed does not restore.
+inner operators and nothing else: `TrampolineOp` saves each inner operator under a name of its own (`inner{i}.`), through
+the same codecs and run chains; unchanged runs are not written again. The fingerprint covers the inner operators, the mode,
+imports and variables: a trampoline whose program changed does not restore. A checkpoint of `n` workers restores on `m`
+(the inner operators re-shard like outer ones). Runs have no state to save.
+
+A checkpoint inside a step would be the inner state, the rows in flight, what was exported so far and the step's input:
+all of it data in batches already, so it is possible. It is not built.
 
 ## Testing
 
-Every program, over random steps of inserts and deletes, is compared after every step with the batch evaluator on the
-loop's plan (which shares no code with the driver), in both modes where both apply, on one worker and several, with and
-without a restore in between, and with block traces and spilling forced.
+- **Against the meaning.** Every program, over random steps of inserts and deletes, is compared after every step with the
+  batch evaluator on the loop's plan, which shares no code with the driver, and with the definition above
+  (`TrampolineHarness.ByDefinition`, which runs each branch once per wave). The ways compared: linear and rounds, as a
+  circuit and as runs (interpreted and compiled), the nested circuit, one worker and several.
+- **Against DuckDB.** The SQL logic tests of duckdb#28461 (MIT) are in `tests/DbspNet.Tests/Sql/duckdb-trampoline`; what
+  each statement does here is in `outcomes.txt`.
+- **Checkpoints.** The conformance suite saves and restores after every step; the re-shard suite restores with another
+  number of workers.
+- **By hand.** The cycles that a one-phase linear mode gets wrong; exact limits; errors by name.
+
+## Measurements
+
+`DbspNet.Benchmarks trampoline`, Release, net10.0, one machine with 20 cores. First step, then one changed row. `nested`
+is the same trampoline read as a recursion, on the nested circuit.
+
+20,000 rows, one worker:
+
+| program | mode | first step | one changed row | held |
+|---|---|---|---|---|
+| `collatz`: each number's steps to 1 | runs | 45 ms | 9 µs | the results |
+| | nested | 1,935 ms | 211 µs | |
+| `climb`: each node to its root, joining the parents | linear | 250 ms | 84 µs | 32 MB |
+| | nested | 514 ms | 3,210 µs | 54 MB |
+| `reach`: nodes that can be reached, `BRANCH 1 DISTINCT` | rounds | 145 ms | 61 µs | 27 MB |
+| | nested | 283 ms | 99 µs | 50 MB |
+| `labels`: the least label of a component, `MERGE` | rounds | 1,240 ms | 491 µs | 229 MB |
+| | nested | 4,094 ms | 1,346 µs | 494 MB |
+
+`reach` as a plain `WITH RECURSIVE … UNION` takes 57 ms, 25 µs and 22 MB on the nested circuit: a relation that only grows
+is what that circuit is for, and still the better way to write it.
+
+100,000 rows (`labels` 20,000), the first step in ms on 1, 2, 4 and 8 workers:
+
+| program | 1 | 2 | 4 | 8 |
+|---|---|---|---|---|
+| `collatz` | 246 | 105 | 81 | 60 |
+| `climb`, linear | 1,507 | 1,130 | 747 | 576 |
+| `climb`, rounds | 1,800 | 1,173 | 806 | 692 |
+| `reach` | 756 | 446 | 311 | 251 |
+| `labels` | 1,358 | 937 | 617 | 494 |
+
+One changed row on 8 workers costs 0.6 to 2 ms where rows are exchanged, against 50 to 500 µs on one worker.
+
+## What others found, and what we took
+
+**DuckDB (duckdb#28461).** Its semantics, whole. Its proof that waves may merge is the analysis behind our linear mode by
+another name: a branch additive in its wave is a linear operator, and its incremental version is itself. Three of its
+measurements are decisions here: setting up a wave to run in parallel (0.2 to 0.4 ms) made programs of small waves 1.6 to
+4.8 times slower; running independent branches at the same time was a net loss, so we do not; a buffer per wave failed on
+memory, so a wave here is a hash in a row.
+
+**BiGJoin** (Ammar et al.). Rows in flight bounded by a batch, the deepest first (§ Memory, 3).
+
+**Trampolined Style** (Ganz et al.), **Stackless Scala** (Bjarnason). A thread in flight is a continuation as data, and the
+scheduler is a separate part that can be exchanged: here `ITrampolinePending`. Not taken: a closure per bounce, which is
+garbage for every hop.
+
+**Flummi and the Tübingen compilers** (Grust et al.). What programs look like when a compiler writes them: many small
+branches, wide rows of which few columns are live, `GATHER` as a barrier. Flummi is GPL-3, so it was read for its ideas
+and no code or program of it is here.
+
+## Status and next steps
+
+Built: both syntaxes, DuckDB's semantics, both modes, runs, several workers, checkpoints and re-sharding.
+
+Not supported, each an error that says so: a recursive query inside a branch that reads the trampoline; a trampoline
+correlated with an outer query.
+
+Next, in the order of what they give:
+
+1. **Small ticks inline.** One thread runs a tick for all shards while the workers are parked, unless the tick's rows pay
+   for a rendezvous. The rule is the nested circuit's too (docs/design-nested-circuit-optimizations.md, N9).
+2. **A lookup operator.** `LEFT JOIN`, a scalar subquery and `NOT IN` over a nullable column are linear in the rows in
+   flight while the import stands still, but their incremental operators are not, so today they put a program into rounds.
+3. **One arrangement per import and key**, for all branches and the outer circuit.
+4. **A branch with several lookups as a delta query** (BiGJoin §3.3), without a trace of the intermediate join.
+5. **Straight-line branches joined**: dispatch only on a way back, before an exchange, or before a branch that sees waves.
+   The hops saved still count as rounds where the round is seen.
+6. **Live columns per branch**, not only per join.
+7. **`BRANCH k DISTINCT` without a second table**: admission and the join's trace hold the same rows.
+
+## References
+
+- L. Lambrecht, A. Birler, T. Grust, T. Neumann: Trampoline-Style Queries for SQL. CIDR 2025.
+- DuckDB pull request 28461, `WITH RECURSIVE … USING TRAMPOLINE` (MIT).
+- S. Ganz, D. Friedman, M. Wand: Trampolined Style. ICFP 1999.
+- R. Bjarnason: Stackless Scala With Free Monads. Scala Workshop 2012.
+- K. Ammar, F. McSherry, S. Salihoglu, M. Joglekar: Distributed Evaluation of Subgraph Queries Using Worst-case Optimal
+  Low-Memory Dataflows. PVLDB 11(6), 2018.
+- Yang, Chajed, Reps: Fixing the Fixpoint. arXiv 2610.00530, 2026.

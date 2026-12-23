@@ -888,13 +888,15 @@ internal sealed class HangHarness : IDisposable
 
     /// <summary>Throw <see cref="StepFaults.SkipRest"/> once, at <paramref name="point"/> of operator
     /// <paramref name="op"/>, in the step that starts at <paramref name="tick"/>, on worker
-    /// <paramref name="worker"/>: it leaves its step, its peers wait. Returns whether it fired.</summary>
-    public static Func<bool> SkipOnce(long tick, int op, int worker, StepFaultPoint point)
+    /// <paramref name="worker"/>: it leaves its step, its peers wait. Returns whether it fired. A step also runs the
+    /// circuits of its trampolines: with <paramref name="operators"/>, only a circuit of so many operators is meant.</summary>
+    public static Func<bool> SkipOnce(long tick, int op, int worker, StepFaultPoint point, int? operators = null)
     {
         var fired = 0;
         StepFaults.Hook = (c, i, at) =>
         {
             if (at == point && c.TickCount == tick && i == op && c.Progress.Worker == worker
+                && (operators is null || c.Operators.Count == operators)
                 && Interlocked.Exchange(ref fired, 1) == 0)
             {
                 throw new StepFaults.SkipRest();
@@ -935,7 +937,7 @@ internal sealed class HangHarness : IDisposable
         private readonly ManualResetEventSlim _entered = new();
         private readonly ManualResetEventSlim _release = new();
 
-        public void Arm(long tick, int op, int worker, StepFaultPoint point)
+        public void Arm(long tick, int op, int worker, StepFaultPoint point, int? operators = null)
         {
             var fired = 0;
             var entered = _entered;
@@ -945,6 +947,7 @@ internal sealed class HangHarness : IDisposable
             {
                 previous?.Invoke(c, i, at);
                 if (at == point && c.TickCount == tick && i == op && c.Progress.Worker == worker
+                    && (operators is null || c.Operators.Count == operators)
                     && Interlocked.Exchange(ref fired, 1) == 0)
                 {
                     entered.Set();

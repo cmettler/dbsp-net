@@ -8,6 +8,7 @@ using DbspNet.Connectors.Abstractions;
 using DbspNet.Core.Circuit;
 using DbspNet.Core.Collections;
 using DbspNet.Core.Operators.Stateful.Blocks;
+using DbspNet.Core.Operators.Trampoline;
 using DbspNet.Persistence;
 using DbspNet.Persistence.IO;
 using DbspNet.Sql.Compiler;
@@ -111,6 +112,15 @@ public sealed class StepFaultInjectionTests : IDisposable
         new("recursive", ["CREATE TABLE edges (src INT NOT NULL, dst INT NOT NULL)"],
         [
             "CREATE VIEW reach AS WITH RECURSIVE r AS (SELECT src, dst FROM edges UNION ALL SELECT r.src, e.dst FROM r JOIN edges e ON r.dst = e.src) SELECT src, dst FROM r",
+        ]),
+
+        // Rows one by one past a join, round by round past a barrier, and without looking anything up.
+        new("trampoline", ["CREATE TABLE edges (src INT NOT NULL, dst INT NOT NULL)"],
+        [
+            "CREATE VIEW walk AS WITH RECURSIVE t(b, x) USING TRAMPOLINE (b) AS (SELECT 1, src FROM edges BRANCH 1: SELECT 0, x FROM t UNION ALL SELECT 1, e.dst FROM t JOIN edges e ON t.x = e.src) SELECT x FROM t",
+            "CREATE VIEW paths AS WITH RECURSIVE t(b, x, n) USING TRAMPOLINE (b) AS (SELECT 2, src, 1::BIGINT FROM edges BRANCH 1: SELECT 2, e.dst, t.n FROM t JOIN edges e ON t.x = e.src " +
+                "BRANCH 2 MERGE TEE: SELECT 1, x, COUNT(*) FROM t GROUP BY x) SELECT x, n FROM t",
+            "CREATE VIEW down AS WITH RECURSIVE t(b, x) USING TRAMPOLINE (b) AS (SELECT 1, src FROM edges BRANCH 1: SELECT CASE WHEN x > 0 THEN 1 ELSE 0 END, x - 1 FROM t) SELECT x FROM t",
         ]),
     ];
 
@@ -328,6 +338,19 @@ public sealed class StepFaultInjectionTests : IDisposable
         return tick >= 0 ? name[..tick] : name;
     }
 
+    // The circuits a step of `circuit` runs, itself first: a trampoline (its operator's index) steps one of its own.
+    private static IEnumerable<int> CircuitsOf(RootCircuit circuit) =>
+        [-1, .. circuit.Operators.Select((o, i) => (o, i)).Where(x => x.o is TrampolineOp).Select(x => x.i)];
+
+    private static RootCircuit CircuitAt(RootCircuit circuit, int trampoline) =>
+        trampoline < 0 ? circuit : ((TrampolineOp)circuit.Operators[trampoline]).Circuit;
+
+    /// <summary>The first operator of each kind in each of the circuits that a step runs.</summary>
+    private static List<(int In, int Op, string Kind)> Kinds(RootCircuit circuit) =>
+        [.. CircuitsOf(circuit).SelectMany(t => CircuitAt(circuit, t).Operators
+            .Select((o, i) => (In: t, Op: i, Kind: Strip(o.GetType().Name)))
+            .GroupBy(x => x.Kind).Select(g => g.First()))];
+
     private static readonly string[] PolicyCycle = ["batch", "journal", "none"];
 
     /// <summary>
@@ -352,30 +375,30 @@ public sealed class StepFaultInjectionTests : IDisposable
         }
 
         var oracle = await OracleAsync(c);
-        IReadOnlyList<(int Op, string Kind, StepFaultPoint Point)> targets;
+        IReadOnlyList<(int In, int Op, string Kind, StepFaultPoint Point)> targets;
         await using (var shape = await Driver.CreateAsync(c, workers, "none"))
         {
-            var ops = shape.Circuits()[0].Operators;
-            var first = ops.Select((o, i) => (Kind: Strip(o.GetType().Name), Op: i)).GroupBy(x => x.Kind).Select(g => g.First()).ToList();
-            targets = [.. first.Select(x => (x.Op, x.Kind, StepFaultPoint.BeforeOperator)),
+            var first = Kinds(shape.Circuits()[0]);
+            targets = [.. first.Select(x => (x.In, x.Op, x.Kind, StepFaultPoint.BeforeOperator)),
                 .. first.Where(x => workers > 1 && x.Kind.Contains("Exchange", StringComparison.Ordinal))
-                    .Select(x => (x.Op, x.Kind, StepFaultPoint.InExchange))];
+                    .Select(x => (x.In, x.Op, x.Kind, StepFaultPoint.InExchange))];
         }
 
         Assert.NotEmpty(targets);
+        Assert.True(name != "trampoline" || workers == 1 || targets.Any(t => t.In >= 0 && t.Point == StepFaultPoint.InExchange), "no exchange in a trampoline");
         var k = 0;
-        foreach (var (op, kind, point) in targets)
+        foreach (var (@in, op, kind, point) in targets)
         {
             var policy = c.Codecs ? PolicyCycle[k++ % PolicyCycle.Length] : "none";
-            var what = $"{name} W={workers} {kind} (op {op}, {point}, policy {policy})";
+            var what = $"{name} W={workers} {kind} (op {op}{(@in < 0 ? "" : $" in trampoline {@in}")}, {point}, policy {policy})";
             await using var d = await Driver.CreateAsync(c, workers, policy);
             for (var b = 0; b < FaultBatch; b++)
             {
                 await d.NextAsync();
             }
 
-            var victim = d.Circuits()[^1];
-            var fired = FailStopTests.FaultOnce(d.Runner.TickCount, op, only: x => ReferenceEquals(x, victim), point);
+            var victim = CircuitAt(d.Circuits()[^1], @in);
+            var fired = FailStopTests.FaultOnce(victim.TickCount, op, only: x => ReferenceEquals(x, victim), point);
             var e = await Record.ExceptionAsync(d.NextAsync);
             StepFaults.Hook = null;
             Assert.True(fired(), $"{what}: the fault did not fire");
@@ -432,13 +455,12 @@ public sealed class StepFaultInjectionTests : IDisposable
         }
 
         var oracle = await OracleAsync(c);
-        List<(int Op, string Kind)> exchanges;
+        List<(int In, int Op, string Kind)> exchanges;
         await using (var shape = await Driver.CreateAsync(c, workers, "none"))
         {
-            exchanges = shape.Circuits()[0].Operators
-                .Select((o, i) => (Op: i, Kind: Strip(o.GetType().Name)))
+            exchanges = Kinds(shape.Circuits()[0])
                 .Where(x => x.Kind.Contains("Exchange", StringComparison.Ordinal) || x.Kind == "RangeRankOp")
-                .GroupBy(x => x.Kind).Select(g => g.First()).ToList();
+                .ToList();
         }
 
         if (exchanges.Count == 0)
@@ -447,12 +469,12 @@ public sealed class StepFaultInjectionTests : IDisposable
         }
 
         var k = 0;
-        foreach (var (op, kind) in exchanges)
+        foreach (var (@in, op, kind) in exchanges)
         {
             foreach (var stall in new[] { false, true })
             {
                 var policy = c.Codecs ? PolicyCycle[k++ % PolicyCycle.Length] : "none";
-                var what = $"{name} W={workers} {kind} (op {op}, {(stall ? "stall" : "deadlock")}, policy {policy})";
+                var what = $"{name} W={workers} {kind} (op {op}{(@in < 0 ? "" : $" in trampoline {@in}")}, {(stall ? "stall" : "deadlock")}, policy {policy})";
                 var abandonedBefore = ParallelCircuit.AbandonedWorkers;
                 using var harness = new HangHarness();
                 using var block = new HangHarness.Block();
@@ -463,9 +485,11 @@ public sealed class StepFaultInjectionTests : IDisposable
                 }
 
                 Exception? e;
+                var victim = CircuitAt(d.Circuits()[^1], @in);
+                var (tick, operators) = (victim.TickCount, victim.Operators.Count);
                 if (stall)
                 {
-                    block.Arm(d.Runner.TickCount, op, workers - 1, StepFaultPoint.BeforeOperator);
+                    block.Arm(tick, op, workers - 1, StepFaultPoint.BeforeOperator, operators);
                     HangWatch.StallTimeoutOverride = TimeSpan.FromSeconds(60);
                     var batch = Task.Run(d.NextAsync);
                     block.WaitEntered();
@@ -476,7 +500,7 @@ public sealed class StepFaultInjectionTests : IDisposable
                 }
                 else
                 {
-                    var fired = HangHarness.SkipOnce(d.Runner.TickCount, op, workers - 1, StepFaultPoint.InExchange);
+                    var fired = HangHarness.SkipOnce(tick, op, workers - 1, StepFaultPoint.InExchange, operators);
                     e = await Record.ExceptionAsync(() => HangHarness.Bounded(d.NextAsync()));
                     Assert.True(fired(), $"{what}: the skip did not fire");
                 }

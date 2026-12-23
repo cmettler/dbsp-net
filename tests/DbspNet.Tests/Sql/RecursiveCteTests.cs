@@ -850,6 +850,110 @@ public class RecursiveCteTests
         Assert.Equal(1, q.Current.WeightOf(new StructuralRow(1, 4)).Value);
     }
 
+    // ---- What other engines got wrong (docs/design-nested-circuit-optimizations.md, N2 and N3) ----
+
+    private const string LinearClosure =
+        "WITH RECURSIVE reach AS (SELECT src, dst FROM edges {0} SELECT r.src, e.dst FROM reach r JOIN edges e ON r.dst = e.src) " +
+        "SELECT src, dst FROM reach";
+
+    private const string NonLinearClosure =
+        "WITH RECURSIVE reach AS (SELECT src, dst FROM edges {0} SELECT a.src, b.dst FROM reach a JOIN reach b ON a.dst = b.src) " +
+        "SELECT src, dst FROM reach";
+
+    [Theory]
+    [InlineData(LinearClosure, "UNION")]
+    [InlineData(LinearClosure, "UNION ALL")]
+    [InlineData(NonLinearClosure, "UNION")]
+    [InlineData(NonLinearClosure, "UNION ALL")]
+    public void AStepWhoseFirstIterationChangesNothingDerived_GoesOn(string closure, string union)
+    {
+        // Yang, Chajed, Reps, "Fixing the Fixpoint": 1 -> 2 -> 3 -> 4 replaced by the edges below. Both graphs derive
+        // (1, 3) and (2, 4) first; that (1, 4) is gone shows an iteration after one that changed nothing.
+        var q = Compile(
+            ["CREATE TABLE edges (src INT NOT NULL, dst INT NOT NULL)"],
+            string.Format(System.Globalization.CultureInfo.InvariantCulture, closure, union));
+        (int, int)[] path = [(1, 2), (2, 3), (3, 4)];
+        (int, int)[] detour = [(1, 5), (2, 6), (5, 3), (6, 4)];
+        foreach (var (src, dst) in path)
+        {
+            q.Table("edges").Insert(src, dst);
+        }
+
+        q.Step();
+        Assert.Equal(1, WeightOf(q.Current, 1, 4));
+
+        foreach (var (src, dst) in path)
+        {
+            q.Table("edges").Delete(src, dst);
+        }
+
+        foreach (var (src, dst) in detour)
+        {
+            q.Table("edges").Insert(src, dst);
+        }
+
+        q.Step();
+        Assert.Equal(-1, WeightOf(q.Current, 1, 4));
+        Assert.Equal(0, WeightOf(q.Current, 1, 3));
+        Assert.Equal(0, WeightOf(q.Current, 2, 4));
+        Assert.Equal(3 + 1 + 4, q.Current.Count); // the edges and (1, 4)
+    }
+
+    [Theory]
+    [InlineData(LinearClosure)]
+    [InlineData(NonLinearClosure)]
+    public void WhatALoopHolds_DependsOnTheData_NotOnWhatHappenedToIt(string closure)
+    {
+        // Updates of one row at different iterations and steps have to meet, or the loop's traces grow with every
+        // change (feldera#7996). Folded, they are the changes over the iterations of the present data: what a loop
+        // that has seen nothing else holds.
+        var query = string.Format(System.Globalization.CultureInfo.InvariantCulture, closure, "UNION");
+        CompiledQuery New() => Compile(["CREATE TABLE edges (src INT NOT NULL, dst INT NOT NULL)"], query);
+        static long Held(CompiledQuery q) =>
+            q.Circuit.Operators.OfType<NestedCircuitOperator>().Sum(o => o.RetainedRows);
+
+        var random = new Random(7996);
+        var churned = New();
+        var edges = new HashSet<(int, int)>();
+        for (var step = 0; step < 60; step++)
+        {
+            for (var i = 0; i < 4; i++)
+            {
+                var edge = (random.Next(12), random.Next(12));
+                if (edges.Remove(edge))
+                {
+                    churned.Table("edges").Delete(edge.Item1, edge.Item2);
+                }
+                else if (edges.Count < 16)
+                {
+                    edges.Add(edge);
+                    churned.Table("edges").Insert(edge.Item1, edge.Item2);
+                }
+            }
+
+            churned.Step();
+            if (step % 10 == 9)
+            {
+                var fresh = New();
+                foreach (var (src, dst) in edges)
+                {
+                    fresh.Table("edges").Insert(src, dst);
+                }
+
+                fresh.Step();
+                Assert.Equal(Held(fresh), Held(churned));
+            }
+        }
+
+        foreach (var (src, dst) in edges)
+        {
+            churned.Table("edges").Delete(src, dst);
+        }
+
+        churned.Step();
+        Assert.Equal(0, Held(churned));
+    }
+
     // ---- Non-recursive CTE still works ----
 
     [Fact]

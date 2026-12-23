@@ -1,0 +1,155 @@
+# The nested circuit: what could make it smaller and faster
+
+Status: a list of candidates, none built unless it says so. It collects what reading for the trampoline
+(docs/design-trampoline.md) turned up for the other loop, the nested circuit behind `WITH RECURSIVE` and `WITH MUTUALLY
+RECURSIVE` (docs/design-nested-circuit.md). Numbers marked *est.* are worked out, not measured; § Measure first says
+which measurement decides which candidate.
+
+## What two-dimensional time costs today
+
+1. Every trace entry carries an iteration, and a key's history is every (value, iteration) pair: about two entries per
+   result row for the linear closure and four for the non-linear one.
+2. A join keeps both inputs. So an import is held once per join that reads it, and once more by the outer circuit, and the
+   result of a join that feeds a join is held too, with iterations.
+3. `TimedTrace` is a dictionary of lists: about 190 bytes for a key with one update (*est.*), against 16 to 24 in a sorted
+   run of the outer circuit's traces.
+4. One thread, no spilling.
+5. Every operator of the body is stepped in every iteration, with or without work.
+
+A trampoline has none of these costs, because its rows live for one hop, so the round can be a column. A relation that
+accumulates cannot do that: it would be held once per round. So the nested circuit is not replaced; it is to be made
+cheaper.
+
+## Checked, and in order
+
+Three failures that others have reported were checked against ours.
+
+- **N1. A step without a change** ran the whole fixpoint in Feldera (feldera#7744: 83 % of the commit time of one
+  pipeline). `NestedCircuitOperator.Step` starts at iteration 0 only if an import changed, else at the earliest iteration
+  an operator has work scheduled for; with neither, it runs none.
+- **N2. Stopping at the first empty change** is wrong for changes in two dimensions (Yang, Chajed, Reps, "Fixing the
+  Fixpoint", arXiv 2610.00530). Their example: the path 1→2→3→4 is replaced by the edges (1,5), (2,6), (5,3), (6,4). The
+  first change inside the loop is empty, since (1,3) and (2,4) are derived in both; that (1,4) is gone shows one iteration
+  later. Our loop goes on while an operator has work scheduled for a later iteration, which is their sound criterion.
+  `RecursiveCteTests` has the example.
+- **N3. State that does not shrink after deletions** (feldera#7996, #8036: 8 to 21 times the live rows under churn),
+  because an insertion and a deletion at different inner times did not meet when batches were merged. `TimedTrace.Fold`
+  sums by value and iteration at the end of each step, so what is held is the changes over the iterations of the present
+  data, whatever happened before. `RecursiveCteTests` churns a graph and compares with a loop that has seen only the
+  present one: the same number of entries, and none once the graph is empty.
+
+Restoring the state inside a loop (feldera#6765: silently empty after a restore) was covered before
+(`RecursiveCteSnapshotTests`, `NestedCircuitSnapshotTests`).
+
+## Candidates
+
+In the order in which they should be taken up.
+
+**N4. Fuse a join with the filters and projections around it, and keep only live columns in its traces** (FlowLog §4). The
+SQL path builds a merged row of all columns for each joined pair and then a projected row, each hashed into a Z-set; the
+Core API's body builds one. The non-linear closure costs seventeen times as much through SQL as in Core
+(docs/design-nested-circuit.md, § Cost), which is about 640 ns against 38 ns per pair, and this is the first suspect.
+Linear operators commute with both dimensions of change, so there is no condition. The loop compiler is also the only one
+that does not fuse chains of filters and projections (`PlanToCircuit`, "Linear chain"): each is a pass and a Z-set.
+
+**N5. Two cheap fixes in the driver and the trace.** `Fold` builds a dictionary for each key the step touched, also for
+the key with one update, which is most keys: half a million of them in the load of the linear closure at n = 1,000
+(*est.*). A list of one needs a flag set, a short list a scan. And an iteration should step the operators that have input
+or work scheduled, by a ready queue, not all of them: 41 for the chain of `EXCEPT`s in docs/design-nested-circuit.md.
+
+**N6. Timed traces as sorted runs** (LFTJ §3.1 for what the index must offer), the outer circuit's spine with an iteration
+column, a key's history contiguous and sorted by iteration. It gives about a factor of ten in memory for a distinct,
+whose key is the whole row (*est.*), spilling, snapshots that write only new runs, and `Fold` as a merge. Weights all 1
+need no column, and iterations are run-length encoded: this is what remains of FlowLog's Boolean weights once inputs can
+be deleted. N7 and N9 need it.
+
+**N7. Share arrangements** (FlowLog §7, McSherry et al., PVLDB 2020). An import read in the loop needs no trace of its own:
+all its updates are at iteration 0, so the outer circuit's arrangement serves, given its version before and after the
+step's change. A variable read by several joins on one key needs one trace. For a closure that is nothing (the edges are
+1,000 of a million entries); for a program whose loop joins large fact tables it is most of the state. With it, shared
+subplans across the bodies of a loop, not only within one. A body may share a subplan with another only if both read the
+same version of each binding (`WITH MUTUALLY RECURSIVE` updates them in order).
+
+**N8. No trace of an intermediate join** (BiGJoin §3.3). For `(A ⋈ B) ⋈ C` with delta queries, each change is extended
+through indexes of the other inputs, and the trace of `A ⋈ B` goes. In two dimensions the change drives over the
+partners' updates up to its iteration in this step and over all of earlier steps, and the row waits for the largest
+iteration among them, as `NestedJoinOp` does for two inputs. The cost is per update of a partner's history, not per value:
+so it is for partners with a short history (imports, relations that only grow), and the binary join stays for rows that are
+replaced in every iteration, where it is the difference between 0.38 s and 164 s (docs/design-nested-circuit.md, § Cost).
+Before it, and cheaper: **order the joins of a body** by the most variables any intermediate has (FlowLog §5), since here
+an intermediate is state.
+
+**N9. Several workers, one thread by default.** A loop is a chain of rounds, so parallelism is the work per round divided
+by the workers, and most rounds of an incremental step have a handful of rows. So a round runs on one thread over all
+shards, and the scheduler's job is to find the rare large one. The rule, the same for a tick of a trampoline
+(oracle scheduling, Acar et al., OOPSLA 2011; heartbeat scheduling, Westrick et al., POPL 2024), with τ the cost of a
+rendezvous and N = 20·τ:
+
+1. Fewer than about 64 rows pending and keys due: inline, without asking.
+2. Each N of work done earns a token (counted in rows read and written, calibrated once), a handful are saved.
+3. A round starts parallel if there is a token and the estimated work of its largest shard is at least N.
+4. A round that runs inline and has used N with rows left hands the rest over, whole keys at a time, for a token. This
+   bounds what a join that explodes can cost.
+
+Coordination is then at most 1/20 of the work, whatever the estimates. The precondition is the larger part: exchanges
+that can deliver by a call instead of a mailbox. DuckDB measured the same from the other side: 0.2 to 0.4 ms to set up a
+small wave made programs up to 4.8 times slower (duckdb#28461). Whoever computes a round, the result is the same, so none
+of this is part of snapshots or fingerprints.
+
+**N10. Linear bindings need no iterations.** A binding whose body is linear in the recursive references, with `UNION ALL`
+and without a bound, is a trampoline in linear mode with one branch: `X = q0 + A·X`. The nested circuit keeps its history
+by iteration; the trampoline's driver needs `X` alone, spills, and runs on several workers. The condition is that the loop
+ends (on cyclic data a `UNION ALL` recursion does not, in either). A walk up a tree, a bill of materials and most
+hierarchies have that shape. The benchmark `climb` is one: 250 ms against 514 ms, 84 µs against 3,210 µs for a changed
+row, 32 MB against 54 MB. This is a rewrite of plans, no new operator, and the first of the candidates that also brings
+scale-out.
+
+**N11. A bounded loop as rounds.** `RETURN AT RECURSION LIMIT n` over relations that are replaced in every round (the
+control rows, counters and aggregates of a compiled program) holds about as many entries with the round as a column as in
+two dimensions, and in that form it runs on the trampoline's rounds mode, with spilling, workers and run-chain
+checkpoints. For a relation that accumulates it is up to n times worse, so it is a choice per loop.
+
+**N12. Drop what can be derived** (Join-On-Demand; Ammar et al., PVLDB 15(11), 2022). The output changes of the join in
+front of a `MIN` are not kept but derived again when a group needs them: up to 8.2 times fewer entries in their tests.
+Applies to an aggregate's input trace here.
+
+**N13. Enter the loop by priority.** For `MIN` and `MAX` recursions, a value enters at an iteration derived from it
+(differential dataflow's `enter_at` in `propagate`), so small labels settle before larger ones start: fewer rows are
+derived only to be replaced.
+
+Later, each after a measurement: rows computed ahead kept as products until their iteration comes; heavy keys split
+between workers; worst-case optimal joins for cyclic bodies; a checkpoint inside a step.
+
+## Looked at, and not for us
+
+- **Boolean or `MIN` weights as the semiring**: FlowLog itself falls back to integers once inputs can be deleted (§9).
+- **The sensitivity indices of incremental Leapfrog Triejoin**: as large as the evaluation is long.
+- **Hash array mapped tries** for versions of a trace: a pointer per level, where a sorted run needs none.
+- **Replicating inputs to workers (Shares)**: memory grows with the workers.
+- **Semi-joins in front of multiway joins**: a semi-join is itself three traces here, and N8 removes the intermediate
+  they are meant to shrink.
+
+## Measure first
+
+| measurement | decides |
+|---|---|
+| rows and time per operator inside the loop, the non-linear closure through SQL and in Core | N4 |
+| allocations of `Fold`; operators stepped without input per iteration | N5 |
+| bytes per trace entry, against a run | N6 |
+| entries held as imports, variables and intermediates, in the loops of Logica's corpus | N7, N8 |
+| the cost of a rendezvous at 2, 4, 8, 12 workers, threads hot and parked; rows per round on the same corpus | N9 |
+| how many recursive queries are linear with `UNION ALL` | N10 |
+| the sum over the rounds of the relations' sizes against the entries held, for bounded loops | N11 |
+
+## References
+
+- Zhao, Yu, Rao, Frisk, Fan, Koutris: FlowLog. arXiv 2511.00865, to appear in PVLDB 19.
+- Ammar, McSherry, Salihoglu, Joglekar: Distributed Evaluation of Subgraph Queries Using Worst-case Optimal Low-Memory
+  Dataflows. PVLDB 11(6), 2018.
+- Ammar et al., on dropping differences in differential computation. PVLDB 15(11), 2022, arXiv 2208.00273.
+- McSherry, Lattuada, Schwarzkopf, Roscoe: Shared Arrangements. PVLDB 13, 2020.
+- Yang, Chajed, Reps: Fixing the Fixpoint. arXiv 2610.00530, 2026.
+- Veldhuizen: Leapfrog Triejoin. ICDT 2014.
+- Acar, Charguéraud, Rainey: Oracle Scheduling. OOPSLA 2011. Westrick, Fluet, Rainey, Acar: Automatic Parallelism
+  Management. POPL 2024.
+- Feldera issues 6765, 7744, 7996, 8036.
