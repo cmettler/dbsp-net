@@ -44,10 +44,10 @@ public class TrampolineErrorTests
     }
 
     // The rows of t are 1..8, so that on several workers one alone meets the error.
-    private static Exception? Step(string query, int workers, int ids = 8)
+    private static Exception? Step(string query, int workers, CompileOptions options, int ids = 8)
     {
         var plan = TrampolineHarness.Resolve(query);
-        Assert.True(PlanToCircuit.TryCompileParallel(plan, workers, out var compiled));
+        Assert.True(PlanToCircuit.TryCompileParallel(plan, workers, out var compiled, options: options));
         using var q = compiled!;
         for (var id = 1; id <= ids; id++)
         {
@@ -57,6 +57,18 @@ public class TrampolineErrorTests
         return Record.Exception(q.Step);
     }
 
+    // Rows that look nothing up run many rounds at a time, interpreted or compiled, or go round one by one.
+    private static readonly CompileOptions[] Ways =
+    [
+        new(),
+        new() { TrampolineRuns = null },
+        new() { TrampolineRuns = new(3, 0) },
+        new() { TrampolineRuns = new(BurstsBeforeFaster: 0) },
+    ];
+
+    private static IEnumerable<(int Workers, CompileOptions Options)> Everywhere() =>
+        Ways.SelectMany(w => new[] { 1, 2, 5 }, (options, workers) => (workers, options));
+
     /// <summary>A selector that names no branch fails the step, on whichever worker it turns up.</summary>
     [Theory]
     [InlineData("CASE WHEN n = 5 THEN 7 ELSE 0 END", "Invalid TRAMPOLINE branch selector value 7 (expected 0 to 2)")]
@@ -64,11 +76,12 @@ public class TrampolineErrorTests
     [InlineData("CASE WHEN n = 5 THEN NULL ELSE 0 END", "TRAMPOLINE branch selector value may not be NULL (expected 0 to 2)")]
     public void ASelectorThatNamesNoBranch_FailsTheStep(string selector, string message)
     {
-        foreach (var workers in new[] { 1, 2, 5 })
+        foreach (var (workers, options) in Everywhere())
         {
             var error = Step(
                 $"WITH TRAMPOLINE w(b, n) BRANCH(b) AS (SELECT 1, id FROM t BRANCH 1: SELECT 2, n FROM w BRANCH 2: SELECT {selector}, n FROM w) SELECT * FROM w",
-                workers);
+                workers,
+                options);
             Assert.IsType<InputContractException>(error);
             Assert.Contains(message, error!.Message, StringComparison.Ordinal);
         }
@@ -84,9 +97,9 @@ public class TrampolineErrorTests
     {
         var query = $"WITH TRAMPOLINE (ERROR AT RECURSION LIMIT {limit}) w(b, n, id) BRANCH(b) AS (SELECT 1, id, id FROM t "
             + $"BRANCH 1: SELECT CASE WHEN {n} > 0 THEN 1 ELSE 0 END, {n} - 1, id FROM w{(n == "n" ? "" : " GROUP BY id")}) SELECT * FROM w";
-        foreach (var workers in new[] { 1, 2, 5 })
+        foreach (var (workers, options) in Everywhere())
         {
-            var error = Step(query, workers);
+            var error = Step(query, workers, options);
             if (fails)
             {
                 Assert.Contains($"trampoline 'w' still has rows in flight after {limit} rounds", error?.Message, StringComparison.Ordinal);
@@ -109,9 +122,9 @@ public class TrampolineErrorTests
         var plan = TrampolineHarness.Resolve(
             $"WITH TRAMPOLINE (RETURN AT RECURSION LIMIT {limit}) w(b, n, id) BRANCH(b) AS (SELECT 1, id, id FROM t "
             + "BRANCH 1: SELECT CASE WHEN n > 0 THEN 1 ELSE 0 END, n - 1, id FROM w) SELECT id FROM w");
-        foreach (var workers in new[] { 1, 3 })
+        foreach (var (workers, options) in Everywhere())
         {
-            Assert.True(PlanToCircuit.TryCompileParallel(plan, workers, out var compiled));
+            Assert.True(PlanToCircuit.TryCompileParallel(plan, workers, out var compiled, options: options));
             using var q = compiled!;
             for (var id = 1; id <= 8; id++)
             {

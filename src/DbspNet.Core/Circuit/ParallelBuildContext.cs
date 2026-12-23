@@ -55,6 +55,9 @@ internal sealed class ParallelBuildContext
         return (TReduction)_reductions[index];
     }
 
+    /// <summary>The coordinators this replica's build has asked for so far: what a part of it adds is its exchanges.</summary>
+    internal int Exchanges => _nextExchange;
+
     /// <summary>This replica's worker index in <c>[0, Workers)</c>.</summary>
     internal int WorkerId { get; }
 

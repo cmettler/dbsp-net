@@ -16,7 +16,7 @@ namespace DbspNet.Core.Operators.Trampoline;
 /// </summary>
 /// <remarks>
 /// On several workers every replica runs the same ticks: after each the workers agree on the least stage in
-/// flight anywhere. State is the inner operators' and nothing else, since a step ends with nothing in flight.
+/// flight anywhere. Where no operator of the inner circuit exchanges rows, each runs its own. State is the inner operators' and nothing else, since a step ends with nothing in flight.
 /// </remarks>
 internal sealed class TrampolineOp : IOperator, ISnapshotable, IIntrospectable
 {
@@ -125,7 +125,7 @@ internal sealed class TrampolineOp : IOperator, ISnapshotable, IIntrospectable
 
             if ((_staged ? next : -next) >= _options.MaxRounds)
             {
-                throw DidNotEnd();
+                throw _options.DidNotEnd();
             }
 
             foreach (var variable in _variables)
@@ -156,10 +156,6 @@ internal sealed class TrampolineOp : IOperator, ISnapshotable, IIntrospectable
     }
 
     private long Agreed(long mine) => _peers?.Least(mine) ?? mine;
-
-    private InvalidOperationException DidNotEnd() => new(
-        (_options.Name is null ? "a trampoline" : $"trampoline '{_options.Name}'")
-        + string.Create(CultureInfo.InvariantCulture, $" still has rows in flight after {_options.MaxRounds} rounds"));
 
     // ---- Checkpoints: between steps nothing is in flight, so the state is the inner operators'. ----
 

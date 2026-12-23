@@ -12,6 +12,9 @@ namespace DbspNet.Core.Circuit;
 /// </summary>
 internal interface IInnerCircuitPort;
 
+/// <summary>What an operator holds that holds no stream, however much it leads to: the walk stops here.</summary>
+internal interface IHoldsNoStream;
+
 /// <summary>A stream as the release planner sees it (docs/design-bounded-memory.md §3b).</summary>
 internal interface IReleasableStream
 {
@@ -289,7 +292,7 @@ internal static class StreamRelease
             return;
         }
 
-        if (depth > 0 && (state.Ops.Contains(o) || o is RootCircuit or IInnerCircuitPort))
+        if (depth > 0 && (state.Ops.Contains(o) || o is RootCircuit or IInnerCircuitPort or IHoldsNoStream))
         {
             return;
         }

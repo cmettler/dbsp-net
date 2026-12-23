@@ -8,6 +8,7 @@ using System.Linq;
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Circuit;
 using DbspNet.Core.Collections;
+using DbspNet.Core.Operators.Linear;
 using DbspNet.Core.Operators.Stateful;
 using DbspNet.Core.Operators.Trampoline;
 using DbspNet.Sql.Optimizer;
@@ -26,8 +27,6 @@ public static partial class PlanToCircuit
     {
         var trampoline = loop.Trampoline!;
         var program = new TrampolineProgram(loop);
-        var imports = program.Imports.Select(i => CompilePlan(builder, i.Plan, ctx)).ToList();
-        var inner = ctx.Reshard is null ? null : new ReshardRecorder { Active = ctx.Reshard.Active };
         var options = new TrampolineOptions
         {
             Name = loop.Relations[^1].Ref.Name,
@@ -35,6 +34,13 @@ public static partial class PlanToCircuit
             TickRows = ctx.Options.TrampolineTickRows,
         };
 
+        if (ctx.Options.TrampolineRuns is { } runs && TrampolineRun.Of(program) is { } run)
+        {
+            return CompileRun(builder, run, options, runs, ctx);
+        }
+
+        var imports = program.Imports.Select(i => CompilePlan(builder, i.Plan, ctx)).ToList();
+        var inner = ctx.Reshard is null ? null : new ReshardRecorder { Active = ctx.Reshard.Active };
         var mark = ReshardRecorder.Mark(builder);
         var results = builder.Trampoline(
             scope =>
@@ -94,6 +100,153 @@ public static partial class PlanToCircuit
             options);
         ctx.Reshard?.RecordInner(builder, mark, inner!, TrampolineOp.FilePrefix);
         return results;
+    }
+
+    private static Stream<ZSet<StructuralRow, Z64>>?[] CompileRun(
+        CircuitBuilder builder, TrampolineRun run, TrampolineOptions options, TrampolineRunOptions runs, CompileContext ctx)
+    {
+        LinearStage[] Steps(LogicalPlan chain) => [.. CollectLinearStages(chain, ctx).Stages];
+        var parts = run.Results.SelectMany(r => r).ToList();
+        var ended = new Stream<ZSet<StructuralRow, Z64>>[parts.Count];
+        for (var i = 0; i < ended.Length; i++)
+        {
+            ended[i] = new Stream<ZSet<StructuralRow, Z64>>(ZSet<StructuralRow, Z64>.Empty);
+            AttachDeltaFormat(ended[i], parts[i].Schema);
+        }
+
+        builder.AddRawOperator(new TrampolineRunOp<StructuralRow>(
+            CompilePlan(builder, run.Start, ctx),
+            ended,
+            new InterpretedRun(
+                [.. run.Branches.Select(Steps)],
+                Steps(run.GoesOn),
+                [.. parts.Select(Steps)],
+                ctx.Codec,
+                TrampolineBurstCompiler.TryCompile(run.GoesOn.Schema, run.Branches, run.GoesOn, parts, ctx.Codec)),
+            options,
+            runs));
+        var results = new Stream<ZSet<StructuralRow, Z64>>?[1 + run.Results.Count];
+        var next = 0;
+        for (var i = 0; i < run.Results.Count; i++)
+        {
+            foreach (var _ in run.Results[i])
+            {
+                var gave = ended[next++];
+                results[i + 1] = results[i + 1] is { } sum ? builder.Union(sum, gave) : gave;
+            }
+        }
+
+        return results;
+    }
+
+    /// <summary>Runs a row through the stages of a <see cref="TrampolineRun"/>'s chains.</summary>
+    private sealed class InterpretedRun(
+        LinearStage[][] branches,
+        LinearStage[] goesOn,
+        LinearStage[][] results,
+        IRowCodec<StructuralRow> codec,
+        Func<TrampolineBurst<StructuralRow>>? compile) : ITrampolineRun<StructuralRow>
+    {
+        public StructuralRow? Arrive(StructuralRow row, ITrampolineResults<StructuralRow> to)
+        {
+            for (var i = 0; i < results.Length; i++)
+            {
+                if (RunStages(results[i], row, codec) is { } result)
+                {
+                    to.Add(i, result);
+                }
+            }
+
+            return RunStages(goesOn, row, codec);
+        }
+
+        public StructuralRow? Burst(StructuralRow row, int rounds, ITrampolineResults<StructuralRow> to)
+        {
+            var at = row;
+            for (; at is not null && rounds > 0; rounds--)
+            {
+                // It is at one of the branches.
+                StructuralRow? sent = null;
+                for (var i = 0; sent is null && i < branches.Length; i++)
+                {
+                    sent = RunStages(branches[i], at, codec);
+                }
+
+                at = sent is null ? null : Arrive(sent, to);
+            }
+
+            return at;
+        }
+
+        public TrampolineBurst<StructuralRow>? Faster() => compile?.Invoke();
+    }
+
+    /// <summary>
+    /// A trampoline whose branches each send on at most one row for a row, from that row alone: chains of filters
+    /// and projections (docs/design-trampoline.md, Runs).
+    /// </summary>
+    /// <param name="Start">The rows that arrive from outside.</param>
+    /// <param name="Branches">What each branch sends for a row in flight.</param>
+    /// <param name="GoesOn">The row in flight that a row sent becomes.</param>
+    /// <param name="Results">The results a row sent gives, per relation the parts they are the sum of.</param>
+    private sealed record TrampolineRun(
+        LogicalPlan Start, List<LogicalPlan> Branches, LogicalPlan GoesOn, List<List<LogicalPlan>> Results)
+    {
+        /// <summary><paramref name="program"/> as one, null if it is none.</summary>
+        public static TrampolineRun? Of(TrampolineProgram program)
+        {
+            // Both the rows that go on and the results are what the branches and the outside send: $hop.
+            if (Sent(program.Bodies[0]) is not { Plan: UnionAllPlan sent } hop)
+            {
+                return null;
+            }
+
+            LogicalPlan? start = null;
+            var branches = new List<LogicalPlan>();
+            foreach (var part in sent.Branches)
+            {
+                if (part is ScanPlan scan && start is null && program.Imports.Find(i => i.Name == scan.TableName).Plan is { } outside)
+                {
+                    start = outside;
+                }
+                else if (Chain(part, null) is { } branch)
+                {
+                    branches.Add(branch);
+                }
+                else
+                {
+                    return null;
+                }
+            }
+
+            var results = program.Bodies.Skip(1).Select(b => b is UnionAllPlan u ? u.Branches : [b])
+                .Select(parts => parts.Select(p => Chain(p, hop)).ToList()).ToList();
+            return start is null || Chain(program.Bodies[0], hop) is not { } goesOn || results.Exists(r => r.Contains(null))
+                ? null
+                : new(start, branches.ConvertAll(Optimized), Optimized(goesOn), results.ConvertAll(r => r.ConvertAll(p => Optimized(p!))));
+        }
+
+        // Optimized, as long as it stays a chain.
+        private static LogicalPlan Optimized(LogicalPlan chain) => Chain(PlanOptimizer.Optimize(chain), null) ?? chain;
+
+        private static CteRef? Sent(LogicalPlan plan) => plan switch
+        {
+            FilterPlan f => Sent(f.Input),
+            ProjectPlan p => Sent(p.Input),
+            CteScanPlan c => c.Cte,
+            _ => null,
+        };
+
+        // The plan with its CTEs in place, if it is a chain over the rows in flight, or over those of `source`.
+        private static LogicalPlan? Chain(LogicalPlan plan, CteRef? source) => plan switch
+        {
+            FilterPlan f => Chain(f.Input, source) is { } input ? f with { Input = input } : null,
+            ProjectPlan p => Chain(p.Input, source) is { } input ? p with { Input = input } : null,
+            CteScanPlan c when source is not null => ReferenceEquals(c.Cte, source) ? new ScanPlan(TrampolineProgram.InFlight, c.Schema) : null,
+            CteScanPlan c => Chain(c.Cte.Plan, null),
+            ScanPlan { TableName: TrampolineProgram.InFlight } s when source is null => s,
+            _ => null,
+        };
     }
 
     /// <summary>

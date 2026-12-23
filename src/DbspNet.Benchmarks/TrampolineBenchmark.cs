@@ -2,6 +2,8 @@
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.CompilerServices;
+using DbspNet.Core.Operators.Trampoline;
 using DbspNet.Sql.Compiler;
 using DbspNet.Sql.Optimizer;
 using DbspNet.Sql.Parser;
@@ -12,7 +14,8 @@ namespace DbspNet.Benchmarks;
 /// <summary>
 /// Trampolines (docs/design-trampoline.md) against the nested circuit that runs the same loop as a recursion: the first
 /// step over all rows, the median of steps that change one row, and the live bytes after a full GC.
-/// <c>dotnet run -c Release -- trampoline [rows] [program,..|all] [arm,..|all] [W,W,..]</c>
+/// <c>dotnet run -c Release -- trampoline [rows] [program,..|all] [arm,..|all] [W,W,..] [ops]</c>, the last to list what the
+/// inner circuit's operators cost on one worker.
 /// </summary>
 internal static class TrampolineBenchmark
 {
@@ -112,7 +115,7 @@ internal static class TrampolineBenchmark
                 {
                     if (Plan(program, arm) is { } plan && (arm is "linear" or "rounds" || w == 1))
                     {
-                        Measure(program, arm, plan, w, rows);
+                        Measure(program, arm, plan, w, rows, Arg(5, "") == "ops");
                     }
                 }
             }
@@ -150,88 +153,100 @@ internal static class TrampolineBenchmark
         return plan is CteScanPlan { Cte.Plan: RecursivePlan { Loop.Trampoline.Staged: true } } or RecursivePlan { Loop.Trampoline.Staged: true };
     }
 
-    private static void Measure(Program program, string arm, LogicalPlan plan, int workers, int rows)
+    private static void Measure(Program program, string arm, LogicalPlan plan, int workers, int rows, bool profile)
     {
-        var options = new CompileOptions { TrampolinesAsRecursion = arm == "nested" };
-        var times = new List<double>();
-        double first = 0, steps = 0;
-        long live = 0, allocated = 0, count = 0;
+        var runs = new List<Numbers>();
         for (var run = 0; run < 3; run++)
         {
-            GC.Collect();
-            var before = GC.GetTotalMemory(forceFullCollection: true);
-            ParallelStructuralCompiledQuery? many = null;
-            var one = workers == 1 ? PlanToCircuit.Compile(plan, options: options) : null;
-            if (one is null && !PlanToCircuit.TryCompileParallel(plan, workers, out many, options: options))
-            {
-                throw new InvalidOperationException("not parallel: " + string.Join("; ", PlanToCircuit.ParallelBlockers(plan)));
-            }
-
-            using var _ = many;
-            void Push(string table, object?[] row, long weight)
-            {
-                if (one is not null)
-                {
-                    one.Table(table).Push([(row, weight)]);
-                }
-                else
-                {
-                    many!.Table(table).Push([(row, weight)]);
-                }
-            }
-
-            double Step()
-            {
-                var watch = Stopwatch.StartNew();
-                one?.Step();
-                many?.Step();
-                return watch.Elapsed.TotalMilliseconds;
-            }
-
-            foreach (var table in program.Rows(rows).GroupBy(r => r.Item1))
-            {
-                var all = table.Select(r => (r.Item2, 1L));
-                if (one is not null)
-                {
-                    one.Table(table.Key).Push(all);
-                }
-                else
-                {
-                    many!.Table(table.Key).Push(all);
-                }
-            }
-
-            var allocatedBefore = GC.GetTotalAllocatedBytes(precise: true);
-            times.Add(Step());
-            allocated = GC.GetTotalAllocatedBytes(precise: true) - allocatedBefore;
-            count = (one?.Current ?? many!.Current).Count;
-            var random = new Random(3);
-            var small = new List<double>();
-            var moved = new HashSet<int>();
-            for (var i = 0; i < 40; i++)
-            {
-                var (table, old, now) = program.Name switch
-                {
-                    "climb" => MoveNode(rows, random, moved),
-                    "collatz" => program.Change(rows, random),
-                    _ => MoveEdge(rows, random),
-                };
-                Push(table, old, -1);
-                Push(table, now, 1);
-                small.Add(Step());
-            }
-
-            small.Sort();
-            steps = small[small.Count / 2] * 1000;
-            live = GC.GetTotalMemory(forceFullCollection: true) - before;
-            GC.KeepAlive(one);
+            // A run in a method of its own, so that nothing of it is alive when the next one starts.
+            runs.Add(RunOnce(program, arm, plan, workers, rows, profile && run == 2));
         }
 
-        times.Sort();
-        first = times[times.Count / 2];
+        double Median(Func<Numbers, double> of) => runs.Select(of).Order().ElementAt(runs.Count / 2);
         Console.WriteLine(string.Create(
             CultureInfo.InvariantCulture,
-            $"{program.Name,-9}{arm,-10}{workers,3}{first,15:F1}{steps,13:F0}{live / 1024.0,10:F0}{allocated / 1048576.0,10:F1}{count,10}"));
+            $"{program.Name,-9}{arm,-10}{workers,3}{Median(r => r.FirstMs),15:F1}{Median(r => r.StepUs),13:F0}{Median(r => r.Live) / 1024,10:F0}{Median(r => r.Allocated) / 1048576,10:F1}{runs[0].RowsOut,10}"));
+    }
+
+    private sealed record Numbers(double FirstMs, double StepUs, long Live, long Allocated, int RowsOut);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static Numbers RunOnce(Program program, string arm, LogicalPlan plan, int workers, int rows, bool profile)
+    {
+        var before = GC.GetTotalMemory(forceFullCollection: true);
+        var options = new CompileOptions { TrampolinesAsRecursion = arm == "nested" };
+        ParallelStructuralCompiledQuery? many = null;
+        var one = workers == 1 ? PlanToCircuit.Compile(plan, options: options) : null;
+        if (one is null && !PlanToCircuit.TryCompileParallel(plan, workers, out many, options: options))
+        {
+            throw new InvalidOperationException("not parallel: " + string.Join("; ", PlanToCircuit.ParallelBlockers(plan)));
+        }
+
+        using var _ = many;
+        void Push(string table, IEnumerable<(object?[], long)> changes)
+        {
+            if (one is not null)
+            {
+                one.Table(table).Push(changes);
+            }
+            else
+            {
+                many!.Table(table).Push(changes);
+            }
+        }
+
+        double Step()
+        {
+            var watch = Stopwatch.StartNew();
+            one?.Step();
+            many?.Step();
+            return watch.Elapsed.TotalMilliseconds;
+        }
+
+        foreach (var table in program.Rows(rows).GroupBy(r => r.Item1))
+        {
+            Push(table.Key, table.Select(r => (r.Item2, 1L)));
+        }
+
+        var inner = profile && one is not null ? one.Circuit.Operators.OfType<TrampolineOp>().Select(t => t.Circuit).FirstOrDefault() : null;
+        if (inner is not null)
+        {
+            inner.ProfileOperators = true;
+        }
+
+        var allocated = GC.GetTotalAllocatedBytes(precise: true);
+        var first = Step();
+        allocated = GC.GetTotalAllocatedBytes(precise: true) - allocated;
+        var count = (one?.Current ?? many!.Current).Count;
+        if (inner is not null)
+        {
+            foreach (var op in inner.CollectOperatorProfile())
+            {
+                Console.WriteLine(string.Create(
+                    CultureInfo.InvariantCulture, $"    {op.Index,3} {op.Name,-60}{op.CumulativeMs,9:F1} ms{op.AllocBytes / 1048576.0,9:F1} MB"));
+            }
+        }
+
+        var random = new Random(3);
+        var small = new List<double>();
+        var moved = new HashSet<int>();
+        for (var i = 0; i < 40; i++)
+        {
+            var (table, old, now) = program.Name switch
+            {
+                "climb" => MoveNode(rows, random, moved),
+                "collatz" => program.Change(rows, random),
+                _ => MoveEdge(rows, random),
+            };
+            Push(table, [(old, -1), (now, 1)]);
+            small.Add(Step());
+        }
+
+        small.Sort();
+        var live = GC.GetTotalMemory(forceFullCollection: true) - before;
+        GC.KeepAlive(one);
+        GC.KeepAlive(many);
+        return new Numbers(first, small[small.Count / 2] * 1000, live, allocated, count);
     }
 
     private static (string, object?[], object?[]) MoveEdge(int n, Random random)

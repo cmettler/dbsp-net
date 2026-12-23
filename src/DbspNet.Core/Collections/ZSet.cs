@@ -389,33 +389,49 @@ public sealed class ZSet<TKey, TWeight> : IEquatable<ZSet<TKey, TWeight>>, IMult
         return new ZSet<TKey, TWeight>(m);
     }
 
-    public ZSet<TKey, TWeight> Filter(Func<TKey, bool> predicate)
+    /// <summary>The rows <paramref name="predicate"/> holds for; this Z-set itself when it holds for all.</summary>
+    public ZSet<TKey, TWeight> Filter(Func<TKey, bool> predicate) =>
+        Filter(predicate, External is { } x ? () => x.NewBuilder(0) : static () => new ZSetBuilder<TKey, TWeight>());
+
+    /// <summary>As <see cref="Filter(Func{TKey, bool})"/>, into a builder of <paramref name="newBuilder"/>.</summary>
+    internal ZSet<TKey, TWeight> Filter(Func<TKey, bool> predicate, Func<ZSetBuilder<TKey, TWeight>> newBuilder)
     {
         ArgumentNullException.ThrowIfNull(predicate);
-        if (External is { } x)
-        {
-            var fb = x.NewBuilder(0);
-            foreach (var (k, w) in Entries())
-            {
-                if (predicate(k))
-                {
-                    fb.Add(k, w);
-                }
-            }
 
-            return fb.Build();
-        }
-
-        var m = new ChunkedMap<TKey, TWeight>();
+        // Nothing is copied before the first row that goes.
+        ZSetBuilder<TKey, TWeight>? kept = null;
+        var before = 0;
         foreach (var (k, w) in Entries())
         {
             if (predicate(k))
             {
-                m[k] = w;
+                if (kept is null)
+                {
+                    before++;
+                }
+                else
+                {
+                    kept.Add(k, w);
+                }
+            }
+            else if (kept is null)
+            {
+                kept = newBuilder();
+                if (before > 0)
+                {
+                    foreach (var (k0, w0) in Entries())
+                    {
+                        kept.Add(k0, w0);
+                        if (--before == 0)
+                        {
+                            break;
+                        }
+                    }
+                }
             }
         }
 
-        return new ZSet<TKey, TWeight>(m);
+        return kept is null ? this : kept.Build();
     }
 
     public ZSet<TKey2, TWeight> MapKeys<TKey2>(Func<TKey, TKey2> f)

@@ -293,6 +293,10 @@ public sealed record CompileOptions
     /// </summary>
     public int TrampolineTickRows { get; init; } = 1 << 16;
 
+    /// <summary>How the rows of a trampoline that looks nothing up run many rounds at a time
+    /// (docs/design-trampoline.md, Runs); null, for tests, for a circuit in which they go round like any others.</summary>
+    internal DbspNet.Core.Operators.Trampoline.TrampolineRunOptions? TrampolineRuns { get; init; } = new();
+
     /// <summary>Run trampolines on the nested circuit, as the recursion they are equivalent to: the other
     /// implementation, for tests and measurements.</summary>
     internal bool TrampolinesAsRecursion { get; init; }

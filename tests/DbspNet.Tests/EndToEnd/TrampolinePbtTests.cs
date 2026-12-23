@@ -216,7 +216,7 @@ public class TrampolinePbtTests
         public void Dispose() => _many?.Dispose();
     }
 
-    private static List<Way> Ways(bool linear, bool asRecursion, bool parallel)
+    private static List<Way> Ways(bool linear, bool asRecursion, bool parallel, bool runs)
     {
         LogicalPlan Own(string q) => TrampolineHarness.Resolve(q);
         LogicalPlan Optimized(string q) => PlanOptimizer.Optimize(Own(q));
@@ -247,6 +247,16 @@ public class TrampolinePbtTests
             ways.Add(new("rounds, recursion", q => TrampolineHarness.Resolve(q, rounds: true), new CompileOptions { TrampolinesAsRecursion = true }));
         }
 
+        if (runs)
+        {
+            ways.Add(new("round by round", Optimized, new CompileOptions { TrampolineRuns = null }));
+            ways.Add(new("interpreted runs of three", Own, new CompileOptions { TrampolineRuns = new(3, int.MaxValue) }));
+            ways.Add(new("compiled runs of two", Optimized, new CompileOptions { TrampolineRuns = new(2, 0) }));
+            ways.Add(new("compiled runs", Own, new CompileOptions { TrampolineRuns = new(BurstsBeforeFaster: 0) }));
+            ways.Add(new("compiled runs, by rounds", q => TrampolineHarness.Resolve(q, rounds: true), new CompileOptions { TrampolineRuns = new(5, 0) }));
+            ways.Add(new("compiled runs, two workers", Own, new CompileOptions { TrampolineRuns = new(7, 0) }, Workers: 2));
+        }
+
         return ways;
     }
 
@@ -271,13 +281,13 @@ public class TrampolinePbtTests
         });
 
     // The nested circuit has no windows (asRecursion false).
-    internal static void Check(string name, string query, bool linear, bool asRecursion = true)
+    internal static void Check(string name, string query, bool linear, bool asRecursion = true, bool runs = false)
     {
         var blockers = PlanToCircuit.ParallelBlockers(TrampolineHarness.Resolve(query)).Distinct().Order(StringComparer.Ordinal);
         var actual = string.Join("; ", blockers);
         Assert.True(OnOneWorker.GetValueOrDefault(name, string.Empty) == actual, actual);
         var parallel = !OnOneWorker.ContainsKey(name);
-        var ways = Ways(linear, asRecursion, parallel);
+        var ways = Ways(linear, asRecursion, parallel, runs);
         var plans = ways.Select(w => w.Plan(query)).ToList();
         Change.Array[0, 6].Array[1, 6].Sample(
             steps =>

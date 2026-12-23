@@ -115,21 +115,9 @@ public static class LinearOperators
         Stream<ZSet<TRow, TWeight>>? output = null;
         output = builder.Apply(input, z =>
         {
-            if (output!.DeltaFormat is not { } format || z.IsExternal)
-            {
-                return z.Filter(predicate);
-            }
-
-            var b = Stateful.Blocks.DeltaSpill.For<TRow, TWeight>(format, 0);
-            foreach (var (k, w) in z)
-            {
-                if (predicate(k))
-                {
-                    b.Add(k, w);
-                }
-            }
-
-            return b.Build();
+            return output!.DeltaFormat is { } format && !z.IsExternal
+                ? z.Filter(predicate, () => Stateful.Blocks.DeltaSpill.For<TRow, TWeight>(format, 0))
+                : z.Filter(predicate);
         });
         return output;
     }
@@ -143,7 +131,7 @@ public static class LinearOperators
         where TWeight : struct, IZRing<TWeight>
     {
         ArgumentNullException.ThrowIfNull(builder);
-        return builder.Apply(left, right, (a, b) => a + b);
+        return builder.Apply(left, right, static (a, b) => b.IsEmpty ? a : a.IsEmpty ? b : a + b);
     }
 
     /// <summary>Z-set subtraction of two streams, tick-by-tick.</summary>

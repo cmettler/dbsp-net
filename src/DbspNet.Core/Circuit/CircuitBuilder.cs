@@ -184,6 +184,10 @@ public sealed class CircuitBuilder
     /// </summary>
     internal RootCircuit BuildInner(Action<CircuitBuilder> configure) => _root.BuildInner(configure, _parallel);
 
+    /// <summary>The exchanges this replica has been given so far; 0 outside a parallel build. Every replica counts
+    /// the same.</summary>
+    internal int Exchanges => _parallel?.Exchanges ?? 0;
+
     /// <summary>
     /// Register a raw operator with the circuit in topological order.
     /// Internal hook used by stateful operators that need direct control

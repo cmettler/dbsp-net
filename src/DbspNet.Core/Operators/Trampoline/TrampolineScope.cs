@@ -1,5 +1,6 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
+using System.Globalization;
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Circuit;
 using DbspNet.Core.Collections;
@@ -19,6 +20,11 @@ internal sealed record TrampolineOptions
 
     /// <summary>The name errors give it.</summary>
     public string? Name { get; init; }
+
+    /// <summary>The error of a step that <see cref="MaxRounds"/> stops.</summary>
+    internal InvalidOperationException DidNotEnd() => new(
+        (Name is null ? "a trampoline" : $"trampoline '{Name}'")
+        + string.Create(CultureInfo.InvariantCulture, $" still has rows in flight after {MaxRounds} rounds"));
 
     internal void Validate()
     {
@@ -92,7 +98,10 @@ internal sealed class TrampolineScope
         return outer;
     }
 
-    internal TrampolineOp Seal(RootCircuit circuit, CircuitBuilder outer)
+    /// <param name="circuit">The inner circuit.</param>
+    /// <param name="peers">The other workers' replicas, if rows move between them: a trampoline whose rows all stay
+    /// where they are runs its ticks alone.</param>
+    internal TrampolineOp Seal(RootCircuit circuit, TrampolinePeers? peers)
     {
         if (_variables.Count == 0)
         {
@@ -100,8 +109,7 @@ internal sealed class TrampolineScope
         }
 
         return new TrampolineOp(
-            circuit, [.. _imports], [.. _variables], [.. _exports], _staged!.Value, _options,
-            TrampolinePeers.Of(outer));
+            circuit, [.. _imports], [.. _variables], [.. _exports], _staged!.Value, _options, peers);
     }
 
     private InnerInput<TRow> Input<TRow>()
@@ -128,12 +136,13 @@ internal static class TrampolineOperators
         options.Validate();
         TResult result = default!;
         TrampolineScope? scope = null;
+        var exchanges = builder.Exchanges;
         var circuit = builder.BuildInner(inner =>
         {
             scope = new TrampolineScope(inner, options);
             result = body(scope);
         });
-        builder.AddRawOperator(scope!.Seal(circuit, builder));
+        builder.AddRawOperator(scope!.Seal(circuit, builder.Exchanges > exchanges ? TrampolinePeers.Of(builder) : null));
         return result;
     }
 }

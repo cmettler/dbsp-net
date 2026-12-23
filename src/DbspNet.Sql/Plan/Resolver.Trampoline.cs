@@ -349,11 +349,12 @@ public sealed partial class Resolver
             return tracked is null ? null : [.. _branches.Where((_, i) => tracked[i]).Select(b => b.Label)];
         }
 
-        private ResolvedInList IsOneOf(ResolvedExpression label, IEnumerable<ResolvedBranch> branches, bool isNegated = false) => new(
-            label, [.. branches.Select(b => Integer(b.Label, _labelType))], isNegated, new SqlBooleanType(label.Type.Nullable));
+        private static ResolvedExpression IsOneOf(ResolvedExpression label, IEnumerable<ResolvedBranch> branches, bool isNegated = false) => branches
+            .Select(b => Compare(isNegated ? BinaryOperator.NotEqual : BinaryOperator.Equal, label, b.Label))
+            .Aggregate((a, b) => new ResolvedBinary(isNegated ? BinaryOperator.And : BinaryOperator.Or, a, b, a.Type));
 
-        private static ResolvedBinary Compare(BinaryOperator op, ResolvedColumn column, long value) =>
-            new(op, column, Integer(value, column.Type), new SqlBooleanType(false));
+        private static ResolvedBinary Compare(BinaryOperator op, ResolvedExpression label, long value) =>
+            new(op, label, Integer(value, label.Type), new SqlBooleanType(label.Type.Nullable));
     }
 
     private static ResolvedLiteral Integer(long value, SqlType type) =>
