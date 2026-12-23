@@ -54,7 +54,8 @@ internal static class TypeInference
         foreach (var f in spec.Fields)
         {
             var name = f.Spelling ?? f.Name;
-            if (fields.Any(g => string.Equals(g.Name, name, StringComparison.OrdinalIgnoreCase)))
+            // The fields of a TUPLE have no names.
+            if (name.Length > 0 && fields.Any(g => string.Equals(g.Name, name, StringComparison.OrdinalIgnoreCase)))
             {
                 throw new ResolveException($"duplicate field '{name}' in a STRUCT");
             }

@@ -310,7 +310,7 @@ Inputs are sharded by `OfWholeRow(row) % W`; every exchange places by its own pa
 | `IncrementalAggregateOp` (GROUP BY), exchange kept | key = group key row, value = input row; `aggstate` blobs by key | `OWR(key, groupKeySchema)` |
 | ″, exchange **elided** (input already partitioned on a subset of the group columns) | same | the **upstream** hash over the subset columns of the stored **value** row, in upstream order/schema; worker 0 if upstream was gathered |
 | `IncrementalJoinOp` / `LeftJoin` / `FullJoin` (hash) | left + right traces keyed by the equi-key | `OWR(key, keySchema)` — proven equal to the exchange's `OfRow(row, indices, keySchema)`; left and right agree |
-| `IncrementalJoinOp`, **broadcast** join | left trace, right trace | right: **replicated** (identical copy on every worker); left: **linear** given a full right everywhere |
+| `IncrementalJoinOp`, **broadcast** join | left trace, right trace | right: **replicated** (identical copy on every worker); left: where its input puts the row (that exchange's hash, of the stored **value** row), since the output claims the left side's partition and an aggregate behind it may have elided its exchange; **linear** if no hash says where, and the output then claims nothing |
 | residual outer join: 2× `DistinctOp` over matched rows | joined rows | `OfRow(row, leftIndices, leftKeySchema)` on the stored joined row (not `OWR(row)`) |
 | residual outer join: `DistinctOp` over side rows; semi `IncrementalJoinOp` on row identity | rows / keys = side rows | `OWR(row, sideSchema)` |
 | SemiJoin (EXISTS/IN/anti): `DistinctOp` over key tuples; `IncrementalJoinOp` | key rows | `OWR(key, semiKeySchema)` |

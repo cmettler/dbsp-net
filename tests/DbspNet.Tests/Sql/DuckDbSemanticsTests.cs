@@ -208,6 +208,15 @@ public class DuckDbSemanticsTests
         Assert.Equal("STRUCT(a INTEGER, b BIGINT) NOT NULL", program.Outputs["v"].Schema[1].Type.Display);
     }
 
+    /// <summary>DuckDB's name for the type of a row without names.</summary>
+    [Fact]
+    public void Tuple_IsAType()
+    {
+        Assert.Equal(["[x, 5]|[[1, [2]]]"], Rows("SELECT CAST(ROW('x', 5) AS TUPLE(VARCHAR, BIGINT)), CAST([ROW(1, ROW(2))] AS TUPLE(BIGINT, TUPLE(INT))[])"));
+        var program = SqlProgram.Compile(["CREATE VIEW v AS SELECT CAST(NULL AS TUPLE(INT, TUPLE(VARCHAR, INT[]))) AS r"], new HashSet<string>(["v"]));
+        Assert.Equal("TUPLE(INTEGER, TUPLE(VARCHAR, INTEGER[]))", program.Outputs["v"].Schema[0].Type.Display);
+    }
+
     [Fact]
     public void StructCast_MapsTheFieldsByName() =>
         Assert.Equal(["[2, NULL]|[2, 1]"],

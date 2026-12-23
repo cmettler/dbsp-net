@@ -58,7 +58,7 @@ public sealed partial class FlummiCompiler
     {
         (_program, _types, _target) = (program, types, target);
         CutIntoPieces();
-        var live = (_program.IsConcurrent ? _program.Heads : _pieces.Skip(1)).SelectMany(_program.LiveAt)
+        var live = (_program.IsConcurrent ? _program.Heads : Branches).SelectMany(_program.LiveAt)
             .Concat(_program.Heads.Any() ? _program.Compared : []);
         _variables = [.. live.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)];
         _results = Results();
@@ -94,6 +94,12 @@ public sealed partial class FlummiCompiler
     internal static string Quote(string name) => $"\"{name}\"";
 
     internal static string Column(string variable) => $"{State}.{Quote(variable)}";
+
+    // The instructions a branch of the query begins with. A program begins with the first one, which is a branch only
+    // where a loop begins there too.
+    private IEnumerable<int> Branches => _program.IsConcurrent
+        ? _program.Heads.Any() ? [1] : []
+        : _pieces.Where(p => p > 1 || _program.Heads.Contains(p));
 
     private bool KeepsRounds => _target == FlummiTarget.MutuallyRecursive && _program.IsConcurrent;
 
@@ -179,7 +185,7 @@ public sealed partial class FlummiCompiler
         }));
 
         var start = new Pass(this, 1).Run();
-        var heads = _program.IsConcurrent ? (_program.Heads.Any() ? [1] : []) : _pieces.Skip(1).ToList();
+        var heads = Branches.ToList();
         if (heads.Count == 0)
         {
             return $"SELECT {result}\nFROM (\n{start}\n) AS {Table}\n";

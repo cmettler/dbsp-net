@@ -163,4 +163,87 @@ public class FlummiCompilerTests
             Assert.StartsWith(type, program.Outputs["v"].Schema[0].Type.Name, StringComparison.Ordinal);
         }
     }
+
+    private static readonly FlummiTarget[] Targets = [FlummiTarget.Trampoline, FlummiTarget.MutuallyRecursive];
+
+    private static string Run(string program, FlummiTarget target, params int[] ids)
+    {
+        var q = PlanToCircuit.Compile(TrampolineHarness.Resolve(Compile(program, target)), options: new CompileOptions { RecursionLimit = 100 });
+        foreach (var id in ids)
+        {
+            q.Table("t").Insert(id, null, null);
+        }
+
+        q.Step();
+        return TrampolineHarness.Show(q.Current);
+    }
+
+    /// <summary>All siblings are rows of one query: an aggregate in a box would see them all, an UNNEST would make more of
+    /// them. In a subquery it is about the one.</summary>
+    [Theory]
+    [InlineData("LET s = §SUM({x})§; EMIT s")]
+    [InlineData("LET s = §1 + MAX({x}) OVER ()§; EMIT s")]
+    [InlineData("LET s = §ROW_NUMBER() OVER (ORDER BY {x})§; EMIT s")]
+    [InlineData("LET s = §unnest([{x}, 1])§; EMIT s")]
+    [InlineData("IF §COUNT(*) > 1§ THEN EMIT x")]
+    public void ABoxForOneSibling_SeesNoOther(string rest)
+    {
+        foreach (var target in Targets)
+        {
+            var e = Assert.Throws<FlummiException>(() => Compile($"{{ FORK x = §SELECT id FROM t§; {rest} }}", target));
+            Assert.Contains("is a value of one sibling", e.Message, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public void AnAggregateInASubquery_IsAValueOfASibling()
+    {
+        foreach (var target in Targets)
+        {
+            Assert.Equal("(1,1)*1 (4,2)*1", Run("{ FORK x = §SELECT id FROM t§; LET n = §(SELECT COUNT(*) FROM t WHERE t.id <= {x})§; EMIT x, n }", target, 1, 4));
+        }
+    }
+
+    /// <summary>A program that begins with a loop comes back to its first statement.</summary>
+    [Fact]
+    public void ALoopAtTheStart_Loops()
+    {
+        foreach (var target in Targets)
+        {
+            // Each round adds a sibling for each row of t; the ones with 5 leave.
+            var program = "LOOP { FORK x = §SELECT id FROM t§; EMIT x; IF §{x} > 3§ THEN BREAK }";
+            Assert.Equal("(5)*1", Run(program, target, 5));
+            Assert.Contains("100", Assert.Throws<InvalidOperationException>(() => Run(program, target, 1, 5)).Message, StringComparison.Ordinal);
+        }
+    }
+
+    /// <summary>Values of every type of a row: a tuple, a struct with names that need quotes, a list of them.</summary>
+    [Theory]
+    [InlineData("LET p = §ROW({x}, 2)§; LET s = §{p}[1] + 1§", "(4)*1")]
+    [InlineData("LET p = §{'order key': {x}, 'b': [1, 2]}§; LET s = §{p}['order key'] + {p}['b'][2]§", "(5)*1")]
+    [InlineData("LET p = §[ROW({x}, {'a \"b\"': 5})]§; LET s = §{p}[1][2]['a \"b\"']§", "(5)*1")]
+    public void NestedTypes_GoRound(string lets, string expected)
+    {
+        foreach (var target in Targets)
+        {
+            // The value is kept over the loop's rounds.
+            var program = $"{{ FORK x = §SELECT id FROM t§; {lets}; LET n = §2§; LOOP {{ IF §{{n}} = 0§ THEN BREAK; LET n = §{{n}} - 1§; {lets} }}; EMIT s }}";
+            Assert.Equal(expected, Run(program, target, 3));
+        }
+    }
+
+    [Fact]
+    public void AForkOverAnUnnest_IsASiblingForEachElement() =>
+        Assert.All(Targets, target => Assert.Equal("(1)*1 (2)*1", Run("{ FORK x = §SELECT unnest([1, 2])§; EMIT x }", target)));
+
+    /// <summary>A first value whose type a NULL or an empty list leaves open.</summary>
+    [Theory]
+    [InlineData("NULL")]
+    [InlineData("[]")]
+    [InlineData("ROW(1, NULL)")]
+    public void AnOpenType_AsksForADeclaration(string value)
+    {
+        var e = Assert.Throws<FlummiException>(() => Compile($"{{ LET p = §{value}§; EMIT p }}"));
+        Assert.Contains("DECLARE p : §type§", e.Message, StringComparison.Ordinal);
+    }
 }

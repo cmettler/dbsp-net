@@ -68,12 +68,26 @@ public class ParallelReshardTests
         "BRANCH 1: SELECT CASE WHEN w.n < 3 THEN 1 ELSE 0 END, w.n + 1, u.c % 6 FROM w JOIN u ON u.a = w.at AND u.c < t.b) SELECT at, n FROM w) l",
         "CREATE VIEW full_each AS SELECT t.a, t.b, l.c, l.name FROM t, LATERAL (SELECT x.c, y.name FROM (SELECT * FROM u WHERE u.c < t.b) x " +
         "FULL JOIN (SELECT * FROM d WHERE d.a <> t.a) y ON x.a = y.a) l",
+        // operators in a trampoline that keep their state in an order or a store of their own; a broadcast join there
+        "CREATE VIEW within_windows AS WITH TRAMPOLINE w(b, n, a, v, r) BRANCH(b) AS (SELECT 1, 2, a, b, 0 FROM t " +
+        "BRANCH 1: SELECT 2, n, a, v, CAST(RANK() OVER (PARTITION BY n, a ORDER BY v) AS INT) FROM w " +
+        "BRANCH 2: SELECT 3, n, a, CAST(SUM(v) OVER (PARTITION BY n, a ORDER BY v) % 40 AS INT), r FROM w " +
+        "BRANCH 3: SELECT 4, n, a, COALESCE(LAG(v) OVER (PARTITION BY n, a ORDER BY v), 0), r FROM w " +
+        "BRANCH 4: SELECT 5, n, a, v, r FROM (SELECT * FROM w ORDER BY v DESC, a, r LIMIT 9) z " +
+        "BRANCH 5: SELECT CASE WHEN w.n > 0 THEN 1 ELSE 0 END, w.n - 1, w.a, (w.v + CAST(g.c AS INT)) % 40, w.r FROM w CROSS JOIN (SELECT COUNT(*) AS c FROM u) g) " +
+        "SELECT a, v, r FROM w",
+        // grouped by the key their rows are already placed by, so with no exchange behind a join that broadcasts its other side
+        "CREATE VIEW cross_grouped AS SELECT x.a, SUM(x.s + g.n) AS s FROM (SELECT a, SUM(b) AS s FROM t GROUP BY a) x CROSS JOIN (SELECT COUNT(*) AS n FROM u) g GROUP BY x.a",
+        "CREATE VIEW left_grouped AS SELECT x.a, SUM(x.s + g.n) AS s FROM (SELECT a, SUM(b) AS s FROM t GROUP BY a) x LEFT JOIN (SELECT COUNT(*) AS n FROM u) g ON TRUE GROUP BY x.a",
+        "CREATE VIEW scal_grouped AS SELECT x.a, SUM(x.s) AS s FROM (SELECT a, SUM(b) AS s FROM t GROUP BY a) x WHERE x.s > (SELECT AVG(b) FROM t) GROUP BY x.a",
+        "CREATE VIEW scal_joined AS SELECT t.a, SUM(t.b) AS s FROM t JOIN u ON t.a = u.a WHERE t.b > (SELECT AVG(b) FROM t) GROUP BY t.a",
     ];
 
     private static readonly HashSet<string> Views =
         new(["by_c", "by_a", "nested", "dist", "lo", "ro", "fo", "lor", "semi", "anti", "total", "share", "top2", "ranked",
              "running", "prev", "best", "grun", "exc", "scal", "corr", "vals", "walk", "rounds", "reach",
-             "within", "each", "full_each"], StringComparer.Ordinal);
+             "within", "each", "full_each", "within_windows", "cross_grouped", "left_grouped", "scal_grouped", "scal_joined"],
+            StringComparer.Ordinal);
 
     // Enough of them for a rewrite of many files: crashing at every write costs the square of their number.
     private static readonly HashSet<string> CrashedViews =
@@ -271,6 +285,59 @@ public class ParallelReshardTests
             Tick(restored, feed);
             Assert.True(Digest(reference) == Digest(restored), $"tick {tick}: the re-sharded run differs");
         }
+    }
+
+    // A join in a trampoline with a relation that every worker has keeps its left rows where they came, which no column
+    // tells: the rewrite puts them anywhere, and what takes one back arrives elsewhere. What the join writes for the two must meet before it goes
+    // round: here a row goes from i to i + 1 and back until it is at the last digit that u says, so once that is one
+    // no row comes by, each of the two would go round for ever.
+    [Theory]
+    [InlineData("w WHERE w.at % 10 <> (SELECT MAX(a) FROM u)", 2, 3)]
+    [InlineData("w WHERE w.at % 10 <> (SELECT MAX(a) FROM u)", 4, 2)]
+    [InlineData("w CROSS JOIN (SELECT MAX(a) AS m FROM u) g WHERE w.at % 10 <> g.m", 2, 3)]
+    [InlineData("w CROSS JOIN (SELECT MAX(a) AS m FROM u) g WHERE w.at % 10 <> g.m", 4, 2)]
+    public async Task Reshard_RowsKeptAnywhereInATrampoline_DoNotGoRoundOnTheirOwn(string from, int oldW, int newW)
+    {
+        string[] sql =
+        [
+            "CREATE TABLE s (at INT NOT NULL)",
+            "CREATE TABLE u (a INT NOT NULL)",
+            "CREATE VIEW v AS WITH TRAMPOLINE w(b, at) BRANCH(b) AS (SELECT 1, at FROM s BRANCH 1: SELECT 0, at FROM w UNION ALL " +
+            "SELECT 1, CASE WHEN w.at % 2 = 0 THEN w.at + 1 ELSE w.at - 1 END FROM " + from + ") SELECT at FROM w",
+        ];
+        ParallelCompiledProgram Compiled(int workers)
+        {
+            Assert.True(SqlProgram.TryCompileParallel(
+                sql, new HashSet<string>(["v"], StringComparer.Ordinal), workers, out var p, ArrowSqlSnapshotCodecs.Instance,
+                new CompileOptions { RecursionLimit = 50, BroadcastSmallDimensionJoins = true }));
+            return p!;
+        }
+
+        var fs = new DbspNet.Persistence.IO.InMemoryTableFileSystem();
+        var starts = Enumerable.Range(1, 12).Select(i => 10 * i).ToList();
+        using (var producer = Compiled(oldW))
+        {
+            producer.Table("u").Insert(1);
+            foreach (var at in starts)
+            {
+                producer.Table("s").Insert(at);
+            }
+
+            producer.Step();
+            Assert.Equal(24, producer.Outputs["v"].CurrentView.Count);
+            await ParallelSnapshot.WriteAsync(producer.Circuit, fs);
+        }
+
+        using var restored = Compiled(newW);
+        await ParallelReshard.RewriteAsync(fs, restored);
+        await ParallelSnapshot.ReadAsync(restored.Circuit, fs);
+        starts.ForEach(at => restored.Table("s").Delete(at));
+        restored.Step();
+        Assert.Equal(0, restored.Outputs["v"].CurrentView.Count);
+
+        restored.Table("u").Insert(5);
+        restored.Step();
+        Assert.Equal(0, restored.Outputs["v"].CurrentView.Count);
     }
 
     [Fact]

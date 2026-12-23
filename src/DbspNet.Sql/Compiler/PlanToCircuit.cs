@@ -1175,8 +1175,19 @@ public static partial class PlanToCircuit
     /// re-shard can reproduce the placement exactly; null when not recorded.</param>
     /// <param name="Gathered">Every row is on worker 0 (an empty <paramref name="PartitionKey"/>
     /// from a gather), as opposed to an empty key hashed to its constant worker.</param>
+    /// <param name="Settled">What takes a row back comes out on the worker the row did, though no column says
+    /// which that is (<see cref="IsSettled"/>).</param>
     private readonly record struct PartitionInfo(
-        bool ShardDisjoint, int[]? PartitionKey, Schema? KeySchema = null, bool Gathered = false);
+        bool ShardDisjoint, int[]? PartitionKey, Schema? KeySchema = null, bool Gathered = false, bool Settled = false)
+    {
+        /// <summary>
+        /// Whether what takes a row back comes out on the worker the row did, in this step or a later one, also where
+        /// the state before them was written by another number of workers: what a worker has given so far is a part of
+        /// the relation, and never less than nothing of a row. Rows that go round a trampoline have to be
+        /// (<see cref="Settle"/>). Conservatively false when unknown.
+        /// </summary>
+        public bool IsSettled => Settled || ShardDisjoint || PartitionKey is not null;
+    }
 
     /// <summary>
     /// True when every column in <paramref name="sub"/> also appears in
@@ -3043,16 +3054,19 @@ public static partial class PlanToCircuit
             case UnnestPlan u:
                 {
                     var input = CompilePlan(builder, u.Input, ctx);
-                    return builder.FlatMapRows<StructuralRow, StructuralRow, Z64>(input, UnnestRows(u, ctx.Codec));
+                    return MarkSettled(
+                        ctx,
+                        builder.FlatMapRows<StructuralRow, StructuralRow, Z64>(input, UnnestRows(u, ctx.Codec)),
+                        ctx.GetPartition(input).IsSettled);
                 }
 
             case ValuesPlan v:
                 {
                     // On the first tick, never again: a restore restores the tick count.
                     var rows = ValuesRows(v, ctx.Codec);
-                    return builder.Apply(
+                    return MarkSettled(ctx, builder.Apply(
                         builder.FirstTick(1L, 0L),
-                        first => first == 0 ? ZSet<StructuralRow, Z64>.Empty : rows());
+                        first => first == 0 ? ZSet<StructuralRow, Z64>.Empty : rows()));
                 }
 
             case JoinPlan j:
@@ -3078,7 +3092,8 @@ public static partial class PlanToCircuit
                     for (var i = 1; i < u.Branches.Count; i++)
                     {
                         var next = CompilePlan(builder, u.Branches[i], ctx);
-                        result = builder.Union(result, next);
+                        var settled = ctx.GetPartition(result).IsSettled && ctx.GetPartition(next).IsSettled;
+                        result = MarkSettled(ctx, builder.Union(result, next), settled);
                     }
 
                     return result;
@@ -3097,10 +3112,10 @@ public static partial class PlanToCircuit
                         ? CompileExchangedInput(builder, d.Input, ctx, WholeRowPartition(d.Schema))
                         : CompilePlan(builder, d.Input, ctx);
 
-                    return EmitDistinct(
+                    return MarkSettled(ctx, EmitDistinct(
                         builder, ctx, distinctInput, d.Schema, distinctCodec,
                         gcFrontier, gcMonotoneKey,
-                        reshard: ctx.Workers > 1 ? ReshardPlacement.WholeRow(d.Schema) : null);
+                        reshard: ctx.Workers > 1 ? ReshardPlacement.WholeRow(d.Schema) : null));
                 }
 
             case DifferencePlan diff:
@@ -3215,7 +3230,7 @@ public static partial class PlanToCircuit
             // meet on one worker, and an elided downstream exchange trusts the placement.
             if (ctx.Reshard is { } reshard)
             {
-                if (TemporalFilterPlacement(inputPartition, wholeRow) is { } placement)
+                if (PlacementOf(inputPartition, wholeRow) is { } placement)
                 {
                     reshard.Record(builder, mark, Z("trace.arrows", placement, codec));
                 }
@@ -3256,10 +3271,11 @@ public static partial class PlanToCircuit
     }
 
     /// <summary>
-    /// Where a temporal filter's integrated rows live at W&gt;1: where its input stream puts each row
-    /// (docs/design-program-temporal.md §2 Q3), or null when that is not a reproducible hash.
+    /// Where a stream puts each of its rows at W&gt;1, or null when that is not a reproducible hash of the row: the
+    /// placement of the rows an operator keeps where they arrived (a temporal filter,
+    /// docs/design-program-temporal.md §2 Q3; the left side of a broadcast join, <see cref="KeptWhereItCame"/>).
     /// </summary>
-    private static ReshardPlacement? TemporalFilterPlacement(PartitionInfo input, Schema? wholeRow)
+    private static ReshardPlacement? PlacementOf(PartitionInfo input, Schema? wholeRow)
     {
         if (input.Gathered)
         {
@@ -3315,7 +3331,8 @@ public static partial class PlanToCircuit
     /// worker 0: equal rows are trivially co-located (shard-disjoint), and it is
     /// partitioned by the empty key — every row shares one worker, so any downstream
     /// key is a superset and a downstream aggregate may elide its shuffle. A
-    /// partitioned operator's output keeps the unpartitioned default.
+    /// partitioned operator's output claims no partition; it is settled, each partition's
+    /// rows coming from one worker.
     /// </summary>
     private static Stream<ZSet<StructuralRow, Z64>> MarkGathered(
         CompileContext ctx,
@@ -3327,7 +3344,7 @@ public static partial class PlanToCircuit
             ctx.SetPartition(output, new PartitionInfo(ShardDisjoint: true, PartitionKey: Array.Empty<int>(), Gathered: true));
         }
 
-        return output;
+        return MarkSettled(ctx, output);
     }
 
     private static IComparer<StructuralRow> BuildStructuralSortComparer(IReadOnlyList<SortKey> sortKeys)
@@ -3931,6 +3948,8 @@ public static partial class PlanToCircuit
                     ctx.WholeRowStreams[result] = wholeRowSchema;
                 }
             }
+
+            MarkSettled(ctx, result, ctx.GetPartition(input).IsSettled);
         }
 
         return result;
@@ -4522,7 +4541,8 @@ public static partial class PlanToCircuit
             var rightCodec = ctx.SnapshotCodecs?.CreateIndexedZSetTraceCodec(rightKeySchema, plan.Right.Schema);
             // Re-sharding (§1d): a hash join keeps both traces on OfWholeRow(key) — the same
             // hash the exchanges compute from the row's key columns. A broadcast join holds a
-            // full right copy on every worker, and its left is linear given that copy.
+            // full right copy on every worker, and its left where it arrived.
+            var leftPlace = broadcastRight ? KeptWhereItCame(ctx, left) : null;
             // DBSPNET_TRACE_BLOCKS=join: both traces as reference-free blocks, output rows built
             // straight from block cells (docs/design-flat-trace-state.md §3). A residual is evaluated
             // on a view of each candidate pair that boxes only the cells it reads (§3.2).
@@ -4540,8 +4560,7 @@ public static partial class PlanToCircuit
             joined = EmitInnerJoin(
                 builder, ctx, leftIndexed, rightIndexed, Combine,
                 leftCodec, rightCodec, gcFrontier, gcMonotoneKey, residualFn,
-                leftReshard: ctx.Workers <= 1 ? null
-                    : broadcastRight ? ReshardPlacement.Anywhere : ReshardPlacement.WholeRow(leftKeySchema),
+                leftReshard: ctx.Workers <= 1 ? null : leftPlace ?? ReshardPlacement.WholeRow(leftKeySchema),
                 rightReshard: ctx.Workers <= 1 ? null
                     : broadcastRight ? ReshardPlacement.OnEveryWorker : ReshardPlacement.WholeRow(rightKeySchema),
                 blocked: blocked);
@@ -4552,8 +4571,8 @@ public static partial class PlanToCircuit
             // partitioned by the left equi-key indices (left columns lead the row).
             if (ctx.Workers > 1)
             {
-                ctx.SetPartition(joined, broadcastRight
-                    ? ctx.GetPartition(left) with { ShardDisjoint = false }
+                ctx.SetPartition(joined, leftPlace is not null
+                    ? LeftWhereItCame(ctx.GetPartition(left), leftPlace)
                     : new PartitionInfo(ShardDisjoint: false, PartitionKey: leftIndices, KeySchema: leftKeySchema));
             }
 
@@ -4693,7 +4712,7 @@ public static partial class PlanToCircuit
             var residualCodec = ctx.Codec;
             var projected = builder.MapRows(rewritten, row => ApplyMap(residualMap, row, residualCodec));
             AttachDeltaFormat(projected, residualMap.OutSchema!);
-            return projected;
+            return MarkSettled(ctx, projected, ctx.GetPartition(rewritten).IsSettled);
         }
 
         var pairResidual = PairResidual(plan);
@@ -4774,6 +4793,7 @@ public static partial class PlanToCircuit
         // `ExchangeIndex` is the GroupProject emitted before, so W=1 is byte-identical.
         // The partition a broadcast output inherits: the preserved side's, after its chain.
         var leftPartition = ctx.Workers > 1 && !leftProjects ? ctx.GetPartition(left) : default;
+        var leftPlace = !broadcastRight ? null : leftProjects ? ReshardPlacement.Anywhere : KeptWhereItCame(ctx, left);
         if (!broadcastRight && !fuseExchange)
         {
             left = builder.Exchange(left, StablePartitionHash.Key(leftIndices, leftKeySchema));
@@ -4838,8 +4858,7 @@ public static partial class PlanToCircuit
                 ? (_, lrow) => ApplyMapJoined(padMap, lrow, null, leftCount, rightCount, codec)
                 : (_, lrow) => NullPadRight(codec, joinedSchema, lrow, leftCount, rightCount),
             leftCodec, rightCodec, gcFrontier, gcMonotoneKey,
-            leftReshard: ctx.Workers <= 1 ? null
-                : broadcastRight ? ReshardPlacement.Anywhere : ReshardPlacement.WholeRow(leftKeySchema),
+            leftReshard: ctx.Workers <= 1 ? null : leftPlace ?? ReshardPlacement.WholeRow(leftKeySchema),
             rightReshard: ctx.Workers <= 1 ? null
                 : broadcastRight ? ReshardPlacement.OnEveryWorker : ReshardPlacement.WholeRow(rightKeySchema),
             leftShape: (leftKeySchema, plan.Left.Schema), rightShape: (rightKeySchema, plan.Right.Schema),
@@ -4862,7 +4881,7 @@ public static partial class PlanToCircuit
         // CompileLinearChain records none past a projection).
         if (post is not null)
         {
-            return result;
+            return MarkSettled(ctx, result, leftPlace is null || LeftWhereItCame(leftPartition, leftPlace).IsSettled);
         }
 
         // Every output row (matched, padded by the operator, or NULL-key bypass)
@@ -4871,8 +4890,8 @@ public static partial class PlanToCircuit
         // join leaves each output row where its left row arrived.
         if (ctx.Workers > 1)
         {
-            ctx.SetPartition(result, broadcastRight
-                ? leftPartition with { ShardDisjoint = false }
+            ctx.SetPartition(result, leftPlace is not null
+                ? LeftWhereItCame(leftPartition, leftPlace)
                 : new PartitionInfo(ShardDisjoint: false, PartitionKey: leftIndices, KeySchema: leftKeySchema));
         }
 
@@ -5004,7 +5023,8 @@ public static partial class PlanToCircuit
             result = builder.Union(result, parts[i]);
         }
 
-        return result;
+        // A pair comes and goes where its key does, a padded row where the preserved row does.
+        return MarkSettled(ctx, result);
     }
 
     /// <summary>
@@ -5094,9 +5114,10 @@ public static partial class PlanToCircuit
         // at W<=1. The final Difference subtracts from the shuffled `side` too, so a row and
         // what takes it back meet here: any later worker would do for the sum, but a row that
         // goes round a trampoline must not go round without it (docs/design-trampoline.md).
+        // The order of the operators is part of a checkpoint's fingerprint: `side`'s exchange
+        // comes behind the Distinct.
         var wholeRowPart = StablePartitionHash.WholeRow(sideSchema);
         projected = builder.Exchange(projected, wholeRowPart);
-        var shuffledSide = builder.Exchange(side, wholeRowPart);
 
         // Collapse the per-match multiplicity: a preserved row that matched k
         // rows must be subtracted exactly once, not k times. Weights here are
@@ -5106,6 +5127,7 @@ public static partial class PlanToCircuit
             builder, ctx, projected, sideSchema,
             snapshotCodec: ctx.SnapshotCodecs?.CreateZSetTraceCodec(sideSchema),
             reshard: sidePlace);
+        var shuffledSide = builder.Exchange(side, wholeRowPart);
 
         // Both sides are keyed by the whole row with an empty value: the row is the key, so each
         // trace holds it once (docs/design-flat-trace-state.md §3.26).
@@ -5292,7 +5314,7 @@ public static partial class PlanToCircuit
         AttachDeltaFormat(joined, joinedSchema);
         if (nullKeyLeft is null || nullKeyRight is null)
         {
-            return joined;
+            return MarkSettled(ctx, joined);
         }
 
         var nullKeyLeftPadded = builder.MapRows(
@@ -5302,7 +5324,10 @@ public static partial class PlanToCircuit
             nullKeyRight,
             row => NullPadLeft(codec, joinedSchema, row, leftCount, rightCount));
 
-        return builder.Union(builder.Union(joined, nullKeyLeftPadded), nullKeyRightPadded);
+        return MarkSettled(
+            ctx,
+            builder.Union(builder.Union(joined, nullKeyLeftPadded), nullKeyRightPadded),
+            ctx.GetPartition(left).IsSettled && ctx.GetPartition(right).IsSettled);
     }
 
     private static StructuralRow NullPadLeft(IRowCodec<StructuralRow> codec, Schema schema, StructuralRow right, int leftCount, int rightCount)
@@ -6173,7 +6198,7 @@ public static partial class PlanToCircuit
             ctx.SetPartition(matched, new PartitionInfo(ShardDisjoint: false, PartitionKey: probeIndices, KeySchema: keySchema));
         }
 
-        return matched;
+        return MarkSettled(ctx, matched);
     }
 
     /// <summary>The outer column index of every semi-join probe, or null if any probe
@@ -6299,6 +6324,7 @@ public static partial class PlanToCircuit
         // ScalarSubqueryJoin appends one column per subquery; the per-iteration
         // schema isn't readily available here, so we let the codec fall back to
         // its untyped path (passing null). Not on the Joined GROUP BY hot path.
+        var outerPlace = KeptWhereItCame(ctx, outer);
         var result = EmitLeftJoin(
             builder, ctx,
             outerIndexed,
@@ -6306,12 +6332,12 @@ public static partial class PlanToCircuit
             joinCombine: (_, outerRow, scalarRow) => AppendColumn(codec, null, outerRow, scalarRow[0]),
             nullPadCombine: (_, outerRow) => AppendColumn(codec, null, outerRow, null),
             leftCodec, rightCodec,
-            leftReshard: ctx.Workers > 1 ? ReshardPlacement.Anywhere : null,
+            leftReshard: ctx.Workers > 1 ? outerPlace : null,
             rightReshard: ctx.Workers > 1 ? ReshardPlacement.OnEveryWorker : null,
             leftShape: (Schema.Empty, outerSchema), rightShape: (Schema.Empty, subqSchema));
         if (ctx.Workers > 1)
         {
-            ctx.SetPartition(result, ctx.GetPartition(outer) with { ShardDisjoint = false });
+            ctx.SetPartition(result, LeftWhereItCame(ctx.GetPartition(outer), outerPlace));
         }
 
         return result;
@@ -6423,7 +6449,7 @@ public static partial class PlanToCircuit
             nullKeyOuter,
             row => AppendColumn(codec, joinedSchema, row, empty()));
 
-        return builder.Union(matched, nullPadded);
+        return MarkSettled(ctx, builder.Union(matched, nullPadded));
     }
 
     /// <summary>

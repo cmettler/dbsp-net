@@ -24,6 +24,10 @@ internal interface ITrampolinePending<TRow>
     /// (<see cref="long.MinValue"/>: the imports' tick).</summary>
     void Add(ZSet<TRow, Z64> rows, long after);
 
+    /// <summary>Drop the stages whose rows have cancelled to nothing. <see cref="Next"/> does so where it can see it
+    /// for nothing; rows held in blocks are summed for it.</summary>
+    void DropEmpty();
+
     /// <summary>The rows to feed at <paramref name="stage"/>, the least <see cref="Next"/> over the
     /// workers; empty when this one holds none for it.</summary>
     ZSet<TRow, Z64> Take(long stage);
@@ -53,6 +57,7 @@ internal sealed class StagedPending<TRow>(Func<TRow, long> stageOf, Func<object?
         public ZSet<TRow, Z64>? Whole;
         public ZSetBuilder<TRow, Z64>? Merged;
 
+        // Zero only if there is nothing; of rows in blocks at most so many.
         public long Count => Whole?.Count ?? Merged!.Count;
     }
 
@@ -62,13 +67,27 @@ internal sealed class StagedPending<TRow>(Func<TRow, long> stageOf, Func<object?
     {
         get
         {
-            // The enumerator of an ordered dictionary starts at its least key.
-            foreach (var (stage, _) in _stages)
+            while (true)
             {
-                return stage;
-            }
+                // The enumerator of an ordered dictionary starts at its least key.
+                var least = TrampolinePending.None;
+                foreach (var (stage, rows) in _stages)
+                {
+                    if (rows.Count > 0)
+                    {
+                        return stage;
+                    }
 
-            return TrampolinePending.None;
+                    // What one tick wrote another has taken back.
+                    least = stage;
+                    break;
+                }
+
+                if (!_stages.Remove(least))
+                {
+                    return TrampolinePending.None;
+                }
+            }
         }
     }
 
@@ -129,6 +148,22 @@ internal sealed class StagedPending<TRow>(Func<TRow, long> stageOf, Func<object?
             }
 
             builder.Add(row, weight);
+        }
+    }
+
+    public void DropEmpty()
+    {
+        foreach (var stage in _stages.Values)
+        {
+            if (stage.Merged is { } merged)
+            {
+                (stage.Whole, stage.Merged) = (merged.Build(), null);
+            }
+        }
+
+        foreach (var stage in _stages.Where(s => s.Value.Whole!.IsEmpty).Select(s => s.Key).ToList())
+        {
+            _stages.Remove(stage);
         }
     }
 
@@ -245,6 +280,11 @@ internal sealed class LinearPending<TRow>(int tickRows, Func<object?> format) : 
         {
             _blocks.Push((block.Build(), stage));
         }
+    }
+
+    // Rows are put together only when they are fed.
+    public void DropEmpty()
+    {
     }
 
     public ZSet<TRow, Z64> Take(long stage)

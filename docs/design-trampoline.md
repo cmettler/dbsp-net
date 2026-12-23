@@ -74,9 +74,11 @@ rule; it keeps the rows of two senders apart that happen to arrive at a branch a
 A **round** is what one hop leads from: `q0`'s rows are of round 0, and what a branch gives for rows of round `r` is of
 round `r + 1`.
 
-**The limit.** A trampoline need not end. The limit is on rounds: the global recursion limit unless the query says `ERROR
-AT RECURSION LIMIT n`; exceeding it fails the step and names the trampoline. `RETURN AT RECURSION LIMIT n` instead drops
-what is still in flight after `n` rounds.
+**The limit.** A trampoline need not end. `ERROR AT RECURSION LIMIT n` is a limit on the round a row is in: a program with
+rows in flight after `n` rounds fails, whichever steps they came in, and the error names the trampoline. `RETURN AT RECURSION
+LIMIT n` instead drops them. Without a limit of its own a trampoline is under the global recursion limit, which is there to
+stop what does not end: in the linear mode (§ Two modes) it counts how often the changes of a step go round, not how often
+the rows before them did. Rows that cancel are not in flight.
 
 ### In terms of what exists
 
@@ -181,8 +183,9 @@ ends agree.
 
 ### Which mode
 
-Linear when every branch is; rounds otherwise. A program can be forced into rounds (`Resolver.ForceTrampolineRounds`),
-which is how each mode checks the other.
+Linear when every branch is and the query sets no limit of its own (a limit is on rounds, which the linear mode does not
+know); rounds otherwise. A program can be forced into rounds (`Resolver.ForceTrampolineRounds`), which is how each mode
+checks the other. Runs know their rounds and are the same in both, so a limit costs them nothing.
 
 ### One rule for the next tick
 
@@ -241,9 +244,17 @@ nothing up) runs its ticks alone on each worker.
 
 **A row and what takes it back must meet before the row goes round.** Between two exchanges an operator may write +1 for a
 row on one worker and −1 on another. In a circuit without a loop that is fine: they meet at the next exchange or in the
-output. Fed back, both would go round, on two workers, and in linear mode for ever. So where an operator of the inner
-circuit can do that (an anti-join, an outer join with a residual, `EXCEPT`), its inputs are exchanged by the whole row
-before they are subtracted.
+output. Fed back, both would go round, on two workers, and in linear mode for ever. So what goes round has to be **settled**
+(`PartitionInfo.IsSettled`): what takes a row back comes out on the worker the row did, in the same step or a later one, so
+that what a worker has given is a part of the relation and never less than nothing of a row. An exchange settles, and most
+operators keep or make it so. Two do not: `NOT EXISTS` and `EXCEPT` outside a trampoline; and a join with a relation that every
+worker has (a scalar subquery, a small table), which keeps its left rows where they came: if no column says where that is, a
+checkpoint for another number of workers puts them anywhere. `Settle` exchanges by the whole row where a stream enters the
+trampoline (its start and what the branches read) or goes round in it and is not known to be settled. Inside, `NOT EXISTS` and
+`EXCEPT` exchange their inputs before they subtract. A program without these has no exchange more.
+
+Settled also makes a worker's own look at the rows in flight exact: at the limit each worker drops the rounds whose rows
+have cancelled, and if none has any left the step has ended.
 
 **What it costs.** A worker without rows of the agreed stage waits for those who have some; in linear mode that is the
 price of exact depth. A tick costs a rendezvous, so a step of many small rounds is slower on several workers than on one,
@@ -279,8 +290,9 @@ Principles, each a decision the plan can carry:
 A checkpoint is taken between outer steps, when nothing is in flight. So the state of a trampoline is the state of its
 inner operators and nothing else: `TrampolineOp` saves each inner operator under a name of its own (`inner{i}.`), through
 the same codecs and run chains; unchanged runs are not written again. The fingerprint covers the inner operators, the mode,
-imports and variables: a trampoline whose program changed does not restore. A checkpoint of `n` workers restores on `m`
-(the inner operators re-shard like outer ones). Runs have no state to save.
+imports and variables: a trampoline whose program changed does not restore. A checkpoint of `n` workers restores on `m`:
+the inner operators re-shard like outer ones, each asked for the order and the store of its own files
+(`ISnapshotOwner.OwnerOf` finds it by the prefix). Runs have no state to save.
 
 A checkpoint inside a step would be the inner state, the rows in flight, what was exported so far and the step's input:
 all of it data in batches already, so it is possible. It is not built.

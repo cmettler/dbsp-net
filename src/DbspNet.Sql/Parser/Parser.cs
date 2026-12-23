@@ -325,6 +325,8 @@ public sealed class Parser
                 return ParseRowTypeSpec();
             case TokenKind.Identifier when t.Text == "struct" && PeekAt(1).Kind == TokenKind.LParen:
                 return ParseStructTypeSpec();
+            case TokenKind.Identifier when t.Text == "tuple" && PeekAt(1).Kind == TokenKind.LParen:
+                return ParseTupleTypeSpec();
             default:
                 throw Error(t, $"expected SQL type, got {Describe(t)}");
         }
@@ -375,6 +377,24 @@ public sealed class Parser
             fields.Add(new RowFieldSpec(name, ParseTypeSpec(), Nullable: true));
         }
         while (Peek().Kind == TokenKind.Comma);
+
+        Expect(TokenKind.RParen);
+        return new SqlTypeSpec("STRUCT", Fields: fields);
+    }
+
+    /// <summary>
+    /// Parse DuckDB's <c>TUPLE(TYPE, …)</c>, the type of <c>ROW(a, b)</c>: a struct whose fields have no names.
+    /// </summary>
+    private SqlTypeSpec ParseTupleTypeSpec()
+    {
+        Advance(); // tuple
+        Expect(TokenKind.LParen);
+        var fields = new List<RowFieldSpec> { new(string.Empty, ParseTypeSpec(), Nullable: true) };
+        while (Peek().Kind == TokenKind.Comma)
+        {
+            Advance(); // ,
+            fields.Add(new RowFieldSpec(string.Empty, ParseTypeSpec(), Nullable: true));
+        }
 
         Expect(TokenKind.RParen);
         return new SqlTypeSpec("STRUCT", Fields: fields);
@@ -1076,9 +1096,11 @@ public sealed class Parser
         var at = 1;
         if (PeekAt(at).Kind == TokenKind.LParen)
         {
-            while (PeekAt(at).Kind is not (TokenKind.RParen or TokenKind.EndOfInput))
+            // Past the list; a column's type can have parentheses too, DECIMAL(38, 2).
+            for (var open = 1; open > 0 && PeekAt(at + 1).Kind != TokenKind.EndOfInput;)
             {
                 at++;
+                open += PeekAt(at).Kind switch { TokenKind.LParen => 1, TokenKind.RParen => -1, _ => 0 };
             }
 
             at++;

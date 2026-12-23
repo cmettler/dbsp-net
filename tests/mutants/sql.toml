@@ -1663,8 +1663,8 @@ expect  = "killed"
 [[mutant]]
 id      = "constant-every-step"
 file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
-find    = "first => first == 0 ? ZSet<StructuralRow, Z64>.Empty : rows());"
-replace = "first => rows());"
+find    = "first => first == 0 ? ZSet<StructuralRow, Z64>.Empty : rows()));"
+replace = "first => rows()));"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ConstantRelationTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ConstantRelationsDuckDbTests"
 expect  = "killed"
 
@@ -1699,9 +1699,18 @@ expect  = "killed"
 [[mutant]]
 id      = "unnest-alone-outer-join-refused"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = "|| (LateralUnnest(join.Left) is not null && join.Type == JoinType.Inner && join.UsingColumns is null))"
-replace = "|| LateralUnnest(join.Left) is not null)"
+find    = "if (LateralUnnest(join.Left) is not null && join.Type == JoinType.Inner && join.UsingColumns is null)"
+replace = "if (LateralUnnest(join.Left) is not null)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ConstantRelationTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.ConstantRelationsDuckDbTests"
+expect  = "killed"
+
+# ...and what comes behind it can be a LATERAL that reads it.
+[[mutant]]
+id      = "unnest-alone-behind-its-reader"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "if (LateralUnnest(join.Right) is not null)"
+replace = "if (LateralUnnest(join.Right) is not null || (LateralUnnest(join.Left) is not null && join.Type == JoinType.Inner))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.UnnestTests"
 expect  = "killed"
 
 # DuckDB's meaning for Logica's programs (step 5b2): GROUP BY n is the n-th select item...

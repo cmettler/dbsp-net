@@ -51,8 +51,13 @@ SYNC in the round after the last of its group arrived. Siblings that wait for on
 ever, as in the authors' compiler; a recursion limit makes that an error.
 
 **Types.** A variable has the type it is declared with, else that of its first value in the text; later values are cast to
-it. NULL has no type: such a variable is to be declared. **Checks**, each an error with its line and column: a variable read
-before it is written on some way there, a BREAK outside a loop, EMITs that differ in number or type.
+it. NULL has no type, nor has an empty list or a tuple with a NULL in it: such a variable is to be declared. Any other type
+goes round, structs and tuples included.
+
+**Checks**, each an error with its line and column: a variable read before it is written on some way there, a BREAK outside a
+loop, EMITs that differ in number or type, and a value or condition with an aggregate, a window function or an `unnest` in it.
+Such a value is one sibling's, but the siblings are rows of one query, so it would be computed over all of them: GATHER is the
+statement for that, and `(SELECT …)` the way to aggregate a table for each sibling.
 
 **The result** has the variables of the first EMIT as its columns; a name that comes again gets `_1`, `_2`.
 
@@ -81,12 +86,13 @@ At the end of a pass, the siblings that go on are the rows of the next round, an
 stands. A variable is in the row only where it is read further on (liveness, over the list), and a result that is the same
 variable in every EMIT stays in that variable's column.
 
-**Pieces.** Without GATHER and SYNC nobody sees the rounds, so the list may be cut: wherever a sibling can come in, a piece
-begins, and each piece is a branch of the trampoline of its own, labelled with the number of its first instruction, with no
-`@pc` between rounds. A piece ends where the next begins; where a jump would pass over the beginning of one, its target
-begins another. So a row that is in the inner loop does not run through the outer one, and the trampoline is linear: it
-runs in runs if nothing is looked up (docs/design-trampoline.md, Runs). With GATHER or SYNC there is one branch,
-`BRANCH 1 MERGE`, over the siblings of the round, and `@pc` is a column.
+**Pieces.** Without GATHER and SYNC nobody sees the rounds, so the list may be cut: wherever a sibling can come in, a
+piece begins, and each piece is a branch of the trampoline of its own, labelled with the number of its first instruction,
+with no `@pc` between rounds. A piece ends where the next begins; where a jump would pass over the beginning of one, its
+target begins another. The first instruction begins the start query; if a loop begins there too, it is a branch as well.
+So a row that is in the inner loop does not run through the outer one, and the trampoline is linear: it runs in runs if
+nothing is looked up (docs/design-trampoline.md, Runs). With GATHER or SYNC there is one branch, `BRANCH 1 MERGE`, over
+the siblings of the round, and `@pc` is a column.
 
 **SYNC** is a jump to the `Wait` that ends the round, and `Wait` lets a sibling on unless another one in flight, of the same
 keys, is elsewhere: `NOT EXISTS (… WHERE o.@pc <> k AND o.key IS NOT DISTINCT FROM key)`.

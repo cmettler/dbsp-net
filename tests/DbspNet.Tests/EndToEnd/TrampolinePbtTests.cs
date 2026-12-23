@@ -110,6 +110,30 @@ public class TrampolinePbtTests
             """
         },
         {
+            // A row of a table takes a row out of the start.
+            "start-that-stops",
+            """
+            WITH TRAMPOLINE w(b, at) BRANCH(b) AS (
+              SELECT 1, id FROM t WHERE NOT EXISTS (SELECT 1 FROM f WHERE f.k = t.id)
+              BRANCH 1: SELECT 0, at FROM w UNION ALL SELECT 1, e.dst FROM w JOIN e ON w.at = e.src)
+            SELECT * FROM w
+            """
+        },
+        {
+            // The same of what a branch reads, in each way a query takes rows out.
+            "lookups-that-stop",
+            """
+            WITH TRAMPOLINE w(b, at) BRANCH(b) AS (
+              SELECT 1, id FROM t
+              BRANCH 1: SELECT 0, at FROM w
+                        UNION ALL SELECT 2, s.dst FROM w JOIN (SELECT src, dst FROM e EXCEPT SELECT k, v FROM f) s ON w.at = s.src
+              BRANCH 2: SELECT 0, at FROM w
+                        UNION ALL SELECT 1, p.dst FROM w JOIN (
+                          SELECT e.src, e.dst FROM e LEFT JOIN f ON f.k = e.dst AND f.v > e.src WHERE f.k IS NULL) p ON w.at = p.src)
+            SELECT * FROM w
+            """
+        },
+        {
             // The old and the new graph are acyclic, both together are not.
             "ranked-paths",
             """

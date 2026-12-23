@@ -55,6 +55,25 @@ public class DecorrelationTests
         Assert.True(four - three <= three - two, $"operators for 2, 3 and 4 subqueries: {two}, {three}, {four}");
     }
 
+    /// <summary>A LIMIT so large that with its OFFSET it is past the largest BIGINT is no limit.</summary>
+    [Theory]
+    [InlineData("LIMIT 9223372036854775807 OFFSET 1", 2)]
+    [InlineData("LIMIT 9223372036854775806 OFFSET 1", 2)]
+    [InlineData("LIMIT 1 OFFSET 9223372036854775807", 0)]
+    [InlineData("LIMIT 1 OFFSET 1", 1)]
+    public void ALargeLimitForEachOuterRow(string limit, int rows)
+    {
+        var p = Program($"SELECT a.k, l.y FROM a, LATERAL (SELECT b.y FROM b WHERE b.k = a.k AND a.x = 5 ORDER BY b.y {limit}) AS l");
+        p.Table("a").Insert(1, 5);
+        foreach (var y in new[] { 5, 6, 7 })
+        {
+            p.Table("b").Insert(1, y);
+        }
+
+        p.Step();
+        Assert.Equal(rows, p.Outputs["v"].CurrentView.Count);
+    }
+
     [Fact]
     public void AnEqualityWithAnOuterValueInJoinOn_KeysTheDomainsJoin()
     {

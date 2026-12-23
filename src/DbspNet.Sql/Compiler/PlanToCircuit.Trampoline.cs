@@ -40,7 +40,7 @@ public static partial class PlanToCircuit
             return CompileRun(builder, run, options, runs, ctx);
         }
 
-        var imports = program.Imports.Select(i => CompilePlan(builder, i.Plan, ctx)).ToList();
+        var imports = program.Imports.Select(i => Settle(builder, CompilePlan(builder, i.Plan, ctx), i.Plan.Schema, ctx)).ToList();
         var inner = ctx.Reshard is null ? null : new ReshardRecorder { Active = ctx.Reshard.Active };
         var mark = ReshardRecorder.Mark(builder);
         var results = builder.Trampoline(
@@ -86,7 +86,9 @@ public static partial class PlanToCircuit
                     context.SetPartition(streams[program.Imports[i].Name], ctx.GetPartition(imports[i]));
                 }
 
-                rows.Define(CompilePlan(scope.Inner, bodies[0], context));
+                // As settled as what is written to them below.
+                MarkSettled(context, rows.Stream);
+                rows.Define(Settle(scope.Inner, CompilePlan(scope.Inner, bodies[0], context), flight, context));
                 var exports = new Stream<ZSet<StructuralRow, Z64>>?[bodies.Count];
                 for (var i = 1; i < bodies.Count; i++)
                 {
@@ -103,6 +105,56 @@ public static partial class PlanToCircuit
         return results;
     }
 
+    /// <summary>
+    /// <paramref name="rows"/>, settled (<see cref="PartitionInfo.IsSettled"/>): exchanged by the whole row where
+    /// the operators before do not say that they are. A row on one worker and what takes it back on another are no row
+    /// anywhere else in a circuit; sent round a trampoline, each goes round on its own, for ever if the way is a circle
+    /// (docs/design-trampoline.md, Scaling out).
+    /// </summary>
+    private static Stream<ZSet<StructuralRow, Z64>> Settle(
+        CircuitBuilder builder, Stream<ZSet<StructuralRow, Z64>> rows, Schema schema, CompileContext ctx)
+    {
+        if (ctx.Workers <= 1 || ctx.GetPartition(rows).IsSettled)
+        {
+            return rows;
+        }
+
+        var settled = builder.Exchange(rows, WholeRowPartition(schema));
+        AttachDeltaFormat(settled, schema);
+        ctx.SetPartition(settled, new PartitionInfo(ShardDisjoint: true, PartitionKey: null));
+        ctx.WholeRowStreams[settled] = schema;
+        return settled;
+    }
+
+    /// <summary>Notes that <paramref name="rows"/> are settled, unless <paramref name="settled"/> is false.</summary>
+    private static Stream<ZSet<StructuralRow, Z64>> MarkSettled(
+        CompileContext ctx, Stream<ZSet<StructuralRow, Z64>> rows, bool settled = true)
+    {
+        if (ctx.Workers > 1 && settled && ctx.GetPartition(rows) is { IsSettled: false } claim)
+        {
+            ctx.SetPartition(rows, claim with { Settled = true });
+        }
+
+        return rows;
+    }
+
+    /// <summary>
+    /// Where a broadcast join keeps its left rows, which are not exchanged: where <paramref name="left"/> puts them,
+    /// if a row says where that is. A join's result claims its left side's partition, so a re-shard has to restore it.
+    /// Else anywhere: the join sums to the same, and its result claims nothing.
+    /// </summary>
+    private static ReshardPlacement KeptWhereItCame(CompileContext ctx, Stream<ZSet<StructuralRow, Z64>> left) =>
+        PlacementOf(ctx.GetPartition(left), ctx.WholeRowStreams.GetValueOrDefault(left)) switch
+        {
+            ReshardPlacement.Hash hash => new ReshardPlacement.HashOfValue(hash.Of),
+            { } place => place,
+            null => ReshardPlacement.Anywhere,
+        };
+
+    /// <summary>What a broadcast join's result claims, its left rows being kept at <paramref name="place"/>.</summary>
+    private static PartitionInfo LeftWhereItCame(PartitionInfo left, ReshardPlacement place) =>
+        left with { ShardDisjoint = false, Settled = place is not ReshardPlacement.Linear };
+
     private static Stream<ZSet<StructuralRow, Z64>>?[] CompileRun(
         CircuitBuilder builder, TrampolineRun run, TrampolineOptions options, TrampolineRunOptions runs, CompileContext ctx)
     {
@@ -115,7 +167,7 @@ public static partial class PlanToCircuit
         }
 
         builder.AddRawOperator(new TrampolineRunOp<StructuralRow>(
-            CompilePlan(builder, run.Start, ctx),
+            Settle(builder, CompilePlan(builder, run.Start, ctx), run.Start.Schema, ctx),
             ended,
             new InterpretedRun(
                 [.. run.Branches.Select(b => new InterpretedBranch(b, ctx))],

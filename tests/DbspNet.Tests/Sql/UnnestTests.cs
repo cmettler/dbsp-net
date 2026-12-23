@@ -132,7 +132,39 @@ public class UnnestTests
         Assert.Equal(2, q.Current.Count);
     }
 
+    /// <summary>A name for the element from the column list of the derived table or CTE.</summary>
     [Theory]
+    [InlineData("SELECT s.x FROM t, (SELECT unnest(t.l) AS y) AS s(x)")]
+    [InlineData("SELECT s.x FROM (SELECT unnest(l) FROM t) AS s(x)")]
+    [InlineData("WITH c(x) AS (SELECT unnest(l) FROM t) SELECT x FROM c")]
+    public void AColumnList_NamesTheElement(string sql)
+    {
+        var q = PlanToCircuit.Compile(Plan(sql));
+        q.Table("t").Insert(1, L(10, 20));
+        q.Step();
+        Assert.Equal(2, q.Current.Count);
+        Assert.Equal(1, WeightOf(q.Current, 20));
+    }
+
+    /// <summary>A LATERAL behind an UNNEST reads its elements; a name both have is the nearer one's.</summary>
+    [Theory]
+    [InlineData("SELECT u.x, s.y FROM UNNEST([1, 2]) AS u(x), LATERAL (SELECT u.x * 2 AS y) AS s", "1,2 2,4")]
+    [InlineData("SELECT u.x, s.y FROM (SELECT unnest([1, 2]) AS x) u, LATERAL (SELECT u.x * 2 AS y) AS s", "1,2 2,4")]
+    [InlineData("SELECT o.x, (SELECT SUM(s.y) FROM UNNEST([1, 2]) AS u(x), LATERAL (SELECT x * 2 AS y) AS s) FROM starts o", "100,6")]
+    public void ALateralReadsTheUnnestBeforeIt(string sql, string expected)
+    {
+        var q = PlanToCircuit.Compile(Plan(sql));
+        if (sql.Contains("starts", StringComparison.Ordinal))
+        {
+            q.Table("starts").Insert(100);
+        }
+
+        q.Step();
+        Assert.Equal(expected, string.Join(" ", q.Current.Select(r => $"{r.Key[0]},{r.Key[1]}").Order(StringComparer.Ordinal)));
+    }
+
+    [Theory]
+    [InlineData("SELECT * FROM t, (SELECT unnest(t.l) AS y) AS s(a, b)", "names 2 columns")]
     [InlineData("SELECT g, COUNT(*), unnest(l) FROM t GROUP BY g", "aggregates")]
     [InlineData("SELECT unnest(l), unnest([1]) FROM t", "one UNNEST per SELECT")]
     [InlineData("SELECT t.g FROM t LEFT JOIN UNNEST(t.l) AS u(x) ON TRUE", "CROSS JOIN")]

@@ -396,6 +396,32 @@ public class MutuallyRecursiveTests
         Assert.Equal(Oracle(plan, [1], []), q.Current);
     }
 
+    /// <summary>One WITH right behind another, <c>WITH a … (WITH b …)</c>, is two clauses: each of its own kind, with its
+    /// own limit, the second reading the first.</summary>
+    [Theory]
+    [InlineData("WITH MUTUALLY RECURSIVE (RETURN AT RECURSION LIMIT 2) a (x INT) AS (SELECT x FROM t) " +
+                "(WITH MUTUALLY RECURSIVE b (y INT) AS (SELECT x FROM a UNION SELECT y + 1 FROM b WHERE y < 6) SELECT y FROM b)", 6)]
+    [InlineData("WITH MUTUALLY RECURSIVE (RETURN AT RECURSION LIMIT 2) a (x INT) AS (SELECT x FROM t UNION SELECT x + 1 FROM a WHERE x < 6) " +
+                "(WITH MUTUALLY RECURSIVE (RETURN AT RECURSION LIMIT 3) b (y INT) AS (SELECT x FROM a UNION SELECT y + 1 FROM b WHERE y < 9) SELECT y FROM b)", 4)]
+    [InlineData("WITH MUTUALLY RECURSIVE a (x INT) AS (SELECT x FROM t UNION SELECT x + 1 FROM a WHERE x < 3) " +
+                "(WITH b AS (SELECT x + 1 AS y FROM a) SELECT y FROM b)", 3)]
+    [InlineData("WITH a AS (SELECT x FROM t) " +
+                "(WITH MUTUALLY RECURSIVE b (y INT) AS (SELECT x FROM a UNION SELECT y + 1 FROM b WHERE y < 2) SELECT y FROM b)", 2)]
+    [InlineData("WITH a AS (SELECT x FROM t) (WITH MUTUALLY RECURSIVE b (y INT) AS (SELECT x FROM a UNION SELECT y + 1 FROM b WHERE y < 2) " +
+                "(WITH c AS (SELECT y FROM b UNION ALL SELECT x + 10 FROM a) SELECT y FROM c))", 3)]
+    public void RightBehindAnotherWith_IsAClauseOfItsOwn(string query, int rows)
+    {
+        var plan = Resolve(query);
+        foreach (var structural in new[] { false, true })
+        {
+            var q = Compile(plan, structural);
+            q.Table("t").Insert(1);
+            q.Step();
+            Assert.Equal(rows, q.Current.Count);
+            Assert.Equal(Oracle(plan, [1], []), q.Current);
+        }
+    }
+
     // ---- Why a program does not compile in parallel ----
 
     // The blockers walk went through a binding's scan back into its loop, round and round, until the

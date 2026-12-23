@@ -144,8 +144,7 @@ public static class ParallelReshard
                 {
                     await RewriteFileAsync(
                         fs, current, snapName, oldW, newW, entry.Index, file, session, oldFiles, newFiles,
-                        (replica0.Operators[entry.Index] as ISnapshotOrder)?.OrderFor(file.Name) as Func<StructuralRow, int>,
-                        replica0.Operators[entry.Index] as IStoreSnapshot, ct)
+                        Owner(replica0.Operators[entry.Index], file.Name), ct)
                         .ConfigureAwait(false);
                 }
             }).ConfigureAwait(false);
@@ -190,6 +189,19 @@ public static class ParallelReshard
             fs, ct => Snapshot.PruneAsync(fs, (tick, generation), retainCount, ParallelSnapshot.ParallelManifestFile, ct), cancellationToken)
             .ConfigureAwait(false);
         return oldW;
+    }
+
+    // The operator whose file `name` is, of those `op` saves, and what the name begins with before that operator's own.
+    private static (IOperator Operator, string Prefix) Owner(IOperator op, string name)
+    {
+        var prefix = string.Empty;
+        while (op is ISnapshotOwner owner)
+        {
+            (op, var part) = owner.OwnerOf(name[prefix.Length..]);
+            prefix += part;
+        }
+
+        return (op, prefix);
     }
 
     private static string WorkerDir(string snapName, int worker) => $"{snapName}/worker-{worker}";
@@ -258,14 +270,15 @@ public static class ParallelReshard
     private static async ValueTask RewriteFileAsync(
         ITableFileSystem fs, string current, string snapName, int oldW, int newW, int op, ReshardFile file, Runs.CheckpointSession? session,
         SnapshotFiles[] oldFiles, SnapshotFiles[] newFiles,
-        Func<StructuralRow, int>? order,
-        IStoreSnapshot? store,
+        (IOperator Operator, string Prefix) owner,
         CancellationToken cancellationToken)
     {
         switch (file)
         {
             case ZSetReshardFile z:
                 {
+                    var name = z.Name[owner.Prefix.Length..];
+                    var order = (owner.Operator as ISnapshotOrder)?.OrderFor(name) as Func<StructuralRow, int>;
                     var buckets = NewBuckets(newW, () => new ZSetBuilder<StructuralRow, Z64>());
                     var present = false;
                     long? replicatedCount = null;
@@ -276,9 +289,11 @@ public static class ParallelReshard
                         // A window store saved as its own files (§3g): its rows stand for the trace
                         // file, which the re-shard writes at the new W (restore reads either form).
                         ZSet<StructuralRow, Z64>? set = null;
-                        if (store is not null && z.Name == "trace.arrows")
+                        if (owner.Operator is IStoreSnapshot store && name == "trace.arrows")
                         {
-                            set = await store.ReadStoreRowsAsync(reader, cancellationToken).ConfigureAwait(false);
+                            ISnapshotReader all = reader;
+                            set = await store.ReadStoreRowsAsync(owner.Prefix.Length == 0 ? all : all.Scoped(owner.Prefix), cancellationToken)
+                                .ConfigureAwait(false);
                         }
 
                         if (set is null && !await reader.ExistsAsync(z.Name, cancellationToken).ConfigureAwait(false))
@@ -351,6 +366,20 @@ public static class ParallelReshard
 
                         foreach (var group in trace)
                         {
+                            if (ix.Placement is ReshardPlacement.HashOfValue or ReshardPlacement.Linear)
+                            {
+                                // The rows of one key are on more than one worker.
+                                foreach (var (value, weight) in group.Value)
+                                {
+                                    foreach (var target in Targets(ix.Placement, value, w, oldW, newW, op, ix.Name))
+                                    {
+                                        buckets[target].Add(group.Key, value, weight);
+                                    }
+                                }
+
+                                continue;
+                            }
+
                             foreach (var target in Targets(ix.Placement, group.Key, w, oldW, newW, op, ix.Name))
                             {
                                 foreach (var (value, weight) in group.Value)
@@ -506,9 +535,9 @@ public static class ParallelReshard
     {
         switch (placement)
         {
-            case ReshardPlacement.Hash h:
+            case ReshardPlacement.Hash or ReshardPlacement.HashOfValue:
                 {
-                    var hash = h.Of(entry);
+                    var hash = placement is ReshardPlacement.Hash h ? h.Of(entry) : ((ReshardPlacement.HashOfValue)placement).Of(entry);
                     if (Bucket(hash, oldW) != w)
                     {
                         throw new InvalidDataException(

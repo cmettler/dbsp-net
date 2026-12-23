@@ -45,6 +45,8 @@ internal interface ITrampolineVariable
 
     long Count { get; }
 
+    void DropEmpty();
+
     void Feed(long stage);
 
     void Collect(long after);
@@ -164,6 +166,8 @@ internal sealed class TrampolineVariable<TRow> : ITrampolineVariable
 
         _output = new InnerOutput<TRow>(written);
     }
+
+    void ITrampolineVariable.DropEmpty() => _pending.DropEmpty();
 
     void ITrampolineVariable.Feed(long stage)
     {

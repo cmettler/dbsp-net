@@ -96,9 +96,10 @@ public sealed partial class Resolver
                 $"trampoline '{cte.Name}': the branch column '{clause.BranchColumn}' is an INTEGER, which cannot name branch {tooLarge.Label}");
         }
 
-        // RETURN AT RECURSION LIMIT n keeps rows by their round.
+        // A limit of its own is on the round a row is in. Only the rounds mode knows it: what goes round in the linear
+        // one is a change, which may join its run in the middle.
         var staged = ForceTrampolineRounds
-            || clause.Limit is { Action: RecursionLimitAction.Return }
+            || clause.Limit is not null
             || branches.Any(b => !b.IsOneByOne || b.Arrival == TrampolineArrival.Distinct);
         return new TrampolineBuilder(cte.Name, outer, schema, branchColumn, staged, clause, initial, branches).Build();
     }

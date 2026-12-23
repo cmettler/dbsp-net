@@ -153,7 +153,7 @@ trampoline_correlated.test:120: pass
 trampoline_correlated.test:135: pass
 trampoline_correlated.test:149: pass
 trampoline_correlated.test:167: pass
-trampoline_correlated.test:180: skip: unknown column 'o.k'
+trampoline_correlated.test:180: pass
 trampoline_correlated.test:191: pass
 trampoline_correlated.test:203: pass
 trampoline_correlated.test:222: pass

@@ -48,6 +48,26 @@ public class PartitionedTopKTests
         $"SELECT dept, sal FROM (SELECT dept, sal, ROW_NUMBER() OVER " +
         $"(PARTITION BY dept ORDER BY {order}) AS rn FROM emp) s WHERE rn <= {k}";
 
+    /// <summary>A column list renames what the query's own aliases name: here <c>rn</c> is the department.</summary>
+    [Theory]
+    [InlineData("SELECT n FROM (SELECT dept, ROW_NUMBER() OVER (PARTITION BY dept ORDER BY sal) AS rn FROM emp) s(rn, n) WHERE rn <= 3", "1 2 3")]
+    [InlineData("SELECT d FROM (SELECT dept, ROW_NUMBER() OVER (PARTITION BY dept ORDER BY sal) AS rn FROM emp) s(d, n) WHERE n <= 2", "1 1 5 5")]
+    [InlineData("WITH s(rn, n) AS (SELECT dept, ROW_NUMBER() OVER (PARTITION BY dept ORDER BY sal) AS rn FROM emp) SELECT n FROM s WHERE rn <= 3", "1 2 3")]
+    public void AColumnList_NamesWhatIsFiltered(string query, string expected)
+    {
+        foreach (var typed in new[] { true, false })
+        {
+            var q = Compile(Emp, query, typed);
+            foreach (var (dept, sal) in new[] { (1, 10), (1, 20), (1, 30), (5, 10), (5, 20), (5, 30) })
+            {
+                q.Table("emp").Insert(dept, sal);
+            }
+
+            q.Step();
+            Assert.Equal(expected, string.Join(" ", q.Current.SelectMany(r => Enumerable.Repeat($"{r.Key[0]}", (int)r.Value.Value)).Order(StringComparer.Ordinal)));
+        }
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

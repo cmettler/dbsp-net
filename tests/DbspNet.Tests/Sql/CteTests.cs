@@ -249,6 +249,18 @@ public class CteTests
     }
 
     [Fact]
+    public void Compiler_CteColumnListOverAWindow()
+    {
+        var q = Compile(
+            ["CREATE TABLE e (dept INT NOT NULL, salary INT NOT NULL)"],
+            "WITH c(x, s) AS (SELECT dept, SUM(salary) OVER (PARTITION BY dept) AS y FROM e) SELECT s, x FROM c");
+        q.Table("e").Insert(1, 5);
+        q.Table("e").Insert(1, 7);
+        q.Step();
+        Assert.Equal(2, WeightOf(q.Current, 12L, 1));
+    }
+
+    [Fact]
     public void Compiler_CteWithGroupBy_RetractsCorrectly()
     {
         var q = Compile(

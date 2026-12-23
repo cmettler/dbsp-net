@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Linq;
 using DbspNet.Sql.Compiler;
 using DbspNet.Sql.Parser;
+using DbspNet.Sql.Parser.Ast;
 using DbspNet.Sql.Plan;
 using DbspNet.Sql.TypeSystem;
 
@@ -38,7 +39,7 @@ internal sealed class FlummiTypes
     }
 
     /// <summary>A variable's type, as SQL.</summary>
-    public string this[string variable] => _types[variable].Name;
+    public string this[string variable] => Sql(_types[variable]);
 
     /// <summary>Whether a box is computed from its variables alone, with no relation read.</summary>
     public bool IsLocal(SqlBox box) => _boxes[box].IsLocal;
@@ -58,7 +59,7 @@ internal sealed class FlummiTypes
                 // All at once: a new variable is none to the others.
                 foreach (var (target, value) in a.Assignments)
                 {
-                    AddBox(value, "SELECT ", string.Empty, 1);
+                    AddBox(value, BoxKind.Value);
                 }
 
                 foreach (var (target, value) in a.Assignments)
@@ -68,10 +69,10 @@ internal sealed class FlummiTypes
 
                 break;
             case Unless u:
-                AddBox(u.Condition, "SELECT ", string.Empty, 1);
+                AddBox(u.Condition, BoxKind.Value);
                 break;
             case Fork f:
-                AddBox(f.Query, null, null, f.Variables.Count);
+                AddBox(f.Query, BoxKind.Query, f.Variables.Count);
                 for (var i = 0; i < f.Variables.Count; i++)
                 {
                     Write(f.Variables[i], _boxes[f.Query].Types[i]);
@@ -81,7 +82,7 @@ internal sealed class FlummiTypes
             case Gather g:
                 foreach (var (target, value) in g.Assignments)
                 {
-                    AddBox(value, "SELECT ", string.Empty, 1);
+                    AddBox(value, BoxKind.ValueOfGroup);
                 }
 
                 foreach (var (target, value) in g.Assignments)
@@ -100,22 +101,58 @@ internal sealed class FlummiTypes
             return;
         }
 
-        _types[variable.Name] = type is not SqlNullType
+        _types[variable.Name] = !IsOpen(type)
             ? type.WithNullable(true)
             : throw new FlummiException(
-                $"variable '{variable.Name}' gets its type from its first value, which is NULL: DECLARE {variable.Name} : §type§", variable.At);
+                $"variable '{variable.Name}' gets its type from its first value, which is {(type is SqlNullType ? "NULL" : $"a {type.Display}")}: " +
+                $"DECLARE {variable.Name} : §type§",
+                variable.At);
     }
 
-    // Resolves a box over a row of the variables it reads: before and behind it what makes it a query, null for one that is.
-    private void AddBox(SqlBox box, string? before, string? behind, int columns)
+    // Whether a type has a part that only a NULL or an empty list gave.
+    private static bool IsOpen(SqlType type) => type switch
+    {
+        SqlNullType => true,
+        SqlListType l => IsOpen(l.Element),
+        SqlStructType s => s.Fields.Any(f => IsOpen(f.Type)),
+        _ => false,
+    };
+
+    // A type as the parser reads it: SqlType.Name does not quote the names of fields.
+    private static string Sql(SqlType type) => type switch
+    {
+        SqlStructType { IsTuple: true } t => $"TUPLE({string.Join(", ", t.Fields.Select(f => Sql(f.Type)))})",
+        SqlStructType s => $"STRUCT({string.Join(", ", s.Fields.Select(f => $"\"{f.Name.Replace("\"", "\"\"", StringComparison.Ordinal)}\" {Sql(f.Type)}"))})",
+        SqlListType l => Sql(l.Element) + "[]",
+        _ => type.Name,
+    };
+
+    // What the SQL in a box is: a value for a sibling, for a group of them, or a query.
+    private enum BoxKind
+    {
+        Value,
+        ValueOfGroup,
+        Query,
+    }
+
+    // Resolves a box over a row of the variables it reads.
+    private void AddBox(SqlBox box, BoxKind kind, int columns = 1)
     {
         var reads = box.Variables.Select(v => v.Name).Distinct(StringComparer.Ordinal).ToList();
         var row = reads.Count == 0
             ? null
             : $"(SELECT {string.Join(", ", reads.Select(v => $"CAST(NULL AS {this[v]}) AS {FlummiCompiler.Quote(v)}"))}) AS {FlummiCompiler.State}";
         var sql = box.Fill(FlummiCompiler.Column);
+        if (kind == BoxKind.Value && InBox(box, () => Parser.Parser.ParseStatement($"SELECT {sql}")) is SelectStatement value
+            && !Resolver.IsRowByRow(value))
+        {
+            // All siblings are rows of one query, so it would see them all.
+            throw new FlummiException(
+                $"{box} is a value of one sibling: an aggregate, a window function or an UNNEST in it needs a subquery, (SELECT ...)", box.At);
+        }
+
         var plan = Resolve(
-            before is not null ? $"{before}{sql}{behind}{(row is null ? string.Empty : $" FROM {row}")}"
+            kind != BoxKind.Query ? $"SELECT {sql}{(row is null ? string.Empty : $" FROM {row}")}"
                 : row is null ? $"SELECT * FROM ({sql}) AS \"@q\""
                 : $"SELECT \"@q\".* FROM {row}, LATERAL ({sql}) AS \"@q\"",
             box);
@@ -139,11 +176,14 @@ internal sealed class FlummiTypes
         return local;
     }
 
-    private LogicalPlan Resolve(string sql, SqlBox box)
+    private LogicalPlan Resolve(string sql, SqlBox box) =>
+        InBox(box, () => ((SelectPlan)new Resolver(_catalog).Resolve(Parser.Parser.ParseStatement(sql))).Query);
+
+    private static T InBox<T>(SqlBox box, Func<T> read)
     {
         try
         {
-            return ((SelectPlan)new Resolver(_catalog).Resolve(Parser.Parser.ParseStatement(sql))).Query;
+            return read();
         }
         catch (Exception e) when (e is ParseException or ResolveException)
         {

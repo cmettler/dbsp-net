@@ -317,4 +317,65 @@ public class LazyPartitionTests
             }
         }
     }
+
+    /// <summary>The same for the operators inside a trampoline, which know their files by the names without the
+    /// trampoline's prefix.</summary>
+    [Fact]
+    public async Task AReshard_KeepsThePartitionOrderInsideATrampoline()
+    {
+        string[] sql =
+        [
+            Sql[0],
+            "CREATE VIEW v AS WITH TRAMPOLINE w(k, a, b, p) BRANCH(k) AS (SELECT 1, a, b, 0 FROM t " +
+            "BRANCH 1: SELECT 2, a, b, LAG(b) OVER (PARTITION BY a ORDER BY b) FROM w " +
+            "BRANCH 2: SELECT 0, a, b, p + CAST(RANK() OVER (PARTITION BY a ORDER BY b) AS INT) FROM w) SELECT a, b, p FROM w",
+        ];
+        var views = new HashSet<string>(["v"], StringComparer.Ordinal);
+        ParallelCompiledProgram Parallel(int workers)
+        {
+            Assert.True(SqlProgram.TryCompileParallel(sql, views, workers, out var p, ArrowSqlSnapshotCodecs.Instance));
+            return p!;
+        }
+
+        using var layout = StateLayout.Use(true);
+        var fs = new InMemoryTableFileSystem();
+        var twin = SqlProgram.Compile(sql, views, ArrowSqlSnapshotCodecs.Instance);
+        Load(twin);
+        using (var producer = Parallel(3))
+        {
+            for (var a = 0; a < Partitions; a++)
+            {
+                for (var b = 0; b < 6; b++)
+                {
+                    producer.Table("t").Insert(a, (a * 7 + b * 3) % 40);
+                }
+            }
+
+            producer.Step();
+            await ParallelSnapshot.WriteAsync(producer.Circuit, fs);
+        }
+
+        using var restored = Parallel(2);
+        Assert.Equal(3, await ParallelReshard.RewriteAsync(fs, restored));
+        await ParallelSnapshot.ReadAsync(restored.Circuit, fs);
+        var lazy = restored.Circuit.Replicas
+            .SelectMany(r => r.Operators).OfType<DbspNet.Core.Operators.Trampoline.TrampolineOp>()
+            .SelectMany(t => t.Circuit.Operators)
+            .Select(o => o.GetType().GetField("_lazy", BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(o))
+            .Where(l => l is not null)
+            .ToList();
+        Assert.Equal(2 * 2, lazy.Count);
+
+        for (var a = 10; a < 15; a++)
+        {
+            restored.Table("t").Insert(a, (13 + a) % 50); // as Touch does
+        }
+
+        restored.Step();
+        Touch(twin, 1, 10, 15);
+        Assert.All(lazy, l => Assert.InRange(Resolved(l!), 0, 20));
+        Assert.Equal(
+            string.Join("; ", twin.Outputs["v"].CurrentView.Select(e => e.Key.ToString() + "#" + e.Value.Value).Order(StringComparer.Ordinal)),
+            string.Join("; ", restored.Outputs["v"].CurrentView.Select(e => e.Key.ToString() + "#" + e.Value.Value).Order(StringComparer.Ordinal)));
+    }
 }

@@ -3,6 +3,7 @@
 using System.Globalization;
 using System.Text;
 using DbspNet.Core.Circuit;
+using DbspNet.Core.Operators.Stateful;
 
 namespace DbspNet.Core.Operators.Trampoline;
 
@@ -18,7 +19,7 @@ namespace DbspNet.Core.Operators.Trampoline;
 /// On several workers every replica runs the same ticks: after each the workers agree on the least stage in
 /// flight anywhere. Where no operator of the inner circuit exchanges rows, each runs its own. State is the inner operators' and nothing else, since a step ends with nothing in flight.
 /// </remarks>
-internal sealed class TrampolineOp : IOperator, ISnapshotable, IIntrospectable
+internal sealed class TrampolineOp : IOperator, ISnapshotable, ISnapshotOwner, IIntrospectable
 {
     private readonly RootCircuit _circuit;
     private readonly ITrampolineImport[] _imports;
@@ -111,13 +112,7 @@ internal sealed class TrampolineOp : IOperator, ISnapshotable, IIntrospectable
         Tick(long.MinValue);
         while (true)
         {
-            var next = TrampolinePending.None;
-            foreach (var variable in _variables)
-            {
-                next = Math.Min(next, variable.Next);
-            }
-
-            next = Agreed(next);
+            var next = Next();
             if (next == TrampolinePending.None)
             {
                 return;
@@ -125,6 +120,17 @@ internal sealed class TrampolineOp : IOperator, ISnapshotable, IIntrospectable
 
             if ((_staged ? next : -next) >= _options.MaxRounds)
             {
+                // Unless there is nothing in flight after all.
+                foreach (var variable in _variables)
+                {
+                    variable.DropEmpty();
+                }
+
+                if (Next() == TrampolinePending.None)
+                {
+                    return;
+                }
+
                 throw _options.DidNotEnd();
             }
 
@@ -135,6 +141,18 @@ internal sealed class TrampolineOp : IOperator, ISnapshotable, IIntrospectable
 
             Tick(next);
         }
+    }
+
+    // The least stage in flight, of all workers.
+    private long Next()
+    {
+        var next = TrampolinePending.None;
+        foreach (var variable in _variables)
+        {
+            next = Math.Min(next, variable.Next);
+        }
+
+        return Agreed(next);
     }
 
     private void Tick(long stage)
@@ -184,8 +202,19 @@ internal sealed class TrampolineOp : IOperator, ISnapshotable, IIntrospectable
         }
     }
 
+    private const string Inner = "inner";
+
     /// <summary>What the files of the inner operator at <paramref name="index"/> begin with.</summary>
-    internal static string FilePrefix(int index) => string.Create(CultureInfo.InvariantCulture, $"inner{index}.");
+    internal static string FilePrefix(int index) => string.Create(CultureInfo.InvariantCulture, $"{Inner}{index}.");
+
+    (IOperator Operator, string Prefix) ISnapshotOwner.OwnerOf(string fileName)
+    {
+        var end = fileName.IndexOf('.', StringComparison.Ordinal);
+        return fileName.StartsWith(Inner, StringComparison.Ordinal)
+            && int.TryParse(fileName.AsSpan(Inner.Length, end - Inner.Length), NumberStyles.None, CultureInfo.InvariantCulture, out var index)
+            ? (_circuit.Operators[index], fileName[..(end + 1)])
+            : throw new InvalidOperationException($"internal: '{fileName}' is no file of a trampoline");
+    }
 
     public string SchemaFingerprint => _fingerprint ??= Fingerprint();
 

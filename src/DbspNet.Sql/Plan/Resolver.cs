@@ -661,8 +661,9 @@ public sealed partial class Resolver
     /// <summary>
     /// The scope of a <c>WITH</c> clause: <paramref name="outerScope"/> and the clause's CTEs, each
     /// resolved in the scope of those before it, or, in a <c>WITH MUTUALLY RECURSIVE</c> clause, all
-    /// bindings at once (<see cref="DeclareMutuallyRecursive"/>). A name the scope already holds,
-    /// an enclosing CTE's included, is an error. A CTE sees what the query with the clause sees outside itself,
+    /// bindings at once (<see cref="DeclareMutuallyRecursive"/>). The list is that of several clauses where
+    /// one follows another, <c>WITH a … (WITH b …)</c>; each is declared as what it is. A name the scope
+    /// already holds, an enclosing CTE's included, is an error. A CTE sees what the query with the clause sees outside itself,
     /// <paramref name="outer"/>.
     /// </summary>
     private IReadOnlyDictionary<string, CteRef> DeclareCtes(
@@ -676,14 +677,17 @@ public sealed partial class Resolver
         }
 
         var scope = new Dictionary<string, CteRef>(outerScope, StringComparer.Ordinal);
-        if (ctes[0].Mutual is not null)
+        for (var i = 0; i < ctes.Count; i++)
         {
-            DeclareMutuallyRecursive(ctes, scope, outer);
-            return scope;
-        }
+            var cte = ctes[i];
+            if (cte.Mutual is { } clause)
+            {
+                var bindings = ctes.Skip(i).TakeWhile(c => ReferenceEquals(c.Mutual, clause)).ToList();
+                DeclareMutuallyRecursive(bindings, scope, outer);
+                i += bindings.Count - 1;
+                continue;
+            }
 
-        foreach (var cte in ctes)
-        {
             if (scope.ContainsKey(cte.Name))
             {
                 throw new ResolveException($"duplicate CTE name '{cte.Name}'");
@@ -1434,7 +1438,8 @@ public sealed partial class Resolver
         IReadOnlyDictionary<string, CteRef> scope,
         OuterScope? outer)
     {
-        if (stmt.From is not DerivedTableReference { Query: SelectStatement innerSel } dt)
+        // With a column list, t(a, b), the query's own aliases are not the names out here.
+        if (stmt.From is not DerivedTableReference { Query: SelectStatement innerSel, ColumnNames: null } dt)
         {
             return null;
         }
@@ -2398,6 +2403,11 @@ public sealed partial class Resolver
         return (new OffsetFunctionCall(value, offset, kind, def, resultType), resultType);
     }
 
+    /// <summary>Whether <paramref name="select"/> gives one row for each row it reads, from that row alone: none of its
+    /// items has an aggregate, a window function or an UNNEST, those in a subquery aside.</summary>
+    internal static bool IsRowByRow(SelectStatement select) => !select.Items.OfType<ExpressionSelectItem>()
+        .Any(i => HasAggregate(i.Expression) || MentionsWindowFunction(i.Expression) || FindUnnests(i.Expression).Count > 0);
+
     private static bool MentionsWindowFunction(Expression e) => e switch
     {
         WindowFunctionExpression => true,
@@ -2720,7 +2730,7 @@ public sealed partial class Resolver
 
     /// <summary>
     /// A FROM item that unnests a list over the items before it: <c>UNNEST(x) [AS] t[(c)]</c>, and DuckDB's
-    /// <c>(SELECT unnest(x) [AS c]) [AS] t</c> (a SELECT of one unnest and nothing else). Its list, the
+    /// <c>(SELECT unnest(x) [AS c]) [AS] t[(c)]</c> (a SELECT of one unnest and nothing else). Its list, the
     /// table alias and the element column's name; null for any other item.
     /// </summary>
     private static (Expression List, string? Alias, string Column)? LateralUnnest(FromClause from) => from switch
@@ -2734,7 +2744,10 @@ public sealed partial class Resolver
                 Items: [ExpressionSelectItem { Expression: FunctionCallExpression { FunctionName: "unnest", Arguments: [var list], IsStar: false } } item],
             },
             Alias: var alias,
-        } => (list, alias, item is ExpressionSelectItem { Alias: { } column } ? column : "unnest"),
+            ColumnNames: var names,
+        } => names is { Count: > 1 }
+            ? throw new ResolveException($"'{alias}' names {names.Count} columns, its query has 1")
+            : (list, alias, names is [var name] ? name : item is ExpressionSelectItem { Alias: { } column } ? column : "unnest"),
         _ => null,
     };
 
@@ -3041,10 +3054,7 @@ public sealed partial class Resolver
 
     private LogicalPlan ResolveJoin(JoinClause join, IReadOnlyDictionary<string, CteRef> cteScope, OuterScope? outer)
     {
-        // An UNNEST on the left reads nothing before it: an inner join unnests it over the right (a flat-map,
-        // no join state); any other join reads it as a constant relation.
-        if (LateralUnnest(join.Right) is not null
-            || (LateralUnnest(join.Left) is not null && join.Type == JoinType.Inner && join.UsingColumns is null))
+        if (LateralUnnest(join.Right) is not null)
         {
             return ResolveUnnestJoin(join, cteScope, outer);
         }
@@ -3052,6 +3062,13 @@ public sealed partial class Resolver
         if (join.Right is DerivedTableReference { Lateral: true } lateral)
         {
             return ResolveLateralJoin(join, lateral, cteScope, outer);
+        }
+
+        // An UNNEST on the left reads nothing before it: an inner join unnests it over the right (a flat-map,
+        // no join state), which must not read it; any other join reads it as a constant relation.
+        if (LateralUnnest(join.Left) is not null && join.Type == JoinType.Inner && join.UsingColumns is null)
+        {
+            return ResolveUnnestJoin(join, cteScope, outer);
         }
 
         var left = ResolveFrom(join.Left, cteScope, outer);

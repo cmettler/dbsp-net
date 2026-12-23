@@ -351,12 +351,14 @@ internal sealed class PerRound
         var boolean = new SqlBooleanType(false);
         ResolvedExpression Literal(long value) => new ResolvedLiteral(LiteralKind.Integer, value, rankType);
         ResolvedExpression keep = new ResolvedBinary(BinaryOperator.Greater, rank, Literal(offset.Value), boolean);
-        if (limit is { } count)
+
+        // A LIMIT past the last rank there can be is none.
+        if (limit is { } count && count <= long.MaxValue - offset.Value)
         {
             keep = new ResolvedBinary(
                 BinaryOperator.And,
                 keep,
-                new ResolvedBinary(BinaryOperator.LessEqual, rank, Literal(checked(offset.Value + count)), boolean),
+                new ResolvedBinary(BinaryOperator.LessEqual, rank, Literal(offset.Value + count), boolean),
                 boolean);
         }
 

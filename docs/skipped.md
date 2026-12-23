@@ -453,9 +453,9 @@ reflect that shape, not a backlog.
   standard — it's a distinct internal builtin, not a `CONCAT` desugar.
   Supported on both compiler paths.
 - `ROW(...)` and `ARRAY[...]` constructors — **implemented** (2026-12): `ARRAY[…]` is a LIST
-  literal (4d); `ROW(a, b)` is DuckDB's TUPLE, a STRUCT whose fields have no names, which casts
-  to a STRUCT by position (5b2). A TUPLE does not unify with a named STRUCT in `=`, `UNION` or
-  a list literal, where DuckDB's does.
+  literal (4d); `ROW(a, b)` is DuckDB's TUPLE, a STRUCT whose fields have no names, which casts to
+  a STRUCT by position (5b2), and `TUPLE(INT, VARCHAR)` is its type. A TUPLE does not unify with a
+  named STRUCT in `=`, `UNION` or a list literal, where DuckDB's does.
 - **[P2]** Exponentiation operator `**` / `^`. `POWER(x, y)` exists.
 - **[P2]** Bitwise operators (`&`, `|`, `^`, `<<`, `>>`, `~`).
 - **[P2]** `OVERLAPS`, `ALL` / `ANY` / `SOME` quantifiers.

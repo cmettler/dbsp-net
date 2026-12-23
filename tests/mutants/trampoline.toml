@@ -45,6 +45,15 @@ replace = 'if ((_staged ? next : -next) > _options.MaxRounds)'
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineErrorTests"
 expect  = "killed"
 
+# Rows that cancelled are not in flight.
+[[mutant]]
+id      = "trampoline-limit-counts-nothing"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineOp.cs"
+find    = 'if (Next() == TrampolinePending.None)'
+replace = 'if (_variables.Length == 0)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineTests"
+expect  = "killed"
+
 # Every tick gives results, not only the last.
 [[mutant]]
 id      = "trampoline-results-of-one-tick"
@@ -90,6 +99,58 @@ file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Trampoline.cs"
 find    = '                gives.InFlight(on, rounds);'
 replace = '                _ = rounds;'
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineRunsPbtTests"
+expect  = "killed"
+
+# On several workers: what takes a row back has to be where the row is before both go round.
+[[mutant]]
+id      = "trampoline-start-not-settled"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Trampoline.cs"
+find    = 'i => Settle(builder, CompilePlan(builder, i.Plan, ctx), i.Plan.Schema, ctx)'
+replace = 'i => CompilePlan(builder, i.Plan, ctx)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "trampoline-rounds-not-settled"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Trampoline.cs"
+find    = 'rows.Define(Settle(scope.Inner, CompilePlan(scope.Inner, bodies[0], context), flight, context));'
+replace = 'rows.Define(CompilePlan(scope.Inner, bodies[0], context));'
+tests   = "FullyQualifiedName~ParallelReshardTests.Reshard_RowsKept"
+expect  = "killed"
+
+[[mutant]]
+id      = "trampoline-kept-anywhere-is-settled"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Trampoline.cs"
+find    = 'Settled = place is not ReshardPlacement.Linear };'
+replace = 'Settled = true };'
+tests   = "FullyQualifiedName~ParallelReshardTests.Reshard_RowsKept"
+expect  = "killed"
+
+# A join's result claims its left side's partition, and an aggregate behind it trusts that.
+[[mutant]]
+id      = "reshard-broadcast-left-anywhere"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Trampoline.cs"
+find    = 'ReshardPlacement.Hash hash => new ReshardPlacement.HashOfValue(hash.Of),'
+replace = 'ReshardPlacement.Hash => ReshardPlacement.Anywhere,'
+tests   = "FullyQualifiedName~ParallelReshardTests.Reshard_ThenContinue"
+expect  = "killed"
+
+# An operator in a trampoline knows its files by their names without the prefix: its window store's...
+[[mutant]]
+id      = "reshard-inner-store-forgotten"
+file    = "src/DbspNet.Persistence/ParallelReshard.cs"
+find    = 'if (owner.Operator is IStoreSnapshot store && name == "trace.arrows")'
+replace = 'if (owner.Operator is IStoreSnapshot store && z.Name == "trace.arrows")'
+tests   = "FullyQualifiedName~ParallelReshardTests.Reshard_"
+expect  = "killed"
+
+# ...and the one it reads partition by partition.
+[[mutant]]
+id      = "reshard-inner-order-forgotten"
+file    = "src/DbspNet.Persistence/ParallelReshard.cs"
+find    = '?.OrderFor(name) as Func<StructuralRow, int>'
+replace = '?.OrderFor(z.Name) as Func<StructuralRow, int>'
+tests   = "FullyQualifiedName~LazyPartitionTests"
 expect  = "killed"
 
 # What a branch sees: its rows of one round, and of one wave.
@@ -172,6 +233,32 @@ file    = "src/DbspNet.Sql/Plan/Resolver.Trampoline.cs"
 find    = 'Compare(BinaryOperator.Less, new ResolvedColumn(0, PerRound.RoundType), most)'
 replace = 'Compare(BinaryOperator.LessEqual, new ResolvedColumn(0, PerRound.RoundType), most)'
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineWavesPbtTests|FullyQualifiedName~DbspNet.Tests.Sql.TrampolineErrorTests"
+expect  = "killed"
+
+# The linear mode counts from the change on, not from the start of the run.
+[[mutant]]
+id      = "limit-of-its-own-from-the-change"
+file    = "src/DbspNet.Sql/Plan/Resolver.Trampoline.cs"
+find    = '|| clause.Limit is not null'
+replace = '|| clause.Limit is { Action: RecursionLimitAction.Return }'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineTests"
+expect  = "killed"
+
+# WITH MUTUALLY RECURSIVE a … (WITH MUTUALLY RECURSIVE b …) are two clauses.
+[[mutant]]
+id      = "with-behind-with-takes-its-limit"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'TakeWhile(c => ReferenceEquals(c.Mutual, clause))'
+replace = 'TakeWhile(c => c.Mutual is not null)'
+tests   = "FullyQualifiedName~MutuallyRecursiveTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "topk-behind-a-column-list"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'Query: SelectStatement innerSel, ColumnNames: null } dt)'
+replace = 'Query: SelectStatement innerSel } dt)'
+tests   = "FullyQualifiedName~PartitionedTopKTests"
 expect  = "killed"
 
 # Read from a query around it (docs/design-decorrelation.md, CTEs and recursions).
@@ -316,4 +403,20 @@ file    = "src/DbspNet.Sql/Flummi/FlummiCompiler.Pass.cs"
 find    = 'others += $" AND \"@o\".{Round} = {State}.{Round}";'
 replace = 'others += $" AND \"@o\".{Round} >= 0";'
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.FlummiDuckDbTests|FullyQualifiedName~DbspNet.Tests.Sql.FlummiCompilerTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "flummi-first-loop-is-no-branch"
+file    = "src/DbspNet.Sql/Flummi/FlummiCompiler.cs"
+find    = '_pieces.Where(p => p > 1 || _program.Heads.Contains(p))'
+replace = '_pieces.Where(p => p > 1)'
+tests   = "FullyQualifiedName~FlummiCompilerTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "flummi-sums-the-siblings"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'Any(i => HasAggregate(i.Expression) || MentionsWindowFunction'
+replace = 'Any(i => MentionsWindowFunction'
+tests   = "FullyQualifiedName~FlummiCompilerTests"
 expect  = "killed"

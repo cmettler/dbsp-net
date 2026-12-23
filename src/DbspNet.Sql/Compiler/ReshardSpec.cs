@@ -24,6 +24,11 @@ public abstract record ReshardPlacement
     /// function the exchange in front of the operator uses.</summary>
     public sealed record Hash(Func<StructuralRow, int> Of) : ReshardPlacement;
 
+    /// <summary>As <see cref="Hash"/>, computed from the row under the key of an indexed trace: the operator keeps
+    /// its rows where they arrive, and that is not where its key hashes to (the left side of a broadcast
+    /// join).</summary>
+    public sealed record HashOfValue(Func<StructuralRow, int> Of) : ReshardPlacement;
+
     /// <summary>Gathered: all of it on worker 0.</summary>
     public sealed record Worker0 : ReshardPlacement;
 
@@ -61,7 +66,8 @@ public sealed record ZSetReshardFile(
     : ReshardFile(Name, Placement);
 
 /// <summary>An indexed trace file (<c>trace.arrows</c>, <c>left.arrows</c>, <c>right.arrows</c>);
-/// placement over the key.</summary>
+/// placement over the key, or, of <see cref="ReshardPlacement.HashOfValue"/> and
+/// <see cref="ReshardPlacement.Linear"/>, over each row under it.</summary>
 public sealed record IndexedReshardFile(
     string Name, ReshardPlacement Placement, IIndexedZSetTraceCodec<StructuralRow, StructuralRow, Z64> Codec)
     : ReshardFile(Name, Placement);

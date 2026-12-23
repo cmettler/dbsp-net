@@ -56,11 +56,6 @@ internal interface IColdRowLoader<TRow>
     ValueTask<IColdRows<TRow>?> LoadColdAsync(ISnapshotReader reader, string fileName, CancellationToken cancellationToken);
 }
 
-/// <summary>
-/// An operator whose snapshot file is saved in an order other than its rows' own hash (a
-/// partitioned operator: its partition key's). Re-shard asks, so the files it rewrites keep that
-/// order and the restore after it can stay lazy (docs/design-durable-state.md §1f, increment 7).
-/// </summary>
 /// <summary>An operator that may checkpoint as its window store's own files
 /// (docs/design-bounded-memory.md §3g) rather than as rows: a re-shard reads those back as rows.</summary>
 internal interface IStoreSnapshot
@@ -70,11 +65,25 @@ internal interface IStoreSnapshot
     ValueTask<ZSet<StructuralRow, Z64>?> ReadStoreRowsAsync(Circuit.ISnapshotReader reader, CancellationToken cancellationToken);
 }
 
+/// <summary>
+/// An operator whose snapshot file is saved in an order other than its rows' own hash (a
+/// partitioned operator: its partition key's). Re-shard asks, so the files it rewrites keep that
+/// order and the restore after it can stay lazy (docs/design-durable-state.md §1f, increment 7).
+/// </summary>
 internal interface ISnapshotOrder
 {
     /// <summary>The order hash for <paramref name="fileName"/> — a <c>Func&lt;TRow, int&gt;</c> over the
     /// operator's saved row type — or null for the row's own hash.</summary>
     object? OrderFor(string fileName);
+}
+
+/// <summary>An operator that saves operators of its own, each behind a prefix of the file names (a trampoline): a
+/// re-shard asks the operator whose file it is.</summary>
+internal interface ISnapshotOwner
+{
+    /// <summary>The operator that saves <paramref name="fileName"/>, and what the name begins with before that
+    /// operator's own name for it.</summary>
+    (Circuit.IOperator Operator, string Prefix) OwnerOf(string fileName);
 }
 
 /// <summary>Tags a freshly built snapshot Z-set (one with no trace behind it, as a re-shard writes)
