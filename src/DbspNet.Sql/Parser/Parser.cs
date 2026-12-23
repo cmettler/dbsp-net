@@ -944,6 +944,12 @@ public sealed class Parser
             return ParseMutuallyRecursiveClause();
         }
 
+        if (IsContextualKeyword("trampoline") && PeekAt(1).Kind is TokenKind.Identifier or TokenKind.LParen)
+        {
+            Advance();
+            return ParseTrampolineClause();
+        }
+
         // `WITH RECURSIVE` sets the flag on every CTE in this clause. SQL
         // standard: RECURSIVE permits self-reference; whether a CTE is
         // actually recursive is determined later by inspection.
@@ -972,23 +978,7 @@ public sealed class Parser
     /// </summary>
     private List<CteDefinition> ParseMutuallyRecursiveClause()
     {
-        RecursionLimitOption? limit = null;
-        if (Peek().Kind == TokenKind.LParen)
-        {
-            Advance();
-            limit = ParseRecursionLimitOption();
-            if (Peek().Kind == TokenKind.Comma)
-            {
-                throw Error(
-                    Peek(),
-                    "more than one recursion limit given; give at most one of RECURSION LIMIT, ERROR AT RECURSION LIMIT, " +
-                    "RETURN AT RECURSION LIMIT");
-            }
-
-            Expect(TokenKind.RParen);
-        }
-
-        var clause = new MutuallyRecursiveClause(limit);
+        var clause = new MutuallyRecursiveClause(ParseRecursionLimitClause());
         var bindings = new List<CteDefinition> { ParseMutuallyRecursiveBinding(clause) };
         while (Peek().Kind == TokenKind.Comma)
         {
@@ -998,6 +988,121 @@ public sealed class Parser
 
         return bindings;
     }
+
+    /// <summary>A clause's one recursion limit option, in parentheses, if it has any.</summary>
+    private RecursionLimitOption? ParseRecursionLimitClause()
+    {
+        if (Peek().Kind != TokenKind.LParen)
+        {
+            return null;
+        }
+
+        Advance();
+        var limit = ParseRecursionLimitOption();
+        if (Peek().Kind == TokenKind.Comma)
+        {
+            throw Error(
+                Peek(),
+                "more than one recursion limit given; give at most one of RECURSION LIMIT, ERROR AT RECURSION LIMIT, " +
+                "RETURN AT RECURSION LIMIT");
+        }
+
+        Expect(TokenKind.RParen);
+        return limit;
+    }
+
+    /// <summary>
+    /// The rest of <c>WITH TRAMPOLINE [(option)] name(column [type], …) BRANCH(column) AS (query BRANCH n: query …),
+    /// …</c>. The clause may also hold ordinary CTEs, <c>name AS (query)</c>, as a <c>WITH RECURSIVE</c> clause may.
+    /// </summary>
+    private List<CteDefinition> ParseTrampolineClause()
+    {
+        var limit = ParseRecursionLimitClause();
+        var ctes = new List<CteDefinition>();
+        while (true)
+        {
+            ctes.Add(PeekAt(1).Kind == TokenKind.As ? ParseCteDefinition(recursive: false) : ParseTrampolineDefinition(limit));
+            if (Peek().Kind != TokenKind.Comma)
+            {
+                return ctes;
+            }
+
+            Advance();
+        }
+    }
+
+    private CteDefinition ParseTrampolineDefinition(RecursionLimitOption? limit)
+    {
+        var name = ExpectIdentifier("trampoline name");
+        if (Peek().Kind != TokenKind.LParen)
+        {
+            throw Error(Peek(), $"trampoline '{name}' must name its columns: {name}(b, ...) BRANCH(b) AS (...)");
+        }
+
+        Advance();
+        var columns = new List<TrampolineColumn> { ParseTrampolineColumn() };
+        while (Peek().Kind == TokenKind.Comma)
+        {
+            Advance();
+            columns.Add(ParseTrampolineColumn());
+        }
+
+        Expect(TokenKind.RParen);
+        ExpectContextualKeyword("branch");
+        Expect(TokenKind.LParen);
+        var at = Peek();
+        var branchColumn = ExpectIdentifier("branch column");
+        if (columns.All(c => c.Name != branchColumn))
+        {
+            throw Error(at, $"trampoline '{name}' has no column '{branchColumn}' to branch on");
+        }
+
+        Expect(TokenKind.RParen);
+        Expect(TokenKind.As);
+        Expect(TokenKind.LParen);
+        var initial = ParseQuery();
+        var branches = new List<TrampolineBranch>();
+        while (AtBranch())
+        {
+            Advance();
+            at = Peek();
+            var label = ExpectIntegerLiteral("branch number");
+            if (label < 1)
+            {
+                throw Error(at, "a branch number has to be positive: a row that names branch 0 is a result");
+            }
+
+            if (branches.Any(b => b.Label == label))
+            {
+                throw Error(at, $"trampoline '{name}' has two branches {label}");
+            }
+
+            Expect(TokenKind.Colon);
+            branches.Add(new TrampolineBranch(label, ParseQuery()));
+        }
+
+        if (branches.Count == 0)
+        {
+            throw Error(Peek(), $"trampoline '{name}' has no branch: expected BRANCH 1: query, got {Describe(Peek())}");
+        }
+
+        Expect(TokenKind.RParen);
+        return new CteDefinition(name, initial, Trampoline: new TrampolineClause(columns, branchColumn, branches, limit));
+    }
+
+    private TrampolineColumn ParseTrampolineColumn()
+    {
+        var name = ExpectIdentifier("column name");
+        return new TrampolineColumn(name, Peek().Kind is TokenKind.Comma or TokenKind.RParen ? null : ParseTypeSpec());
+    }
+
+    /// <summary>At <c>BRANCH n:</c>, which ends the query before it. The three tokens together are nothing else in
+    /// SQL, so <c>branch</c> stays an ordinary name everywhere else.</summary>
+    private bool AtBranch() =>
+        IsContextualKeyword("branch") && PeekAt(1).Kind == TokenKind.IntegerLiteral && PeekAt(2).Kind == TokenKind.Colon;
+
+    /// <summary>At a name that can be an alias written without AS.</summary>
+    private bool AtImplicitAlias() => Peek().Kind == TokenKind.Identifier && !AtBranch();
 
     private RecursionLimitOption ParseRecursionLimitOption()
     {
@@ -1120,7 +1225,7 @@ public sealed class Parser
             Advance();
             alias = ExpectIdentifier("column alias");
         }
-        else if (Peek().Kind == TokenKind.Identifier)
+        else if (AtImplicitAlias())
         {
             alias = Advance().Text;
         }
@@ -1270,7 +1375,7 @@ public sealed class Parser
                 Advance();
                 valuesAlias = ExpectIdentifier("VALUES alias");
             }
-            else if (Peek().Kind == TokenKind.Identifier)
+            else if (AtImplicitAlias())
             {
                 valuesAlias = Advance().Text;
             }
@@ -1318,7 +1423,7 @@ public sealed class Parser
                 Advance();
                 derivedAlias = ExpectIdentifier("derived table alias");
             }
-            else if (Peek().Kind == TokenKind.Identifier)
+            else if (AtImplicitAlias())
             {
                 derivedAlias = Advance().Text;
             }
@@ -1345,7 +1450,7 @@ public sealed class Parser
                 Advance();
                 unnestAlias = ExpectIdentifier("UNNEST alias");
             }
-            else if (Peek().Kind == TokenKind.Identifier)
+            else if (AtImplicitAlias())
             {
                 unnestAlias = Advance().Text;
             }
@@ -1383,7 +1488,7 @@ public sealed class Parser
             Advance();
             alias = ExpectIdentifier("table alias");
         }
-        else if (Peek().Kind == TokenKind.Identifier)
+        else if (AtImplicitAlias())
         {
             alias = Advance().Text;
         }
@@ -1460,7 +1565,7 @@ public sealed class Parser
             Advance();
             alias = ExpectIdentifier("table alias");
         }
-        else if (Peek().Kind == TokenKind.Identifier)
+        else if (AtImplicitAlias())
         {
             alias = Advance().Text;
         }

@@ -54,6 +54,12 @@ public interface ISnapshotWriter
     /// the returned <see cref="ISequentialFile"/>.
     /// </summary>
     ValueTask<ISequentialFile> CreateAsync(string filename, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// This writer for a part of the operator that saves itself (an operator of a circuit it owns): every
+    /// file it creates is this writer's, its name behind <paramref name="prefix"/>.
+    /// </summary>
+    ISnapshotWriter Scoped(string prefix) => new ScopedSnapshotWriter(this, prefix);
 }
 
 /// <summary>
@@ -69,4 +75,24 @@ public interface ISnapshotReader
 
     /// <summary>True if a file with the given name exists in this snapshot.</summary>
     ValueTask<bool> ExistsAsync(string filename, CancellationToken cancellationToken = default);
+
+    /// <summary>The mirror of <see cref="ISnapshotWriter.Scoped"/>.</summary>
+    ISnapshotReader Scoped(string prefix) => new ScopedSnapshotReader(this, prefix);
+}
+
+/// <summary><see cref="ISnapshotWriter.Scoped"/> over any writer.</summary>
+internal sealed class ScopedSnapshotWriter(ISnapshotWriter writer, string prefix) : ISnapshotWriter
+{
+    public ValueTask<ISequentialFile> CreateAsync(string filename, CancellationToken cancellationToken = default) =>
+        writer.CreateAsync(prefix + filename, cancellationToken);
+}
+
+/// <summary><see cref="ISnapshotReader.Scoped"/> over any reader.</summary>
+internal sealed class ScopedSnapshotReader(ISnapshotReader reader, string prefix) : ISnapshotReader
+{
+    public ValueTask<IRandomAccessFile> OpenReadAsync(string filename, CancellationToken cancellationToken = default) =>
+        reader.OpenReadAsync(prefix + filename, cancellationToken);
+
+    public ValueTask<bool> ExistsAsync(string filename, CancellationToken cancellationToken = default) =>
+        reader.ExistsAsync(prefix + filename, cancellationToken);
 }

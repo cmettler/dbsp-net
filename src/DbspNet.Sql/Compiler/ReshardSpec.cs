@@ -109,6 +109,24 @@ internal sealed class ReshardRecorder
     public void RecordUnsupported(CircuitBuilder builder, int mark, string why) =>
         Record(builder, mark, why);
 
+    /// <summary>
+    /// Record the one operator added since <paramref name="mark"/> as the owner of a circuit whose operators
+    /// <paramref name="inner"/> recorded: its files are theirs, each behind its operator's
+    /// <paramref name="prefix"/> (a trampoline, docs/design-trampoline.md).
+    /// </summary>
+    public void RecordInner(CircuitBuilder builder, int mark, ReshardRecorder inner, Func<int, string> prefix)
+    {
+        var files = new List<ReshardFile>();
+        string? unsupported = null;
+        foreach (var (index, spec) in inner.Specs.OrderBy(s => s.Key))
+        {
+            unsupported ??= spec.Unsupported is { } why ? $"{spec.OperatorType} in it: {why}" : null;
+            files.AddRange(spec.Files.Select(f => f with { Name = prefix(index) + f.Name }));
+        }
+
+        Record(builder, mark, unsupported, [.. files]);
+    }
+
     private void Record(CircuitBuilder builder, int mark, string? unsupported, params ReshardFile?[] files)
     {
         if (!Active)

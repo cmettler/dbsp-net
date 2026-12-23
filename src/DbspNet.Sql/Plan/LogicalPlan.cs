@@ -110,7 +110,8 @@ public sealed class RecursiveRelation
 /// </remarks>
 public sealed class RecursiveLoop
 {
-    public RecursiveLoop(IReadOnlyList<RecursiveRelation> relations, int? rounds = null, int? errorLimit = null)
+    public RecursiveLoop(
+        IReadOnlyList<RecursiveRelation> relations, int? rounds = null, int? errorLimit = null, TrampolineLoop? trampoline = null)
     {
         ArgumentNullException.ThrowIfNull(relations);
         if (relations.Count == 0)
@@ -131,7 +132,12 @@ public sealed class RecursiveLoop
         Relations = relations;
         Rounds = rounds;
         ErrorLimit = errorLimit;
+        Trampoline = trampoline;
     }
+
+    /// <summary>What makes the loop a trampoline (docs/design-trampoline.md), so that it can run as one; null for a
+    /// recursion that needs the nested circuit. Read as a recursion, it means the same.</summary>
+    public TrampolineLoop? Trampoline { get; }
 
     /// <summary>The relations, in the order an iteration updates them.</summary>
     public IReadOnlyList<RecursiveRelation> Relations { get; }
@@ -156,6 +162,18 @@ public sealed class RecursiveLoop
         return -1;
     }
 }
+
+/// <summary>
+/// A <see cref="RecursiveLoop"/> that is a trampoline (docs/design-trampoline.md): its first relation holds the rows
+/// in flight, a multiset, and is the only one its bodies read; the others are results.
+/// </summary>
+/// <param name="Staged">
+/// Whether the first column of the rows in flight is the round, a BIGINT from 0 that every way round the loop
+/// raises: then the bodies may hold any operator. Without, they are linear in the rows in flight.
+/// </param>
+/// <param name="MaxRounds">The rounds of the branches after which rows still in flight are an error; null for the
+/// global recursion limit.</param>
+public sealed record TrampolineLoop(bool Staged, int? MaxRounds = null);
 
 /// <summary>
 /// The value of relation <see cref="Index"/> of <see cref="Loop"/> at the end of the loop: the plan

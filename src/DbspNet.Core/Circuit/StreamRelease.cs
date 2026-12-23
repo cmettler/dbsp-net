@@ -5,6 +5,13 @@ using System.Reflection;
 
 namespace DbspNet.Core.Circuit;
 
+/// <summary>
+/// A connection into a circuit an operator owns and steps itself (docs/design-trampoline.md): the walk over
+/// an operator's fields stops here, as it does at a <see cref="RootCircuit"/>, since the streams behind it
+/// are the inner circuit's to release.
+/// </summary>
+internal interface IInnerCircuitPort;
+
 /// <summary>A stream as the release planner sees it (docs/design-bounded-memory.md §3b).</summary>
 internal interface IReleasableStream
 {
@@ -282,7 +289,7 @@ internal static class StreamRelease
             return;
         }
 
-        if (depth > 0 && (state.Ops.Contains(o) || o is RootCircuit))
+        if (depth > 0 && (state.Ops.Contains(o) || o is RootCircuit or IInnerCircuitPort))
         {
             return;
         }

@@ -1,6 +1,7 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using System.Collections.Generic;
+using System.Linq;
 
 namespace DbspNet.Sql.Parser.Ast;
 
@@ -174,12 +175,43 @@ public sealed record SetOpQuery(
 /// The <c>WITH MUTUALLY RECURSIVE</c> clause the binding belongs to, the same for every binding of
 /// the clause; null for every other CTE.
 /// </param>
+/// <param name="Trampoline">
+/// The rest of a trampoline (<c>WITH TRAMPOLINE</c>), whose initial query is <paramref name="Query"/>; null for
+/// every other CTE.
+/// </param>
 public sealed record CteDefinition(
     string Name,
     SqlQuery Query,
     bool IsRecursive = false,
     IReadOnlyList<CteColumn>? Columns = null,
-    MutuallyRecursiveClause? Mutual = null);
+    MutuallyRecursiveClause? Mutual = null,
+    TrampolineClause? Trampoline = null)
+{
+    /// <summary>Every query of the definition: its body, and a trampoline's branches.</summary>
+    public IEnumerable<SqlQuery> Queries => Trampoline is null ? [Query] : [Query, .. Trampoline.Branches.Select(b => b.Query)];
+}
+
+/// <summary>
+/// The columns, the branch column and the branches of <c>name(b, …) BRANCH(b) AS (q0 BRANCH 1: q1 …)</c>
+/// (Lambrecht, Birler, Grust, Neumann, CIDR 2025): each row of the working table goes to the branch its branch
+/// column names, and a row that names branch 0 is a result.
+/// </summary>
+/// <param name="Columns">The columns, each with a type or, where none is given, the type the queries give it.</param>
+/// <param name="BranchColumn">The column that names the branch.</param>
+/// <param name="Branches">The branches, in the order written.</param>
+/// <param name="Limit">The recursion limit option, as a <c>WITH MUTUALLY RECURSIVE</c> clause has it, counting
+/// rounds of the branches.</param>
+public sealed record TrampolineClause(
+    IReadOnlyList<TrampolineColumn> Columns,
+    string BranchColumn,
+    IReadOnlyList<TrampolineBranch> Branches,
+    RecursionLimitOption? Limit);
+
+/// <summary>A column of a trampoline: a name and, optionally, a type.</summary>
+public sealed record TrampolineColumn(string Name, SqlTypeSpec? Type);
+
+/// <summary>A branch of a trampoline: <c>BRANCH label: query</c>.</summary>
+public sealed record TrampolineBranch(int Label, SqlQuery Query);
 
 /// <summary>One declared column of a <c>WITH MUTUALLY RECURSIVE</c> binding: a name and a type.</summary>
 public sealed record CteColumn(string Name, SqlTypeSpec Type);

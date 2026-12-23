@@ -277,6 +277,25 @@ public sealed class RootCircuit
     /// </summary>
     public static RootCircuit Build(Action<CircuitBuilder> configure) => Build(configure, parallel: null);
 
+    // The circuit whose operator owns and steps this one (BuildInner); null for a circuit of its own.
+    private RootCircuit? _owner;
+
+    /// <summary>
+    /// Build a circuit that an operator of this one owns and steps, any number of times within a step of its
+    /// own (a trampoline, docs/design-trampoline.md). It is one of the owner's workers' circuits: its
+    /// exchanges share <paramref name="parallel"/>'s coordinators, it shares the owner's pressure relief,
+    /// and a failure in it is the owner's to report.
+    /// </summary>
+    internal RootCircuit BuildInner(Action<CircuitBuilder> configure, ParallelBuildContext? parallel)
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        var circuit = new RootCircuit { _owner = this, _relief = _relief, IsReplica = true };
+        circuit.Progress = new WorkerProgress(circuit, parallel?.WorkerId ?? 0);
+        circuit._self = [circuit];
+        configure(new CircuitBuilder(circuit, parallel));
+        return circuit;
+    }
+
     /// <summary>
     /// Build a circuit replica for a <see cref="ParallelCircuit"/>, threading the
     /// per-replica <paramref name="parallel"/> context so the builder can wire
@@ -504,13 +523,22 @@ public sealed class RootCircuit
 
     // High pressure's push (docs/design-bounded-memory.md §5.28): the traces this circuit's operators
     // left managed levels in, frozen at an operator boundary once per pressure epoch.
-    private readonly PressureRelief _relief = new();
+    // An inner circuit shares its owner's, so a worker waiting in either relieves both.
+    private PressureRelief _relief = new();
 
     /// <summary>This circuit's pressure relief (tests).</summary>
     internal PressureRelief Relief => _relief;
 
     private void StepOperators()
     {
+        if (_owner is not null)
+        {
+            // Within a step of the owner, on its thread: its relief is current, and its operator keeps
+            // what the diagnostics count.
+            StepOperatorsCore();
+            return;
+        }
+
         var outerRelief = PressureRelief.Current;
         PressureRelief.Current = _relief;
         try
@@ -550,6 +578,7 @@ public sealed class RootCircuit
             : null;
         first?.QueueInputs();
         var outerFirst = StreamRelease.CurrentFirstTick;
+        var outerOp = StreamRelease.CurrentOp;
         if (release)
         {
             StreamRelease.CurrentFirstTick = first;
@@ -565,7 +594,7 @@ public sealed class RootCircuit
                     StreamRelease.CurrentOp = i;
                 }
 
-                if (StepSpillProfile.Enabled)
+                if (StepSpillProfile.Enabled && _owner is null)
                 {
                     StepSpillProfile.CurrentOp = i;
                 }
@@ -601,7 +630,7 @@ public sealed class RootCircuit
         {
             if (release)
             {
-                StreamRelease.CurrentOp = -1;
+                StreamRelease.CurrentOp = outerOp;
                 StreamRelease.CurrentFirstTick = outerFirst;
             }
         }

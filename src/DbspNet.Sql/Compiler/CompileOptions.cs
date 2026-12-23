@@ -287,6 +287,16 @@ public sealed record CompileOptions
     /// <summary>A <see cref="RecursionLimit"/> that never stops a recursion.</summary>
     public const int NoRecursionLimit = int.MaxValue;
 
+    /// <summary>
+    /// How many rows in flight one tick of a trampoline takes at most, if its branches treat rows one by one
+    /// (docs/design-trampoline.md, Memory): with more in flight it follows some to their end first.
+    /// </summary>
+    public int TrampolineTickRows { get; init; } = 1 << 16;
+
+    /// <summary>Run trampolines on the nested circuit, as the recursion they are equivalent to: the other
+    /// implementation, for tests and measurements.</summary>
+    internal bool TrampolinesAsRecursion { get; init; }
+
     /// <summary>The limit a compile under these options gives each recursive CTE.</summary>
     internal int ResolvedRecursionLimit =>
         RecursionLimit ?? DbspNet.Core.Configuration.DbspNetSettings.Current.RecursionLimit ?? NoRecursionLimit;

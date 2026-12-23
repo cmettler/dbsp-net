@@ -1,0 +1,467 @@
+// Copyright (c) clast-project. All rights reserved.
+// Licensed under the MIT License. See LICENSE in the project root for license information.
+using CsCheck;
+using DbspNet.Core.Algebra;
+using DbspNet.Core.Collections;
+using DbspNet.Sql.Compiler;
+using DbspNet.Sql.Optimizer;
+using DbspNet.Sql.Plan;
+using DbspNet.Tests.Sql;
+
+namespace DbspNet.Tests.EndToEnd;
+
+/// <summary>
+/// Trampolines over random steps of inserts and deletes: after every step the sum of the outputs is what the
+/// definition gives over the tables as they stand (<see cref="TrampolineHarness.ByDefinition"/>), however the
+/// trampoline runs: linear, in small blocks, in rounds, or on the nested circuit as the recursion it is equivalent to.
+/// </summary>
+public class TrampolinePbtTests
+{
+    /// <summary>Programs whose branches treat rows one by one.</summary>
+    public static TheoryData<string, string> Linear => new()
+    {
+        {
+            "gcd",
+            """
+            WITH TRAMPOLINE g(b, id, x, y) BRANCH(b) AS (
+              SELECT 1, id, COALESCE(x, 0), COALESCE(y, 0) FROM t
+              BRANCH 1: SELECT CASE WHEN y = 0 THEN 0 ELSE 1 END, id, CASE WHEN y = 0 THEN x ELSE y END,
+                               CASE WHEN y = 0 THEN 0 ELSE x % y END FROM g)
+            SELECT * FROM g
+            """
+        },
+        {
+            "walk",
+            """
+            WITH TRAMPOLINE w(b, n, start, at) BRANCH(b) AS (
+              SELECT 1, 3, id, x FROM t
+              BRANCH 1: SELECT CASE WHEN w.n > 1 THEN 1 ELSE 0 END, w.n - 1, w.start, e.dst FROM w JOIN e ON w.at = e.src)
+            SELECT * FROM w
+            """
+        },
+        {
+            // Two states, each with a lookup of its own; the rows change places.
+            "two-lookups",
+            """
+            WITH TRAMPOLINE w(b, n, at) BRANCH(b) AS (
+              SELECT id % 3, 4, x FROM t
+              BRANCH 1: SELECT CASE WHEN w.n = 0 THEN 0 ELSE 2 END, w.n - 1, e.dst FROM w JOIN e ON w.at = e.src
+              BRANCH 2: SELECT 1, w.n - 1, f.v FROM w JOIN f ON w.at = f.k WHERE w.n > 0)
+            SELECT * FROM w
+            """
+        },
+        {
+            "one-lookup-twice",
+            """
+            WITH TRAMPOLINE w(b, n, x, y) BRANCH(b) AS (
+              SELECT 1, 3, x, y FROM t
+              BRANCH 1: SELECT CASE WHEN w.n <= 1 THEN 0 ELSE 1 END, w.n - 1, a.dst, c.dst
+                        FROM w JOIN e a ON w.x = a.src JOIN e c ON w.y = c.src)
+            SELECT * FROM w
+            """
+        },
+        {
+            // Both polarities of a lookup, of the same table too.
+            "semi-and-anti",
+            """
+            WITH TRAMPOLINE w(b, n, at) BRANCH(b) AS (
+              SELECT 1, 3, src FROM e
+              BRANCH 1: SELECT 1, w.n - 1, e.dst FROM w JOIN e ON w.at = e.src
+                          WHERE w.n > 0 AND NOT EXISTS (SELECT 1 FROM f WHERE f.k = e.dst)
+                        UNION ALL
+                        SELECT 0, w.n, w.at FROM w WHERE EXISTS (SELECT 1 FROM f WHERE f.v = w.at))
+            SELECT * FROM w
+            """
+        },
+        {
+            "not-in",
+            """
+            WITH TRAMPOLINE w(b, n, at) BRANCH(b) AS (
+              SELECT 1, 3, src FROM e
+              BRANCH 1: SELECT CASE WHEN w.n > 0 THEN 1 ELSE 0 END, w.n - 1, e.dst FROM w JOIN e ON w.at = e.src
+                          WHERE e.dst NOT IN (SELECT k FROM f))
+            SELECT * FROM w
+            """
+        },
+        {
+            // What the branches read is a query itself, an aggregate among them.
+            "derived-lookup",
+            """
+            WITH TRAMPOLINE w(b, n, at) BRANCH(b) AS (
+              SELECT 1, 3, x FROM t
+              BRANCH 1: SELECT CASE WHEN w.n > 0 THEN 1 ELSE 0 END, w.n - 1, m.dst
+                        FROM w JOIN (SELECT src, MAX(dst) AS dst FROM e GROUP BY src) m ON w.at = m.src)
+            SELECT * FROM w
+            """
+        },
+        {
+            // Ends only where no cycle is reached: a row taken back must not stay because a new edge, out of
+            // reach now, leads back to it.
+            "reached",
+            """
+            WITH TRAMPOLINE w(b, at) BRANCH(b) AS (
+              SELECT 1, id FROM t
+              BRANCH 1: SELECT 0, at FROM w UNION ALL SELECT 1, e.dst FROM w JOIN e ON w.at = e.src)
+            SELECT * FROM w
+            """
+        },
+        {
+            // The same where a row of a table ends the way, not begins it.
+            "until-stopped",
+            """
+            WITH TRAMPOLINE w(b, at) BRANCH(b) AS (
+              SELECT 1, id FROM t
+              BRANCH 1: SELECT 0, at FROM w
+                        UNION ALL
+                        SELECT 1, (at + 1) % 5 FROM w WHERE NOT EXISTS (SELECT 1 FROM f WHERE f.k = w.at))
+            SELECT * FROM w
+            """
+        },
+        {
+            // The old and the new graph are acyclic, both together are not.
+            "ranked-paths",
+            """
+            WITH TRAMPOLINE w(b, at) BRANCH(b) AS (
+              SELECT DISTINCT 1, src FROM e
+              BRANCH 1: SELECT 0, at FROM w
+                        UNION ALL
+                        SELECT 1, up.dst FROM w JOIN (
+                          SELECT DISTINCT e.src, e.dst FROM e
+                          JOIN (SELECT k, MAX(v) AS v FROM f GROUP BY k) a ON a.k = e.src
+                          JOIN (SELECT k, MAX(v) AS v FROM f GROUP BY k) b ON b.k = e.dst WHERE b.v > a.v) up
+                        ON w.at = up.src)
+            SELECT * FROM w
+            """
+        },
+        {
+            "unnest",
+            """
+            WITH TRAMPOLINE w(b, n, at) BRANCH(b) AS (
+              SELECT 1, 2, x FROM t
+              BRANCH 1: SELECT CASE WHEN w.n > 0 THEN 1 ELSE 0 END, w.n - 1, u.v FROM w, UNNEST([w.at, w.at + w.n]) AS u(v))
+            SELECT * FROM w
+            """
+        },
+        {
+            // A label no branch has, and none, end a row without a result.
+            "labels",
+            """
+            WITH TRAMPOLINE w(b, n, v) BRANCH(b) AS (
+              SELECT y, 4, id FROM t
+              BRANCH 2: SELECT v % 3, n - 1, v + 1 FROM w WHERE n > 0
+              BRANCH 1: SELECT CASE WHEN v = 2 THEN NULL ELSE 2 END, n - 1, v FROM w WHERE n > 0)
+            SELECT * FROM w
+            """
+        },
+    };
+
+    /// <summary>Programs with a branch that looks at several rows of a round.</summary>
+    public static TheoryData<string, string> InRounds => new()
+    {
+        {
+            "least-label",
+            """
+            WITH TRAMPOLINE w(b, n, v, l) BRANCH(b) AS (
+              SELECT DISTINCT 1, 0, src, src FROM e
+              BRANCH 1: SELECT CASE WHEN n >= 3 THEN 0 ELSE 1 END, n + 1, v, MIN(l)
+                        FROM (SELECT n, v, l FROM w UNION ALL SELECT w.n, e.dst, w.l FROM w JOIN e ON w.v = e.src) c GROUP BY n, v)
+            SELECT * FROM w
+            """
+        },
+        {
+            // A global aggregate, its input filtered away in some rounds.
+            "gather",
+            """
+            WITH TRAMPOLINE w(b, n, v, c) BRANCH(b) AS (
+              SELECT 1, id, x, 0 FROM t
+              BRANCH 1: SELECT 2, MAX(n), CAST(SUM(v) AS INT), CAST(COUNT(*) AS INT) FROM w WHERE v > 1
+              BRANCH 2: SELECT CASE WHEN c > 0 THEN 0 ELSE 1 END, n, v, c FROM w WHERE n IS NOT NULL OR c > 0
+                        UNION ALL SELECT 0, NULL, NULL, c FROM w WHERE n IS NULL)
+            SELECT * FROM w
+            """
+        },
+        {
+            // Rows of runs of different lengths arrive in different rounds.
+            "late-arrivals",
+            """
+            WITH TRAMPOLINE w(b, n, v) BRANCH(b) AS (
+              SELECT 1, id % 3, x FROM t
+              BRANCH 1: SELECT CASE WHEN n > 0 THEN 1 ELSE 2 END, n - 1, v FROM w
+              BRANCH 2: SELECT 0, CAST(COUNT(*) AS INT), v FROM w GROUP BY v HAVING COUNT(*) > 0)
+            SELECT * FROM w
+            """
+        },
+        {
+            "windows",
+            """
+            WITH TRAMPOLINE w(b, n, g, v) BRANCH(b) AS (
+              SELECT 1, 2, id % 2, x FROM t
+              BRANCH 1: SELECT 2, n, g, CAST(ROW_NUMBER() OVER (PARTITION BY g ORDER BY v, n) AS INT) FROM w
+              BRANCH 2: SELECT CASE WHEN n > 0 THEN 1 ELSE 0 END, n - 1, v % 2, CAST(SUM(v) OVER (PARTITION BY g) AS INT) FROM w)
+            SELECT * FROM w
+            """
+        },
+        {
+            "lag",
+            """
+            WITH TRAMPOLINE w(b, n, id, v) BRANCH(b) AS (
+              SELECT 1, 2, id, x FROM t
+              BRANCH 1: SELECT CASE WHEN n > 0 THEN 1 ELSE 0 END, n - 1, id, LAG(v) OVER (ORDER BY id, v) FROM w)
+            SELECT * FROM w
+            """
+        },
+        {
+            "top-k",
+            """
+            WITH TRAMPOLINE w(b, n, v) BRANCH(b) AS (
+              SELECT 1, 2, x FROM t
+              BRANCH 1: SELECT CASE WHEN w.n > 0 THEN 1 ELSE 0 END, w.n - 1, e.dst
+                        FROM (SELECT n, v FROM w ORDER BY v, n LIMIT 2) w JOIN e ON w.v = e.src)
+            SELECT * FROM w
+            """
+        },
+        {
+            "self-join",
+            """
+            WITH TRAMPOLINE w(b, n, x, y) BRANCH(b) AS (
+              SELECT 1, 2, src, dst FROM e
+              BRANCH 1: SELECT DISTINCT CASE WHEN a.n > 0 THEN 1 ELSE 0 END, a.n - 1, a.x, c.y FROM w a JOIN w c ON a.y = c.x)
+            SELECT * FROM w
+            """
+        },
+        {
+            "set-operations",
+            """
+            WITH TRAMPOLINE w(b, n, v) BRANCH(b) AS (
+              SELECT id % 3, 3, x FROM t
+              BRANCH 1: SELECT 2, n - 1, v FROM w WHERE n > 0 UNION SELECT 2, 0, v FROM f
+              BRANCH 2: SELECT * FROM (SELECT 1, n, v FROM w WHERE n > 0 EXCEPT SELECT 1, 2, v FROM f) a
+                        UNION ALL SELECT * FROM (SELECT 0, 0, v FROM w INTERSECT SELECT 0, 0, k FROM f) b)
+            SELECT * FROM w
+            """
+        },
+        {
+            "not-exists-in-the-round",
+            """
+            WITH TRAMPOLINE w(b, n, x, y) BRANCH(b) AS (
+              SELECT 1, 3, src, dst FROM e
+              BRANCH 1: SELECT CASE WHEN n > 0 THEN 1 ELSE 0 END, n - 1, x, y FROM w WHERE NOT EXISTS (SELECT 1 FROM w o WHERE o.x = w.y)
+                        UNION ALL SELECT 0, n, x, y FROM w WHERE x IN (SELECT y FROM w))
+            SELECT * FROM w
+            """
+        },
+        {
+            "scalar-of-the-round",
+            """
+            WITH TRAMPOLINE w(b, n, v) BRANCH(b) AS (
+              SELECT 1, 3, x FROM t
+              BRANCH 1: SELECT CASE WHEN n > 0 THEN 1 ELSE 0 END, n - 1, v - (SELECT MIN(v) FROM w) FROM w WHERE v < (SELECT MAX(v) FROM w) + n)
+            SELECT * FROM w
+            """
+        },
+        {
+            "correlated-in-the-round",
+            """
+            WITH TRAMPOLINE w(b, n, x, y) BRANCH(b) AS (
+              SELECT 1, 2, src, dst FROM e
+              BRANCH 1: SELECT CASE WHEN n > 0 THEN 1 ELSE 0 END, n - 1, x, (SELECT MAX(o.y) FROM w o WHERE o.x = w.y) FROM w)
+            SELECT * FROM w
+            """
+        },
+        {
+            "scalar-of-a-table",
+            """
+            WITH TRAMPOLINE w(b, n, v) BRANCH(b) AS (
+              SELECT 1, 3, x FROM t
+              BRANCH 1: SELECT CASE WHEN n > 0 THEN 1 ELSE 0 END, n - 1, v + (SELECT COUNT(*) FROM f WHERE f.k = w.v) FROM w)
+            SELECT * FROM w
+            """
+        },
+        {
+            "outer-joins",
+            """
+            WITH TRAMPOLINE w(b, n, x, y) BRANCH(b) AS (
+              SELECT id % 4, 3, x, y FROM t
+              BRANCH 1: SELECT 2, w.n - 1, w.x, f.v FROM w LEFT JOIN f ON w.y = f.k
+              BRANCH 2: SELECT CASE WHEN w.n > 0 THEN 3 ELSE 0 END, w.n - 1, f.k, w.y FROM w RIGHT JOIN f ON w.x = f.v
+              BRANCH 3: SELECT CASE WHEN w.n > 0 THEN 1 ELSE 0 END, COALESCE(w.n, 0) - 1, w.x, f.v FROM w FULL JOIN f ON w.x = f.k)
+            SELECT * FROM w
+            """
+        },
+        {
+            // Queries of a branch that do not read the round are given once for each round that reaches it.
+            "beside-the-round",
+            """
+            WITH TRAMPOLINE w(b, n, v) BRANCH(b) AS (
+              SELECT 1, id % 3, x FROM t
+              BRANCH 1: SELECT CASE WHEN n > 0 THEN 1 ELSE 2 END, n - 1, v FROM w
+              BRANCH 2: SELECT 0, k, v FROM f UNION ALL SELECT 0, -7, CAST(COUNT(*) AS INT) FROM e)
+            SELECT * FROM w
+            """
+        },
+        {
+            "constant-branch",
+            """
+            WITH TRAMPOLINE w(b, n) BRANCH(b) AS (
+              SELECT x, y FROM t
+              BRANCH 1: SELECT 2, 7
+              BRANCH 2: SELECT 0, n FROM w
+              BRANCH 3: SELECT v.a, v.c FROM (VALUES (1, 1), (2, 5), (0, 9)) v(a, c))
+            SELECT * FROM w
+            """
+        },
+        {
+            "cte-in-a-branch",
+            """
+            WITH TRAMPOLINE w(b, n, x, y) BRANCH(b) AS (
+              SELECT 1, 2, src, dst FROM e
+              BRANCH 1: WITH c AS (SELECT n, x, MAX(y) AS y FROM w GROUP BY n, x)
+                        SELECT CASE WHEN a.n > 0 THEN 1 ELSE 0 END, a.n - 1, a.x, d.y FROM c a JOIN c d ON a.y = d.x)
+            SELECT * FROM w
+            """
+        },
+        {
+            "tables-against-the-round",
+            """
+            WITH TRAMPOLINE w(b, n, v) BRANCH(b) AS (
+              SELECT 1, 2, x FROM t
+              BRANCH 1: SELECT 2, 1, e.dst FROM e WHERE e.src IN (SELECT v FROM w)
+              BRANCH 2: SELECT 0, 0, e.dst FROM e WHERE e.src NOT IN (SELECT v FROM w))
+            SELECT * FROM w
+            """
+        },
+        {
+            "values-once",
+            """
+            WITH TRAMPOLINE (RETURN AT RECURSION LIMIT 3) w(b, start, at) BRANCH(b) AS (
+              SELECT 1, id, x FROM t
+              BRANCH 1: SELECT 0, start, at FROM w UNION ALL SELECT 1, w.start, e.dst FROM w JOIN e ON w.at = e.src)
+            SELECT * FROM w
+            """
+        },
+    };
+
+    [Theory]
+    [MemberData(nameof(Linear))]
+    public void Linear_EveryStep_IsTheDefinition(string name, string query)
+    {
+        Assert.False(Assert.Single(TrampolineHarness.Loops(TrampolineHarness.Resolve(query))).Trampoline!.Staged, name);
+        Check(query, linear: true);
+    }
+
+    [Theory]
+    [MemberData(nameof(InRounds))]
+    public void InRounds_EveryStep_IsTheDefinition(string name, string query)
+    {
+        Assert.True(Assert.Single(TrampolineHarness.Loops(TrampolineHarness.Resolve(query))).Trampoline!.Staged, name);
+        Check(query, linear: false, asRecursion: name is not ("windows" or "lag" or "top-k"));
+    }
+
+    private sealed record Way(string Name, Func<string, LogicalPlan> Plan, CompileOptions Options);
+
+    private static List<Way> Ways(bool linear, bool asRecursion)
+    {
+        LogicalPlan Own(string q) => TrampolineHarness.Resolve(q);
+        LogicalPlan Optimized(string q) => PlanOptimizer.Optimize(Own(q));
+        List<Way> ways =
+        [
+            new("own mode", Own, new CompileOptions()),
+            new("own mode, structural", Own, new CompileOptions { ShareArrangements = true }),
+            new("own mode, optimized", Optimized, new CompileOptions()),
+            new("own mode, spine", Optimized, new CompileOptions { TraceFamily = TraceFamily.Spine }),
+        ];
+        if (asRecursion)
+        {
+            ways.Add(new("recursion", Own, new CompileOptions { TrampolinesAsRecursion = true }));
+        }
+
+        if (linear)
+        {
+            ways.Add(new("one row a tick", Optimized, new CompileOptions { TrampolineTickRows = 1 }));
+            ways.Add(new("three rows a tick", Own, new CompileOptions { TrampolineTickRows = 3 }));
+            ways.Add(new("rounds", q => TrampolineHarness.Resolve(q, rounds: true), new CompileOptions()));
+            ways.Add(new("rounds, optimized", q => PlanOptimizer.Optimize(TrampolineHarness.Resolve(q, rounds: true)), new CompileOptions()));
+            ways.Add(new("rounds, recursion", q => TrampolineHarness.Resolve(q, rounds: true), new CompileOptions { TrampolinesAsRecursion = true }));
+        }
+
+        return ways;
+    }
+
+    private static readonly Gen<int?> Value = Gen.Int[0, 5].Select(n => n == 5 ? (int?)null : n);
+
+    // A table, a row of it and whether it is added; a row that is not there is not taken away.
+    private static readonly Gen<(string Table, StructuralRow Row, bool Add)> Change = Gen.Select(
+        Gen.Int[0, 2], Value, Value, Value, Gen.Int[0, 4],
+        (table, a, b, c, add) => table switch
+        {
+            0 => ("e", new StructuralRow(a ?? 0, b ?? 1), add < 3),
+            1 => ("f", new StructuralRow(a, b), add < 3),
+            _ => ("t", new StructuralRow(a ?? 0, b, c), add < 3),
+        });
+
+    // The nested circuit has no windows (asRecursion false).
+    private static void Check(string query, bool linear, bool asRecursion = true)
+    {
+        var ways = Ways(linear, asRecursion);
+        var plans = ways.Select(w => w.Plan(query)).ToList();
+        Change.Array[0, 6].Array[1, 6].Sample(
+            steps =>
+            {
+                var queries = plans.Zip(ways, (p, w) => PlanToCircuit.Compile(p, options: w.Options)).ToList();
+                var sums = queries.Select(_ => ZSet<StructuralRow, Z64>.Empty).ToList();
+                var tables = new Dictionary<string, ZSet<StructuralRow, Z64>>(StringComparer.Ordinal);
+                foreach (var step in steps)
+                {
+                    var after = new Dictionary<string, ZSet<StructuralRow, Z64>>(tables, StringComparer.Ordinal);
+                    var changes = new List<(string Table, StructuralRow Row, bool Add)>();
+                    foreach (var (table, row, add) in step)
+                    {
+                        var rows = after.GetValueOrDefault(table, ZSet<StructuralRow, Z64>.Empty);
+                        if (add || rows.WeightOf(row).Value > 0)
+                        {
+                            after[table] = rows + ZSet.Singleton(row, add ? Z64.One : new Z64(-1));
+                            changes.Add((table, row, add));
+                        }
+                    }
+
+                    // A step after which the program does not end is not taken.
+                    if (TrampolineHarness.ByDefinition(query, after, maxRounds: 30) is not { } expected)
+                    {
+                        continue;
+                    }
+
+                    tables = after;
+                    foreach (var (table, row, add) in changes)
+                    {
+                        foreach (var q in queries)
+                        {
+                            if (q.Inputs.TryGetValue(table, out var input))
+                            {
+                                if (add)
+                                {
+                                    input.Insert(Values(row));
+                                }
+                                else
+                                {
+                                    input.Delete(Values(row));
+                                }
+                            }
+                        }
+                    }
+
+                    Assert.Equal(TrampolineHarness.Show(expected), TrampolineHarness.Show(TrampolineHarness.Batch(plans[0], tables)));
+                    for (var i = 0; i < queries.Count; i++)
+                    {
+                        queries[i].Step();
+                        sums[i] += queries[i].Current;
+                        Assert.True(
+                            TrampolineHarness.Show(expected) == TrampolineHarness.Show(sums[i]),
+                            $"{ways[i].Name}: expected {TrampolineHarness.Show(expected)}, got {TrampolineHarness.Show(sums[i])}");
+                    }
+                }
+            },
+            iter: 100);
+    }
+
+    private static object?[] Values(StructuralRow row) => [.. Enumerable.Range(0, row.Count).Select(i => row[i])];
+}

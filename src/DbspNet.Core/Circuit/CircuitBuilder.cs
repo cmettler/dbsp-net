@@ -179,6 +179,12 @@ public sealed class CircuitBuilder
     }
 
     /// <summary>
+    /// Build a circuit an operator of this one will own and step (<see cref="RootCircuit.BuildInner"/>).
+    /// Its exchanges are this worker's side of coordinators the replicas share, like this builder's own.
+    /// </summary>
+    internal RootCircuit BuildInner(Action<CircuitBuilder> configure) => _root.BuildInner(configure, _parallel);
+
+    /// <summary>
     /// Register a raw operator with the circuit in topological order.
     /// Internal hook used by stateful operators that need direct control
     /// over their inputs and outputs.

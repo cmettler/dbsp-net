@@ -312,7 +312,7 @@ public static partial class TypedPlanCompiler
         IRowCodec<StructuralRow> outputCodec,
         ISqlSnapshotCodecs? snapshotCodecs = null,
         CompileOptions? options = null,
-        Dictionary<RecursiveLoop, IReadOnlyList<Stream<ZSet<StructuralRow, Z64>>>>? loopCache = null)
+        Dictionary<RecursiveLoop, IReadOnlyList<Stream<ZSet<StructuralRow, Z64>>?>>? loopCache = null)
     {
         ArgumentNullException.ThrowIfNull(builder);
         ArgumentNullException.ThrowIfNull(plan);
@@ -423,7 +423,7 @@ public static partial class TypedPlanCompiler
         /// Where <see cref="Loops"/> keeps the loops it compiles: the caller's, so a structural
         /// compile after a failed attempt reuses them (null: a cache of this attempt's own).
         /// </summary>
-        public Dictionary<RecursiveLoop, IReadOnlyList<Stream<ZSet<StructuralRow, Z64>>>>? LoopCache { get; init; }
+        public Dictionary<RecursiveLoop, IReadOnlyList<Stream<ZSet<StructuralRow, Z64>>?>>? LoopCache { get; init; }
 
         /// <summary>
         /// Cache of structural-row scans already lifted to their typed

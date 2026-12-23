@@ -821,6 +821,11 @@ public sealed partial class Resolver
     /// </summary>
     private CteRef ResolveCte(CteDefinition cte, IReadOnlyDictionary<string, CteRef> scope)
     {
+        if (cte.Trampoline is not null)
+        {
+            return ResolveTrampoline(cte, scope);
+        }
+
         if (cte.IsRecursive && QueryReferencesName(cte.Query, cte.Name))
         {
             return ResolveRecursiveCte(cte, scope);
@@ -999,14 +1004,14 @@ public sealed partial class Resolver
             || s.GroupBy.Any(g => ExpressionReferencesName(g, name))
             || (s.Having is not null && ExpressionReferencesName(s.Having, name))
             || s.Items.Any(i => SelectItemReferencesName(i, name))
-            || s.Ctes.Any(c => QueryReferencesName(c.Query, name)),
+            || s.Ctes.Any(c => c.Queries.Any(b => QueryReferencesName(b, name))),
         SetOpQuery u =>
             u.Branches.Any(b => QueryReferencesName(b, name))
-            || u.Ctes.Any(c => QueryReferencesName(c.Query, name)),
+            || u.Ctes.Any(c => c.Queries.Any(b => QueryReferencesName(b, name))),
         OrderLimitQuery o =>
             QueryReferencesName(o.Input, name)
             || o.OrderBy.Any(i => ExpressionReferencesName(i.Expression, name))
-            || o.Ctes.Any(c => QueryReferencesName(c.Query, name)),
+            || o.Ctes.Any(c => c.Queries.Any(b => QueryReferencesName(b, name))),
         _ => throw new InvalidOperationException($"unexpected query node {q.GetType().Name}"),
     };
 

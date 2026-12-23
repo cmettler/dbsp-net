@@ -1718,7 +1718,7 @@ public static partial class PlanToCircuit
         /// with the typed attempt that runs first (<see cref="BoundaryLoops"/>), so a loop it compiled
         /// before failing is the one the structural compile reads.
         /// </summary>
-        public Dictionary<RecursiveLoop, IReadOnlyList<Stream<ZSet<StructuralRow, Z64>>>> LoopCache { get; init; } =
+        public Dictionary<RecursiveLoop, IReadOnlyList<Stream<ZSet<StructuralRow, Z64>>?>> LoopCache { get; init; } =
             NewLoopCache();
 
         /// <summary>
@@ -5302,14 +5302,20 @@ public static partial class PlanToCircuit
             ctx.LoopCache[plan.Loop] = exports;
         }
 
-        return exports[plan.Index];
+        return exports[plan.Index]
+            ?? throw new InvalidOperationException("internal: a trampoline's rows in flight are read outside it");
     }
 
-    private static IReadOnlyList<Stream<ZSet<StructuralRow, Z64>>> CompileLoop(
+    private static IReadOnlyList<Stream<ZSet<StructuralRow, Z64>>?> CompileLoop(
         CircuitBuilder builder,
         RecursiveLoop loop,
         CompileContext ctx)
     {
+        if (loop.Trampoline is not null && !ctx.Options.TrampolinesAsRecursion)
+        {
+            return CompileTrampoline(builder, loop, ctx);
+        }
+
         var reads = new LoopReads(loop);
 
         // Every largest subplan of the bodies that reads no relation of the loop compiles here, in
@@ -5366,7 +5372,7 @@ public static partial class PlanToCircuit
     }
 
     /// <summary>A cache of compiled loops, by loop (<see cref="CompileContext.LoopCache"/>).</summary>
-    internal static Dictionary<RecursiveLoop, IReadOnlyList<Stream<ZSet<StructuralRow, Z64>>>> NewLoopCache() =>
+    internal static Dictionary<RecursiveLoop, IReadOnlyList<Stream<ZSet<StructuralRow, Z64>>?>> NewLoopCache() =>
         new(ReferenceEqualityComparer.Instance);
 
     /// <summary>
@@ -5386,7 +5392,7 @@ public static partial class PlanToCircuit
             IReadOnlyDictionary<string, Stream<ZSet<StructuralRow, Z64>>> scans,
             ISqlSnapshotCodecs? snapshotCodecs,
             CompileOptions options,
-            Dictionary<RecursiveLoop, IReadOnlyList<Stream<ZSet<StructuralRow, Z64>>>> loopCache)
+            Dictionary<RecursiveLoop, IReadOnlyList<Stream<ZSet<StructuralRow, Z64>>?>> loopCache)
         {
             _builder = builder;
             var tableSchemas = CollectScans(root).Scans.ToDictionary(kv => kv.Key, kv => kv.Value.Schema, StringComparer.Ordinal);

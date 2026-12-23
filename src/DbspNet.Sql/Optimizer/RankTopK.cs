@@ -282,7 +282,7 @@ internal static class RankTopK
     /// <paramref name="p"/> with <paramref name="map"/> applied to each child; <paramref name="p"/>
     /// itself when no child changes. CTE scans and recursive CTEs are leaves here.
     /// </summary>
-    private static LogicalPlan MapChildren(LogicalPlan p, Func<LogicalPlan, LogicalPlan> map)
+    internal static LogicalPlan MapChildren(LogicalPlan p, Func<LogicalPlan, LogicalPlan> map)
     {
         // Rebuild with mapped children; compare by reference to keep identity when unchanged.
         var changed = false;
