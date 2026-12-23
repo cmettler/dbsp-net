@@ -5,6 +5,7 @@ using System.Globalization;
 using System.Runtime.CompilerServices;
 using DbspNet.Core.Operators.Trampoline;
 using DbspNet.Sql.Compiler;
+using DbspNet.Sql.Flummi;
 using DbspNet.Sql.Optimizer;
 using DbspNet.Sql.Parser;
 using DbspNet.Sql.Plan;
@@ -85,6 +86,43 @@ internal static class TrampolineBenchmark
             """,
             n => Graph(n).Select(e => ("e", new object?[] { e.Src, e.Dst })),
             null!),
+
+        // Programs in Flummi (docs/design-flummi.md), which the arm "mutual" runs as WITH MUTUALLY RECURSIVE.
+        new("f-collatz", ["CREATE TABLE t (id INT NOT NULL)"],
+            """
+            { FORK id = §SELECT id FROM t§; LET n = §CAST({id} AS BIGINT)§, k = §0§;
+              LOOP {
+                LET k = §{k} + 1§;
+                IF §{n} = 1§ THEN BREAK;
+                IF §{n} % 2 = 0§ THEN LET n = §{n} / 2§ ELSE LET n = §3 * {n} + 1§ };
+              EMIT id, k }
+            """,
+            n => Enumerable.Range(1, n).Select(i => ("t", new object?[] { i })),
+            (n, random) => ("t", [random.Next(1, n)], [n + random.Next(1, n)])),
+        new("f-climb", [Edges],
+            """
+            { FORK node = §SELECT src FROM e§; LET at = node, k = §0§;
+              LOOP {
+                IF §{at} = 0§ THEN BREAK;
+                FORK at = §SELECT dst FROM e WHERE src = {at}§;
+                LET k = §{k} + 1§ };
+              EMIT node, k }
+            """,
+            n => Enumerable.Range(1, n - 1).Select(i => ("e", new object?[] { i, Parent(i) })),
+            null!),
+
+        // Every node is told how many came through it, level by level.
+        new("f-gather", [Edges],
+            """
+            { FORK at = §SELECT src FROM e§; LET c = §CAST(1 AS BIGINT)§;
+              LOOP {
+                GATHER c = §CAST(sum({c}) AS BIGINT)§ BY at;
+                EMIT at, c;
+                IF §{at} = 0§ THEN BREAK;
+                FORK at = §SELECT dst FROM e WHERE src = {at}§ } }
+            """,
+            n => Enumerable.Range(1, n - 1).Select(i => ("e", new object?[] { i, Parent(i) })),
+            null!),
     ];
 
     private static IEnumerable<(int Src, int Dst)> Graph(int n)
@@ -104,9 +142,9 @@ internal static class TrampolineBenchmark
         string Arg(int i, string fallback) => args.Length > i ? args[i] : fallback;
         var rows = int.Parse(Arg(1, "20000"), CultureInfo.InvariantCulture);
         var programs = Arg(2, "all");
-        var arms = Arg(3, "all") is var a && a == "all" ? ["linear", "rounds", "nested", "recursive"] : a.Split(',');
+        var arms = Arg(3, "all") is var a && a == "all" ? ["linear", "rounds", "nested", "recursive", "mutual"] : a.Split(',');
         var workers = Arg(4, "1").Split(',').Select(s => int.Parse(s, CultureInfo.InvariantCulture)).ToArray();
-        Console.WriteLine($"{"program",-9}{"arm",-10}{"W",3}{"first step ms",15}{"one row µs",13}{"live KB",10}{"alloc MB",10}{"rows out",10}");
+        Console.WriteLine($"{"program",-10}{"arm",-10}{"W",3}{"first step ms",15}{"one row µs",13}{"live KB",10}{"alloc MB",10}{"rows out",10}");
         foreach (var program in Programs.Where(p => programs == "all" || programs.Split(',').Contains(p.Name)))
         {
             foreach (var arm in arms)
@@ -127,7 +165,8 @@ internal static class TrampolineBenchmark
     // An arm that does not exist for a program is null.
     private static LogicalPlan? Plan(Program program, string arm)
     {
-        if (arm == "recursive" && program.Name != "reach")
+        var isFlummi = program.Query.StartsWith('{');
+        if ((arm == "recursive" && program.Name != "reach") || (arm == "mutual" && !isFlummi))
         {
             return null;
         }
@@ -139,15 +178,18 @@ internal static class TrampolineBenchmark
         }
 
         var resolver = new Resolver(catalog) { ForceTrampolineRounds = arm == "rounds" };
-        var plan = ((SelectPlan)resolver.Resolve(Parser.ParseStatement(arm == "recursive" ? ReachRecursive : program.Query))).Query;
+        var query = arm == "recursive" ? ReachRecursive
+            : isFlummi ? FlummiCompiler.Compile(program.Query, catalog, arm == "mutual" ? FlummiTarget.MutuallyRecursive : FlummiTarget.Trampoline)
+            : program.Query;
+        var plan = ((SelectPlan)resolver.Resolve(Parser.ParseStatement(query))).Query;
         return arm == "linear" && IsStaged(plan) ? null : PlanOptimizer.Optimize(plan);
     }
 
     private static bool IsStaged(LogicalPlan plan)
     {
-        while (plan is ProjectPlan p)
+        while (plan is ProjectPlan or FilterPlan)
         {
-            plan = p.Input;
+            plan = plan is ProjectPlan p ? p.Input : ((FilterPlan)plan).Input;
         }
 
         return plan is CteScanPlan { Cte.Plan: RecursivePlan { Loop.Trampoline.Staged: true } } or RecursivePlan { Loop.Trampoline.Staged: true };
@@ -165,7 +207,7 @@ internal static class TrampolineBenchmark
         double Median(Func<Numbers, double> of) => runs.Select(of).Order().ElementAt(runs.Count / 2);
         Console.WriteLine(string.Create(
             CultureInfo.InvariantCulture,
-            $"{program.Name,-9}{arm,-10}{workers,3}{Median(r => r.FirstMs),15:F1}{Median(r => r.StepUs),13:F0}{Median(r => r.Live) / 1024,10:F0}{Median(r => r.Allocated) / 1048576,10:F1}{runs[0].RowsOut,10}"));
+            $"{program.Name,-10}{arm,-10}{workers,3}{Median(r => r.FirstMs),15:F1}{Median(r => r.StepUs),13:F0}{Median(r => r.Live) / 1024,10:F0}{Median(r => r.Allocated) / 1048576,10:F1}{runs[0].RowsOut,10}"));
     }
 
     private sealed record Numbers(double FirstMs, double StepUs, long Live, long Allocated, int RowsOut);
@@ -234,8 +276,8 @@ internal static class TrampolineBenchmark
         {
             var (table, old, now) = program.Name switch
             {
-                "climb" => MoveNode(rows, random, moved),
-                "collatz" => program.Change(rows, random),
+                "climb" or "f-climb" or "f-gather" => MoveNode(rows, random, moved),
+                "collatz" or "f-collatz" => program.Change(rows, random),
                 _ => MoveEdge(rows, random),
             };
             Push(table, [(old, -1), (now, 1)]);

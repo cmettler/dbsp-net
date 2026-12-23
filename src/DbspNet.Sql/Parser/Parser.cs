@@ -62,7 +62,7 @@ public sealed class Parser
         {
             TokenKind.With => ParseQuery(),
             TokenKind.Create => ParseCreate(),
-            TokenKind.Select => ParseQuery(),
+            TokenKind.Select or TokenKind.LParen => ParseQuery(),
             _ when IsContextualKeyword("values") && PeekAt(1).Kind == TokenKind.LParen => ParseQuery(),
             _ => throw Error(t, $"expected WITH, CREATE, SELECT or VALUES, got {Describe(t)}"),
         };
@@ -696,10 +696,10 @@ public sealed class Parser
         return left;
     }
 
-    // intersect_level ::= simple_select ( INTERSECT simple_select )*
+    // intersect_level ::= primary ( INTERSECT primary )*
     private SqlQuery ParseIntersectLevel()
     {
-        SqlQuery left = ParseSelectOrValues();
+        var left = ParseQueryPrimary();
         while (Peek().Kind == TokenKind.Intersect)
         {
             Advance();
@@ -708,11 +708,25 @@ public sealed class Parser
                 throw Error(Peek(), "INTERSECT ALL is not supported in v1; use plain INTERSECT");
             }
 
-            var right = ParseSelectOrValues();
+            var right = ParseQueryPrimary();
             left = Append(left, SetOpKind.Intersect, right);
         }
 
         return left;
+    }
+
+    // primary ::= simple_select | VALUES … | ( query ), a query with a WITH, ORDER BY or LIMIT of its own
+    private SqlQuery ParseQueryPrimary()
+    {
+        if (Peek().Kind != TokenKind.LParen)
+        {
+            return ParseSelectOrValues();
+        }
+
+        Advance();
+        var query = ParseQuery();
+        Expect(TokenKind.RParen);
+        return query;
     }
 
     private static SqlQuery Append(SqlQuery left, SetOpKind kind, SqlQuery right)
@@ -737,6 +751,8 @@ public sealed class Parser
             return q;
         }
 
+        // WITH a … (WITH b … q): one after the other.
+        ctes = [.. ctes, .. q.Ctes];
         return q switch
         {
             SelectStatement s => s with { Ctes = ctes },
@@ -1117,7 +1133,7 @@ public sealed class Parser
 
         Expect(TokenKind.As);
         Expect(TokenKind.LParen);
-        var initial = ParseTrampolineQuery();
+        var initial = ParseQuery();
         var branches = new List<TrampolineBranch>();
         while (AtBranch())
         {
@@ -1136,7 +1152,7 @@ public sealed class Parser
 
             var (arrival, tee) = ParseBranchModifiers();
             Expect(TokenKind.Colon);
-            branches.Add(new TrampolineBranch(label, ParseTrampolineQuery(), arrival, tee));
+            branches.Add(new TrampolineBranch(label, ParseQuery(), arrival, tee));
         }
 
         if (branches.Count == 0)
@@ -1176,20 +1192,6 @@ public sealed class Parser
         }
 
         return (arrival, tee);
-    }
-
-    // A query of a trampoline, in parentheses or without.
-    private SqlQuery ParseTrampolineQuery()
-    {
-        if (Peek().Kind != TokenKind.LParen)
-        {
-            return ParseQuery();
-        }
-
-        Advance();
-        var query = ParseTrampolineQuery();
-        Expect(TokenKind.RParen);
-        return query;
     }
 
     private TrampolineColumn ParseTrampolineColumn()

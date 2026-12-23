@@ -100,6 +100,52 @@ public class TrampolineRunsPbtTests
             """
         },
         {
+            // Two rows for a row: ways of different lengths that meet again.
+            "forking", true,
+            """
+            WITH TRAMPOLINE w(b, n, v) BRANCH(b) AS (
+              SELECT 1, id + 3, x FROM t
+              BRANCH 1: SELECT CASE WHEN n > 2 THEN 1 ELSE 0 END, n - 1, v FROM w
+                        UNION ALL
+                        SELECT CASE WHEN n > 3 THEN 2 ELSE 0 END, n - 2, v + 1 FROM w WHERE n > 1
+              BRANCH 2: SELECT 1, n, v FROM w)
+            SELECT * FROM w
+            """
+        },
+        {
+            // A step before the ways part and one after they have come together.
+            "forking-inside", true,
+            """
+            WITH TRAMPOLINE w(b, a, c) BRANCH(b) AS (
+              SELECT 1, id, 4 FROM t
+              BRANCH 1: SELECT CASE WHEN c = 0 THEN 0 ELSE 1 END, s % 7, c - 1
+                        FROM (SELECT p + 1 AS s, c FROM (SELECT a * a AS p, c FROM w) q WHERE p < 20
+                              UNION ALL
+                              SELECT p + c, c FROM (SELECT a * a AS p, c FROM w) q WHERE p > 2) u WHERE s <> 5)
+            SELECT * FROM w
+            """
+        },
+        {
+            // Every way counts its own rounds to the limit.
+            "forking-to-the-limit", true,
+            """
+            WITH TRAMPOLINE (RETURN AT RECURSION LIMIT 4) w(b, n, id) BRANCH(b) AS (
+              SELECT 1, 0, id FROM t
+              BRANCH 1: SELECT 1, n + 1, id FROM w UNION ALL SELECT 2, n, id FROM w UNION ALL SELECT 0, n, id FROM w
+              BRANCH 2: SELECT 0, n + 10, id FROM w UNION ALL SELECT 1, n + 100, id FROM w WHERE id > 1)
+            SELECT * FROM w
+            """
+        },
+        {
+            "forking-lists", false,
+            """
+            WITH TRAMPOLINE w(b, n, l) BRANCH(b) AS (
+              SELECT 1, id, [x] FROM t
+              BRANCH 1: SELECT 0, n, l FROM w UNION ALL SELECT 1, n - 1, [l[1] + n] FROM w WHERE n > 0)
+            SELECT * FROM w
+            """
+        },
+        {
             // A type that is not compiled.
             "lists", false,
             """
@@ -123,10 +169,9 @@ public class TrampolineRunsPbtTests
         TrampolinePbtTests.Check(name, query, linear: !query.Contains("LIMIT", StringComparison.Ordinal), runs: true);
     }
 
-    /// <summary>What looks something up, sends out several rows or looks at several goes round in a circuit.</summary>
+    /// <summary>What looks something up or looks at several rows at once goes round in a circuit.</summary>
     [Theory]
     [InlineData("SELECT 0, w.n FROM w JOIN e ON e.src = w.n")]
-    [InlineData("SELECT 0, n FROM w UNION ALL SELECT 0, n + 1 FROM w")]
     [InlineData("SELECT 0, MAX(n) FROM w")]
     [InlineData("SELECT 0, n FROM w WHERE n > (SELECT MAX(src) FROM e)")]
     public void OtherPrograms_DoNotRun(string branch)

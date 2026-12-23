@@ -15,7 +15,7 @@ namespace DbspNet.Sql.Compiler;
 
 /// <summary>
 /// Compiles the runs of a trampoline (docs/design-trampoline.md, Runs) to a loop over local variables, one per column
-/// of the rows in flight: a round of a row then builds no row and boxes no value, and its branches are jumps.
+/// of the rows in flight: a round of a row then builds no row and boxes no value but for what it leaves behind.
 /// </summary>
 /// <remarks>
 /// What <see cref="TypedExpressionCompiler"/> does not know, it declines; the interpreted runs do the same.
@@ -24,18 +24,19 @@ internal static class TrampolineBurstCompiler
 {
     private static readonly MethodInfo Column = typeof(StructuralRow).GetProperty("Item")!.GetMethod!;
     private static readonly MethodInfo Adopt = typeof(IRowCodec<StructuralRow>).GetMethod(nameof(IRowCodec<StructuralRow>.AdoptRow))!;
-    private static readonly MethodInfo AddResult = typeof(ITrampolineResults<StructuralRow>).GetMethod(nameof(ITrampolineResults<StructuralRow>.Add))!;
+    private static readonly MethodInfo Result = typeof(ITrampolineGives<StructuralRow>).GetMethod(nameof(ITrampolineGives<StructuralRow>.Result))!;
+    private static readonly MethodInfo InFlight = typeof(ITrampolineGives<StructuralRow>).GetMethod(nameof(ITrampolineGives<StructuralRow>.InFlight))!;
 
     /// <summary>The loop, compiled when it is first asked for; null when an expression or a type is not supported.</summary>
     /// <param name="flight">The columns of the rows in flight.</param>
-    /// <param name="branches">What each branch sends for a row in flight: chains of filters and projections over a scan,
-    /// of which at most one gives a row.</param>
+    /// <param name="branches">What each branch sends for a row in flight. A row is at one of them; the others send
+    /// nothing for it.</param>
     /// <param name="goesOn">The chain from a row sent to the row in flight it becomes.</param>
     /// <param name="results">The chains from a row sent to the results it gives.</param>
     /// <param name="codec">Builds the rows that leave the loop.</param>
     public static Func<TrampolineBurst<StructuralRow>>? TryCompile(
         Schema flight,
-        IReadOnlyList<LogicalPlan> branches,
+        IReadOnlyList<TrampolineBranch> branches,
         LogicalPlan goesOn,
         IReadOnlyList<LogicalPlan> results,
         IRowCodec<StructuralRow> codec)
@@ -50,7 +51,7 @@ internal static class TrampolineBurstCompiler
         private bool _unsupported;
 
         public Expression<TrampolineBurst<StructuralRow>>? Build(
-            Schema flight, IReadOnlyList<LogicalPlan> branches, LogicalPlan goesOn, IReadOnlyList<LogicalPlan> results)
+            Schema flight, IReadOnlyList<TrampolineBranch> branches, LogicalPlan goesOn, IReadOnlyList<LogicalPlan> results)
         {
             var sentSchema = goesOn is { } g ? Source(g) : flight;
             if (Locals(flight, "c") is not { } row || Locals(sentSchema, "s") is not { } sent)
@@ -60,9 +61,8 @@ internal static class TrampolineBurstCompiler
 
             var start = Expression.Parameter(typeof(StructuralRow), "start");
             var rounds = Expression.Parameter(typeof(int), "rounds");
-            var sink = Expression.Parameter(typeof(ITrampolineResults<StructuralRow>), "results");
+            var gives = Expression.Parameter(typeof(ITrampolineGives<StructuralRow>), "gives");
             var end = Expression.Label(typeof(StructuralRow), "end");
-            var arrived = Expression.Label("arrived");
             var next = Expression.Label("next");
             var gone = Expression.Return(end, Expression.Constant(null, typeof(StructuralRow)));
 
@@ -72,12 +72,44 @@ internal static class TrampolineBurstCompiler
                     Expression.LessThan(Expression.PreDecrementAssign(rounds), Expression.Constant(0)),
                     Expression.Return(end, Row(flight, row))),
             };
-            round.AddRange(branches.Select(b => Chain(b, flight, row, last => Expression.Block(Assign(sent, last), Expression.Goto(arrived)))));
-            round.Add(gone);
-            round.Add(Expression.Label(arrived));
-            round.AddRange(results.Select((r, i) => Chain(
-                r, sentSchema, sent, last => Expression.Call(sink, AddResult, Expression.Constant(i), Row(r.Schema, last)))));
-            round.Add(Chain(goesOn, sentSchema, sent, last => Expression.Block(Assign(row, last), Expression.Goto(next))));
+
+            // What becomes of a row sent.
+            BlockExpression Arrive(Func<ParameterExpression[], Expression> on) => Expression.Block(
+            [
+                .. results.Select((r, i) => Chain(
+                    r, sentSchema, sent, last => Expression.Call(gives, Result, Expression.Constant(i), Row(r.Schema, last)))),
+                Chain(goesOn, sentSchema, sent, on),
+            ]);
+
+            // Branches of one row share the code behind them; one of several has it after each, and the first row that goes
+            // on waits for the others.
+            var one = branches.Where(b => !b.Forks).ToList();
+            if (one.Count > 0)
+            {
+                var arrived = Expression.Label("arrived");
+                var others = Expression.Label("others");
+                round.AddRange(one.Select(b => Chain(b.Steps, flight, row, last => Expression.Block(Assign(sent, last), Expression.Goto(arrived)))));
+                round.Add(Expression.Goto(others));
+                round.Add(Expression.Label(arrived));
+                round.Add(Arrive(last => Expression.Block(Assign(row, last), Expression.Goto(next))));
+                round.Add(gone);
+                round.Add(Expression.Label(others));
+            }
+
+            if (one.Count < branches.Count && Locals(flight, "n") is { } first)
+            {
+                var goes = Expression.Variable(typeof(bool), "goes");
+                _locals.Add(goes);
+                round.Add(Expression.Assign(goes, Expression.Constant(false)));
+                round.AddRange(branches.Where(b => b.Forks).Select(b => Ways(b, flight, row, last => Expression.Block(
+                    Assign(sent, last),
+                    Arrive(on => Expression.IfThenElse(
+                        goes,
+                        Expression.Call(gives, InFlight, Row(flight, on), rounds),
+                        Expression.Block(Expression.Assign(goes, Expression.Constant(true)), Assign(first, on))))))));
+                round.Add(Expression.IfThen(goes, Expression.Block(Assign(row, first), Expression.Goto(next))));
+            }
+
             round.Add(gone);
             if (_unsupported)
             {
@@ -91,8 +123,14 @@ internal static class TrampolineBurstCompiler
                 Expression.Label(end, Expression.Constant(null, typeof(StructuralRow))),
             };
             return Expression.Lambda<TrampolineBurst<StructuralRow>>(
-                Expression.Block(typeof(StructuralRow), _locals, body), start, rounds, sink);
+                Expression.Block(typeof(StructuralRow), _locals, body), start, rounds, gives);
         }
+
+        // A branch over the columns `from` of a row, and what is done with each row it sends.
+        private Expression Ways(TrampolineBranch branch, Schema schema, ParameterExpression[] from, Func<ParameterExpression[], Expression> then) =>
+            Chain(branch.Steps, schema, from, row => branch.Forks
+                ? Expression.Block(branch.Next.Select(way => Ways(way, branch.Steps.Schema, row, then)))
+                : then(row));
 
         private static Schema Source(LogicalPlan chain) => chain switch
         {

@@ -264,6 +264,9 @@ reflect that shape, not a backlog.
   can preserve it. Open: an UNNEST in a correlated subquery, `WITH ORDINALITY`, `LEFT JOIN UNNEST`.
 - Column names after an alias, `WITH c(a, b) AS (…)` and `(SELECT …) t(a, b)` — **implemented**: they name the
   first columns, as in PostgreSQL and DuckDB. Open: the same after a table, `FROM t AS u(a, b)`.
+- A query in parentheses as an operand, `(q) UNION ALL (WITH … q ORDER BY … LIMIT …)`, and as a statement —
+  **implemented**, each with an order, a limit and CTEs of its own. Open: one that begins what `IN` or a scalar subquery
+  has in its parentheses, `IN ((q) EXCEPT q)`.
 - `LATERAL (query)` — **implemented** (`docs/design-decorrelation.md`), with a comma, `CROSS JOIN`,
   `JOIN … ON` and `LEFT JOIN … ON`. Open: an item in parentheses, `a, (b JOIN LATERAL (…))`, reads
   `b` only; DuckDB's LATERAL without the word.

@@ -174,48 +174,6 @@ public class TrampolinePbtTests
 
     private sealed record Way(string Name, Func<string, LogicalPlan> Plan, CompileOptions Options, int Workers = 1);
 
-    /// <summary>A compiled query on one worker or several.</summary>
-    private sealed class Running : IDisposable
-    {
-        private readonly CompiledQuery? _one;
-        private readonly ParallelStructuralCompiledQuery? _many;
-
-        public Running(LogicalPlan plan, Way way)
-        {
-            if (way.Workers == 1)
-            {
-                _one = PlanToCircuit.Compile(plan, options: way.Options);
-                return;
-            }
-
-            Assert.True(PlanToCircuit.TryCompileParallel(plan, way.Workers, out _many, options: way.Options), way.Name + " refused");
-        }
-
-        public ZSet<StructuralRow, Z64> Sum { get; private set; } = ZSet<StructuralRow, Z64>.Empty;
-
-        public void Change(string table, StructuralRow row, bool add)
-        {
-            var values = TrampolineHarness.Values(row);
-            if (_one is not null && _one.Inputs.TryGetValue(table, out var input))
-            {
-                input.Push([(values, add ? 1 : -1)]);
-            }
-            else if (_many is not null && _many.Inputs.TryGetValue(table, out var sharded))
-            {
-                sharded.Push([(values, add ? 1 : -1)]);
-            }
-        }
-
-        public void Step()
-        {
-            _one?.Step();
-            _many?.Step();
-            Sum += _one?.Current ?? _many!.Current;
-        }
-
-        public void Dispose() => _many?.Dispose();
-    }
-
     private static List<Way> Ways(bool linear, bool asRecursion, bool parallel, bool runs)
     {
         LogicalPlan Own(string q) => TrampolineHarness.Resolve(q);
@@ -260,7 +218,7 @@ public class TrampolinePbtTests
         return ways;
     }
 
-    private sealed class Together(List<Running> queries) : IDisposable
+    private sealed class Together(List<TrampolineRunning> queries) : IDisposable
     {
         public void Dispose() => queries.ForEach(q => q.Dispose());
     }
@@ -292,7 +250,7 @@ public class TrampolinePbtTests
         Change.Array[0, 6].Array[1, 6].Sample(
             steps =>
             {
-                var queries = plans.Zip(ways, (p, w) => new Running(p, w)).ToList();
+                var queries = plans.Zip(ways, (p, w) => new TrampolineRunning(p, w.Options, w.Workers, w.Name)).ToList();
                 using var all = new Together(queries);
                 var tables = new Dictionary<string, ZSet<StructuralRow, Z64>>(StringComparer.Ordinal);
                 foreach (var step in steps)
@@ -691,4 +649,46 @@ public class TrampolineWavesPbtTests
         Assert.True(Assert.Single(TrampolineHarness.Loops(TrampolineHarness.Resolve(query))).Trampoline!.Staged, name);
         TrampolinePbtTests.Check(name, query, linear: false, asRecursion: name != "waves-in-subqueries");
     }
+}
+
+/// <summary>A compiled query on one worker or several.</summary>
+internal sealed class TrampolineRunning : IDisposable
+{
+    private readonly CompiledQuery? _one;
+    private readonly ParallelStructuralCompiledQuery? _many;
+
+    public TrampolineRunning(LogicalPlan plan, CompileOptions options, int workers, string name)
+    {
+        if (workers == 1)
+        {
+            _one = PlanToCircuit.Compile(plan, options: options);
+            return;
+        }
+
+        Assert.True(PlanToCircuit.TryCompileParallel(plan, workers, out _many, options: options), name + " refused");
+    }
+
+    public ZSet<StructuralRow, Z64> Sum { get; private set; } = ZSet<StructuralRow, Z64>.Empty;
+
+    public void Change(string table, StructuralRow row, bool add)
+    {
+        var values = TrampolineHarness.Values(row);
+        if (_one is not null && _one.Inputs.TryGetValue(table, out var input))
+        {
+            input.Push([(values, add ? 1 : -1)]);
+        }
+        else if (_many is not null && _many.Inputs.TryGetValue(table, out var sharded))
+        {
+            sharded.Push([(values, add ? 1 : -1)]);
+        }
+    }
+
+    public void Step()
+    {
+        _one?.Step();
+        _many?.Step();
+        Sum += _one?.Current ?? _many!.Current;
+    }
+
+    public void Dispose() => _many?.Dispose();
 }

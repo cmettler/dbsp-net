@@ -174,7 +174,7 @@ trampoline_correlated.test:391: skip: RESET default_collation
 trampoline_correlated.test:396: skip: unknown column 'o.k'
 trampoline_correlated.test:409: skip: unknown column 'o.k'
 trampoline_correlated.test:422: skip: unknown column 'o.k'
-trampoline_correlated.test:435: skip: expected Select, got '(' (at line 8, column 5)
+trampoline_correlated.test:435: skip: unknown column 'o.k'
 trampoline_correlated.test:453: skip: unknown column 'o.k'
 trampoline_correlated.test:470: skip: CREATE SEQUENCE
 trampoline_correlated.test:473: skip: unknown function 'nextval'
@@ -342,12 +342,12 @@ trampoline_routing_graph.test:125: skip: EXPLAIN
 trampoline_routing_graph.test:135: pass
 trampoline_set_operations.test:5: pass
 trampoline_set_operations.test:8: pass
-trampoline_set_operations.test:12: skip: expected RParen, got 'except' (at line 3, column 34)
-trampoline_set_operations.test:20: skip: expected RParen, got 'intersect' (at line 3, column 34)
-trampoline_set_operations.test:28: skip: expected RParen, got 'except' (at line 3, column 34)
-trampoline_set_operations.test:38: skip: expected RParen, got 'except' (at line 3, column 34)
-trampoline_set_operations.test:48: skip: expected RParen, got 'intersect' (at line 3, column 34)
-trampoline_set_operations.test:58: skip: expected RParen, got 'except' (at line 3, column 34)
+trampoline_set_operations.test:12: skip: EXCEPT ALL is not supported in v1; use plain EXCEPT (at line 3, column 41)
+trampoline_set_operations.test:20: skip: INTERSECT ALL is not supported in v1; use plain INTERSECT (at line 3, column 44)
+trampoline_set_operations.test:28: pass
+trampoline_set_operations.test:38: skip: EXCEPT ALL is not supported in v1; use plain EXCEPT (at line 3, column 41)
+trampoline_set_operations.test:48: skip: INTERSECT ALL is not supported in v1; use plain INTERSECT (at line 3, column 44)
+trampoline_set_operations.test:58: skip: derived table (subquery in FROM) requires an alias (at line 1, column 46)
 trampoline_sparse_labels.test:6: pass
 trampoline_sparse_labels.test:17: pass
 trampoline_sparse_labels.test:27: pass

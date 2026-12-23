@@ -171,11 +171,17 @@ free there because any order gives the same sum.
 
 ## Runs
 
-If every branch looks nothing up and gives at most one row for a row (a chain of filters and projections over the rows in
-flight: Collatz, `gcd`, a parser over a string column, most loops written as a program), a row needs no company at all.
-Then there is no inner circuit. `TrampolineRunOp` takes each row through up to 64 rounds at a time, in place; rows that go
-on after that are consolidated, so two runs that have met cost one from there. Round by round they could have been merged
-up to 63 rounds earlier, so the loss is bounded by the burst, and a hash table per round is saved.
+If every branch looks nothing up (filters, projections and `UNION ALL` over the rows in flight: Collatz, `gcd`, a parser
+over a string column, most loops written as a program), a row needs no company at all. Then there is no inner circuit.
+`TrampolineRunOp` takes each row through up to 64 rounds at a time, in place; rows that go on after that are consolidated,
+so two runs that have met cost one from there. Round by round they could have been merged up to 63 rounds earlier, so the
+loss is bounded by the burst, and a hash table per round is saved.
+
+A `UNION ALL` gives several rows for a row: a result on the way, or a second row that goes on. A branch is then a tree of
+steps, the ways of a union sharing what comes before it (`TrampolineBranch`, up to 64 ways). One row in flight runs on; any
+other is put aside with the number of rounds behind it. Rows put aside are taken up with the fewest rounds first, and a
+burst ends at the next multiple of 64, so ways of different lengths meet there and become one: the number of rows in
+flight is bounded by the different ones, not by the ways. The limit counts rounds, so it holds for each row exactly.
 
 The operator is linear: what is taken back runs with its weight. It has no state, needs no phases, and is the same in both
 modes.
@@ -302,6 +308,8 @@ is what that circuit is for, and still the better way to write it.
 
 One changed row on 8 workers costs 0.6 to 2 ms where rows are exchanged, against 50 to 500 µs on one worker.
 
+Programs that a compiler wrote, against mutual recursion in Materialize's form: docs/design-flummi.md, Measurements.
+
 ## What others found, and what we took
 
 **DuckDB (duckdb#28461).** Its semantics, whole. Its proof that waves may merge is the analysis behind our linear mode by
@@ -318,11 +326,12 @@ garbage for every hop.
 
 **Flummi and the Tübingen compilers** (Grust et al.). What programs look like when a compiler writes them: many small
 branches, wide rows of which few columns are live, `GATHER` as a barrier. Flummi is GPL-3, so it was read for its ideas
-and no code or program of it is here.
+and no code or program of it is here. The language has a compiler of our own (docs/design-flummi.md).
 
 ## Status and next steps
 
-Built: both syntaxes, DuckDB's semantics, both modes, runs, several workers, checkpoints and re-sharding.
+Built: both syntaxes, DuckDB's semantics, both modes, runs, several workers, checkpoints and re-sharding, and Flummi in
+front (docs/design-flummi.md).
 
 Not supported, each an error that says so: a recursive query inside a branch that reads the trampoline; a trampoline
 correlated with an outer query.

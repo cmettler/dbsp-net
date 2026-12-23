@@ -9,16 +9,20 @@ namespace DbspNet.Core.Operators.Trampoline;
 
 /// <summary>
 /// Runs a row on from where it is for <paramref name="rounds"/> rounds, or until nothing of it goes on: the row in
-/// flight after them, null when there is none. What it gives on its way goes to <paramref name="results"/>.
+/// flight after them, null when there is none. What else it gives on its way goes to <paramref name="gives"/>.
 /// </summary>
-internal delegate TRow? TrampolineBurst<TRow>(TRow row, int rounds, ITrampolineResults<TRow> results)
+internal delegate TRow? TrampolineBurst<TRow>(TRow row, int rounds, ITrampolineGives<TRow> gives)
     where TRow : class;
 
-/// <summary>Where a run leaves its results.</summary>
-internal interface ITrampolineResults<TRow>
+/// <summary>What a row that runs leaves behind, as often as the row is there.</summary>
+internal interface ITrampolineGives<TRow>
 {
-    /// <summary>Add <paramref name="row"/> to the result <paramref name="index"/>, as often as the row that runs is there.</summary>
-    void Add(int index, TRow row);
+    /// <summary>A row of the result <paramref name="index"/>.</summary>
+    void Result(int index, TRow row);
+
+    /// <summary>Another row in flight, beside the one that runs on, when <paramref name="rounds"/> rounds of the burst
+    /// are left.</summary>
+    void InFlight(TRow row, int rounds);
 }
 
 /// <summary>The program of a trampoline whose branches look at one row and nothing else.</summary>
@@ -26,10 +30,10 @@ internal interface ITrampolineRun<TRow> : IHoldsNoStream
     where TRow : class
 {
     /// <summary>What becomes of a row that arrives from outside: its results, and the row in flight, if any.</summary>
-    TRow? Arrive(TRow row, ITrampolineResults<TRow> results);
+    TRow? Arrive(TRow row, ITrampolineGives<TRow> gives);
 
     /// <summary>Rounds of a row (<see cref="TrampolineBurst{TRow}"/>).</summary>
-    TRow? Burst(TRow row, int rounds, ITrampolineResults<TRow> results);
+    TRow? Burst(TRow row, int rounds, ITrampolineGives<TRow> gives);
 
     /// <summary>Make a faster <see cref="Burst"/>, at a cost; null when there is none.</summary>
     TrampolineBurst<TRow>? Faster();
@@ -37,9 +41,9 @@ internal interface ITrampolineRun<TRow> : IHoldsNoStream
 
 /// <summary>How runs go.</summary>
 /// <param name="Burst">
-/// How many rounds a row runs before it is compared with the others. Rows that have become equal go on as one, so runs
-/// cost at most this many times what the rounds one by one would; and what a round costs beside the branch itself,
-/// building and hashing a Z-set, is paid once in so many.
+/// The rounds at whose multiples the rows are compared. Rows that have become equal go on as one, so runs cost at most
+/// this many times what the rounds one by one would; and what a round costs beside the branch itself, building and hashing
+/// a Z-set, is paid once in so many.
 /// </param>
 /// <param name="BurstsBeforeFaster">The bursts run before the faster way is made: about what making it costs.</param>
 internal sealed record TrampolineRunOptions(int Burst = 64, int BurstsBeforeFaster = 256);
@@ -58,10 +62,13 @@ internal sealed class TrampolineRunOp<TRow>(
     Stream<ZSet<TRow, Z64>>[] outputs,
     ITrampolineRun<TRow> run,
     TrampolineOptions options,
-    TrampolineRunOptions runs) : IOperator, ITrampolineResults<TRow>
+    TrampolineRunOptions runs) : IOperator, ITrampolineGives<TRow>
     where TRow : class
 {
     private readonly ZSetBuilder<TRow, Z64>?[] _ended = new ZSetBuilder<TRow, Z64>?[outputs.Length];
+
+    // The rows in flight, by the rounds they have behind them.
+    private readonly SortedDictionary<int, ZSetBuilder<TRow, Z64>> _inFlight = [];
     private TrampolineBurst<TRow>? _burst;
     private long _bursts;
 
@@ -69,13 +76,17 @@ internal sealed class TrampolineRunOp<TRow>(
     private Z64 _weight;
     private int _expected;
 
+    // The rounds behind a row at the end of the burst.
+    private int _until;
+
     /// <summary>Whether it has run the faster way.</summary>
     internal bool IsFaster { get; private set; }
 
     public void Step()
     {
+        // What a step that failed has left.
         Array.Clear(_ended);
-        ZSetBuilder<TRow, Z64>? next = null;
+        _inFlight.Clear();
         var rows = input.Current;
         _expected = rows.Count;
         foreach (var (row, weight) in rows)
@@ -83,13 +94,19 @@ internal sealed class TrampolineRunOp<TRow>(
             _weight = weight;
             if (run.Arrive(row, this) is { } on)
             {
-                (next ??= InFlight(rows.Count)).Add(on, weight);
+                Add(on, 0, rows.Count);
             }
         }
 
-        for (var done = 0; next?.Build() is { IsEmpty: false } inFlight; done += runs.Burst)
+        // The least first: every row that can become equal to one of them is among them.
+        while (_inFlight.Count > 0)
         {
-            next = Run(inFlight, done);
+            var (done, next) = _inFlight.First();
+            _inFlight.Remove(done);
+            if (next.Build() is { IsEmpty: false } some)
+            {
+                Run(some, done);
+            }
         }
 
         for (var i = 0; i < outputs.Length; i++)
@@ -99,11 +116,23 @@ internal sealed class TrampolineRunOp<TRow>(
         }
     }
 
-    void ITrampolineResults<TRow>.Add(int index, TRow row) =>
+    void ITrampolineGives<TRow>.Result(int index, TRow row) =>
         (_ended[index] ??= DeltaSpill.For<TRow, Z64>(outputs[index].DeltaFormat, _expected)).Add(row, _weight);
 
-    // A burst of the rows in flight after so many rounds; those that need more.
-    private ZSetBuilder<TRow, Z64>? Run(ZSet<TRow, Z64> rows, int done)
+    void ITrampolineGives<TRow>.InFlight(TRow row, int rounds) => Add(row, _until - rounds, 0);
+
+    private void Add(TRow row, int done, int expected)
+    {
+        if (!_inFlight.TryGetValue(done, out var rows))
+        {
+            _inFlight[done] = rows = DeltaSpill.For<TRow, Z64>(input.DeltaFormat, expected);
+        }
+
+        rows.Add(row, _weight);
+    }
+
+    // A burst of the rows that have so many rounds behind them.
+    private void Run(ZSet<TRow, Z64> rows, int done)
     {
         if (done >= options.MaxRounds)
         {
@@ -121,19 +150,15 @@ internal sealed class TrampolineRunOp<TRow>(
             }
         }
 
-        var rounds = Math.Min(runs.Burst, options.MaxRounds - done);
-        ZSetBuilder<TRow, Z64>? more = null;
+        var rounds = Math.Min(runs.Burst - (done % runs.Burst), options.MaxRounds - done);
+        _until = done + rounds;
         foreach (var (row, weight) in rows)
         {
             _weight = weight;
             if (_burst(row, rounds, this) is { } on)
             {
-                (more ??= InFlight(0)).Add(on, weight);
+                Add(on, _until, 0);
             }
         }
-
-        return more;
     }
-
-    private ZSetBuilder<TRow, Z64> InFlight(int expected) => DeltaSpill.For<TRow, Z64>(input.DeltaFormat, expected);
 }

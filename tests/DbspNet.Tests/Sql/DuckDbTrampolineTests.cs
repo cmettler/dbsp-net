@@ -250,6 +250,7 @@ public partial class DuckDbTrampolineTests
     {
         null => "NULL",
         bool b => b ? "true" : "false",
+        StructuralRow list => $"[{string.Join(", ", list.Select(Text))}]",
         IFormattable f => f.ToString(null, CultureInfo.InvariantCulture),
         _ => value.ToString()!,
     };
