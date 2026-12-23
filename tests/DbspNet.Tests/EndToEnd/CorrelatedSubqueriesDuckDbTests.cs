@@ -140,7 +140,10 @@ public class CorrelatedSubqueriesDuckDbTests
 
     [Theory]
     [MemberData(nameof(Queries))]
-    public void EveryStep_EqualsDuckDb(string name, string sql, string? duckDbSql)
+    public void EveryStep_EqualsDuckDb(string name, string sql, string? duckDbSql) => Check(name, sql, duckDbSql);
+
+    /// <summary>Compares every compile path and the batch oracle with DuckDB after every step.</summary>
+    internal static void Check(string name, string sql, string? duckDbSql)
     {
         var plan = Resolve(sql);
         // A value: NULL (-1) or 0 to 2; a list: NULL (length -1), or 0 to 3 such elements.

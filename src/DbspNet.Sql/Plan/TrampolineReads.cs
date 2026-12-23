@@ -17,7 +17,7 @@ internal sealed class TrampolineReads(CteRef rows, CteRef? frontier = null)
 {
     private readonly Dictionary<LogicalPlan, bool> _reads = new(ReferenceEqualityComparer.Instance);
 
-    /// <summary>Whether <paramref name="plan"/> reads the rows, also through other CTEs.</summary>
+    /// <summary>Whether <paramref name="plan"/> reads the rows, also through other CTEs and loops.</summary>
     public bool Reads(LogicalPlan plan)
     {
         if (_reads.TryGetValue(plan, out var known))
@@ -25,20 +25,49 @@ internal sealed class TrampolineReads(CteRef rows, CteRef? frontier = null)
             return known;
         }
 
-        // False while it is computed: a loop's relation read by its own bodies adds nothing.
-        _reads[plan] = false;
-        var reads = false;
-        if (plan is CteScanPlan c)
+        // Of a loop in the plan, what one body does not read another may: only all that was searched together reads none.
+        var searched = new HashSet<LogicalPlan>(ReferenceEqualityComparer.Instance);
+        if (Search(plan))
         {
-            reads = ReferenceEquals(c.Cte, rows) || ReferenceEquals(c.Cte, frontier) || Reads(c.Cte.Plan);
-        }
-        else
-        {
-            PlanToCircuit.ForEachChild(plan, child => reads |= Reads(child));
+            return true;
         }
 
-        _reads[plan] = reads;
-        return reads;
+        foreach (var p in searched)
+        {
+            _reads[p] = false;
+        }
+
+        return false;
+
+        bool Search(LogicalPlan p)
+        {
+            if (_reads.TryGetValue(p, out var before))
+            {
+                return before;
+            }
+
+            if (!searched.Add(p))
+            {
+                return false;
+            }
+
+            var reads = false;
+            if (p is CteScanPlan c)
+            {
+                reads = ReferenceEquals(c.Cte, rows) || ReferenceEquals(c.Cte, frontier) || Search(c.Cte.Plan);
+            }
+            else
+            {
+                PlanToCircuit.ForEachChild(p, child => reads = reads || Search(child));
+            }
+
+            if (reads)
+            {
+                _reads[p] = true;
+            }
+
+            return reads;
+        }
     }
 
     /// <summary>

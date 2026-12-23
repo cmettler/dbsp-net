@@ -68,6 +68,37 @@ public class TrampolineTests
         Assert.Equal("(2)*-1 (3)*-1 (4)*1", TrampolineHarness.Show(q.Current));
     }
 
+    /// <summary>The same where nothing is taken back but something comes that stops the row on its way: more of what an
+    /// anti-join looks at is less of what goes on.</summary>
+    [Theory]
+    [InlineData(false, 1 << 16)]
+    [InlineData(false, 1)]
+    [InlineData(true, 1 << 16)]
+    public void ARowStoppedBefore_IsNotKeptByANewCycle(bool rounds, int tickRows)
+    {
+        var plan = TrampolineHarness.Resolve(
+            """
+            WITH TRAMPOLINE w(b, at) BRANCH(b) AS (
+              SELECT 1, id FROM t
+              BRANCH 1: SELECT 0, at FROM w
+                        UNION ALL
+                        SELECT 1, e.dst FROM w JOIN e ON w.at = e.src WHERE NOT EXISTS (SELECT 1 FROM f WHERE f.k = w.at))
+            SELECT at FROM w
+            """,
+            rounds);
+        Assert.Equal(rounds, Assert.Single(TrampolineHarness.Loops(plan)).Trampoline!.Staged);
+        var q = PlanToCircuit.Compile(plan, options: new CompileOptions { TrampolineTickRows = tickRows });
+        q.Table("t").Insert(1, 0, 0);
+        Edges(q, 1, (1, 2));
+        q.Step();
+        Assert.Equal("(1)*1 (2)*1", TrampolineHarness.Show(q.Current));
+
+        q.Table("f").Insert(1, 0);
+        Edges(q, 1, (2, 2));
+        q.Step();
+        Assert.Equal("(2)*-1", TrampolineHarness.Show(q.Current));
+    }
+
     public static TheoryData<string, bool, int> Stops
     {
         get

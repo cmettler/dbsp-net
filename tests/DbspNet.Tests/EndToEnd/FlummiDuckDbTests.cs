@@ -18,7 +18,8 @@ namespace DbspNet.Tests.EndToEnd;
 /// <summary>
 /// Flummi programs (docs/design-flummi.md) over random steps of inserts and deletes: after every step the sum of the
 /// outputs is what DuckDB 2.0.1 gives for the program as a recursive CTE over a working table. The program runs as a
-/// trampoline in each of its ways, and as Materialize's mutual recursion on the nested circuit.
+/// trampoline in each of its ways, and as Materialize's mutual recursion on the nested circuit. After the last step it is
+/// what the program means, too (<see cref="FlummiByDefinition"/>).
 /// </summary>
 [Trait("Category", OracleDepth.Category)]
 public class FlummiDuckDbTests
@@ -111,6 +112,7 @@ public class FlummiDuckDbTests
                 GATHER label = §min({label})§ BY v } }
             """
         },
+        { "gather-of-nobody", "none", "{ FORK i = §SELECT id FROM t WHERE x > 2§; GATHER c = §CAST(count(*) AS INT)§; EMIT c }" },
         {
             // Siblings that are here in different rounds do not meet.
             "gather-of-one-round", "rounds",
@@ -167,6 +169,65 @@ public class FlummiDuckDbTests
         Steps.Sample(steps => Check(program, steps), iter: OracleDepth.Iterations(40));
     }
 
+    /// <summary>Programs that fork over recursions, and whether a recursion reads the sibling that forks: then it is a loop
+    /// in a loop, which only a trampoline has, on one worker.</summary>
+    public static TheoryData<string, bool, string> OverRecursions => new()
+    {
+        {
+            "before-the-loop", false,
+            """
+            { FORK v = §WITH RECURSIVE r(v) AS (SELECT id FROM t UNION SELECT e.dst FROM r JOIN e ON e.src = r.v) SELECT v FROM r§; LET n = v;
+              LOOP { IF §{n} <= 0§ THEN BREAK; LET n = §{n} - 1§; EMIT v, n } }
+            """
+        },
+        {
+            "in-the-loop", false,
+            """
+            { FORK at = §SELECT id FROM t§; LET n = §0§;
+              LOOP {
+                EMIT at, n;
+                IF §{n} = 2§ THEN BREAK;
+                LET n = §{n} + 1§;
+                FORK at = §WITH RECURSIVE r(a, b) AS (SELECT src, dst FROM e UNION SELECT r.a, e.dst FROM r JOIN e ON e.src = r.b)
+                           SELECT b FROM r WHERE a = {at} AND b <> {at}§ } }
+            """
+        },
+        {
+            "for-each-sibling", true,
+            """
+            { FORK at = §SELECT id FROM t§; LET n = §0§;
+              LOOP {
+                EMIT at, n;
+                IF §{n} = 2§ THEN BREAK;
+                LET n = §{n} + 1§;
+                FORK at = §WITH RECURSIVE r(v) AS (SELECT {at} UNION SELECT e.dst FROM r JOIN e ON e.src = r.v AND e.dst <> {n}) SELECT max(v) FROM r§ } }
+            """
+        },
+        {
+            // Where siblings meet again after it.
+            "for-each-sibling-and-gather", true,
+            """
+            { FORK at, g = §SELECT id, x FROM t§; LET n = §2§;
+              LOOP {
+                FORK at = §WITH RECURSIVE r(v) AS (SELECT {at} UNION SELECT e.dst FROM r JOIN e ON e.src = r.v) SELECT v FROM r WHERE v >= {n}§;
+                GATHER at = §min({at})§, c = §CAST(count(*) AS INT)§ BY g, n;
+                EMIT g, at, c;
+                IF §{n} = 0§ THEN BREAK;
+                LET n = §{n} - 1§ } }
+            """
+        },
+    };
+
+    [Theory]
+    [MemberData(nameof(OverRecursions))]
+    public void ForksOverRecursions_EveryStep_AreDuckDbs(string name, bool ofTheSibling, string program)
+    {
+        var plan = TrampolineHarness.Resolve(Compile(program, FlummiTarget.Trampoline));
+        Assert.True(PlanToCircuit.ParallelBlockers(plan).Distinct().SequenceEqual(["recursive CTE"]), name);
+        var ways = Ways.Where(w => w.Workers == 1 && !(ofTheSibling && (w.Options.TrampolinesAsRecursion || w.Target != FlummiTarget.Trampoline))).ToArray();
+        Steps.Sample(steps => Check(program, steps, ways), iter: OracleDepth.Iterations(40));
+    }
+
     /// <summary>The same for programs made at random.</summary>
     [Fact]
     public void RandomPrograms_EveryStep_AreDuckDbs() =>
@@ -195,8 +256,11 @@ public class FlummiDuckDbTests
         ("mutual recursion, optimized", FlummiTarget.MutuallyRecursive, true, new CompileOptions(), 1),
     ];
 
-    private static void Check(string program, (string Table, StructuralRow Row, bool Add)[][] steps)
+    private static void Check(
+        string program, (string Table, StructuralRow Row, bool Add)[][] steps,
+        (string Name, FlummiTarget Target, bool Optimized, CompileOptions Options, int Workers)[]? ways = null)
     {
+        ways ??= Ways;
         using var duck = new DuckDBConnection("DataSource=:memory:");
         duck.Open();
         foreach (var table in TrampolineHarness.Tables)
@@ -208,7 +272,7 @@ public class FlummiDuckDbTests
         var running = new List<TrampolineRunning>();
         try
         {
-            foreach (var way in Ways)
+            foreach (var way in ways)
             {
                 var plan = TrampolineHarness.Resolve(Compile(program, way.Target));
                 running.Add(new TrampolineRunning(way.Optimized ? PlanOptimizer.Optimize(plan) : plan, way.Options, way.Workers, way.Name));
@@ -238,14 +302,20 @@ public class FlummiDuckDbTests
                     }
                 }
 
+                // First, for a program that does not end is an error here, and runs on in DuckDB.
+                running.ForEach(q => q.Step());
                 var expected = Query(duck, recursive);
-                for (var i = 0; i < Ways.Length; i++)
+                for (var i = 0; i < ways.Length; i++)
                 {
-                    running[i].Step();
                     var actual = TrampolineHarness.Show(running[i].Sum);
-                    Assert.True(expected == actual, $"{Ways[i].Name}:\n{program}\nexpected {expected}\ngot      {actual}");
+                    Assert.True(expected == actual, $"{ways[i].Name}:\n{program}\nexpected {expected}\ngot      {actual}");
                 }
             }
+
+            // All of them, DuckDB's too, are queries of the compiler. This is what it was given.
+            var meant = Show(FlummiByDefinition.Run(program, duck));
+            var gave = Query(duck, recursive);
+            Assert.True(meant == gave, $"by definition:\n{program}\nexpected {meant}\ngot      {gave}");
         }
         finally
         {
@@ -266,16 +336,18 @@ public class FlummiDuckDbTests
         using var command = duck.CreateCommand();
         command.CommandText = sql;
         using var reader = command.ExecuteReader();
-        var rows = new Dictionary<string, int>(StringComparer.Ordinal);
+        var rows = new List<string>();
         while (reader.Read())
         {
-            var row = string.Join(",", Enumerable.Range(0, reader.FieldCount)
-                .Select(i => reader.IsDBNull(i) ? "NULL" : Convert.ToString(reader.GetValue(i), CultureInfo.InvariantCulture)));
-            rows[row] = rows.GetValueOrDefault(row) + 1;
+            rows.Add(string.Join(",", Enumerable.Range(0, reader.FieldCount)
+                .Select(i => reader.IsDBNull(i) ? "NULL" : Convert.ToString(reader.GetValue(i), CultureInfo.InvariantCulture))));
         }
 
-        return string.Join(" ", rows.Select(r => $"({r.Key})*{r.Value}").Order(StringComparer.Ordinal));
+        return Show(rows);
     }
+
+    private static string Show(List<string> rows) =>
+        string.Join(" ", rows.CountBy(r => r).Select(r => $"({r.Key})*{r.Value}").Order(StringComparer.Ordinal));
 
     /// <summary>Writes programs that end: every loop counts, and only one SYNC makes siblings wait.</summary>
     private sealed class Writer(int seed)

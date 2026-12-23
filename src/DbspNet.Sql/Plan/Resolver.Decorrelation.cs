@@ -24,7 +24,7 @@ public sealed partial class Resolver
     private static (LogicalPlan Plan, IReadOnlyList<SemiJoinEqui> CorrelationKeys) DecorrelateSubqueryPlan(
         LogicalPlan subPlan, LogicalPlan outerPlan, OuterScope scope)
     {
-        var correlations = FindAllCorrelations(subPlan);
+        var correlations = FindAllCorrelations(subPlan, scope);
         if (correlations.Count == 0)
         {
             return (subPlan, []);
@@ -89,25 +89,31 @@ public sealed partial class Resolver
     /// equality between an outer value and an expression of the subquery's rows joins on it instead of crossing
     /// (<see cref="Join"/>); any other comparison is a cross product and a filter, as in DuckDB and Feldera.
     /// Incrementally, a change of the outer rows touches the subquery's rows for the values it changes.
+    /// <para>A CTE of the subquery is computed once, for every value of the domain, however often it is read; so is a
+    /// recursion or a trampoline, whose rows carry the value round the loop with them. Each value's rows go their own way:
+    /// what a query of the loop groups, counts or compares, it does for each value by itself.</para>
     /// </remarks>
     private sealed class Domain
     {
         private readonly Dictionary<int, int> _column = [];
-        private readonly Func<int, ResolvedExpression> _value;
+        private readonly OuterScope _scope;
         private readonly Dictionary<LogicalPlan, bool> _correlated = new(ReferenceEqualityComparer.Instance);
+        private readonly Dictionary<CteRef, CteRef> _ctes = new(ReferenceEqualityComparer.Instance);
+        private readonly Dictionary<RecursiveLoop, RecursiveLoop> _loops = new(ReferenceEqualityComparer.Instance);
 
         public Domain(LogicalPlan subPlan, LogicalPlan outerPlan, OuterScope scope)
-            : this([.. FindAllCorrelations(subPlan)], outerPlan, scope.Value)
+            : this([.. FindAllCorrelations(subPlan, scope)], outerPlan, scope)
         {
         }
 
         /// <param name="read">The outer values that are the domain's columns, as correlation references index them.</param>
         /// <param name="outerPlan">The rows that have them.</param>
-        /// <param name="value">An outer value as an expression over <paramref name="outerPlan"/>. One that is not among
-        /// <paramref name="read"/> is what the query around reads from outside itself, and stays that.</param>
-        public Domain(int[] read, LogicalPlan outerPlan, Func<int, ResolvedExpression> value)
+        /// <param name="scope">What the subquery sees: an outer value is an expression over <paramref name="outerPlan"/>
+        /// (<see cref="OuterScope.Value"/>). One that is not among <paramref name="read"/> is what the query around reads
+        /// from outside itself, and stays that.</param>
+        public Domain(int[] read, LogicalPlan outerPlan, OuterScope scope)
         {
-            _value = value;
+            _scope = scope;
             int[] outer = [.. read.Order()];
             var items = new List<ProjectionItem>(outer.Length);
             var columns = new List<SchemaColumn>(outer.Length);
@@ -115,7 +121,7 @@ public sealed partial class Resolver
             for (var m = 0; m < outer.Length; m++)
             {
                 _column[outer[m]] = m;
-                var key = value(outer[m]);
+                var key = scope.Value(outer[m]);
                 items.Add(new ProjectionItem(key, "$d" + m));
                 columns.Add(new SchemaColumn("$d" + m, key.Type));
                 keys.Add(new SemiJoinEqui(key, m, key.Type, NullSafe: true));
@@ -158,9 +164,9 @@ public sealed partial class Resolver
                 JoinPlan j => PushJoin(j),
                 UnnestPlan u => new UnnestPlan(Push(u.Input), Shift(u.List), Widen(u.Schema)),
                 ValuesPlan v => PushValues(v),
-                // Its subqueries read nothing outside themselves (a correlated one is a CorrelatedScalarSubqueryJoinPlan).
-                ScalarSubqueryJoinPlan s when !s.Subqueries.Any(Correlated) =>
-                    new ScalarSubqueryJoinPlan(Push(s.Input), s.Subqueries, Widen(s.Schema)),
+                CteScanPlan c => new CteScanPlan(Pushed(c.Cte), Widen(c.Schema)),
+                RecursivePlan r => new RecursivePlan(r.Loop.Over(_loops, NewRelation, Push, Width), r.Index, Widen(r.Schema)),
+                ScalarSubqueryJoinPlan s => PushScalars(s),
                 SemiJoinPlan sj => PushSemiJoin(sj),
                 CorrelatedScalarSubqueryJoinPlan cs => PushScalarJoin(cs),
                 // An order, a rank or a frame is one of the value's rows.
@@ -232,12 +238,27 @@ public sealed partial class Resolver
             return new UnionAllPlan([grouped, new ProjectPlan(missing, items, grouped.Schema)], grouped.Schema);
         }
 
+        // What it reads outside itself after this is what the query around does.
+        private CteRef Pushed(CteRef cte)
+        {
+            if (!_ctes.TryGetValue(cte, out var pushed))
+            {
+                pushed = NewRelation(cte);
+                pushed.Plan = Push(cte.Plan);
+            }
+
+            return pushed;
+        }
+
+        private CteRef NewRelation(CteRef cte) =>
+            _ctes[cte] = new CteRef(cte.Name, new UnionAllPlan([], Widen(cte.Plan.Schema))) { Outer = _scope.Parent };
+
         /// <summary>Whether <paramref name="p"/> reads an outer value anywhere.</summary>
         private bool Correlated(LogicalPlan p)
         {
             if (!_correlated.TryGetValue(p, out var correlated))
             {
-                correlated = FindAllCorrelations(p).Count > 0;
+                correlated = FindAllCorrelations(p, _scope).Count > 0;
                 _correlated[p] = correlated;
             }
 
@@ -318,37 +339,88 @@ public sealed partial class Resolver
                 return ProjectColumns(joined, [.. Enumerable.Range(leftCount, w), .. Enumerable.Range(0, leftCount), .. Enumerable.Range(leftCount + w, j.Right.Schema.Count)]);
             }
 
-            if (j.JoinType != JoinType.Inner)
-            {
-                throw new ResolveException(
-                    "a correlated subquery that reads an outer column on the NULL-padded side of an outer join is not supported");
-            }
-
-            // Both read it: each side gets the domain, [D, L, D, R], and the join matches the domain values too, NULL
-            // to NULL. A join keeps NULL keys for all its keys or for none, so the join's own keys, SQL equalities,
-            // drop NULL keys by a filter on each side first.
+            // Both read it, or the side that is padded with NULLs, for each value by itself: each side gets the domain,
+            // [D, L, D, R], and the join matches the domain values too, NULL to NULL. A join keeps NULL keys for all its
+            // keys or for none, so the join's own keys, SQL equalities, drop NULL keys by a filter first: on both sides,
+            // or on the padded side, where it is enough for a row of the other with a NULL to find none. A FULL JOIN
+            // keeps every row: those with a NULL are padded beside the join.
+            var full = j.JoinType == JoinType.FullOuter;
             var pushedLeft = Push(j.Left);
             var pushedRight = Push(j.Right);
+            var alone = new List<LogicalPlan>();
             if (!j.AllowNullKeys && j.EquiKeys.Count > 0)
             {
-                pushedLeft = NonNull(pushedLeft, j.EquiKeys.Select(e => e.LeftIndex + w));
-                pushedRight = NonNull(pushedRight, j.EquiKeys.Select(e => e.RightIndex + w));
+                if (full)
+                {
+                    alone.AddRange(Padded(pushedLeft, [.. j.EquiKeys.Select(e => e.LeftIndex + w)], j.Schema, 0));
+                    alone.AddRange(Padded(pushedRight, [.. j.EquiKeys.Select(e => e.RightIndex + w)], j.Schema, leftCount));
+                }
+
+                pushedLeft = j.JoinType == JoinType.LeftOuter ? pushedLeft : NonNull(pushedLeft, j.EquiKeys.Select(e => e.LeftIndex + w));
+                pushedRight = j.JoinType == JoinType.RightOuter ? pushedRight : NonNull(pushedRight, j.EquiKeys.Select(e => e.RightIndex + w));
             }
 
+            // The value of a row that is padded is that of the other side.
+            var at = j.JoinType == JoinType.RightOuter ? w + leftCount : 0;
+            Schema Domain(bool padded) => padded ? new Schema([.. Schema.Columns.Select(c => c with { Type = c.Type.WithNullable(true) })]) : Schema;
             var both = new JoinPlan(
                 pushedLeft,
                 pushedRight,
-                JoinType.Inner,
+                j.JoinType,
                 [.. Enumerable.Range(0, w).Select(m => new JoinEquality(m, m, Schema[m].Type)), .. j.EquiKeys.Select(e => new JoinEquality(e.LeftIndex + w, e.RightIndex + w, e.KeyType))],
                 j.Residual is null
                     ? null
                     : ExpressionRewriter.Rewrite(
                         j.Residual,
                         c => new ResolvedColumn(c.Index + (c.Index < leftCount ? w : 2 * w), c.Type),
-                        r => Value(r)),
-                Widen(Spliced(j.Schema, leftCount, Schema)),
+                        r => Value(r, at)),
+                Domain(j.JoinType is JoinType.RightOuter or JoinType.FullOuter)
+                    .Concat(Spliced(j.Schema, leftCount, Domain(j.JoinType is JoinType.LeftOuter or JoinType.FullOuter))),
                 AllowNullKeys: true);
-            return ProjectColumns(both, [.. Enumerable.Range(0, w + leftCount), .. Enumerable.Range(2 * w + leftCount, j.Right.Schema.Count)]);
+            int[] columns = [.. Enumerable.Range(w, leftCount), .. Enumerable.Range(2 * w + leftCount, j.Right.Schema.Count)];
+            if (!full)
+            {
+                return ProjectColumns(both, [.. Enumerable.Range(at, w), .. columns]);
+            }
+
+            // Either side may be the padded one.
+            var values = Enumerable.Range(0, w).Select(m =>
+            {
+                ResolvedExpression left = new ResolvedColumn(m, both.Schema[m].Type);
+                ResolvedExpression right = new ResolvedColumn(w + leftCount + m, both.Schema[w + leftCount + m].Type);
+                return new ProjectionItem(
+                    new ResolvedCaseWhen(
+                        [new ResolvedCaseClause(new ResolvedIsNull(left, Negated: true, new SqlBooleanType(false)), left)], right, Schema[m].Type),
+                    Schema[m].Name);
+            });
+            var joinedRows = new ProjectPlan(
+                both,
+                [.. values, .. columns.Select(i => new ProjectionItem(new ResolvedColumn(i, both.Schema[i].Type), both.Schema[i].Name, both.Schema[i].Qualifier))],
+                Widen(j.Schema));
+            return alone.Count == 0 ? joinedRows : new UnionAllPlan([joinedRows, .. alone], joinedRows.Schema);
+        }
+
+        /// <summary>The rows of one side of a FULL JOIN, pushed, that have a NULL among <paramref name="keys"/>, the other
+        /// side's columns NULL; none if they cannot have one. The side's columns are <paramref name="joined"/>'s from
+        /// <paramref name="at"/> on.</summary>
+        private IEnumerable<LogicalPlan> Padded(LogicalPlan side, int[] keys, Schema joined, int at)
+        {
+            var nullable = keys.Where(i => side.Schema[i].Type.Nullable).Select(i => (ResolvedExpression)new ResolvedIsNull(
+                new ResolvedColumn(i, side.Schema[i].Type), Negated: false, new SqlBooleanType(false))).ToList();
+            if (nullable.Count == 0)
+            {
+                return [];
+            }
+
+            var rows = new FilterPlan(side, nullable.Aggregate((a, b) => new ResolvedBinary(BinaryOperator.Or, a, b, new SqlBooleanType(false))));
+            var count = side.Schema.Count - Width;
+            var items = joined.Columns.Select((c, i) => new ProjectionItem(
+                i >= at && i < at + count
+                    ? new ResolvedColumn(i - at + Width, side.Schema[i - at + Width].Type)
+                    : new ResolvedLiteral(LiteralKind.Null, null, c.Type),
+                c.Name,
+                c.Qualifier));
+            return [new ProjectPlan(rows, [.. DomainItems(), .. items], Widen(joined))];
         }
 
         private LogicalPlan PushValues(ValuesPlan v)
@@ -375,6 +447,27 @@ public sealed partial class Resolver
                 Push(sj.Subquery),
                 [.. DomainKeys(), .. keys.Select(k => k with { InnerColumnIndex = k.InnerColumnIndex + Width })],
                 sj.IsAnti);
+        }
+
+        // Subqueries that read no column of the query they are in. One that reads the domain, through a CTE, has a value for
+        // each of its values.
+        private LogicalPlan PushScalars(ScalarSubqueryJoinPlan s)
+        {
+            var plan = Push(s.Input);
+            if (!s.Subqueries.Any(Correlated))
+            {
+                return new ScalarSubqueryJoinPlan(plan, s.Subqueries, Widen(s.Schema));
+            }
+
+            foreach (var subquery in s.Subqueries)
+            {
+                var schema = new Schema([.. plan.Schema.Columns, Widen(s.Schema)[plan.Schema.Count]]);
+                plan = Correlated(subquery)
+                    ? new CorrelatedScalarSubqueryJoinPlan(plan, Push(subquery), [.. DomainKeys()], Width, schema)
+                    : new ScalarSubqueryJoinPlan(plan, [subquery], schema);
+            }
+
+            return plan;
         }
 
         private CorrelatedScalarSubqueryJoinPlan PushScalarJoin(CorrelatedScalarSubqueryJoinPlan cs)
@@ -409,7 +502,7 @@ public sealed partial class Resolver
 
         /// <summary>What a correlation reference reads, the domain's column at <paramref name="at"/> on.</summary>
         private ResolvedExpression Value(ResolvedCorrelationRef r, int at = 0) =>
-            _column.TryGetValue(r.OuterIndex, out var column) ? new ResolvedColumn(at + column, r.Type) : _value(r.OuterIndex);
+            _column.TryGetValue(r.OuterIndex, out var column) ? new ResolvedColumn(at + column, r.Type) : _scope.Value(r.OuterIndex);
 
         private SortKey Shift(SortKey key) => key with { Expression = Shift(key.Expression) };
 

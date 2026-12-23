@@ -53,11 +53,11 @@ subquery's rows for that value, every correlation reference reading `D`'s column
 | `Filter`, `Project`, `Unnest`, `Distinct` | the same node over the pushed input, `D`'s columns passed through |
 | `Aggregate` | grouped by `D`'s columns too; a global aggregate (no `GROUP BY`) has a row over no rows (COUNT 0, the rest NULL), which a group by `D` lacks for a value with no rows: those values (`D` less the values that have a group) get that row |
 | `UNION ALL`, `EXCEPT` (a difference) | each branch pushed |
-| `Join` | an inner join's ON conjuncts that read an outer value are pushed as a filter above it (so an equality of an outer value keys the domain's join); then `D` on the side that reads it, the keys and residual moved with it; when both sides read it, on both, matched NULL to NULL, the join's own keys keeping SQL's equality by a NOT NULL filter on each side first |
+| `Join` | an inner join's ON conjuncts that read an outer value are pushed as a filter above it (so an equality of an outer value keys the domain's join); then `D` on the side that reads it, the keys and residual moved with it; when both sides read it, or the side an outer join pads, on both, matched NULL to NULL, the join's own keys keeping SQL's equality by a NOT NULL filter first (on each side, or on the padded one). A `FULL JOIN` keeps every row, so those with a NULL key are padded beside it, and a row's value of `D` is that of the side that has one |
 | `VALUES` with an outer value | each row projected over `D` |
 | a subquery already decorrelated inside (a semi-join, a scalar join) | its input pushed, and its subquery too if that reads the domain, joined on `D` as well |
 | `ORDER BY … LIMIT / OFFSET`, a window function | partitioned by `D`'s columns too: an order, a rank or a frame is one of the value's rows (a LIMIT becomes a per-partition top-k, with an OFFSET a rank and a filter on it) |
-| the NULL-padded side of an outer join | refused by name (below) |
+| a CTE, a recursion, a trampoline | below |
 
 The result is joined back on `D`'s columns, `SemiJoinEqui.NullSafe`: NULL matches NULL, since SQL evaluates the
 subquery for a NULL outer value as for any other (`(SELECT COUNT(*) FROM b WHERE a.x IS NULL)` counts all of `b` for
@@ -70,6 +70,21 @@ join back (`EmptyValue`), as on the fast path. A scalar subquery may return at m
 also a key no outer row has). WHERE's conjuncts that hold no subquery filter the rows before any subquery is
 evaluated, as DuckDB pushes such a filter below its joins: a subquery is not evaluated, and raises nothing, for a row
 the filter drops.
+
+## CTEs and recursions
+
+A CTE belongs to the query that declares it, and what it reads outside itself is what that query does: `CteRef.Outer` is
+the scope its correlation references index. To a subquery further in, which only reads the CTE, it is a relation like any
+other. When the declaring query is decorrelated, `D`'s columns go into the CTE (`Domain.Pushed`), once for all that read it: a
+CTE that is computed once stays computed once, for all values of `D` together.
+
+A loop (`WITH RECURSIVE`, `WITH MUTUALLY RECURSIVE`, `WITH TRAMPOLINE`) that reads an outer value gets `D`'s columns in front of
+every relation of it (`RecursiveLoop.Over`), and its bodies are pushed like any plan. The rows carry the value round the loop,
+and what a body joins, groups or counts it does within the value, so each value's loop goes its own way and all go at the same
+time. Nothing about the loop changes but its columns: a trampoline that was linear still is.
+
+The number of iterations is the largest any value needs. A loop is evaluated for every value of `D`, and one that does not end
+fails the step, whichever value it is.
 
 ## LATERAL
 
@@ -89,7 +104,7 @@ its input:
 | `UNION ALL`, `VALUES`, `Unnest` | each branch, each row, the unnest over the outer rows |
 | an inner `Join` | the outer rows joined to one side, that joined to the other. The side that has to do with the outer rows first; the left if both have |
 | a left join whose right side reads nothing, a semi-join, a scalar join | the same over the rewritten input; a subquery inside that reads the outer rows is evaluated over their distinct values (`Domain`) |
-| an aggregate, `DISTINCT`, `LIMIT`, a window, any other join | evaluated for the distinct values it reads (`Domain`), joined to the outer rows on them, NULL to NULL |
+| an aggregate, `DISTINCT`, `LIMIT`, a window, any other join, a CTE or a loop that reads the outer rows | evaluated for the distinct values it reads (`Domain`), joined to the outer rows on them, NULL to NULL |
 
 The last row is where the two differ from each other: `Domain` needs a set, since a row that is there twice would be counted
 twice by an aggregate; the outer rows are a multiset. Everything above it is linear in the outer rows and keeps no state but
@@ -128,10 +143,6 @@ unnest(t.list) …)`) `D` is the distinct lists and the leaves are their own ele
   aggregate of that query (`SELECT (SELECT SUM(a.x) FROM b) FROM a` is one row, the sum over `a`), which would have
   to be hoisted into it. Before the review of 5b3 it was grouped by the outer values, each row's own value, silently.
 
-- An outer value read on the NULL-padded side of an outer join (it would need a null-safe outer join), and so any
-  `FULL` join reading one. The preserved side, or the ON condition alone, may read it: the domain goes on the
-  preserved side.
-
 ## How it is checked
 
 - `EndToEnd/CorrelatedSubqueriesDuckDbTests`: 91 queries, 34 of them with `LATERAL`, over two tables with nullable columns and a list, after
@@ -141,8 +152,11 @@ unnest(t.list) …)`) `D` is the distinct lists and the leaves are their own ele
   an outer STRUCT, the preserved side of an outer join, Logica's combines as Logicanet prints them (nested over an
   outer struct's list too), recursive CTEs whose body holds a correlated subquery, `GROUP BY 1` over a subquery item,
   `SELECT *` beside `NOT IN`.
-- `Sql/DecorrelationRefusalTests`: the refusals above, by their messages, that the preserved side of an outer join
-  (or its ON condition alone) reading an outer value is not refused, and that an ungrouped column hides a name.
+- `EndToEnd/CorrelatedCtesDuckDbTests`: 37 more, checked the same way: both sides of every kind of outer join, CTEs (read twice,
+  one inside another, declared two levels out), recursions in every place a subquery may stand, mutual recursion.
+- `EndToEnd/TrampolineCorrelatedPbtTests`: every trampoline of the other tests, its tables filtered by an outer row's values,
+  against the program run once for each outer row with the values written in.
+- `Sql/DecorrelationRefusalTests`: the refusals above, by their messages, and that an ungrouped column hides a name.
 - `Sql/DecorrelationTests`: the circuit grows linearly with the subqueries of one query (select list and WHERE, on
   the program path, which optimizes), an equality with an outer value in an inner join's ON keys the domain's join,
   a filter before a subquery, a subquery with a GROUP BY of its own.

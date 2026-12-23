@@ -108,6 +108,27 @@ Where there are, rows get a column `$wave`, a 128-bit hash of the way they came,
 The number of waves can be exponential in the rounds; here each costs the hash in its rows and no more. DuckDB's pull
 request reports that program class as its memory failure: there a wave is a buffer.
 
+### Read from a query around it
+
+A trampoline may read an outer row: in a scalar subquery, in `EXISTS`, in `LATERAL`. Its rows then carry the outer values, one
+column each, behind the round (docs/design-decorrelation.md, CTEs and recursions), so there is one trampoline for all outer
+rows, their runs side by side in the same ticks. Its mode does not change: the values are columns that a join looks up by and a
+group is of. Equal outer values are computed once.
+
+### Loops inside a branch
+
+A branch may have a recursion or a trampoline of its own. If it does not read the rows in flight it is computed once, outside,
+like any import. If it does, each round needs its own: `PerRound` puts the round in front of its relations, as decorrelation puts
+an outer value there, and the loops of all rounds are one. An inner trampoline is fed until it is empty within one tick of the
+outer one; its own round is a second column.
+
+A program whose branch has a recursion (not a trampoline) runs on one worker, as recursions do. The nested circuit does not run
+loops in loops, so there it is an error.
+
+One difference from DuckDB. What a branch reads beside the rows in flight, a recursion say that starts from the outer row, is
+computed for every outer row; DuckDB computes it for those whose runs reach the branch. The results are the same. But if it does
+not end for a row that never comes there, the step fails.
+
 ## Two modes
 
 ### Rounds (a branch looks at several rows)
@@ -248,7 +269,8 @@ Principles, each a decision the plan can carry:
    block is cut into blocks of one size (a small rest would go all the way round on its own), and blocks of the same stage
    are put together while they fit a tick, so that equal rows still meet. Rows in flight are then at most the block times
    the fan-out times the depth, instead of a whole round. Rounds mode cannot do this: a round is fed whole.
-4. **Traces spill** as everywhere (blocks, runs, memory pressure).
+4. **Traces spill** as everywhere (blocks, runs, memory pressure), and so does what a step holds: the rows in flight and the
+   results.
 5. **Nothing is copied that does not change.** A union with an empty side and a filter that drops nothing hand on their
    input. Most branches of a tick get no row, so in a loop this is the common case.
 
@@ -268,11 +290,16 @@ all of it data in batches already, so it is possible. It is not built.
 - **Against the meaning.** Every program, over random steps of inserts and deletes, is compared after every step with the
   batch evaluator on the loop's plan, which shares no code with the driver, and with the definition above
   (`TrampolineHarness.ByDefinition`, which runs each branch once per wave). The ways compared: linear and rounds, as a
-  circuit and as runs (interpreted and compiled), the nested circuit, one worker and several.
+  circuit and as runs (interpreted and compiled), the nested circuit, one worker and several. In half of the histories
+  what a step holds goes to blocks, two rows at a time.
+- **From a query around it.** Every one of these programs once more with its tables filtered by the values of an outer row, against
+  the definition run for each outer row on its own (`TrampolineCorrelatedPbtTests`).
 - **Against DuckDB.** The SQL logic tests of duckdb#28461 (MIT) are in `tests/DbspNet.Tests/Sql/duckdb-trampoline`; what
   each statement does here is in `outcomes.txt`.
-- **Checkpoints.** The conformance suite saves and restores after every step; the re-shard suite restores with another
-  number of workers.
+- **Checkpoints.** The conformance suite saves in the middle of a history, restores, and goes on like the run that was not
+  interrupted, with flat traces, spines and blocks; the re-shard suite restores with another number of workers. Both have
+  trampolines of either mode, with a loop inside a branch, and for each row of a query around them. (A recursion inside a
+  branch runs on one worker, so only the first suite has it.)
 - **By hand.** The cycles that a one-phase linear mode gets wrong; exact limits; errors by name.
 
 ## Measurements
@@ -330,11 +357,11 @@ and no code or program of it is here. The language has a compiler of our own (do
 
 ## Status and next steps
 
-Built: both syntaxes, DuckDB's semantics, both modes, runs, several workers, checkpoints and re-sharding, and Flummi in
-front (docs/design-flummi.md).
+Built: both syntaxes, DuckDB's semantics, both modes, runs, several workers, checkpoints and re-sharding, outer rows read from
+inside, loops inside branches, and Flummi in front (docs/design-flummi.md).
 
-Not supported, each an error that says so: a recursive query inside a branch that reads the trampoline; a trampoline
-correlated with an outer query.
+Of DuckDB's own tests 239 statements give DuckDB's result and none another; the rest use something else that is not here
+(`outcomes.txt` says what, statement by statement).
 
 Next, in the order of what they give:
 
@@ -348,6 +375,8 @@ Next, in the order of what they give:
    The hops saved still count as rounds where the round is seen.
 6. **Live columns per branch**, not only per join.
 7. **`BRANCH k DISTINCT` without a second table**: admission and the join's trace hold the same rows.
+8. **Outer rows through a linear trampoline themselves**, as they go through a join in `LATERAL`: no `DISTINCT` over them, no
+   join back.
 
 ## References
 

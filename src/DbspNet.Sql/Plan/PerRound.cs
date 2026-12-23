@@ -46,8 +46,8 @@ internal sealed class PerRound
     private readonly int _width;
     private readonly DistinctPlan _domain;
     private readonly Dictionary<CteRef, CteRef> _ctes = new(ReferenceEqualityComparer.Instance);
-    private readonly Dictionary<CteRef, bool> _cteReads = new(ReferenceEqualityComparer.Instance);
-    private readonly Dictionary<LogicalPlan, bool> _reads = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<RecursiveLoop, RecursiveLoop> _loops = new(ReferenceEqualityComparer.Instance);
+    private readonly TrampolineReads _reads;
     private readonly Dictionary<LogicalPlan, LogicalPlan> _lifted = new(ReferenceEqualityComparer.Instance);
 
     /// <param name="working">The working table, as the query reads it.</param>
@@ -58,6 +58,7 @@ internal sealed class PerRound
     public PerRound(CteRef working, LogicalPlan staged, bool waves, CteRef? frontier = null, LogicalPlan? stagedFrontier = null)
     {
         _working = working;
+        _reads = new TrampolineReads(working, frontier);
         _staged = staged;
         _frontier = frontier;
         _stagedFrontier = stagedFrontier;
@@ -135,8 +136,9 @@ internal sealed class PerRound
             [.. w.Functions.Select(f => f with { Value = Shift(f.Value) })],
             Widen(w.Schema)),
         TemporalFilterPlan => throw new ResolveException("a filter on NOW() over a trampoline's working table is not supported"),
-        RecursivePlan => throw new ResolveException(
-            "a recursive query or trampoline that reads the working table of the trampoline around it is not supported"),
+
+        // A loop in the loop: each round's goes its own way, all at the same time.
+        RecursivePlan r => new RecursivePlan(r.Loop.Over(_loops, NewRelation, Lift, _width), r.Index, Widen(r.Schema)),
         _ => throw new ResolveException($"{p.GetType().Name} over a trampoline's working table is not supported"),
     };
 
@@ -154,12 +156,15 @@ internal sealed class PerRound
     {
         if (!_ctes.TryGetValue(cte, out var lifted))
         {
-            lifted = new CteRef(cte.Name, Lift(cte.Plan));
-            _ctes[cte] = lifted;
+            lifted = NewRelation(cte);
+            lifted.Plan = Lift(cte.Plan);
         }
 
         return lifted;
     }
+
+    private CteRef NewRelation(CteRef cte) =>
+        _ctes[cte] = new CteRef(cte.Name, new UnionAllPlan([], Widen(cte.Plan.Schema))) { Outer = cte.Outer };
 
     private LogicalPlan Aggregate(AggregatePlan a)
     {
@@ -197,7 +202,7 @@ internal sealed class PerRound
     private bool InEveryRound(LogicalPlan p) => p switch
     {
         CteScanPlan c => ReferenceEquals(c.Cte, _working) || ReferenceEquals(c.Cte, _frontier)
-            || (Reads(p) && InEveryRound(c.Cte.Plan)),
+            || (c.Cte.Plan is not RecursivePlan && Reads(p) && InEveryRound(c.Cte.Plan)),
         ProjectPlan pr => InEveryRound(pr.Input),
         DistinctPlan d => InEveryRound(d.Input),
         AggregatePlan a => a.GroupKeys.Count == 0 || InEveryRound(a.Input),
@@ -359,38 +364,7 @@ internal sealed class PerRound
     }
 
     /// <summary>Whether <paramref name="p"/> reads the working table or the frontier.</summary>
-    public bool Reads(LogicalPlan p)
-    {
-        if (!_reads.TryGetValue(p, out var reads))
-        {
-            reads = p is CteScanPlan c
-                ? ReferenceEquals(c.Cte, _working) || ReferenceEquals(c.Cte, _frontier) || CteReads(c.Cte)
-                : AnyChild(p);
-            _reads[p] = reads;
-        }
-
-        return reads;
-    }
-
-    private bool CteReads(CteRef cte)
-    {
-        if (!_cteReads.TryGetValue(cte, out var reads))
-        {
-            // False while it is computed: a loop's relation read by its own bodies.
-            _cteReads[cte] = false;
-            reads = Reads(cte.Plan);
-            _cteReads[cte] = reads;
-        }
-
-        return reads;
-    }
-
-    private bool AnyChild(LogicalPlan p)
-    {
-        var any = false;
-        Compiler.PlanToCircuit.ForEachChild(p, child => any |= Reads(child));
-        return any;
-    }
+    private bool Reads(LogicalPlan p) => _reads.Reads(p);
 
     /// <summary>Every round with every row of <paramref name="p"/>, which does not read the working table.</summary>
     private JoinPlan Cross(LogicalPlan p) => new(_domain, p, JoinType.Inner, [], null, Widen(p.Schema));

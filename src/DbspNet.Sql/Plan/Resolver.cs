@@ -261,7 +261,7 @@ public sealed partial class Resolver
         OuterScope? outer = null)
     {
         // The local CTE scope: the outer scope and the WITH clause's CTEs (DeclareCtes).
-        var scope = DeclareCtes(stmt.Ctes, outerCteScope);
+        var scope = DeclareCtes(stmt.Ctes, outerCteScope, outer);
 
         // Partitioned TOP-K (ROW_NUMBER/RANK/DENSE_RANK in the `… OVER (…) <= k`
         // filter pattern) is recognised structurally before normal resolution,
@@ -662,11 +662,13 @@ public sealed partial class Resolver
     /// The scope of a <c>WITH</c> clause: <paramref name="outerScope"/> and the clause's CTEs, each
     /// resolved in the scope of those before it, or, in a <c>WITH MUTUALLY RECURSIVE</c> clause, all
     /// bindings at once (<see cref="DeclareMutuallyRecursive"/>). A name the scope already holds,
-    /// an enclosing CTE's included, is an error.
+    /// an enclosing CTE's included, is an error. A CTE sees what the query with the clause sees outside itself,
+    /// <paramref name="outer"/>.
     /// </summary>
     private IReadOnlyDictionary<string, CteRef> DeclareCtes(
         IReadOnlyList<CteDefinition> ctes,
-        IReadOnlyDictionary<string, CteRef> outerScope)
+        IReadOnlyDictionary<string, CteRef> outerScope,
+        OuterScope? outer)
     {
         if (ctes.Count == 0)
         {
@@ -676,7 +678,7 @@ public sealed partial class Resolver
         var scope = new Dictionary<string, CteRef>(outerScope, StringComparer.Ordinal);
         if (ctes[0].Mutual is not null)
         {
-            DeclareMutuallyRecursive(ctes, scope);
+            DeclareMutuallyRecursive(ctes, scope, outer);
             return scope;
         }
 
@@ -687,7 +689,7 @@ public sealed partial class Resolver
                 throw new ResolveException($"duplicate CTE name '{cte.Name}'");
             }
 
-            scope[cte.Name] = ResolveCte(cte, scope);
+            scope[cte.Name] = ResolveCte(cte, scope, outer);
         }
 
         return scope;
@@ -705,7 +707,7 @@ public sealed partial class Resolver
     /// (<c>ERROR AT RECURSION LIMIT n</c>: the step fails when the n-th iteration still changes a
     /// binding).
     /// </summary>
-    private void DeclareMutuallyRecursive(IReadOnlyList<CteDefinition> bindings, Dictionary<string, CteRef> scope)
+    private void DeclareMutuallyRecursive(IReadOnlyList<CteDefinition> bindings, Dictionary<string, CteRef> scope, OuterScope? outer)
     {
         var schemas = new List<Schema>(bindings.Count);
         var relations = new List<RecursiveRelation>(bindings.Count);
@@ -720,7 +722,7 @@ public sealed partial class Resolver
 
             // Until the bodies are resolved, the reference and the body are an empty relation of the
             // declared columns.
-            var reference = new CteRef(binding.Name, new UnionAllPlan([], schema));
+            var reference = new CteRef(binding.Name, new UnionAllPlan([], schema)) { Outer = outer };
             relations.Add(new RecursiveRelation(reference, reference.Plan));
             schemas.Add(schema);
             scope[binding.Name] = reference;
@@ -738,7 +740,7 @@ public sealed partial class Resolver
 
         for (var i = 0; i < relations.Count; i++)
         {
-            var body = ResolveQuery(bindings[i].Query, scope);
+            var body = ResolveQuery(bindings[i].Query, scope, outer);
             relations[i].Body = AlignToDeclared(body, schemas[i], bindings[i].Name);
         }
     }
@@ -819,16 +821,16 @@ public sealed partial class Resolver
     /// is recursive; one that does not is an ordinary CTE (the keyword marks the clause, not each
     /// CTE, as in standard SQL).
     /// </summary>
-    private CteRef ResolveCte(CteDefinition cte, IReadOnlyDictionary<string, CteRef> scope)
+    private CteRef ResolveCte(CteDefinition cte, IReadOnlyDictionary<string, CteRef> scope, OuterScope? outer)
     {
         if (cte.Trampoline is not null)
         {
-            return ResolveTrampoline(cte, scope);
+            return ResolveTrampoline(cte, scope, outer);
         }
 
         if (cte.IsRecursive && QueryReferencesName(cte.Query, cte.Name))
         {
-            return ResolveRecursiveCte(cte, scope);
+            return ResolveRecursiveCte(cte, scope, outer);
         }
 
         // c(a, b) AS (q) is c AS (SELECT * FROM (q) c(a, b)).
@@ -836,7 +838,7 @@ public sealed partial class Resolver
             ? cte.Query
             : new SelectStatement(
                 [new StarSelectItem(null)], new DerivedTableReference(cte.Query, cte.Name, ColumnNames: cte.ColumnNames), null, [], null, []);
-        var reference = new CteRef(cte.Name, ResolveQuery(query, scope));
+        var reference = new CteRef(cte.Name, ResolveQuery(query, scope, outer)) { Outer = outer };
         _cteQueries[reference] = query;
         return reference;
     }
@@ -854,7 +856,7 @@ public sealed partial class Resolver
     /// can depend on it (a step passing the column on), until no column changes; each pass makes
     /// at least one more column nullable.
     /// </summary>
-    private CteRef ResolveRecursiveCte(CteDefinition cte, IReadOnlyDictionary<string, CteRef> outerScope)
+    private CteRef ResolveRecursiveCte(CteDefinition cte, IReadOnlyDictionary<string, CteRef> outerScope, OuterScope? outer)
     {
         if (cte.Query is not SetOpQuery { Kind: SetOpKind.UnionAll or SetOpKind.Union } unionBody)
         {
@@ -884,14 +886,14 @@ public sealed partial class Resolver
         }
 
         // CTEs declared on the union itself are visible to every branch.
-        var unionScope = DeclareCtes(unionBody.Ctes, outerScope);
+        var unionScope = DeclareCtes(unionBody.Ctes, outerScope, outer);
 
         // Resolve base branches without the CTE in scope and unify their schemas to derive the
         // CTE's shape.
         var baseResolved = new List<LogicalPlan>(baseAst.Count);
         foreach (var b in baseAst)
         {
-            baseResolved.Add(ResolveQuery(b, unionScope));
+            baseResolved.Add(ResolveQuery(b, unionScope, outer));
         }
 
         var unifiedSchema = UnifyBranchSchemas(baseResolved, $"recursive CTE '{cte.Name}' base case");
@@ -901,7 +903,7 @@ public sealed partial class Resolver
         {
             // The relation and its reference exist before the step branches are resolved: they
             // read the reference, whose plan is the relation's value at the end of the loop.
-            var selfRef = new CteRef(cte.Name, CombineBranches(baseResolved, unifiedSchema));
+            var selfRef = new CteRef(cte.Name, CombineBranches(baseResolved, unifiedSchema)) { Outer = outer };
             var relation = new RecursiveRelation(selfRef, selfRef.Plan);
             var loop = new RecursiveLoop([relation]);
             selfRef.Plan = new RecursivePlan(loop, 0, unifiedSchema);
@@ -913,7 +915,7 @@ public sealed partial class Resolver
             var recResolved = new List<LogicalPlan>(recAst.Count);
             foreach (var b in recAst)
             {
-                recResolved.Add(ResolveQuery(b, extendedScope));
+                recResolved.Add(ResolveQuery(b, extendedScope, outer));
             }
 
             var widened = WithNullableFrom(unifiedSchema, recResolved);
@@ -1084,7 +1086,7 @@ public sealed partial class Resolver
         }
 
         // Query-level CTEs visible to every branch.
-        var scope = DeclareCtes(query.Ctes, outerCteScope);
+        var scope = DeclareCtes(query.Ctes, outerCteScope, outer);
 
         // Resolve each branch and compute a shared unified schema (same rules
         // as UNION ALL — common comparable type per column, nullable if any
@@ -1296,7 +1298,7 @@ public sealed partial class Resolver
         OuterScope? outer)
     {
         // Query-level CTEs declared on this wrapper are visible to the inner query.
-        var scope = DeclareCtes(query.Ctes, outerCteScope);
+        var scope = DeclareCtes(query.Ctes, outerCteScope, outer);
         var inner = ResolveQuery(query.Input, scope, outer);
         var outputSchema = inner.Schema;
 
@@ -4316,7 +4318,7 @@ public sealed partial class Resolver
     {
         var scope = new OuterScope(plan.Schema, outer);
         var subPlan = ResolveQuery(e.Subquery.Query, cteScope, outer: scope);
-        var correlations = FindAllCorrelations(subPlan);
+        var correlations = FindAllCorrelations(subPlan, scope);
 
         if (correlations.Count == 0)
         {
@@ -4336,7 +4338,7 @@ public sealed partial class Resolver
         var (decorrelated, correlationKeys) = DecorrelateSubqueryPlan(subPlan, domainSource, scope);
         return new SemiJoinPlan(plan, decorrelated, correlationKeys, IsAnti: isNegated)
         {
-            DuckDbDelim = DuckDbDelimOf(plan, subPlan, negated: isNegated),
+            DuckDbDelim = DuckDbDelimOf(plan, subPlan, scope, negated: isNegated),
         };
     }
 
@@ -4372,7 +4374,7 @@ public sealed partial class Resolver
         // column (after the projected correlation columns); the probe pairs
         // with that index.
         var (decorrelated, correlationKeys) = DecorrelateSubqueryPlan(subPlan, domainSource, scope);
-        var delim = correlationKeys.Count == 0 ? DuckDbDelim.None : DuckDbDelimOf(plan, subPlan, negated: isq.IsNegated, isIn: true);
+        var delim = correlationKeys.Count == 0 ? DuckDbDelim.None : DuckDbDelimOf(plan, subPlan, scope, negated: isq.IsNegated, isIn: true);
 
         var probeInnerIndex = decorrelated.Schema.Count - 1;
         var probeInnerType = decorrelated.Schema[probeInnerIndex].Type;
@@ -4566,7 +4568,7 @@ public sealed partial class Resolver
             }
         }
 
-        if (FindAllCorrelations(filter.Input).Count > 0
+        if (FindAllCorrelations(filter.Input, scope).Count > 0
             || GetOuterProjections(rebuild).Projections.Any(p => ExpressionRewriter.CollectCorrelationIndices(p.Expression).Count > 0))
         {
             return null;
@@ -4845,7 +4847,7 @@ public sealed partial class Resolver
         }
 
         // A correlation below the filter (in a join or derived table of the FROM) stays in the plan.
-        if (matched.Count == 0 || FindAllCorrelations(filter.Input).Count > 0)
+        if (matched.Count == 0 || FindAllCorrelations(filter.Input, scope).Count > 0)
         {
             return null;
         }
@@ -4969,43 +4971,70 @@ public sealed partial class Resolver
     }
 
     /// <summary>
-    /// Collect every outer-column index referenced by a
-    /// <see cref="ResolvedCorrelationRef"/> anywhere in the plan tree.
+    /// The outer columns that a query resolved in <paramref name="scope"/> reads, as its correlation references index
+    /// them: anywhere in <paramref name="plan"/>, and in the CTEs it reads. A CTE declared further out may read outer
+    /// columns too, but those are none of this query's (<see cref="CteRef.Outer"/>).
     /// </summary>
-    private static HashSet<int> FindAllCorrelations(LogicalPlan plan)
+    private static HashSet<int> FindAllCorrelations(LogicalPlan plan, OuterScope scope)
     {
         var result = new HashSet<int>();
-        WalkResolvedExpressions(plan, expr =>
+        var seen = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        void Walk(LogicalPlan p) => WalkResolvedExpressions(p, expr => result.UnionWith(ExpressionRewriter.CollectCorrelationIndices(expr)), ByName);
+        void ByName(LogicalPlan relation)
         {
-            foreach (var idx in ExpressionRewriter.CollectCorrelationIndices(expr))
+            if (relation is CteScanPlan { Cte: var cte } && IsDeclaredWithin(cte.Outer) && seen.Add(cte))
             {
-                result.Add(idx);
+                Walk(cte.Plan);
             }
-        });
+            else if (relation is RecursivePlan { Loop: var loop } && seen.Add(loop))
+            {
+                foreach (var body in loop.Relations)
+                {
+                    Walk(body.Body);
+                }
+            }
+        }
+
+        // By this query, or by a subquery of it: that one is decorrelated, so what its CTEs still read is read here.
+        bool IsDeclaredWithin(OuterScope? outer)
+        {
+            for (; outer is not null; outer = outer.Parent)
+            {
+                if (ReferenceEquals(outer, scope))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        Walk(plan);
         return result;
     }
 
     /// <summary>
     /// Walk every <see cref="ResolvedExpression"/> contained in
     /// <paramref name="plan"/>'s tree (predicates, projections, equi-keys,
-    /// aggregate args, etc.) and invoke <paramref name="action"/> on each.
+    /// aggregate args, etc.) and invoke <paramref name="action"/> on each. A relation read by name, a table, a CTE or a
+    /// relation of a loop, is handed to <paramref name="relation"/> instead.
     /// </summary>
-    private static void WalkResolvedExpressions(LogicalPlan plan, Action<ResolvedExpression> action)
+    private static void WalkResolvedExpressions(LogicalPlan plan, Action<ResolvedExpression> action, Action<LogicalPlan> relation)
     {
         switch (plan)
         {
             case FilterPlan f:
                 action(f.Predicate);
-                WalkResolvedExpressions(f.Input, action);
+                WalkResolvedExpressions(f.Input, action, relation);
                 break;
             case ProjectPlan p:
                 foreach (var it in p.Projections) action(it.Expression);
-                WalkResolvedExpressions(p.Input, action);
+                WalkResolvedExpressions(p.Input, action, relation);
                 break;
             case JoinPlan j:
                 if (j.Residual is { } res) action(res);
-                WalkResolvedExpressions(j.Left, action);
-                WalkResolvedExpressions(j.Right, action);
+                WalkResolvedExpressions(j.Left, action, relation);
+                WalkResolvedExpressions(j.Right, action, relation);
                 break;
             case AggregatePlan a:
                 foreach (var k in a.GroupKeys) action(k);
@@ -5014,36 +5043,36 @@ public sealed partial class Resolver
                     foreach (var arg in c.Expressions()) action(arg);
                 }
 
-                WalkResolvedExpressions(a.Input, action);
+                WalkResolvedExpressions(a.Input, action, relation);
                 break;
             case DistinctPlan d:
-                WalkResolvedExpressions(d.Input, action);
+                WalkResolvedExpressions(d.Input, action, relation);
                 break;
             case UnionAllPlan u:
-                foreach (var b in u.Branches) WalkResolvedExpressions(b, action);
+                foreach (var b in u.Branches) WalkResolvedExpressions(b, action, relation);
                 break;
             case DifferencePlan diff:
-                WalkResolvedExpressions(diff.Left, action);
-                WalkResolvedExpressions(diff.Right, action);
+                WalkResolvedExpressions(diff.Left, action, relation);
+                WalkResolvedExpressions(diff.Right, action, relation);
                 break;
             case ScalarSubqueryJoinPlan ss:
-                WalkResolvedExpressions(ss.Input, action);
-                foreach (var sq in ss.Subqueries) WalkResolvedExpressions(sq, action);
+                WalkResolvedExpressions(ss.Input, action, relation);
+                foreach (var sq in ss.Subqueries) WalkResolvedExpressions(sq, action, relation);
                 break;
             case SemiJoinPlan sj:
                 foreach (var k in sj.EquiKeys) action(k.OuterKey);
-                WalkResolvedExpressions(sj.Input, action);
-                WalkResolvedExpressions(sj.Subquery, action);
+                WalkResolvedExpressions(sj.Input, action, relation);
+                WalkResolvedExpressions(sj.Subquery, action, relation);
                 break;
             case CorrelatedScalarSubqueryJoinPlan cs:
                 foreach (var k in cs.CorrelationKeys) action(k.OuterKey);
                 if (cs.EmptyValue is { } empty) action(empty);
-                WalkResolvedExpressions(cs.Input, action);
-                WalkResolvedExpressions(cs.Subquery, action);
+                WalkResolvedExpressions(cs.Input, action, relation);
+                WalkResolvedExpressions(cs.Subquery, action, relation);
                 break;
             case UnnestPlan u:
                 action(u.List);
-                WalkResolvedExpressions(u.Input, action);
+                WalkResolvedExpressions(u.Input, action, relation);
                 break;
             case ValuesPlan v:
                 foreach (var row in v.Rows)
@@ -5057,17 +5086,17 @@ public sealed partial class Resolver
                 break;
             case TopKPlan tk:
                 foreach (var k in tk.SortKeys) action(k.Expression);
-                WalkResolvedExpressions(tk.Input, action);
+                WalkResolvedExpressions(tk.Input, action, relation);
                 break;
             case PartitionedTopKPlan ptk:
                 foreach (var k in ptk.PartitionKeys) action(k);
                 foreach (var k in ptk.SortKeys) action(k.Expression);
-                WalkResolvedExpressions(ptk.Input, action);
+                WalkResolvedExpressions(ptk.Input, action, relation);
                 break;
             case PartitionedRankPlan pr:
                 foreach (var k in pr.PartitionKeys) action(k);
                 foreach (var k in pr.SortKeys) action(k.Expression);
-                WalkResolvedExpressions(pr.Input, action);
+                WalkResolvedExpressions(pr.Input, action, relation);
                 break;
             case WindowAggregatePlan wa:
                 foreach (var k in wa.PartitionKeys) action(k);
@@ -5077,20 +5106,20 @@ public sealed partial class Resolver
                     foreach (var arg in c.Expressions()) action(arg);
                 }
 
-                WalkResolvedExpressions(wa.Input, action);
+                WalkResolvedExpressions(wa.Input, action, relation);
                 break;
             case WindowOffsetPlan wo:
                 foreach (var k in wo.PartitionKeys) action(k);
                 foreach (var k in wo.OrderKeys) action(k.Expression);
                 foreach (var f in wo.Functions) action(f.Value);
-                WalkResolvedExpressions(wo.Input, action);
+                WalkResolvedExpressions(wo.Input, action, relation);
                 break;
             case TemporalFilterPlan tf:
                 action(tf.TimeKey);
-                WalkResolvedExpressions(tf.Input, action);
+                WalkResolvedExpressions(tf.Input, action, relation);
                 break;
             case ScanPlan or CteScanPlan or RecursivePlan:
-                // A relation read by name: its own plan is resolved on its own, outside any subquery.
+                relation(plan);
                 break;
             default:
                 throw new InvalidOperationException($"internal: no expression walk for {plan.GetType().Name}");
@@ -5376,7 +5405,7 @@ public sealed partial class Resolver
             {
                 DuckDbDelim = correlationKeys.Count == 0
                     ? DuckDbDelim.None
-                    : DuckDbDelimOf(plan, subPlan, negated: false, markInProjection: true, isIn: true),
+                    : DuckDbDelimOf(plan, subPlan, scope, negated: false, markInProjection: true, isIn: true),
             };
         }
 
@@ -5387,7 +5416,7 @@ public sealed partial class Resolver
             return new CorrelatedScalarSubqueryJoinPlan(
                 plan, countPlan, correlationKeys, scalarIdx, augmentedSchema)
             {
-                DuckDbDelim = duckDbJoin ? DuckDbDelimOf(plan, subPlan, negated: false, markInProjection: true) : DuckDbDelim.None,
+                DuckDbDelim = duckDbJoin ? DuckDbDelimOf(plan, subPlan, scope, negated: false, markInProjection: true) : DuckDbDelim.None,
             };
         }
 
@@ -5715,7 +5744,7 @@ public sealed partial class Resolver
                     $"scalar subquery must return exactly 1 column; got {subPlan.Schema.Count}");
             }
 
-            var correlations = FindAllCorrelations(subPlan);
+            var correlations = FindAllCorrelations(subPlan, scope);
             if (correlations.Count == 0)
             {
                 uncorrelatedSubPlans.Add(SingleRowGuard.Wrap(subPlan, []));
@@ -5740,7 +5769,7 @@ public sealed partial class Resolver
                 plan, decorrelated, correlationKeys, scalarIdx, newSchema, emptyValue)
             {
                 DuckDbDelim = DuckDbDelimOf(
-                    plan, subPlan, negated: false, countValued: emptyValue is not (null or ResolvedLiteral { Kind: LiteralKind.Null })),
+                    plan, subPlan, scope, negated: false, countValued: emptyValue is not (null or ResolvedLiteral { Kind: LiteralKind.Null })),
             };
             map[sq] = new SubqueryBinding(hiddenColIdx, scalarType);
         }
@@ -8082,7 +8111,7 @@ public sealed partial class Resolver
     /// analyzer does not look through.
     /// </summary>
     private DuckDbDelim DuckDbDelimOf(
-        LogicalPlan outer, LogicalPlan subquery, bool negated, bool markInProjection = false, bool isIn = false,
+        LogicalPlan outer, LogicalPlan subquery, OuterScope scope, bool negated, bool markInProjection = false, bool isIn = false,
         bool countValued = false)
     {
         if (!SqlDialectMode.IsDuckDb)
@@ -8090,8 +8119,8 @@ public sealed partial class Resolver
             return DuckDbDelim.None;
         }
 
-        var correlated = FindAllCorrelations(subquery);
-        if (countValued || !CorrelatedByColumnEqualities(subquery))
+        var correlated = FindAllCorrelations(subquery, scope);
+        if (countValued || !CorrelatedByColumnEqualities(subquery, scope))
         {
             return DuckDbDelim.Kept;
         }
@@ -8101,7 +8130,7 @@ public sealed partial class Resolver
         var evidence = negated || (markInProjection && singleEquality);
         var keptIfSelected = evidence
             && (!HoldsSubqueryJoin(outer) || (singleEquality && NestedCorrelationOtherThan(outer, correlated)));
-        if (CorrelatedUnderAggregate(subquery))
+        if (CorrelatedUnderAggregate(subquery, scope))
         {
             keptIfSelected = true;
         }
@@ -8170,9 +8199,11 @@ public sealed partial class Resolver
 
     /// <summary>Whether every correlation reference of <paramref name="subquery"/> is one side of an equality conjunct
     /// whose other side is a column (<c>u.k = t.k</c>), with no cast on either: the delim join DuckDB can remove.</summary>
-    private static bool CorrelatedByColumnEqualities(LogicalPlan subquery)
+    private static bool CorrelatedByColumnEqualities(LogicalPlan subquery, OuterScope scope)
     {
         var ok = true;
+        // DuckDB keeps the outer values for a CTE that reads them.
+        void ByName(LogicalPlan relation) => ok &= FindAllCorrelations(relation, scope).Count == 0;
         WalkResolvedExpressions(subquery, e =>
         {
             foreach (var conjunct in Conjuncts(e))
@@ -8184,15 +8215,15 @@ public sealed partial class Resolver
                     ok = false;
                 }
             }
-        });
+        }, ByName);
         return ok;
     }
 
     /// <summary>Whether an aggregate of <paramref name="plan"/> reads a correlated input: DuckDB's join to the outer
     /// values is then under it, as in <c>(SELECT MAX(z) FROM u WHERE u.k = t.k)</c>.</summary>
-    private static bool CorrelatedUnderAggregate(LogicalPlan plan) =>
-        plan is AggregatePlan a && FindAllCorrelations(a.Input).Count > 0
-        || PlanColumnLiveness.Children(plan).Any(CorrelatedUnderAggregate);
+    private static bool CorrelatedUnderAggregate(LogicalPlan plan, OuterScope scope) =>
+        plan is AggregatePlan a && FindAllCorrelations(a.Input, scope).Count > 0
+        || PlanColumnLiveness.Children(plan).Any(p => CorrelatedUnderAggregate(p, scope));
 
     /// <summary>
     /// Whether the outer side <paramref name="plan"/> of a delim join has a selection, as DuckDB's

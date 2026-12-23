@@ -730,8 +730,8 @@ expect  = "killed"
 [[mutant]]
 id      = "emit-anti-join-drops-null-key"
 file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
-find    = "return builder.Difference(outer, matched);"
-replace = "return builder.Difference(outerNonNull, matched);"
+find    = "matched = builder.Difference(outer, matched);"
+replace = "matched = builder.Difference(outerNonNull, matched);"
 tests   = "FullyQualifiedName~RandomProgramFindingsTests.CorrelatedNotExists|FullyQualifiedName~RandomProgramFindingsTests.NullNotInAnEmptySubquery"
 expect  = "killed"
 
@@ -1980,8 +1980,8 @@ expect  = "killed"
 [[mutant]]
 id      = "domain-keys-not-null-safe"
 file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
-find    = "keys.Add(new SemiJoinEqui(value, m, value.Type, NullSafe: true));"
-replace = "keys.Add(new SemiJoinEqui(value, m, value.Type, NullSafe: false));"
+find    = "keys.Add(new SemiJoinEqui(key, m, key.Type, NullSafe: true));"
+replace = "keys.Add(new SemiJoinEqui(key, m, key.Type, NullSafe: false));"
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.CorrelatedSubqueriesDuckDbTests"
 expect  = "killed"
 
@@ -2139,7 +2139,7 @@ expect  = "killed"
 [[mutant]]
 id      = "equality-path-ignores-a-correlation-below-the-filter"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = "if (matched.Count == 0 || FindAllCorrelations(filter.Input).Count > 0)"
+find    = "if (matched.Count == 0 || FindAllCorrelations(filter.Input, scope).Count > 0)"
 replace = "if (matched.Count == 0)"
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.CorrelatedSubqueriesDuckDbTests"
 expect  = "killed"
@@ -2147,7 +2147,7 @@ expect  = "killed"
 [[mutant]]
 id      = "equality-path-of-exists-ignores-a-correlation-below-the-filter"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = "if (FindAllCorrelations(filter.Input).Count > 0"
+find    = "if (FindAllCorrelations(filter.Input, scope).Count > 0"
 replace = "if (false"
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.CorrelatedSubqueriesDuckDbTests"
 expect  = "killed"
@@ -2258,16 +2258,6 @@ file    = "src/DbspNet.Sql/Compiler/BatchPlanEvaluator.cs"
 find    = "if (v is null && !nullSafe[i]) { hasNull = true; break; }"
 replace = "if (v is null) { hasNull = true; break; }"
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.CorrelatedSubqueriesDuckDbTests"
-expect  = "killed"
-
-# An outer value on the NULL-padded side of an outer join is refused: pushed as on both sides of an inner join, the
-# padding would be lost silently.
-[[mutant]]
-id      = "domain-outer-join-padded-side-not-refused"
-file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
-find    = "if (j.JoinType != JoinType.Inner)"
-replace = "if (j.JoinType == JoinType.FullOuter)"
-tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecorrelationRefusalTests"
 expect  = "killed"
 
 # From the review of 5b3. A subquery's domain is over the plan before the subqueries layered on it, not after
@@ -3731,12 +3721,12 @@ replace = 'return type.IsTuple && type.Fields.Count > 99'
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests"
 expect  = "killed"
 
-# LATERAL in FROM has its own message.
+# An UNNEST may say LATERAL.
 [[mutant]]
 id      = "parser-lateral-as-a-table-function"
 file    = "src/DbspNet.Sql/Parser/Parser.cs"
-find    = 'if (IsContextualKeyword("lateral") && PeekAt(1).Kind is TokenKind.LParen or TokenKind.Identifier)'
-replace = 'if (IsContextualKeyword("lateral_") && PeekAt(1).Kind is TokenKind.LParen or TokenKind.Identifier)'
+find    = '&& (PeekAt(1).Kind == TokenKind.LParen || (IsContextualKeywordAt(1, "unnest") && PeekAt(2).Kind == TokenKind.LParen));'
+replace = '&& PeekAt(1).Kind == TokenKind.LParen;'
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ListFunctionTests"
 expect  = "killed"
 
@@ -4283,7 +4273,7 @@ expect  = "killed"
 [[mutant]]
 id      = "decimal-agg-not-null-semi-join-over-the-domain"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = 'if (countValued || !CorrelatedByColumnEqualities(subquery))'
+find    = 'if (countValued || !CorrelatedByColumnEqualities(subquery, scope))'
 replace = 'if (countValued)'
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
 expect  = "killed"
@@ -4307,8 +4297,8 @@ expect  = "killed"
 [[mutant]]
 id      = "decimal-agg-not-null-scalar-subquery-of-a-count"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = 'plan, subPlan, negated: false, countValued: emptyValue is not (null or ResolvedLiteral { Kind: LiteralKind.Null })),'
-replace = 'plan, subPlan, negated: false, countValued: false),'
+find    = 'plan, subPlan, scope, negated: false, countValued: emptyValue is not (null or ResolvedLiteral { Kind: LiteralKind.Null })),'
+replace = 'plan, subPlan, scope, negated: false, countValued: false),'
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
 expect  = "killed"
 
@@ -5392,8 +5382,8 @@ expect  = "killed"
 [[mutant]]
 id      = "avg-delim-aggregate-not-kept"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = 'if (CorrelatedUnderAggregate(subquery))'
-replace = 'if (CorrelatedUnderAggregate(subquery) && subquery is null)'
+find    = 'if (CorrelatedUnderAggregate(subquery, scope))'
+replace = 'if (CorrelatedUnderAggregate(subquery, scope) && subquery is null)'
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalAggregateTests"
 expect  = "killed"
 

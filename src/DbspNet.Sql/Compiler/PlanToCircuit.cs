@@ -4729,7 +4729,7 @@ public static partial class PlanToCircuit
         // preserved side is exchanged and indexed by one operator whose sender runs the chain, NULL keys
         // indexed too (a NULL key hashes to its fixed sentinel, as the plain exchange sent it), and the
         // other side's chain and NULL-key drop run in its exchange's sender.
-        var hot = ctx.Workers > 1 && !broadcastRight && gcFrontier is null && HotKeySplitMode.Enabled
+        var hot = ctx.Workers > 1 && !broadcastRight && gcFrontier is null && !plan.AllowNullKeys && HotKeySplitMode.Enabled
             ? HotLeftKey(plan, leftIndices, leftKeySchema, ctx)
             : null;
         var fuseExchange = FusesExchange(ctx) && !broadcastRight && gcFrontier is null && hot is null;
@@ -4751,7 +4751,7 @@ public static partial class PlanToCircuit
         Func<StructuralRow, StructuralRow?>? rightPre = null;
         if (fuseExchange)
         {
-            (right, rightPre, _) = CompileIndexInputCore(builder, plan.Right, ctx, rightIndices);
+            (right, rightPre, _) = CompileIndexInputCore(builder, plan.Right, ctx, plan.AllowNullKeys ? null : rightIndices);
         }
         else
         {
@@ -4781,7 +4781,8 @@ public static partial class PlanToCircuit
 
         // NULL-keyed left rows can never find a match (NULL = anything is
         // NULL, not TRUE), so unfused they bypass the join and go straight to the
-        // NULL-padded branch. NULL-keyed right rows are simply dropped.
+        // NULL-padded branch. NULL-keyed right rows are simply dropped. Where NULL matches NULL
+        // (AllowNullKeys), a NULL is a key like any other.
         Stream<ZSet<StructuralRow, Z64>>? nullKeyLeft = null;
         Stream<IndexedZSet<StructuralRow, StructuralRow, Z64>> leftIndexed;
         if (fuseExchange)
@@ -4803,15 +4804,15 @@ public static partial class PlanToCircuit
         }
         else
         {
-            nullKeyLeft = builder.Filter(left, row => !HasNoNullKey(row, leftIndices));
-            var validKeyLeft = builder.Filter(left, row => HasNoNullKey(row, leftIndices));
+            nullKeyLeft = plan.AllowNullKeys ? null : builder.Filter(left, row => !HasNoNullKey(row, leftIndices));
+            var validKeyLeft = plan.AllowNullKeys ? left : builder.Filter(left, row => HasNoNullKey(row, leftIndices));
             leftIndexed = builder.GroupProject(
                 validKeyLeft,
                 KeyOf(codec, leftKeySchema, leftIndices),
                 row => row);
         }
 
-        var validKeyRight = fuseExchange ? right : builder.Filter(right, row => HasNoNullKey(row, rightIndices));
+        var validKeyRight = fuseExchange || plan.AllowNullKeys ? right : builder.Filter(right, row => HasNoNullKey(row, rightIndices));
         var rightIndexed = broadcastRight
             ? builder.GroupProject(
                 builder.BroadcastExchange(validKeyRight),
@@ -4907,7 +4908,7 @@ public static partial class PlanToCircuit
     /// operator.</para>
     ///
     /// <para>NULL <em>equi-key</em> semantics are inherited from the inner join:
-    /// NULL-keyed rows never match, so they fall through to the anti-join and get
+    /// NULL-keyed rows never match (unless <see cref="JoinPlan.AllowNullKeys"/>), so they fall through to the anti-join and get
     /// padded (preserved side) or dropped (non-preserved side) — exactly the
     /// non-residual operator's behaviour.</para>
     /// </summary>
@@ -4928,8 +4929,8 @@ public static partial class PlanToCircuit
 
         // matched = the inner join, with the residual applied. Rows are built in
         // the OUTER join's schema so the padded and matched branches agree.
-        var validKeyLeft = builder.Filter(left, row => HasNoNullKey(row, leftIndices));
-        var validKeyRight = builder.Filter(right, row => HasNoNullKey(row, rightIndices));
+        var validKeyLeft = plan.AllowNullKeys ? left : builder.Filter(left, row => HasNoNullKey(row, leftIndices));
+        var validKeyRight = plan.AllowNullKeys ? right : builder.Filter(right, row => HasNoNullKey(row, rightIndices));
 
         var leftKeySchema = plan.Left.Schema.SubsetByIndex(leftIndices);
         var rightKeySchema = plan.Right.Schema.SubsetByIndex(rightIndices);
@@ -5162,10 +5163,10 @@ public static partial class PlanToCircuit
         right = builder.Exchange(right, StablePartitionHash.Key(rightIndices, rightKeySchema));
 
         // NULL-keyed right rows bypass the join and emit as unmatched.
-        // NULL-keyed left rows can never match and are dropped.
-        var nullKeyRight = builder.Filter(right, row => !HasNoNullKey(row, rightIndices));
-        var validKeyLeft = builder.Filter(left, row => HasNoNullKey(row, leftIndices));
-        var validKeyRight = builder.Filter(right, row => HasNoNullKey(row, rightIndices));
+        // NULL-keyed left rows can never match and are dropped. Neither where NULL matches NULL.
+        var nullKeyRight = plan.AllowNullKeys ? null : builder.Filter(right, row => !HasNoNullKey(row, rightIndices));
+        var validKeyLeft = plan.AllowNullKeys ? left : builder.Filter(left, row => HasNoNullKey(row, leftIndices));
+        var validKeyRight = plan.AllowNullKeys ? right : builder.Filter(right, row => HasNoNullKey(row, rightIndices));
 
         var joinedSchema = plan.Schema;
         var codec = ctx.Codec;
@@ -5202,11 +5203,11 @@ public static partial class PlanToCircuit
             residual: pairResidual is null ? null : (_, r, l) => pairResidual(l, r)); // the operator's left is the user's right
 
         AttachDeltaFormat(joined, joinedSchema);
-        var nullKeyPadded = builder.MapRows(
-            nullKeyRight,
-            row => NullPadLeft(codec, joinedSchema, row, leftCount, rightCount));
-
-        var result = builder.Union(joined, nullKeyPadded);
+        var result = nullKeyRight is null
+            ? joined
+            : builder.Union(joined, builder.MapRows(
+                nullKeyRight,
+                row => NullPadLeft(codec, joinedSchema, row, leftCount, rightCount)));
 
         // Every output row carries its right row's key columns (offset past the
         // left columns) and sits on the worker that key hashed to.
@@ -5247,11 +5248,11 @@ public static partial class PlanToCircuit
 
         // NULL-keyed rows can never match. A NULL-keyed left row emits straight
         // to the NULL-padded-right branch; a NULL-keyed right row to the
-        // NULL-padded-left branch. Both bypass the keyed operator.
-        var nullKeyLeft = builder.Filter(left, row => !HasNoNullKey(row, leftIndices));
-        var validKeyLeft = builder.Filter(left, row => HasNoNullKey(row, leftIndices));
-        var nullKeyRight = builder.Filter(right, row => !HasNoNullKey(row, rightIndices));
-        var validKeyRight = builder.Filter(right, row => HasNoNullKey(row, rightIndices));
+        // NULL-padded-left branch. Both bypass the keyed operator. Neither where NULL matches NULL.
+        var nullKeyLeft = plan.AllowNullKeys ? null : builder.Filter(left, row => !HasNoNullKey(row, leftIndices));
+        var validKeyLeft = plan.AllowNullKeys ? left : builder.Filter(left, row => HasNoNullKey(row, leftIndices));
+        var nullKeyRight = plan.AllowNullKeys ? null : builder.Filter(right, row => !HasNoNullKey(row, rightIndices));
+        var validKeyRight = plan.AllowNullKeys ? right : builder.Filter(right, row => HasNoNullKey(row, rightIndices));
 
         var leftKeySchema = plan.Left.Schema.SubsetByIndex(leftIndices);
         var rightKeySchema = plan.Right.Schema.SubsetByIndex(rightIndices);
@@ -5289,6 +5290,11 @@ public static partial class PlanToCircuit
             residual: pairResidual is null ? null : (_, l, r) => pairResidual(l, r));
 
         AttachDeltaFormat(joined, joinedSchema);
+        if (nullKeyLeft is null || nullKeyRight is null)
+        {
+            return joined;
+        }
+
         var nullKeyLeftPadded = builder.MapRows(
             nullKeyLeft,
             row => NullPadRight(codec, joinedSchema, row, leftCount, rightCount));
@@ -5684,7 +5690,7 @@ public static partial class PlanToCircuit
         /// An outer join as the operator-free template does it outside
         /// (<see cref="CompileOuterJoinWithResidual"/>): the inner join with its residual, plus each
         /// preserved side's rows that made no matched pair, NULL-padded. A preserved row with a NULL
-        /// key matches nothing and is padded.
+        /// key matches nothing and is padded (unless <see cref="JoinPlan.AllowNullKeys"/>).
         /// </summary>
         private NestedStream<StructuralRow> OuterJoin(JoinPlan j)
         {
@@ -5696,12 +5702,10 @@ public static partial class PlanToCircuit
             var leftCount = j.Left.Schema.Count;
             var rightCount = j.Right.Schema.Count;
 
-            // INNER: NULL-keyed rows never match (as CompileInnerJoin); an outer join's equi-keys
-            // never match NULL either.
-            var allowNull = j.AllowNullKeys && j.JoinType == DbspNet.Sql.Parser.Ast.JoinType.Inner;
+            // NULL-keyed rows never match, unless a NULL is a key like any other.
             var matched = scope.Join(
-                allowNull ? left : scope.Filter(left, row => HasNoNullKey(row, leftIndices)),
-                allowNull ? right : scope.Filter(right, row => HasNoNullKey(row, rightIndices)),
+                j.AllowNullKeys ? left : scope.Filter(left, row => HasNoNullKey(row, leftIndices)),
+                j.AllowNullKeys ? right : scope.Filter(right, row => HasNoNullKey(row, rightIndices)),
                 leftKey: KeyOf(codec, j.Left.Schema.SubsetByIndex(leftIndices), leftIndices),
                 rightKey: KeyOf(codec, j.Right.Schema.SubsetByIndex(rightIndices), rightIndices),
                 combine: (lrow, rrow) => MergeRows(codec, joinedSchema, lrow, rrow, leftCount, rightCount),

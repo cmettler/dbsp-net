@@ -6,7 +6,8 @@ namespace DbspNet.Tests.EndToEnd;
 
 /// <summary>
 /// How deep the oracle property tests go (docs/ci.md, "Oracle tests"): the classes that compare DbspNet with DuckDB
-/// 2.0.1 over random histories (<c>*DuckDbTests</c>) and the recursion shapes of <see cref="RecursiveCtePbtTests"/>.
+/// 2.0.1 over random histories (<c>*DuckDbTests</c>), the recursion shapes of <see cref="RecursiveCtePbtTests"/> and the
+/// trampolines (<c>Trampoline*PbtTests</c>).
 /// They carry <c>[Trait("Category", OracleDepth.Category)]</c>. PR CI runs a quarter of each test's iterations (at
 /// least two), with CsCheck's random seeds as before; <c>DBSPNET_ORACLE_DEPTH=n</c> runs n times the full count: the
 /// nightly <c>random-programs</c> job's shard 5 sets 2, the weekly mutation run 1, so a mutant meets the depth its

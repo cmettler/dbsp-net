@@ -10,6 +10,7 @@ using DbspNet.Core.Circuit;
 using DbspNet.Core.Collections;
 using DbspNet.Core.Operators.Linear;
 using DbspNet.Core.Operators.Stateful;
+using DbspNet.Core.Operators.Stateful.Blocks;
 using DbspNet.Core.Operators.Trampoline;
 using DbspNet.Sql.Optimizer;
 using DbspNet.Sql.Plan;
@@ -55,7 +56,7 @@ public static partial class PlanToCircuit
                 }
 
                 var flight = loop.Relations[0].Body.Schema;
-                var rows = scope.Variable<StructuralRow>(trampoline.Staged ? static row => (long)row[0]! : null);
+                var rows = scope.Variable<StructuralRow>(trampoline.RoundColumn is { } round ? row => (long)row[round]! : null);
                 AttachDeltaFormat(rows.Stream, flight);
                 streams[TrampolineProgram.InFlight] = rows.Stream;
                 schemas[TrampolineProgram.InFlight] = flight;
@@ -123,7 +124,8 @@ public static partial class PlanToCircuit
                 ctx.Codec,
                 TrampolineBurstCompiler.TryCompile(run.GoesOn.Steps.Schema, run.Branches, run.GoesOn.Steps, parts.ConvertAll(p => p.Steps), ctx.Codec)),
             options,
-            runs));
+            runs,
+            SpillSettings.StepSpillRows is null ? null : TraceBlockFormats.Create(run.GoesOn.Steps.Schema, Schema.Empty)));
         var results = new Stream<ZSet<StructuralRow, Z64>>?[1 + run.Results.Count];
         var next = 0;
         for (var i = 0; i < run.Results.Count; i++)
@@ -283,6 +285,7 @@ public static partial class PlanToCircuit
         private readonly CteRef _rows;
         private readonly TrampolineReads _reads;
         private readonly Dictionary<CteRef, CteRef> _ctes = new(ReferenceEqualityComparer.Instance);
+        private readonly Dictionary<RecursiveLoop, RecursiveLoop> _loops = new(ReferenceEqualityComparer.Instance);
         private readonly Dictionary<(LogicalPlan Plan, TrampolinePolarity Polarity), ScanPlan> _scans = new(ByReference.Instance);
         private readonly Dictionary<LogicalPlan, LogicalPlan> _closed = new(ReferenceEqualityComparer.Instance);
 
@@ -314,8 +317,7 @@ public static partial class PlanToCircuit
                 {
                     CteScanPlan c when ReferenceEquals(c.Cte, _rows) => new ScanPlan(InFlight, c.Schema),
                     CteScanPlan c => c with { Cte = CloseCte(c.Cte) },
-                    RecursivePlan => throw new InvalidOperationException(
-                        "a recursive query inside a trampoline that reads the trampoline is not supported"),
+                    RecursivePlan r => r with { Loop = r.Loop.Over(_loops, NewRelation, body => Close(body, TrampolinePolarity.Monotone)) },
                     _ => CloseChildren(plan),
                 };
                 _closed[plan] = closed;
@@ -335,12 +337,14 @@ public static partial class PlanToCircuit
         {
             if (!_ctes.TryGetValue(cte, out var closed))
             {
-                closed = new CteRef(cte.Name, Close(cte.Plan, TrampolinePolarity.Monotone));
-                _ctes[cte] = closed;
+                closed = NewRelation(cte);
+                closed.Plan = Close(cte.Plan, TrampolinePolarity.Monotone);
             }
 
             return closed;
         }
+
+        private CteRef NewRelation(CteRef cte) => _ctes[cte] = new CteRef(cte.Name, new UnionAllPlan([], cte.Plan.Schema));
 
         // One table per subplan, and per use of it where a step feeds the two uses at different times.
         private ScanPlan Import(LogicalPlan plan, TrampolinePolarity polarity)

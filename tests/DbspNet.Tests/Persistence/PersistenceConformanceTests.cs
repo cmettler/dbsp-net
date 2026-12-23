@@ -110,6 +110,24 @@ public class PersistenceConformanceTests : IDisposable
         ["trampoline_distinct"] = "WITH RECURSIVE w(b, start, at) USING TRAMPOLINE (b) AS ((SELECT 1, k, k FROM t) " +
                                   "BRANCH 1 DISTINCT: (SELECT 0, start, at FROM w UNION ALL SELECT 1, w.start, (w.at * 2) % 7 FROM w JOIN u ON w.at = u.k)) " +
                                   "SELECT start, at FROM w",
+        // Loops in a branch, one of each round: a recursion and a trampoline.
+        ["trampoline_recursion"] = "WITH TRAMPOLINE w(b, n, k, at) BRANCH(b) AS (SELECT 1, 2, k, k FROM t " +
+                                   "BRANCH 1: WITH RECURSIVE r AS (SELECT n, k, at FROM w UNION " +
+                                   "SELECT r.n, r.k, r.at + 1 FROM r JOIN u ON u.k = r.at) " +
+                                   "SELECT CASE WHEN n > 1 THEN 1 ELSE 0 END, n - 1, k, MAX(at) FROM r GROUP BY n, k) SELECT k, at, n FROM w",
+        ["trampoline_trampoline"] = "WITH TRAMPOLINE w(b, n, k, at) BRANCH(b) AS (SELECT 1, 2, k, k FROM t " +
+                                    "BRANCH 1: WITH TRAMPOLINE x(c, n, k, at) BRANCH(c) AS (SELECT 1, n, k, at FROM w " +
+                                    "BRANCH 1: SELECT CASE WHEN u.k IS NULL THEN 0 ELSE 1 END, x.n, x.k, COALESCE(u.k + 1, x.at) FROM x LEFT JOIN u ON u.k = x.at) " +
+                                    "SELECT CASE WHEN n > 1 THEN 1 ELSE 0 END, n - 1, k, SUM(at) FROM x GROUP BY n, k) SELECT k, at, n FROM w",
+        // Loops for each row of a query around them (docs/design-decorrelation.md), and a FULL JOIN for each.
+        ["trampoline_for_each_row"] = "SELECT t.k, l.at, l.n FROM t, LATERAL (" +
+                                      "WITH TRAMPOLINE w(b, n, at) BRANCH(b) AS (SELECT 1, 0, t.k " +
+                                      "BRANCH 1: SELECT CASE WHEN w.n < 5 THEN 1 ELSE 0 END, w.n + 1, u.k + 1 FROM w JOIN u ON u.k = w.at AND u.w > t.g) " +
+                                      "SELECT at, n FROM w) l",
+        ["recursive_for_each_row"] = "SELECT t.k, t.g, (WITH RECURSIVE r AS (SELECT t.k AS at UNION SELECT r.at + 1 FROM r JOIN u ON u.k = r.at AND u.w > t.g) " +
+                                     "SELECT MAX(at) FROM r) AS far FROM t",
+        ["join_full_for_each_row"] = "SELECT t.k, l.a, l.b FROM t, LATERAL (SELECT x.k AS a, y.k AS b FROM (SELECT * FROM u WHERE u.k <= t.k) x " +
+                                     "FULL JOIN (SELECT * FROM t AS s WHERE s.g = t.g) y ON x.k = y.k) l",
         ["topk_partitioned"] = "SELECT k, g, v FROM (" +
                                "SELECT k, g, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY v DESC, k) AS rn FROM t" +
                                ") AS ranked WHERE rn <= 2",

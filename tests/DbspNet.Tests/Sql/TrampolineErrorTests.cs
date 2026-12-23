@@ -27,11 +27,6 @@ public class TrampolineErrorTests
         { "WITH TRAMPOLINE w(b, n) BRANCH(b) AS (SELECT 1, NULL FROM t BRANCH 1: SELECT 0, [n] FROM w) SELECT * FROM w", "the types of its columns do not settle" },
         { $"WITH TRAMPOLINE w(b, n) BRANCH(b) AS ({Count}) SELECT * FROM w, frontier.w f", "frontier.w can only be read in a branch of the trampoline 'w'" },
         { $"WITH TRAMPOLINE (RETURN AT RECURSION LIMIT 3, ERROR AT RECURSION LIMIT 4) w(b, n) BRANCH(b) AS ({Count}) SELECT * FROM w", "more than one recursion limit" },
-        {
-            "WITH TRAMPOLINE w(b, n) BRANCH(b) AS (SELECT 1, id FROM t BRANCH 1: WITH RECURSIVE r AS "
-            + "(SELECT n FROM w UNION SELECT n - 1 AS n FROM r WHERE n > 0) SELECT 0, n FROM r) SELECT * FROM w",
-            "a recursive query or trampoline that read"
-        },
     };
 
     [Theory]
@@ -41,6 +36,18 @@ public class TrampolineErrorTests
         var error = Record.Exception(() => PlanToCircuit.Compile(TrampolineHarness.Resolve(query)));
         Assert.True(error is ParseException or ResolveException, error?.ToString() ?? "accepted");
         Assert.Contains(message, error!.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>The nested circuit has no loops in loops; the trampoline's own way has.</summary>
+    [Theory]
+    [InlineData("WITH RECURSIVE r AS (SELECT n FROM w UNION SELECT n - 1 AS n FROM r WHERE n > 0) SELECT 0, n FROM r")]
+    [InlineData("WITH TRAMPOLINE v(c, m) BRANCH(c) AS (SELECT 1, n FROM w BRANCH 1: SELECT 0, m FROM v) SELECT * FROM v")]
+    public void ALoopInABranch_IsRefusedByTheNestedCircuit(string branch)
+    {
+        var plan = TrampolineHarness.Resolve($"WITH TRAMPOLINE w(b, n) BRANCH(b) AS (SELECT 1, id FROM t BRANCH 1: {branch}) SELECT * FROM w");
+        PlanToCircuit.Compile(plan);
+        var error = Assert.Throws<InvalidOperationException>(() => PlanToCircuit.Compile(plan, options: new CompileOptions { TrampolinesAsRecursion = true }));
+        Assert.Contains("a recursive query inside a recursive body", error.Message, StringComparison.Ordinal);
     }
 
     // The rows of t are 1..8, so that on several workers one alone meets the error.

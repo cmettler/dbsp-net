@@ -3,6 +3,7 @@
 using CsCheck;
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Collections;
+using DbspNet.Core.Operators.Stateful.Blocks;
 using DbspNet.Sql.Compiler;
 using DbspNet.Sql.Optimizer;
 using DbspNet.Sql.Plan;
@@ -15,6 +16,7 @@ namespace DbspNet.Tests.EndToEnd;
 /// definition gives over the tables as they stand (<see cref="TrampolineHarness.ByDefinition"/>), however the
 /// trampoline runs: linear, in small blocks, in rounds, or on the nested circuit as the recursion it is equivalent to.
 /// </summary>
+[Trait("Category", OracleDepth.Category)]
 public class TrampolinePbtTests
 {
     /// <summary>Programs whose branches treat rows one by one.</summary>
@@ -224,7 +226,14 @@ public class TrampolinePbtTests
     }
 
     /// <summary>The programs that do not run on several workers, and why.</summary>
-    private static readonly Dictionary<string, string> OnOneWorker = new(StringComparer.Ordinal);
+    private static readonly Dictionary<string, string> OnOneWorker = new(StringComparer.Ordinal)
+    {
+        ["recursion-in-a-branch"] = "recursive CTE",
+        ["recursion-that-counts"] = "recursive CTE",
+        ["mutual-recursion-in-a-branch"] = "recursive CTE",
+        ["recursion-for-each-row"] = "recursive CTE",
+        ["recursion-beside-the-round"] = "recursive CTE",
+    };
 
     private static readonly Gen<int?> Value = Gen.Int[0, 5].Select(n => n == 5 ? (int?)null : n);
 
@@ -239,7 +248,19 @@ public class TrampolinePbtTests
         });
 
     // The nested circuit has no windows (asRecursion false).
-    internal static void Check(string name, string query, bool linear, bool asRecursion = true, bool runs = false)
+    internal static void Check(string name, string query, bool linear, bool asRecursion = true, bool runs = false) =>
+        Check(name, query, linear, asRecursion, runs, tables => TrampolineHarness.ByDefinition(query, tables, maxRounds: 30), iterations: 100);
+
+    /// <param name="name">Its name in <see cref="OnOneWorker"/>.</param>
+    /// <param name="query">The query.</param>
+    /// <param name="linear">Whether it runs in the linear mode.</param>
+    /// <param name="asRecursion">Whether the nested circuit runs it too.</param>
+    /// <param name="runs">Whether it runs as runs.</param>
+    /// <param name="definition">What it gives over tables; null if it does not end.</param>
+    /// <param name="iterations">How many histories of the tables, at the full depth of <see cref="OracleDepth"/>.</param>
+    internal static void Check(
+        string name, string query, bool linear, bool asRecursion, bool runs,
+        Func<Dictionary<string, ZSet<StructuralRow, Z64>>, ZSet<StructuralRow, Z64>?> definition, int iterations)
     {
         var blockers = PlanToCircuit.ParallelBlockers(TrampolineHarness.Resolve(query)).Distinct().Order(StringComparer.Ordinal);
         var actual = string.Join("; ", blockers);
@@ -247,9 +268,11 @@ public class TrampolinePbtTests
         var parallel = !OnOneWorker.ContainsKey(name);
         var ways = Ways(linear, asRecursion, parallel, runs);
         var plans = ways.Select(w => w.Plan(query)).ToList();
-        Change.Array[0, 6].Array[1, 6].Sample(
-            steps =>
+        Gen.Select(Change.Array[0, 6].Array[1, 6], Gen.Bool).Sample(
+            (steps, spilling) =>
             {
+                // What a step holds goes to blocks two rows at a time, as it does when there is too much of it.
+                using var spill = spilling ? SpillSettings.UseStepSpill(rows: 0, forcedChunk: 2) : null;
                 var queries = plans.Zip(ways, (p, w) => new TrampolineRunning(p, w.Options, w.Workers, w.Name)).ToList();
                 using var all = new Together(queries);
                 var tables = new Dictionary<string, ZSet<StructuralRow, Z64>>(StringComparer.Ordinal);
@@ -268,7 +291,7 @@ public class TrampolinePbtTests
                     }
 
                     // A step after which the program does not end is not taken.
-                    if (TrampolineHarness.ByDefinition(query, after, maxRounds: 30) is not { } expected)
+                    if (definition(after) is not { } expected)
                     {
                         continue;
                     }
@@ -292,11 +315,12 @@ public class TrampolinePbtTests
                     }
                 }
             },
-            iter: 100);
+            iter: OracleDepth.Iterations(iterations));
     }
 }
 
 /// <summary><see cref="TrampolinePbtTests"/> for programs that run round by round.</summary>
+[Trait("Category", OracleDepth.Category)]
 public class TrampolineRoundsPbtTests
 {
     /// <summary>Programs with a branch that looks at several rows of a round.</summary>
@@ -370,6 +394,27 @@ public class TrampolineRoundsPbtTests
             WITH TRAMPOLINE w(b, n, x, y) BRANCH(b) AS (
               SELECT 1, 2, src, dst FROM e
               BRANCH 1: SELECT DISTINCT CASE WHEN a.n > 0 THEN 1 ELSE 0 END, a.n - 1, a.x, c.y FROM w a JOIN w c ON a.y = c.x)
+            SELECT * FROM w
+            """
+        },
+        {
+            // Nothing but the join looks at two rows of a round.
+            "self-join-of-all",
+            """
+            WITH TRAMPOLINE w(b, n, x, y) BRANCH(b) AS (
+              SELECT 1, 1, src, dst FROM e
+              BRANCH 1: SELECT CASE WHEN a.n > 0 THEN 1 ELSE 0 END, a.n - 1, a.x, c.y FROM w a JOIN w c ON a.y = c.x)
+            SELECT * FROM w
+            """
+        },
+        {
+            // The rows of f that find none go on, in the round after.
+            "full-join-that-goes-on",
+            """
+            WITH TRAMPOLINE w(b, n, x, y) BRANCH(b) AS (
+              SELECT 1, 2, x, y FROM t
+              BRANCH 1: SELECT CASE WHEN m.n > 0 THEN 1 ELSE 0 END, m.n - 1, COALESCE(w.x, f.k), f.v
+                        FROM w FULL JOIN f ON w.y = f.k CROSS JOIN (SELECT MAX(n) AS n FROM w) m)
             SELECT * FROM w
             """
         },
@@ -498,17 +543,22 @@ public class TrampolineRoundsPbtTests
         },
     };
 
+    /// <summary>Whether a program has windows or loops of its own, which the nested circuit does not run.</summary>
+    internal static bool HasWindows(string name) =>
+        name is "windows" or "lag" or "top-k" or "waves-in-subqueries" || TrampolineLoopsPbtTests.WithLoops.Any(p => (string)p[0] == name);
+
     [Theory]
     [MemberData(nameof(InRounds))]
     public void InRounds_EveryStep_IsTheDefinition(string name, string query)
     {
         Assert.True(Assert.Single(TrampolineHarness.Loops(TrampolineHarness.Resolve(query))).Trampoline!.Staged, name);
-        TrampolinePbtTests.Check(name, query, linear: false, asRecursion: name is not ("windows" or "lag" or "top-k"));
+        TrampolinePbtTests.Check(name, query, linear: false, asRecursion: !HasWindows(name));
     }
 }
 
 /// <summary><see cref="TrampolinePbtTests"/> for programs whose branches tell waves apart, coalesce them, admit a row
 /// once, or look at the frontier.</summary>
+[Trait("Category", OracleDepth.Category)]
 public class TrampolineWavesPbtTests
 {
     /// <summary>The programs.</summary>
@@ -647,7 +697,7 @@ public class TrampolineWavesPbtTests
     public void InWaves_EveryStep_IsTheDefinition(string name, string query)
     {
         Assert.True(Assert.Single(TrampolineHarness.Loops(TrampolineHarness.Resolve(query))).Trampoline!.Staged, name);
-        TrampolinePbtTests.Check(name, query, linear: false, asRecursion: name != "waves-in-subqueries");
+        TrampolinePbtTests.Check(name, query, linear: false, asRecursion: !TrampolineRoundsPbtTests.HasWindows(name));
     }
 }
 

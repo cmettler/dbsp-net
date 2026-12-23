@@ -44,7 +44,9 @@ A program begins as one sibling without variables. A sibling that reaches the en
 
 **When siblings are at the same place at the same time.** Only GATHER and SYNC can tell. Time is the number of ways back
 taken, the ends of loops and CONTINUEs: entering a loop costs nothing, and neither does leaving one. GATHER groups the
-siblings that come to it at the same time, on whatever way; nobody there is no group, so no row. A sibling goes on behind a
+siblings that come to it at the same time, on whatever way; nobody there is no group, so no row. A variable that some way
+behind the GATHER reads before it is written, and that the GATHER gives no value, is a key as if it were named in BY; one that
+nobody reads is gone. A sibling goes on behind a
 SYNC in the round after the last of its group arrived. Siblings that wait for one another at two different SYNCs wait for
 ever, as in the authors' compiler; a recursion limit makes that an error.
 
@@ -130,10 +132,15 @@ with such a column added take as long as without.
 
 ## Testing
 
-- `FlummiDuckDbTests`: twelve programs, one for each kind of thing the language has, and programs written at random, over
+- `FlummiDuckDbTests`: thirteen programs, one for each kind of thing the language has, and programs written at random, over
   random steps of the tables they read. After every step the result is what DuckDB 2.0.1 gives for the program as a
   `WorkingTable` query. Each program runs in seven ways: as a trampoline (as it is; optimized with ticks of two rows and
   bursts of three rounds; without runs over spines; on the nested circuit; on three workers) and as mutual recursion.
+  Four more fork over a recursion, on one worker. Where it reads the sibling that forks it is a loop in a loop, which the
+  trampoline runs and the nested circuit, and so mutual recursion, does not.
+- `FlummiByDefinition`: all of the above are queries of this one compiler, and a mistake in it would be in all of them. So
+  the last step's result of every program, the random ones too, is compared with an interpreter as well. It takes the
+  siblings of a round from statement to statement as the language says, and shares only the parser.
 - `FlummiCompilerTests`: errors and their places, names, types, dialects, pieces.
 - Against the authors' compiler, by hand and not in the repository: 1,200 random programs, both compilers' SQL on DuckDB
   2.0.1. No difference but 1 and 2 above; the few programs that took too long in both are not compared.
@@ -141,6 +148,4 @@ with such a column added take as long as without.
 ## Not done
 
 - A statement for it in DbspNet's own SQL. `Compile` gives a query, and `CREATE VIEW v AS` before it makes the view.
-- A FORK whose query has a trampoline or a recursion of its own that reads a variable
-  (docs/design-trampoline.md, Status).
 - Straight pieces joined: a piece that only one other leads to could be done in the same round.

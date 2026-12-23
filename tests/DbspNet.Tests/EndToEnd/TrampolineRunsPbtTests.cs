@@ -11,6 +11,7 @@ namespace DbspNet.Tests.EndToEnd;
 /// Trampolines that look nothing up, whose rows run many rounds at a time: interpreted, compiled and round by round
 /// they are what the definition gives (<see cref="TrampolinePbtTests"/>).
 /// </summary>
+[Trait("Category", OracleDepth.Category)]
 public class TrampolineRunsPbtTests
 {
     /// <summary>Programs, and whether their runs can be compiled.</summary>

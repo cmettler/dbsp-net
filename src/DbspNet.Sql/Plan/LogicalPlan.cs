@@ -58,6 +58,13 @@ public sealed class CteRef
     public string Name { get; }
 
     public LogicalPlan Plan { get; internal set; }
+
+    /// <summary>
+    /// What the query that declares the CTE sees outside itself, which the correlation references in
+    /// <see cref="Plan"/> index; null for a query at the top. They are that query's as if the CTE were written in its
+    /// place, so they are replaced when it is decorrelated, whatever subquery further in reads the CTE.
+    /// </summary>
+    internal OuterScope? Outer { get; init; }
 }
 
 /// <summary>
@@ -139,6 +146,40 @@ public sealed class RecursiveLoop
     /// recursion that needs the nested circuit. Read as a recursion, it means the same.</summary>
     public TrampolineLoop? Trampoline { get; }
 
+    /// <summary>
+    /// This loop over relations of its own, with <paramref name="columnsInFront"/> more columns before those of each: once,
+    /// for all that read it, by <paramref name="loops"/>.
+    /// </summary>
+    /// <param name="loops">The loops done.</param>
+    /// <param name="relation">The new reference of a relation, with a plan of its new columns; what
+    /// <paramref name="body"/> finds for the old one.</param>
+    /// <param name="body">A body over the new references.</param>
+    /// <param name="columnsInFront">How many columns come before a relation's own.</param>
+    internal RecursiveLoop Over(
+        Dictionary<RecursiveLoop, RecursiveLoop> loops, Func<CteRef, CteRef> relation, Func<LogicalPlan, LogicalPlan> body, int columnsInFront = 0)
+    {
+        if (loops.TryGetValue(this, out var over))
+        {
+            return over;
+        }
+
+        // All references before any body: the bodies read them.
+        var relations = Relations.Select(r => relation(r.Ref)).Select(r => new RecursiveRelation(r, r.Plan)).ToList();
+        over = loops[this] = new RecursiveLoop(
+            relations, Rounds, ErrorLimit, Trampoline is { } t ? t with { RoundColumn = t.RoundColumn + columnsInFront } : null);
+        for (var i = 0; i < relations.Count; i++)
+        {
+            relations[i].Ref.Plan = new RecursivePlan(over, i, relations[i].Ref.Plan.Schema);
+        }
+
+        for (var i = 0; i < relations.Count; i++)
+        {
+            relations[i].Body = body(Relations[i].Body);
+        }
+
+        return over;
+    }
+
     /// <summary>The relations, in the order an iteration updates them.</summary>
     public IReadOnlyList<RecursiveRelation> Relations { get; }
 
@@ -167,13 +208,17 @@ public sealed class RecursiveLoop
 /// A <see cref="RecursiveLoop"/> that is a trampoline (docs/design-trampoline.md): its first relation holds the rows
 /// in flight, a multiset, and is the only one its bodies read; the others are results.
 /// </summary>
-/// <param name="Staged">
-/// Whether the first column of the rows in flight is the round, a BIGINT from 0 that every way round the loop
-/// raises: then the bodies may hold any operator. Without, they are linear in the rows in flight.
+/// <param name="RoundColumn">
+/// The column of the rows in flight that is the round, a BIGINT from 0 that every way round the loop raises: then the
+/// bodies may hold any operator. Null without one: then they are linear in the rows in flight.
 /// </param>
 /// <param name="MaxRounds">The rounds of the branches after which rows still in flight are an error; null for the
 /// global recursion limit.</param>
-public sealed record TrampolineLoop(bool Staged, int? MaxRounds = null);
+public sealed record TrampolineLoop(int? RoundColumn, int? MaxRounds = null)
+{
+    /// <summary>Whether the rows in flight have their round.</summary>
+    public bool Staged => RoundColumn is not null;
+}
 
 /// <summary>
 /// The value of relation <see cref="Index"/> of <see cref="Loop"/> at the end of the loop: the plan

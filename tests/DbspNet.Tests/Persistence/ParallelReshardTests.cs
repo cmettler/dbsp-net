@@ -58,11 +58,22 @@ public class ParallelReshardTests
         "BRANCH 3 MERGE: (SELECT CASE WHEN n > 0 THEN 1 + n % 2 ELSE 0 END, n - 1, a, v % 10 FROM w)) SELECT a, v FROM w",
         "CREATE VIEW reach AS WITH RECURSIVE w(b, start, at) USING TRAMPOLINE (b) AS ((SELECT 1, a, a FROM t) " +
         "BRANCH 1 DISTINCT: (SELECT 0, start, at FROM w UNION ALL SELECT 1, w.start, u.c FROM w JOIN u ON w.at = u.a)) SELECT start, at FROM w",
+        // a trampoline in each round of another, and one for each row of t
+        "CREATE VIEW within AS WITH TRAMPOLINE w(b, n, a, v) BRANCH(b) AS (SELECT 1, 2, a, b FROM t " +
+        "BRANCH 1: WITH TRAMPOLINE x(c, n, a, v, k) BRANCH(c) AS (SELECT 1, n, a, v, 2 FROM w " +
+        "BRANCH 1: SELECT CASE WHEN x.k > 0 THEN 1 ELSE 0 END, x.n, x.a, u.c, x.k - 1 FROM x JOIN u ON u.a = x.v % 6) " +
+        "SELECT CASE WHEN n > 0 THEN 1 ELSE 0 END, n - 1, a, CAST(SUM(v) % 40 AS INT) FROM x GROUP BY n, a) SELECT a, v, n FROM w",
+        "CREATE VIEW each AS SELECT t.a, t.b, l.at, l.n FROM t, LATERAL (" +
+        "WITH TRAMPOLINE w(b, n, at) BRANCH(b) AS (SELECT 1, 0, t.a " +
+        "BRANCH 1: SELECT CASE WHEN w.n < 3 THEN 1 ELSE 0 END, w.n + 1, u.c % 6 FROM w JOIN u ON u.a = w.at AND u.c < t.b) SELECT at, n FROM w) l",
+        "CREATE VIEW full_each AS SELECT t.a, t.b, l.c, l.name FROM t, LATERAL (SELECT x.c, y.name FROM (SELECT * FROM u WHERE u.c < t.b) x " +
+        "FULL JOIN (SELECT * FROM d WHERE d.a <> t.a) y ON x.a = y.a) l",
     ];
 
     private static readonly HashSet<string> Views =
         new(["by_c", "by_a", "nested", "dist", "lo", "ro", "fo", "lor", "semi", "anti", "total", "share", "top2", "ranked",
-             "running", "prev", "best", "grun", "exc", "scal", "corr", "vals", "walk", "rounds", "reach"], StringComparer.Ordinal);
+             "running", "prev", "best", "grun", "exc", "scal", "corr", "vals", "walk", "rounds", "reach",
+             "within", "each", "full_each"], StringComparer.Ordinal);
 
     // Enough of them for a rewrite of many files: crashing at every write costs the square of their number.
     private static readonly HashSet<string> CrashedViews =

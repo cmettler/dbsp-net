@@ -1,23 +1,25 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
+using DbspNet.Sql.Compiler;
 using DbspNet.Sql.Parser;
+using DbspNet.Sql.Parser.Ast;
 using DbspNet.Sql.Plan;
 
 namespace DbspNet.Tests.Sql;
 
 /// <summary>
-/// What the decorrelation over the outer values refuses, by name (docs/design-decorrelation.md): an outer value read
-/// on the NULL-padded side of an outer join, which would need a null-safe outer join, and a LATERAL that has no rows
-/// on its left; a wrong answer instead of the refusal would be silent, so the message is asserted.
+/// What the decorrelation over the outer values refuses, by name (docs/design-decorrelation.md): an aggregate of the
+/// enclosing query, and a LATERAL that has no rows on its left; a wrong answer instead of the refusal would be silent, so
+/// the message is asserted.
 /// </summary>
 public class DecorrelationRefusalTests
 {
-    private static void Resolve(string query)
+    private static LogicalPlan Resolve(string query)
     {
         var resolver = new Resolver(new Catalog());
         resolver.Resolve(Parser.ParseStatement("CREATE TABLE a (k INT, x INT)"));
         resolver.Resolve(Parser.ParseStatement("CREATE TABLE b (k INT, y INT)"));
-        resolver.Resolve(Parser.ParseStatement(query));
+        return ((SelectPlan)resolver.Resolve(Parser.ParseStatement(query))).Query;
     }
 
     [Theory]
@@ -64,23 +66,36 @@ public class DecorrelationRefusalTests
     }
 
     [Theory]
-    [InlineData("b LEFT JOIN (SELECT c.y FROM b AS c WHERE c.y > a.x) AS q ON b.y = q.y")]
-    [InlineData("(SELECT b.y FROM b WHERE b.k < a.k) AS p RIGHT JOIN b AS c ON p.y = c.y")]
-    [InlineData("b FULL JOIN b AS c ON b.y = c.y AND b.k < a.x")]
-    public void AnOuterValueOnTheNullPaddedSideOfAnOuterJoin_IsRefused(string from)
+    [InlineData("(SELECT b.y FROM b WHERE b.k < a.k) AS p LEFT JOIN b AS c ON p.y = c.y", 1)]
+    [InlineData("b AS c RIGHT JOIN (SELECT b.y FROM b WHERE b.k < a.k) AS p ON p.y = c.y", 1)]
+    [InlineData("b LEFT JOIN b AS c ON b.y = c.y AND b.k < a.x", 1)]
+    [InlineData("b LEFT JOIN (SELECT c.y FROM b AS c WHERE c.y > a.x) AS q ON b.y = q.y", 2)]
+    [InlineData("(SELECT b.y FROM b WHERE b.k < a.k) AS p RIGHT JOIN b AS c ON p.y = c.y", 2)]
+    [InlineData("b FULL JOIN b AS c ON b.y = c.y AND b.k < a.x", 2)]
+    public void AnOuterValueInAnOuterJoin_GoesOnTheSidesThatNeedIt(string from, int sides)
     {
-        var e = Assert.Throws<ResolveException>(() => Resolve($"SELECT a.k, (SELECT COUNT(*) FROM {from}) AS n FROM a"));
-        Assert.Contains("NULL-padded side of an outer join", e.Message, StringComparison.Ordinal);
+        // The preserved side, or the ON condition alone, reads it: the domain goes on that side, and the other is joined
+        // to each value's rows, padded where none match. Else each side has it, and they are joined on it too, NULL to
+        // NULL. (That the rows are right: CorrelatedSubqueriesDuckDbTests, CorrelatedCtesDuckDbTests.)
+        var join = Assert.Single(OuterJoins(Resolve($"SELECT a.k, (SELECT COUNT(*) FROM {from}) AS n FROM a")));
+        Assert.Equal(sides == 2, join.AllowNullKeys);
+        Assert.Equal(sides, join.EquiKeys.Count);
     }
 
-    [Theory]
-    [InlineData("(SELECT b.y FROM b WHERE b.k < a.k) AS p LEFT JOIN b AS c ON p.y = c.y")]
-    [InlineData("b AS c RIGHT JOIN (SELECT b.y FROM b WHERE b.k < a.k) AS p ON p.y = c.y")]
-    [InlineData("b LEFT JOIN b AS c ON b.y = c.y AND b.k < a.x")]
-    public void AnOuterValueOnThePreservedSideOfAnOuterJoin_IsDecorrelated(string from)
+    private static HashSet<JoinPlan> OuterJoins(LogicalPlan plan)
     {
-        // The preserved side (or the ON condition alone) reads it: the domain goes on that side, and the other is
-        // joined to each value's rows, padded where none match.
-        Resolve($"SELECT a.k, (SELECT COUNT(*) FROM {from}) AS n FROM a");
+        var joins = new HashSet<JoinPlan>(ReferenceEqualityComparer.Instance);
+        void Walk(LogicalPlan p)
+        {
+            if (p is JoinPlan { JoinType: not JoinType.Inner } j)
+            {
+                joins.Add(j);
+            }
+
+            PlanToCircuit.ForEachChild(p, Walk);
+        }
+
+        Walk(plan);
+        return joins;
     }
 }

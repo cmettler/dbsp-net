@@ -124,11 +124,18 @@ behaviour, such as NULL collation and numeric↔string coercion.
   `WITH MUTUALLY RECURSIVE` (Materialize's syntax and meaning) gives mutual
   recursion, multisets and a bounded number of iterations
   (`RETURN AT` / `ERROR AT RECURSION LIMIT n`).
+- Trampolines (`WITH TRAMPOLINE … BRANCH`, `WITH RECURSIVE … USING TRAMPOLINE`; DuckDB's
+  syntax and meaning): rows that each say which branch takes them next, for state
+  machines and loops over single rows. They keep no history of the rounds, run on
+  several workers and are checkpointed
+  ([`docs/design-trampoline.md`](docs/design-trampoline.md)). `FlummiCompiler` makes them
+  from small imperative programs with SQL in them
+  ([`docs/design-flummi.md`](docs/design-flummi.md)).
 - Joins: `INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS` and comma joins, with `ON`
   (equi, computed-key or non-equi) or `USING`.
 - Set operations: `UNION [ALL]`, `INTERSECT`, `EXCEPT`.
-- Subqueries: scalar, `[NOT] IN`, and `[NOT] EXISTS`, both uncorrelated and
-  single-level correlated, with full three-valued `NOT IN`.
+- Subqueries: scalar, `[NOT] IN`, `[NOT] EXISTS` and `LATERAL`, uncorrelated or
+  reading the columns of any query around them, with full three-valued `NOT IN`.
 - `ORDER BY … LIMIT / OFFSET / FETCH` runs as an incremental TOP-K. `NULLS FIRST`
   and `NULLS LAST` are supported.
 - Window functions:
@@ -184,8 +191,8 @@ The full list is in [`docs/skipped.md`](docs/skipped.md).
 - `ROWS` / `GROUPS` frames and `FOLLOWING` bounds.
 - SESSION windows. HOP windows work but are not garbage-collected.
 - `NATURAL JOIN`, `INTERSECT ALL` and `EXCEPT ALL`.
-- Correlation more than one level deep. Where a recursive body reads the
-  recursion: window functions, `ORDER BY … LIMIT` and rankings.
+- Where a recursive body reads the recursion: window functions,
+  `ORDER BY … LIMIT` and rankings (a trampoline has them).
 - Trigonometric functions and `MOD`. Use `%` instead of `MOD`.
 - The `SUBSTRING(s FROM a FOR b)` and `TRIM(LEADING … FROM …)` keyword forms.
 - `INTERVAL` as a stored (Arrow) column.

@@ -87,8 +87,9 @@ The tests carry `[Trait("Category", "RandomPrograms")]`.
 ## Oracle tests
 
 The classes that compare every compile path with DuckDB 2.0.1 over random histories of inserts and
-deletes (`tests/DbspNet.Tests/EndToEnd/*DuckDbTests.cs`) and the recursion shapes of
-`RecursiveCtePbtTests` (`Shape_*`, `ProgramShape_*`) are CsCheck properties. They carry
+deletes (`tests/DbspNet.Tests/EndToEnd/*DuckDbTests.cs`), the recursion shapes of
+`RecursiveCtePbtTests` (`Shape_*`, `ProgramShape_*`) and the trampolines
+(`Trampoline*PbtTests`, against their definition) are CsCheck properties. They carry
 `[Trait("Category", "Oracles")]`, and `OracleDepth.Iterations(n)` sizes each one from its full
 depth `n`:
 

@@ -31,7 +31,7 @@ public sealed partial class Resolver
         var on = ResolveScalarExpression(join.OnCondition!, left.Schema.Concat(right.Schema), outer: outer);
         EnsureBooleanCoercible(on, "JOIN ON");
 
-        var rows = new DependentJoin(left, scope.Value);
+        var rows = new DependentJoin(left, scope);
         return join.Type == JoinType.Inner ? rows.With(right, on) : rows.LeftWith(right, on);
     }
 
@@ -40,8 +40,8 @@ public sealed partial class Resolver
     /// Neumann and Kemper, "Unnesting Arbitrary Queries"), as ordinary nodes.
     /// </summary>
     /// <param name="rows">The rows, a multiset.</param>
-    /// <param name="value">What a correlation reference of the plan reads: a column of <paramref name="rows"/>, or what
-    /// the query around reads from outside itself.</param>
+    /// <param name="scope">What a correlation reference of the plan reads (<see cref="OuterScope.Value"/>): a column of
+    /// <paramref name="rows"/>, or what the query around reads from outside itself.</param>
     /// <remarks>
     /// Where the plan treats its rows one by one, <paramref name="rows"/> themselves go through it: a filter, a
     /// projection, a join are the same for a row with others beside it. So the result is linear in them, with no state
@@ -50,7 +50,7 @@ public sealed partial class Resolver
     /// there twice; those go through it, and are joined back to the rows. An ordinary subquery is always joined back, so
     /// it uses only <see cref="Domain"/>.
     /// </remarks>
-    private sealed class DependentJoin(LogicalPlan rows, Func<int, ResolvedExpression> value)
+    private sealed class DependentJoin(LogicalPlan rows, OuterScope scope)
     {
         private readonly int _width = rows.Schema.Count;
 
@@ -63,6 +63,12 @@ public sealed partial class Resolver
             if (!Correlated(p))
             {
                 return BuildJoin(rows, p, JoinType.Inner, on ?? True);
+            }
+
+            // A CTE is computed once, for all that read it.
+            if (ReadsThroughCte(p))
+            {
+                return Whole(p, on);
             }
 
             switch (p)
@@ -240,7 +246,7 @@ public sealed partial class Resolver
             if (Tied(j.Left, _width, split, split, end) || !Tied(j.Right, split, end, _width, split))
             {
                 var first = With(j.Left, And([.. conditions.Where(c => !Reads(c, split, end))]));
-                return new DependentJoin(first, value).With(j.Right, And([.. conditions.Where(c => Reads(c, split, end))]));
+                return new DependentJoin(first, scope).With(j.Right, And([.. conditions.Where(c => Reads(c, split, end))]));
             }
 
             ResolvedExpression Swapped(ResolvedExpression e) => ExpressionRewriter.Rewrite(
@@ -248,7 +254,7 @@ public sealed partial class Resolver
                 c => c.Index < _width ? c : new ResolvedColumn(c.Index < split ? c.Index + rightCount : c.Index - leftCount, c.Type),
                 static r => r);
             var right = With(j.Right, And([.. conditions.Where(c => !Reads(c, _width, split)).Select(Swapped)]));
-            var both = new DependentJoin(right, value).With(j.Left, And([.. conditions.Where(c => Reads(c, _width, split)).Select(Swapped)]));
+            var both = new DependentJoin(right, scope).With(j.Left, And([.. conditions.Where(c => Reads(c, _width, split)).Select(Swapped)]));
             return ProjectColumns(
                 both,
                 [.. Enumerable.Range(0, _width), .. Enumerable.Range(_width + rightCount, leftCount), .. Enumerable.Range(_width, rightCount)]);
@@ -290,15 +296,19 @@ public sealed partial class Resolver
 
         // The combinations of the rows' values that `p` reads.
         private Domain Values(LogicalPlan p) =>
-            new([.. FindAllCorrelations(p).Where(i => value(i) is ResolvedColumn)], rows, value);
+            new([.. FindAllCorrelations(p, scope).Where(i => scope.Value(i) is ResolvedColumn)], rows, scope);
 
-        private static bool Correlated(LogicalPlan p) => FindAllCorrelations(p).Count > 0;
+        private bool Correlated(LogicalPlan p) => FindAllCorrelations(p, scope).Count > 0;
+
+        // Whether it reads the rows through a CTE.
+        private bool ReadsThroughCte(LogicalPlan p) =>
+            p is CteScanPlan ? Correlated(p) : PlanColumnLiveness.Children(p).Any(ReadsThroughCte);
 
         private static bool Correlated(ResolvedExpression e) => ExpressionRewriter.CollectCorrelationIndices(e).Count > 0;
 
         // An expression over p, over [rows, p].
         private ResolvedExpression Shift(ResolvedExpression e) => ExpressionRewriter.Rewrite(
-            e, c => new ResolvedColumn(c.Index + _width, c.Type), r => value(r.OuterIndex));
+            e, c => new ResolvedColumn(c.Index + _width, c.Type), r => scope.Value(r.OuterIndex));
 
         // A condition over [rows, a projection], over [rows, its input].
         private ResolvedExpression Through(ProjectPlan pr, ResolvedExpression on) => ExpressionRewriter.Rewrite(

@@ -33,7 +33,7 @@ public sealed partial class Resolver
     /// keeps the rounds apart by a column of <c>hop</c> and <c>T</c>, 0 for q0 and one more for each hop, and, if two
     /// waves can meet at such a branch, the waves of a round by another (<see cref="PerRound"/>).
     /// </summary>
-    private CteRef ResolveTrampoline(CteDefinition cte, IReadOnlyDictionary<string, CteRef> outerScope)
+    private CteRef ResolveTrampoline(CteDefinition cte, IReadOnlyDictionary<string, CteRef> outerScope, OuterScope? outer)
     {
         var clause = cte.Trampoline!;
         if (QueryReferencesName(cte.Query, cte.Name) && !outerScope.ContainsKey(cte.Name) && !_catalog.TryGet(cte.Name, out _))
@@ -44,7 +44,7 @@ public sealed partial class Resolver
 
         var start = new Dictionary<string, CteRef>(outerScope, System.StringComparer.Ordinal);
         start.Remove(FrontierOf(cte.Name));
-        var initial = ResolveQuery(cte.Query, start);
+        var initial = ResolveQuery(cte.Query, start, outer);
         var columns = clause.Columns.Count > 0
             ? clause.Columns
             : [.. initial.Schema.Columns.Select(c => new TrampolineColumn(c.Name, null))];
@@ -61,7 +61,7 @@ public sealed partial class Resolver
         List<ResolvedBranch> branches;
         for (var pass = 1; ; pass++)
         {
-            branches = [.. clause.Branches.Select(branch => ResolveTrampolineBranch(cte.Name, branch, schema, outerScope))];
+            branches = [.. clause.Branches.Select(branch => ResolveTrampolineBranch(cte.Name, branch, schema, outerScope, outer))];
             foreach (var branch in branches)
             {
                 CheckTrampolineColumns(cte.Name, names, branch.Query, $"branch {branch.Label}");
@@ -100,7 +100,7 @@ public sealed partial class Resolver
         var staged = ForceTrampolineRounds
             || clause.Limit is { Action: RecursionLimitAction.Return }
             || branches.Any(b => !b.IsOneByOne || b.Arrival == TrampolineArrival.Distinct);
-        return new TrampolineBuilder(cte.Name, schema, branchColumn, staged, clause, initial, branches).Build();
+        return new TrampolineBuilder(cte.Name, outer, schema, branchColumn, staged, clause, initial, branches).Build();
     }
 
     /// <summary>A branch, resolved over <paramref name="Working"/>, the rows that arrive, and <paramref name="Frontier"/>,
@@ -114,17 +114,17 @@ public sealed partial class Resolver
     }
 
     private ResolvedBranch ResolveTrampolineBranch(
-        string name, TrampolineBranch branch, Schema schema, IReadOnlyDictionary<string, CteRef> outerScope)
+        string name, TrampolineBranch branch, Schema schema, IReadOnlyDictionary<string, CteRef> outerScope, OuterScope? outer)
     {
         // What the two scan is known once the loop is built.
-        var working = new CteRef(name, new UnionAllPlan([], schema));
-        var frontier = new CteRef(name, new UnionAllPlan([], schema));
+        var working = new CteRef(name, new UnionAllPlan([], schema)) { Outer = outer };
+        var frontier = new CteRef(name, new UnionAllPlan([], schema)) { Outer = outer };
         var scope = new Dictionary<string, CteRef>(outerScope, System.StringComparer.Ordinal)
         {
             [name] = working,
             [FrontierOf(name)] = frontier,
         };
-        return new ResolvedBranch(branch.Label, branch.Arrival, branch.Tee, working, frontier, ResolveQuery(branch.Query, scope));
+        return new ResolvedBranch(branch.Label, branch.Arrival, branch.Tee, working, frontier, ResolveQuery(branch.Query, scope, outer));
     }
 
     /// <summary>Builds the loop of a trampoline whose queries are resolved.</summary>
@@ -133,6 +133,7 @@ public sealed partial class Resolver
         private static readonly ResolvedLiteral NoWave = new(LiteralKind.Integer, System.Int128.Zero, PerRound.WaveType);
 
         private readonly string _name;
+        private readonly OuterScope? _outer;
         private readonly Schema _schema;
         private readonly int _branchColumn;
         private readonly SqlType _labelType;
@@ -148,9 +149,17 @@ public sealed partial class Resolver
         private readonly Schema _key;
 
         public TrampolineBuilder(
-            string name, Schema schema, int branchColumn, bool staged, TrampolineClause clause, LogicalPlan initial, List<ResolvedBranch> branches)
+            string name,
+            OuterScope? outer,
+            Schema schema,
+            int branchColumn,
+            bool staged,
+            TrampolineClause clause,
+            LogicalPlan initial,
+            List<ResolvedBranch> branches)
         {
             _name = name;
+            _outer = outer;
             _schema = schema;
             _branchColumn = branchColumn;
             _labelType = schema[branchColumn].Type;
@@ -165,12 +174,12 @@ public sealed partial class Resolver
         public CteRef Build()
         {
             var inFlight = _key.Concat(_schema);
-            var flight = new CteRef(_name, new UnionAllPlan([], inFlight));
-            var tables = _branches.ConvertAll(b => new CteRef(_name, Arrivals(b, flight, inFlight)));
-            var frontier = new CteRef(_name, Frontier(flight, inFlight, tables));
+            var flight = Relation(_name, new UnionAllPlan([], inFlight));
+            var tables = _branches.ConvertAll(b => Relation(_name, Arrivals(b, flight, inFlight)));
+            var frontier = Relation(_name, Frontier(flight, inFlight, tables));
             var hopSchema = new Schema(
                 [.. _key.Columns, .. _clause.NamesProducer ? new[] { new SchemaColumn(FromName, _labelType) } : [], .. _schema.Columns]);
-            var hop = new CteRef("$hop", new UnionAllPlan(
+            var hop = Relation("$hop", new UnionAllPlan(
                 [Hop(_initial, 0, hopSchema), .. _branches.Select((b, i) => Hop(Run(b, tables[i], frontier, inFlight), b.Label, hopSchema))],
                 hopSchema));
 
@@ -199,7 +208,7 @@ public sealed partial class Resolver
                 results = new UnionAllPlan([results, Results(IsOneOf(label, _branches.Where(b => b.Tee)))], _schema);
             }
 
-            var result = new CteRef(_name, new UnionAllPlan([], _schema));
+            var result = Relation(_name, new UnionAllPlan([], _schema));
             RecursiveRelation[] relations =
             [
                 new(flight, Rows(goesOn, inFlight, i => new ResolvedColumn(i < _key.Count ? i : own - _key.Count + i, inFlight[i].Type))),
@@ -212,11 +221,13 @@ public sealed partial class Resolver
             var loop = new RecursiveLoop(
                 relations,
                 errorLimit: errorAt is { } n ? (int)System.Math.Min(n + 2L, int.MaxValue) : null,
-                trampoline: new TrampolineLoop(_staged, errorAt));
+                trampoline: new TrampolineLoop(_staged ? 0 : null, errorAt));
             flight.Plan = new RecursivePlan(loop, 0, inFlight);
             result.Plan = new RecursivePlan(loop, 1, _schema);
-            return _clause.EmitDistinct ? new CteRef(_name, new DistinctPlan(new CteScanPlan(result, _schema))) : result;
+            return _clause.EmitDistinct ? Relation(_name, new DistinctPlan(new CteScanPlan(result, _schema))) : result;
         }
+
+        private CteRef Relation(string name, LogicalPlan plan) => new(name, plan) { Outer = _outer };
 
         // The rows a branch works on, of every round.
         private LogicalPlan Arrivals(ResolvedBranch branch, CteRef flight, Schema inFlight)

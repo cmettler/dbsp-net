@@ -319,7 +319,7 @@ internal static class BatchPlanEvaluator
         var rightByKey = new Dictionary<StructuralRow, List<(StructuralRow Row, Z64 Weight)>>();
         foreach (var (row, w) in right)
         {
-            if (HasNullKey(row, rightIdx))
+            if (!plan.AllowNullKeys && HasNullKey(row, rightIdx))
             {
                 continue;
             }
@@ -348,7 +348,7 @@ internal static class BatchPlanEvaluator
         foreach (var (lrow, lw) in left)
         {
             // Null-keyed left row: always NULL-padded.
-            if (HasNullKey(lrow, leftIdx))
+            if (!plan.AllowNullKeys && HasNullKey(lrow, leftIdx))
             {
                 builder.Add(NullPadRight(ctx.Codec, lrow, leftCount, rightCount), lw);
                 continue;
@@ -394,7 +394,7 @@ internal static class BatchPlanEvaluator
         var leftByKey = new Dictionary<StructuralRow, List<(StructuralRow Row, Z64 Weight)>>();
         foreach (var (row, w) in left)
         {
-            if (HasNullKey(row, leftIdx))
+            if (!plan.AllowNullKeys && HasNullKey(row, leftIdx))
             {
                 continue;
             }
@@ -417,7 +417,7 @@ internal static class BatchPlanEvaluator
         var builder = new ZSetBuilder<StructuralRow, Z64>();
         foreach (var (rrow, rw) in right)
         {
-            if (HasNullKey(rrow, rightIdx))
+            if (!plan.AllowNullKeys && HasNullKey(rrow, rightIdx))
             {
                 builder.Add(NullPadLeft(ctx.Codec, rrow, leftCount, rightCount), rw);
                 continue;
@@ -464,7 +464,7 @@ internal static class BatchPlanEvaluator
         var rightByKey = new Dictionary<StructuralRow, List<(StructuralRow Row, Z64 Weight)>>();
         foreach (var (row, w) in right)
         {
-            if (HasNullKey(row, rightIdx))
+            if (!plan.AllowNullKeys && HasNullKey(row, rightIdx))
             {
                 continue;
             }
@@ -492,7 +492,7 @@ internal static class BatchPlanEvaluator
         var builder = new ZSetBuilder<StructuralRow, Z64>();
         foreach (var (lrow, lw) in left)
         {
-            if (HasNullKey(lrow, leftIdx))
+            if (!plan.AllowNullKeys && HasNullKey(lrow, leftIdx))
             {
                 builder.Add(NullPadRight(ctx.Codec, lrow, leftCount, rightCount), lw);
                 continue;
@@ -526,7 +526,7 @@ internal static class BatchPlanEvaluator
         // itself never matched.
         foreach (var (rrow, rw) in right)
         {
-            if (HasNullKey(rrow, rightIdx))
+            if (!plan.AllowNullKeys && HasNullKey(rrow, rightIdx))
             {
                 builder.Add(NullPadLeft(ctx.Codec, rrow, leftCount, rightCount), rw);
                 continue;

@@ -131,8 +131,8 @@ reflect that shape, not a backlog.
   nested correlation (any depth), non-equi correlation and correlation in
   JOIN ON / HAVING / GROUP BY / a select list / a derived table / an
   UNNEST; a scalar subquery in an aggregate's arguments, a GROUP BY key or
-  an UNNEST's list. Still refused, by name:
-    - **[P3]** An outer value read on the NULL-padded side of an outer join.
+  an UNNEST's list. An outer value read on the NULL-padded side of an
+  outer join, in a CTE or in a recursion — **implemented** (2026-12-23). Still refused, by name:
     - **[P3]** An aggregate whose arguments read only columns of an
       enclosing query (`SELECT (SELECT SUM(a.x) FROM b) FROM a`): SQL makes
       it an aggregate of that query, which would have to be hoisted there.
@@ -140,9 +140,8 @@ reflect that shape, not a backlog.
       holding a subquery (`SELECT (SELECT …) … GROUP BY (SELECT …)`; `GROUP
       BY 1` works): the item is evaluated per group, where the outer row's
       columns are gone.
-    - **[P3]** A CTE declared inside a subquery, a window function's
-      arguments and a temporal filter do not see the enclosing queries'
-      columns.
+    - **[P3]** A window function's arguments and a temporal filter do not
+      see the enclosing queries' columns.
 - ~~**[P2]** DBSP-paper-faithful retraction propagation for recursive CTEs.~~
   **Done.** `WITH RECURSIVE` compiles onto DBSP's nested circuit
   (`NestedOperators.Nested`, `docs/design-nested-circuit.md`): every stream of

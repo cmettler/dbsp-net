@@ -195,7 +195,7 @@ The entry points are:
 
 Each one returns `false` when the plan can't shard soundly, and the caller then
 compiles serially. `SqlProgram.ParallelBlockers` explains the refusal. Current
-blockers include recursive CTEs and some semi-join or difference shapes. `LATENESS` runs on both structural parallel
+blockers include recursive CTEs (not trampolines) and some semi-join or difference shapes. `LATENESS` runs on both structural parallel
 paths. Design notes:
 [`design-structural-parallel.md`](docs/design-structural-parallel.md) and
 [`design-tpcdi-batch1.md`](docs/design-tpcdi-batch1.md).
@@ -253,6 +253,15 @@ variables (`docs/design-nested-circuit.md`). `WITH RECURSIVE` and
 one relation or of the bindings, read through `RecursivePlan`; whatever the bodies
 read beside the recursion compiles in front of the loop and enters it as an
 import, and the part that reads the recursion is built of the scope's operators.
+
+A trampoline (`WITH TRAMPOLINE`) is a `RecursiveLoop` too, marked with a `TrampolineLoop`, and
+has a driver of its own in `Core/Operators/Trampoline/`. `TrampolineOp` owns an
+inner `RootCircuit` of the ordinary operators and feeds its output back into its
+input until no row is in flight, so inside a trampoline spilling, block traces,
+exchanges and checkpoints are those of any circuit, and there is no second
+dimension. `TrampolineRunOp` runs a program that looks nothing up without a circuit,
+each row many rounds at a time. `docs/design-trampoline.md` has the reasons;
+`Sql/Flummi/` compiles imperative programs to trampolines (`docs/design-flummi.md`).
 
 Semi-joins and anti-joins are compiled in SQL from these operators. They have
 no dedicated operator.
@@ -469,7 +478,7 @@ The tests of record:
   unoptimized, optimized-vs-original, and on spine, and each run is checked
   against `BatchPlanEvaluator`. This is the "incremental ≡ batch" check.
 - **Feature property suites.** LATENESS, temporal filters, TUMBLE, recursive
-  CTEs, CSE, TOP-K variants, the four DBSP laws, and parallel global operators.
+  CTEs, trampolines, CSE, TOP-K variants, the four DBSP laws, and parallel global operators.
 - **`Persistence/PersistenceConformanceTests`.** Checks that save → restore →
   step equals an uninterrupted run, across the `flat`, `spine` and `blocks`
   families.

@@ -57,12 +57,15 @@ internal sealed record TrampolineRunOptions(int Burst = 64, int BurstsBeforeFast
 /// <param name="run">The program.</param>
 /// <param name="options">The most rounds, and the trampoline's name.</param>
 /// <param name="runs">How runs go.</param>
+/// <param name="inFlightFormat">How the rows in flight are written as blocks when there are too many of them; null where
+/// steps do not spill. They are not the rows of <paramref name="input"/>: those become rows in flight as they arrive.</param>
 internal sealed class TrampolineRunOp<TRow>(
     Stream<ZSet<TRow, Z64>> input,
     Stream<ZSet<TRow, Z64>>[] outputs,
     ITrampolineRun<TRow> run,
     TrampolineOptions options,
-    TrampolineRunOptions runs) : IOperator, ITrampolineGives<TRow>
+    TrampolineRunOptions runs,
+    ITraceBlockFormat? inFlightFormat) : IOperator, ITrampolineGives<TRow>
     where TRow : class
 {
     private readonly ZSetBuilder<TRow, Z64>?[] _ended = new ZSetBuilder<TRow, Z64>?[outputs.Length];
@@ -125,7 +128,7 @@ internal sealed class TrampolineRunOp<TRow>(
     {
         if (!_inFlight.TryGetValue(done, out var rows))
         {
-            _inFlight[done] = rows = DeltaSpill.For<TRow, Z64>(input.DeltaFormat, expected);
+            _inFlight[done] = rows = DeltaSpill.For<TRow, Z64>(inFlightFormat, expected);
         }
 
         rows.Add(row, _weight);
