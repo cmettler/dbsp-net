@@ -1,5 +1,6 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using DbspNet.Sql.Compiler;
@@ -92,21 +93,32 @@ public sealed partial class Resolver
     private sealed class Domain
     {
         private readonly Dictionary<int, int> _column = [];
+        private readonly Func<int, ResolvedExpression> _value;
         private readonly Dictionary<LogicalPlan, bool> _correlated = new(ReferenceEqualityComparer.Instance);
 
         public Domain(LogicalPlan subPlan, LogicalPlan outerPlan, OuterScope scope)
+            : this([.. FindAllCorrelations(subPlan)], outerPlan, scope.Value)
         {
-            var outer = FindAllCorrelations(subPlan).Order().ToArray();
+        }
+
+        /// <param name="read">The outer values that are the domain's columns, as correlation references index them.</param>
+        /// <param name="outerPlan">The rows that have them.</param>
+        /// <param name="value">An outer value as an expression over <paramref name="outerPlan"/>. One that is not among
+        /// <paramref name="read"/> is what the query around reads from outside itself, and stays that.</param>
+        public Domain(int[] read, LogicalPlan outerPlan, Func<int, ResolvedExpression> value)
+        {
+            _value = value;
+            int[] outer = [.. read.Order()];
             var items = new List<ProjectionItem>(outer.Length);
             var columns = new List<SchemaColumn>(outer.Length);
             var keys = new List<SemiJoinEqui>(outer.Length);
             for (var m = 0; m < outer.Length; m++)
             {
                 _column[outer[m]] = m;
-                var value = scope.Value(outer[m]);
-                items.Add(new ProjectionItem(value, "$d" + m));
-                columns.Add(new SchemaColumn("$d" + m, value.Type));
-                keys.Add(new SemiJoinEqui(value, m, value.Type, NullSafe: true));
+                var key = value(outer[m]);
+                items.Add(new ProjectionItem(key, "$d" + m));
+                columns.Add(new SchemaColumn("$d" + m, key.Type));
+                keys.Add(new SemiJoinEqui(key, m, key.Type, NullSafe: true));
             }
 
             Schema = new Schema(columns);
@@ -151,10 +163,24 @@ public sealed partial class Resolver
                     new ScalarSubqueryJoinPlan(Push(s.Input), s.Subqueries, Widen(s.Schema)),
                 SemiJoinPlan sj => PushSemiJoin(sj),
                 CorrelatedScalarSubqueryJoinPlan cs => PushScalarJoin(cs),
-                TopKPlan => throw new ResolveException(
-                    "a correlated subquery that reads an outer column below its ORDER BY … LIMIT / OFFSET is not supported"),
-                PartitionedTopKPlan or PartitionedRankPlan or WindowAggregatePlan or WindowOffsetPlan => throw new ResolveException(
-                    "a correlated subquery that reads an outer column below a window function is not supported"),
+                // An order, a rank or a frame is one of the value's rows.
+                TopKPlan t => PerRound.FirstRows(Push(t.Input), Partition([]), Sort(t.SortKeys), t.Limit, t.Offset),
+                PartitionedTopKPlan t => new PartitionedTopKPlan(Push(t.Input), Partition(t.PartitionKeys), Sort(t.SortKeys), t.Function, t.Limit),
+                PartitionedRankPlan r => new PartitionedRankPlan(
+                    Push(r.Input), Partition(r.PartitionKeys), Sort(r.SortKeys), r.Function, Widen(r.Schema)),
+                WindowAggregatePlan w => new WindowAggregatePlan(
+                    Push(w.Input),
+                    Partition(w.PartitionKeys),
+                    w.OrderKey is null ? null : Shift(w.OrderKey),
+                    w.Frame,
+                    [.. w.Aggregates.Select(c => c.MapExpressions(Shift))],
+                    Widen(w.Schema)),
+                WindowOffsetPlan w => new WindowOffsetPlan(
+                    Push(w.Input),
+                    Partition(w.PartitionKeys),
+                    Sort(w.OrderKeys),
+                    [.. w.Functions.Select(f => f with { Value = Shift(f.Value) })],
+                    Widen(w.Schema)),
                 _ => throw new ResolveException(
                     $"a correlated subquery that reads an outer column below {p.GetType().Name} is not supported"),
             };
@@ -280,7 +306,7 @@ public sealed partial class Resolver
                     : ExpressionRewriter.Rewrite(
                         j.Residual,
                         c => c.Index < leftCount ? c : new ResolvedColumn(c.Index + w, c.Type),
-                        r => new ResolvedColumn(leftCount + _column[r.OuterIndex], r.Type));
+                        r => Value(r, leftCount));
                 var joined = new JoinPlan(
                     j.Left,
                     Push(j.Right),
@@ -319,7 +345,7 @@ public sealed partial class Resolver
                     : ExpressionRewriter.Rewrite(
                         j.Residual,
                         c => new ResolvedColumn(c.Index + (c.Index < leftCount ? w : 2 * w), c.Type),
-                        r => new ResolvedColumn(_column[r.OuterIndex], r.Type)),
+                        r => Value(r)),
                 Widen(Spliced(j.Schema, leftCount, Schema)),
                 AllowNullKeys: true);
             return ProjectColumns(both, [.. Enumerable.Range(0, w + leftCount), .. Enumerable.Range(2 * w + leftCount, j.Right.Schema.Count)]);
@@ -379,7 +405,17 @@ public sealed partial class Resolver
         private ResolvedExpression Shift(ResolvedExpression e) => ExpressionRewriter.Rewrite(
             e,
             c => new ResolvedColumn(c.Index + Width, c.Type),
-            r => new ResolvedColumn(_column[r.OuterIndex], r.Type));
+            r => Value(r));
+
+        /// <summary>What a correlation reference reads, the domain's column at <paramref name="at"/> on.</summary>
+        private ResolvedExpression Value(ResolvedCorrelationRef r, int at = 0) =>
+            _column.TryGetValue(r.OuterIndex, out var column) ? new ResolvedColumn(at + column, r.Type) : _value(r.OuterIndex);
+
+        private SortKey Shift(SortKey key) => key with { Expression = Shift(key.Expression) };
+
+        private List<ResolvedExpression> Partition(IReadOnlyList<ResolvedExpression> keys) => [.. DomainRefs(), .. keys.Select(Shift)];
+
+        private List<SortKey> Sort(IReadOnlyList<SortKey> keys) => [.. keys.Select(Shift)];
 
         private Schema Widen(Schema schema) => Schema.Concat(schema);
 

@@ -59,6 +59,13 @@ public class RecursiveCteDuckDbTests
             "SELECT src, dst FROM r"
         },
         {
+            "named-columns",
+            ["edges"],
+            "WITH RECURSIVE e(a, b) AS (SELECT src, dst FROM edges WHERE src <> dst), " +
+            "r(x, y) AS (SELECT a, b FROM e UNION SELECT r.x, e.b FROM r JOIN e ON r.y = e.a) " +
+            "SELECT x, u.n FROM r JOIN (SELECT dst, MAX(src) FROM edges GROUP BY dst) u(n, m) ON r.y = u.n AND r.x <> u.m"
+        },
+        {
             "outer-aggregate",
             ["edges"],
             "WITH RECURSIVE reach AS (SELECT src, dst FROM edges " +

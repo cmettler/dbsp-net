@@ -21,6 +21,15 @@ public class TrampolineTests
         SELECT at FROM w
         """;
 
+    /// <summary>The same with the edges of a row looked up by a LATERAL subquery.</summary>
+    private const string ReachedLaterally =
+        """
+        WITH TRAMPOLINE w(b, at) BRANCH(b) AS (
+          SELECT 1, id FROM t
+          BRANCH 1: SELECT 0, at FROM w UNION ALL SELECT 1, o.dst FROM w, LATERAL (SELECT e.dst FROM e WHERE e.src = w.at) o)
+        SELECT at FROM w
+        """;
+
     private static void Edges(CompiledQuery q, int weight, params (int, int)[] edges)
     {
         foreach (var (src, dst) in edges)
@@ -39,12 +48,13 @@ public class TrampolineTests
     /// <summary>A row taken back must not keep itself alive by a cycle that is out of reach now: 2 was reached and is
     /// not any more, in the step that lets 2 lead to itself.</summary>
     [Theory]
-    [InlineData(false, 1 << 16)]
-    [InlineData(false, 1)]
-    [InlineData(true, 1 << 16)]
-    public void ARowTakenBack_IsNotKeptByANewCycle(bool rounds, int tickRows)
+    [InlineData(Reached, false, 1 << 16)]
+    [InlineData(Reached, false, 1)]
+    [InlineData(Reached, true, 1 << 16)]
+    [InlineData(ReachedLaterally, false, 1 << 16)]
+    public void ARowTakenBack_IsNotKeptByANewCycle(string query, bool rounds, int tickRows)
     {
-        var plan = TrampolineHarness.Resolve(Reached, rounds);
+        var plan = TrampolineHarness.Resolve(query, rounds);
         Assert.Equal(rounds, Assert.Single(TrampolineHarness.Loops(plan)).Trampoline!.Staged);
         var q = PlanToCircuit.Compile(plan, options: new CompileOptions { TrampolineTickRows = tickRows });
         q.Table("t").Insert(1, 0, 0);

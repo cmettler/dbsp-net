@@ -132,9 +132,7 @@ reflect that shape, not a backlog.
   JOIN ON / HAVING / GROUP BY / a select list / a derived table / an
   UNNEST; a scalar subquery in an aggregate's arguments, a GROUP BY key or
   an UNNEST's list. Still refused, by name:
-    - **[P3]** An outer value read below the subquery's `ORDER BY … LIMIT`
-      (a per-value top-k), below a window function, or on the NULL-padded
-      side of an outer join.
+    - **[P3]** An outer value read on the NULL-padded side of an outer join.
     - **[P3]** An aggregate whose arguments read only columns of an
       enclosing query (`SELECT (SELECT SUM(a.x) FROM b) FROM a`): SQL makes
       it an aggregate of that query, which would have to be hoisted there.
@@ -264,7 +262,11 @@ reflect that shape, not a backlog.
   DuckDB's `(SELECT unnest(x) AS c) AS t`, each lateral over the FROM items before it
   (`UnnestPlan`, a flat-map); alone in FROM over a constant relation of one row, so a LEFT JOIN
   can preserve it. Open: an UNNEST in a correlated subquery, `WITH ORDINALITY`, `LEFT JOIN UNNEST`.
-- **[P2]** `LATERAL` in general. Feldera supports it.
+- Column names after an alias, `WITH c(a, b) AS (…)` and `(SELECT …) t(a, b)` — **implemented**: they name the
+  first columns, as in PostgreSQL and DuckDB. Open: the same after a table, `FROM t AS u(a, b)`.
+- `LATERAL (query)` — **implemented** (`docs/design-decorrelation.md`), with a comma, `CROSS JOIN`,
+  `JOIN … ON` and `LEFT JOIN … ON`. Open: an item in parentheses, `a, (b JOIN LATERAL (…))`, reads
+  `b` only; DuckDB's LATERAL without the word.
 - **[P2]** `GROUPING SETS`, `ROLLUP`, `CUBE`.
 - `ORDER BY` / `LIMIT` / `OFFSET` / `FETCH FIRST` (incremental TOP-K) —
   **implemented**. The parser wraps any query expression in an
@@ -294,6 +296,7 @@ reflect that shape, not a backlog.
     is unobservable in the output Z-set, so the result set equals the inner
     query. `LIMIT` without `ORDER BY` works, using the implicit full-row total
     order so the chosen rows are deterministic.
+  - `ORDER BY ALL` (DuckDB) sorts by every column of the result, from left to right.
   - Hidden ORDER BY columns apply only to a single `SELECT`. `SELECT DISTINCT`
     rejects ordering by a non-selected column (ambiguous after dedup), and a set
     operation's `ORDER BY` may reference only its output columns — both raise an
@@ -1053,10 +1056,6 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
   `SELECT t.*, u.*` is not parsed specially (each star is an independent
   `SelectItem`, which is fine — just a reminder that aliasing collisions
   are the caller's problem).
-- **[P2]** `LATERAL` derived tables. `FROM (SELECT …) x` works; Feldera
-  also supports `LATERAL` where the derived subquery can reference earlier
-  table aliases in the same FROM clause. Requires correlated-subquery
-  machinery in the resolver.
 - **[P2]** Scalar-subquery CSE across expression boundaries. The resolver
   dedups by structural AST equality, but C# record equality on
   `SelectStatement` (which embeds `IReadOnlyList` fields by reference)

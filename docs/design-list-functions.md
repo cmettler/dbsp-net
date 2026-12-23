@@ -117,7 +117,7 @@ index instead` (an empty name named its first field before).
 
 **Table functions.** DuckDB's `generate_series` and `range` are also table functions in FROM. DbspNet has no table
 functions: the parser refuses any `name(…)` in FROM with a message that names it and points to `UNNEST(name(…))`,
-which reads the list function's elements as rows. `LATERAL` before a subquery in FROM is refused with its own message.
+which reads the list function's elements as rows. `LATERAL` before a subquery is docs/design-decorrelation.md's.
 
 ## Changes to functions DbspNet had
 

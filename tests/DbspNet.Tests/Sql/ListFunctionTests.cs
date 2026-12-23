@@ -739,7 +739,6 @@ public class ListFunctionTests
     [InlineData("SELECT generate_series(1, TIMESTAMP '2020-01-03 00:00:00', INTERVAL '1' DAY) FROM t", "'generate_series(INTEGER, TIMESTAMP, INTERVAL DAY)'")]
     [InlineData("SELECT * FROM generate_series(1, 3)", "the table function 'generate_series' is not supported in FROM")]
     [InlineData("SELECT * FROM range(3) AS r", "the table function 'range' is not supported in FROM")]
-    [InlineData("SELECT t.k FROM t, LATERAL (SELECT 1 AS one) AS q", "LATERAL is not supported in FROM")]
     [InlineData("SELECT struct_extract(list_zip([1], [2])[1], '') FROM t", "struct_extract with a string key cannot be used on an unnamed struct, use a numeric index instead")]
     [InlineData("SELECT list_zip([5], [6])[1][''] FROM t", "struct_extract with a string key cannot be used on an unnamed struct, use a numeric index instead")]
     public void IsRefused_AsDuckDbRefusesIt(string sql, string message) =>

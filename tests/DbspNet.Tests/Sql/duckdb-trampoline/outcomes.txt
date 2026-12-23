@@ -1,30 +1,30 @@
 trampoline_active_domains.test:5: skip: SET default_null_order='nulls_first'
 trampoline_active_domains.test:9: skip: SET threads=1
-trampoline_active_domains.test:14: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 46)
-trampoline_active_domains.test:30: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 46)
+trampoline_active_domains.test:14: skip: unknown column 'o.k'
+trampoline_active_domains.test:30: skip: unknown column 'o.k'
 trampoline_active_domains.test:46: skip: CREATE SEQUENCE
 trampoline_active_domains.test:49: skip: unknown function 'nextval'
-trampoline_active_domains.test:54: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 46)
+trampoline_active_domains.test:54: skip: unknown column 'o.k'
 trampoline_active_domains.test:69: skip: unknown function 'currval'
 trampoline_active_domains.test:76: skip: SET max_execution_time=120000
-trampoline_active_domains.test:79: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 46)
+trampoline_active_domains.test:79: skip: unknown column 'o.k'
 trampoline_active_domains.test:95: skip: SET max_execution_time=0
-trampoline_active_domains.test:99: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 41)
-trampoline_active_domains.test:113: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 41)
-trampoline_active_domains.test:128: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 2, column 30)
-trampoline_active_domains.test:149: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 2, column 30)
-trampoline_active_domains.test:163: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 62)
-trampoline_active_domains.test:177: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 72)
-trampoline_active_domains.test:193: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 71)
-trampoline_active_domains.test:211: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 72)
+trampoline_active_domains.test:99: skip: unknown column 'o.k'
+trampoline_active_domains.test:113: skip: unknown column 'o.k'
+trampoline_active_domains.test:128: skip: unknown column 'o.k'
+trampoline_active_domains.test:149: skip: unknown column 'o.k'
+trampoline_active_domains.test:163: skip: unknown column 'o.k'
+trampoline_active_domains.test:177: skip: unknown column 'o.k'
+trampoline_active_domains.test:193: skip: expected RParen, got ',' (at line 3, column 25)
+trampoline_active_domains.test:211: skip: unknown column 'o.k'
 trampoline_active_domains.test:225: pass
-trampoline_active_domains.test:228: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 46)
+trampoline_active_domains.test:228: skip: unknown column 'o.k'
 trampoline_active_domains.test:241: skip: SET threads=8
-trampoline_active_domains.test:244: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 126)
-trampoline_active_domains.test:263: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 127)
+trampoline_active_domains.test:244: skip: expected RParen, got ',' (at line 3, column 25)
+trampoline_active_domains.test:263: skip: the table function 'range' is not supported in FROM: DbspNet has no table functions (UNNEST(range(…)) reads the elements of a list function of that name) (at line 4, column 14)
 trampoline_active_domains.test:276: skip: SET threads=1
 trampoline_active_domains.test:282: skip: SET threads=8
-trampoline_active_domains.test:285: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 126)
+trampoline_active_domains.test:285: skip: expected RParen, got ',' (at line 3, column 25)
 trampoline_active_domains.test:306: skip: SET threads=1
 trampoline_basic.test:6: pass
 trampoline_basic.test:16: pass
@@ -71,120 +71,120 @@ trampoline_column_pruning.test:154: pass
 trampoline_column_pruning.test:164: skip: unknown column 'o.k'
 trampoline_column_pruning.test:179: pass
 trampoline_correlated_ctes.test:10: pass
-trampoline_correlated_ctes.test:14: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 25)
-trampoline_correlated_ctes.test:26: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 25)
-trampoline_correlated_ctes.test:39: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 25)
-trampoline_correlated_ctes.test:52: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 25)
-trampoline_correlated_ctes.test:71: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 25)
-trampoline_correlated_ctes.test:84: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 25)
-trampoline_correlated_ctes.test:98: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 46)
-trampoline_correlated_ctes.test:114: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 25)
-trampoline_correlated_ctes.test:128: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 46)
-trampoline_correlated_ctes.test:139: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 46)
+trampoline_correlated_ctes.test:14: skip: unknown column 'o.k'
+trampoline_correlated_ctes.test:26: skip: unknown column 'o.k'
+trampoline_correlated_ctes.test:39: skip: unknown column 'o.k'
+trampoline_correlated_ctes.test:52: skip: unknown column 'o.k'
+trampoline_correlated_ctes.test:71: skip: unknown column 'o.k'
+trampoline_correlated_ctes.test:84: skip: unknown column 'o.k'
+trampoline_correlated_ctes.test:98: skip: unknown column 'o.k'
+trampoline_correlated_ctes.test:114: skip: unknown column 'o.k'
+trampoline_correlated_ctes.test:128: skip: unknown column 'o.k'
+trampoline_correlated_ctes.test:139: skip: unknown column 'o.k'
 trampoline_correlated_ctes.test:153: skip: the table function 'range' is not supported in FROM: DbspNet has no table functions (UNNEST(range(…)) reads the elements of a list function of that name) (at line 1, column 30)
-trampoline_correlated_ctes.test:156: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 25)
+trampoline_correlated_ctes.test:156: skip: unknown column 'o.k'
 trampoline_correlated_ctes.test:170: skip: the table function 'range' is not supported in FROM: DbspNet has no table functions (UNNEST(range(…)) reads the elements of a list function of that name) (at line 1, column 39)
-trampoline_correlated_ctes.test:173: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 46)
-trampoline_correlated_ctes.test:184: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 46)
+trampoline_correlated_ctes.test:173: skip: unknown column 'o.k'
+trampoline_correlated_ctes.test:184: skip: unknown column 'o.k'
 trampoline_correlated_ctes.test:197: skip: EXPLAIN
 trampoline_correlated_ctes.test:208: skip: EXPLAIN
 trampoline_correlated_ctes.test:220: skip: EXPLAIN
 trampoline_correlated_ctes.test:231: skip: EXPLAIN
-trampoline_correlated_ctes.test:242: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 46)
-trampoline_correlated_ctes.test:256: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 46)
-trampoline_correlated_ctes.test:267: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 46)
-trampoline_correlated_ctes.test:279: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 46)
-trampoline_correlated_ctes.test:290: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 46)
-trampoline_correlated_ctes.test:302: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 46)
-trampoline_correlated_ctes.test:313: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 46)
-trampoline_correlated_ctes.test:323: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 46)
-trampoline_correlated_ctes.test:334: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 46)
-trampoline_correlated_ctes.test:346: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 46)
-trampoline_correlated_ctes.test:357: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 46)
-trampoline_correlated_ctes.test:368: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 46)
+trampoline_correlated_ctes.test:242: skip: unknown column 'o.k'
+trampoline_correlated_ctes.test:256: skip: expected RParen, got identifier 'asof' (at line 5, column 44)
+trampoline_correlated_ctes.test:267: skip: unknown column 'o.k'
+trampoline_correlated_ctes.test:279: skip: unknown column 'o.k'
+trampoline_correlated_ctes.test:290: skip: unknown column 'o.k'
+trampoline_correlated_ctes.test:302: skip: unknown column 'o.k'
+trampoline_correlated_ctes.test:313: skip: unknown column 'o.k'
+trampoline_correlated_ctes.test:323: skip: unknown column 'o.k'
+trampoline_correlated_ctes.test:334: skip: unknown column 'o.k'
+trampoline_correlated_ctes.test:346: skip: unknown column 'o.k'
+trampoline_correlated_ctes.test:357: skip: unknown column 'o.k'
+trampoline_correlated_ctes.test:368: skip: unknown column 'o.k'
 trampoline_correlated_ctes.test:381: skip: the table function 'range' is not supported in FROM: DbspNet has no table functions (UNNEST(range(…)) reads the elements of a list function of that name) (at line 1, column 51)
 trampoline_correlated_ctes.test:384: skip: EXPLAIN
 trampoline_correlated_ctes.test:394: skip: EXPLAIN
-trampoline_correlated_ctes.test:404: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 46)
+trampoline_correlated_ctes.test:404: skip: unknown column 'o.k'
 trampoline_correlated_ctes.test:417: skip: EXPLAIN
-trampoline_correlated_ctes.test:427: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 46)
+trampoline_correlated_ctes.test:427: skip: unknown column 'o.k'
 trampoline_correlated_ctes.test:438: skip: EXPLAIN
-trampoline_correlated_ctes.test:448: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 46)
-trampoline_correlated_ctes.test:460: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 46)
+trampoline_correlated_ctes.test:448: skip: unknown column 'o.k'
+trampoline_correlated_ctes.test:460: skip: unknown column 'o.k'
 trampoline_correlated_ctes.test:471: skip: EXPLAIN
 trampoline_correlated_ctes.test:484: skip: CREATE SEQUENCE
-trampoline_correlated_ctes.test:487: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 51)
+trampoline_correlated_ctes.test:487: skip: unknown column 'o.k'
 trampoline_correlated_ctes.test:498: skip: unknown function 'currval'
 trampoline_correlated_ctes.test:504: skip: EXPLAIN
 trampoline_correlated_ctes.test:514: skip: EXPLAIN
 trampoline_correlated_ctes.test:525: skip: EXPLAIN
 trampoline_correlated_ctes.test:533: skip: CREATE SEQUENCE
-trampoline_correlated_ctes.test:536: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 25)
+trampoline_correlated_ctes.test:536: skip: unknown column 'o.k'
 trampoline_correlated_ctes.test:549: skip: unknown function 'currval'
-trampoline_correlated_ctes.test:556: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 2, column 30)
-trampoline_correlated_ctes.test:572: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 25)
-trampoline_correlated_ctes.test:586: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 25)
-trampoline_correlated_ctes.test:600: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 25)
-trampoline_correlated_ctes.test:614: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 25)
-trampoline_correlated_ctes.test:627: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 25)
-trampoline_correlated_ctes.test:641: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 25)
-trampoline_correlated_ctes.test:657: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 50)
+trampoline_correlated_ctes.test:556: skip: unknown column 'o.k'
+trampoline_correlated_ctes.test:572: skip: unknown column 'o.k'
+trampoline_correlated_ctes.test:586: skip: unknown column 'o.k'
+trampoline_correlated_ctes.test:600: skip: unknown column 'o.k'
+trampoline_correlated_ctes.test:614: skip: the table function 'range' is not supported in FROM: DbspNet has no table functions (UNNEST(range(…)) reads the elements of a list function of that name) (at line 4, column 54)
+trampoline_correlated_ctes.test:627: skip: unknown column 'o.k'
+trampoline_correlated_ctes.test:641: skip: unknown column 'o.k'
+trampoline_correlated_ctes.test:657: skip: unknown column 'o.k'
 trampoline_correlated_ctes.test:676: skip: SET max_execution_time=120000
-trampoline_correlated_ctes.test:679: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 25)
-trampoline_correlated_ctes.test:692: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 46)
+trampoline_correlated_ctes.test:679: skip: unknown column 'o.k'
+trampoline_correlated_ctes.test:692: skip: unknown column 'o.k'
 trampoline_correlated_ctes.test:705: skip: RESET max_execution_time
-trampoline_correlated_ctes.test:709: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 25)
-trampoline_correlated_ctes.test:721: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 25)
-trampoline_correlated_ctes.test:736: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 25)
-trampoline_correlated_ctes.test:748: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 25)
+trampoline_correlated_ctes.test:709: skip: unknown column 'o.k'
+trampoline_correlated_ctes.test:721: skip: unknown column 'o.k'
+trampoline_correlated_ctes.test:736: skip: unknown column 'o.k'
+trampoline_correlated_ctes.test:748: skip: unknown column 'o.k'
 trampoline_correlated_ctes.test:761: skip: EXPLAIN
 trampoline_correlated_ctes.test:771: skip: EXPLAIN
 trampoline_correlated_ctes.test:782: skip: EXPLAIN
 trampoline_correlated.test:5: skip: SET default_null_order='nulls_first'
-trampoline_correlated.test:9: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 2, column 1)
+trampoline_correlated.test:9: skip: unknown column 'outers.k'
 trampoline_correlated.test:22: skip: unknown column 'outers.k'
-trampoline_correlated.test:34: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 2, column 11)
-trampoline_correlated.test:48: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 2, column 1)
-trampoline_correlated.test:59: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 2, column 1)
-trampoline_correlated.test:74: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 2, column 1)
-trampoline_correlated.test:89: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 40)
-trampoline_correlated.test:108: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 45)
-trampoline_correlated.test:120: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 45)
-trampoline_correlated.test:135: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 59)
-trampoline_correlated.test:149: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 54)
-trampoline_correlated.test:167: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 47)
-trampoline_correlated.test:180: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 71)
-trampoline_correlated.test:191: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 2, column 1)
-trampoline_correlated.test:203: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 3, column 1)
-trampoline_correlated.test:222: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 64)
-trampoline_correlated.test:234: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 64)
-trampoline_correlated.test:249: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 64)
+trampoline_correlated.test:34: skip: unknown column 'outers.k'
+trampoline_correlated.test:48: skip: unknown column 'outers.depth'
+trampoline_correlated.test:59: skip: unknown column 'outers.depth'
+trampoline_correlated.test:74: skip: unknown column 'outers.depth'
+trampoline_correlated.test:89: skip: unknown column 'o.k'
+trampoline_correlated.test:108: pass
+trampoline_correlated.test:120: pass
+trampoline_correlated.test:135: skip: unknown column 'o.base'
+trampoline_correlated.test:149: skip: unknown column 'o.s'
+trampoline_correlated.test:167: skip: unknown column 'o.k'
+trampoline_correlated.test:180: skip: unknown column 'o.k'
+trampoline_correlated.test:191: skip: unknown column 'a.x'
+trampoline_correlated.test:203: skip: unknown column 'v.x'
+trampoline_correlated.test:222: skip: unknown column 'o.k'
+trampoline_correlated.test:234: skip: unknown column 'o.k'
+trampoline_correlated.test:249: skip: the table function 'range' is not supported in FROM: DbspNet has no table functions (UNNEST(range(…)) reads the elements of a list function of that name) (at line 4, column 38)
 trampoline_correlated.test:263: pass
-trampoline_correlated.test:274: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 45)
-trampoline_correlated.test:288: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 45)
-trampoline_correlated.test:301: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 46)
-trampoline_correlated.test:312: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 64)
-trampoline_correlated.test:328: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 64)
-trampoline_correlated.test:342: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 45)
-trampoline_correlated.test:354: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 45)
+trampoline_correlated.test:274: skip: unknown column 'o.dom'
+trampoline_correlated.test:288: skip: unknown column 'o.dom'
+trampoline_correlated.test:301: skip: unknown column 'o.k'
+trampoline_correlated.test:312: skip: expected RParen, got identifier 'sets' (at line 4, column 67)
+trampoline_correlated.test:328: skip: unknown column 'o.k'
+trampoline_correlated.test:342: skip: unknown column 'o.dom'
+trampoline_correlated.test:354: skip: unknown column 'o.dom'
 trampoline_correlated.test:367: pass
 trampoline_correlated.test:378: skip: SET default_collation
 trampoline_correlated.test:381: pass
 trampoline_correlated.test:391: skip: RESET default_collation
-trampoline_correlated.test:396: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 46)
-trampoline_correlated.test:409: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 41)
-trampoline_correlated.test:422: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 46)
-trampoline_correlated.test:435: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 46)
-trampoline_correlated.test:453: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 46)
+trampoline_correlated.test:396: skip: unknown column 'o.k'
+trampoline_correlated.test:409: skip: unknown column 'o.k'
+trampoline_correlated.test:422: skip: unknown column 'o.k'
+trampoline_correlated.test:435: skip: expected Select, got '(' (at line 8, column 5)
+trampoline_correlated.test:453: skip: unknown column 'o.k'
 trampoline_correlated.test:470: skip: CREATE SEQUENCE
 trampoline_correlated.test:473: skip: unknown function 'nextval'
-trampoline_correlated.test:478: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 46)
+trampoline_correlated.test:478: skip: unknown column 'o.k'
 trampoline_correlated.test:493: skip: unknown function 'currval'
 trampoline_correlated.test:500: skip: SET max_execution_time=120000
-trampoline_correlated.test:503: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 2, column 30)
-trampoline_correlated.test:525: skip: expected As, got '(' (at line 4, column 19)
+trampoline_correlated.test:503: skip: expected RParen, got '.' (at line 9, column 28)
+trampoline_correlated.test:525: skip: expected RParen, got '.' (at line 5, column 49)
 trampoline_correlated.test:538: skip: RESET max_execution_time
-trampoline_correlated.test:542: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 2, column 30)
+trampoline_correlated.test:542: skip: the table function 'summary' is not supported in FROM: DbspNet has no table functions (UNNEST(summary(…)) reads the elements of a list function of that name) (at line 5, column 38)
 trampoline_cte_pushdown.test:5: skip: the table function 'range' is not supported in FROM: DbspNet has no table functions (UNNEST(range(…)) reads the elements of a list function of that name) (at line 1, column 39)
 trampoline_cte_pushdown.test:9: skip: derived table (subquery in FROM) requires an alias (at line 2, column 15)
 trampoline_cte_pushdown.test:19: skip: derived table (subquery in FROM) requires an alias (at line 2, column 15)
@@ -199,7 +199,7 @@ trampoline_distinct.test:21: pass
 trampoline_distinct.test:33: pass
 trampoline_distinct.test:44: pass
 trampoline_distinct.test:55: pass
-trampoline_distinct.test:67: skip: expected As, got '(' (at line 1, column 20)
+trampoline_distinct.test:67: pass
 trampoline_distinct.test:82: pass
 trampoline_distinct.test:94: pass
 trampoline_distinct.test:104: pass
@@ -238,7 +238,7 @@ trampoline_domain_scope.test:12: skip: EXPLAIN
 trampoline_domain_scope.test:19: skip: EXPLAIN
 trampoline_domain_scope.test:30: skip: EXPLAIN
 trampoline_domain_scope.test:39: skip: unknown table 'projected_fact'
-trampoline_empty_names.test:6: skip: expected As, got '(' (at line 1, column 17)
+trampoline_empty_names.test:6: skip: expected CTE column name, got string '' (at line 1, column 18)
 trampoline_empty_names.test:11: skip: expected column name, got string '' (at line 1, column 21)
 trampoline_empty_names.test:19: skip: expected RParen, got 'with' (at line 1, column 35)
 trampoline_empty_names.test:29: skip: expected column name, got string '' (at line 1, column 18)
@@ -308,11 +308,11 @@ trampoline_join_rewrites.test:64: skip: unknown function 'nextval'
 trampoline_nested.test:5: pass
 trampoline_nested.test:8: pass
 trampoline_nested.test:12: skip: derived table (subquery in FROM) requires an alias (at line 4, column 21)
-trampoline_nested.test:27: skip: expected As, got '(' (at line 2, column 9)
+trampoline_nested.test:27: pass
 trampoline_nested.test:39: pass
 trampoline_nested.test:54: pass
 trampoline_nested.test:64: pass
-trampoline_nested.test:76: skip: expected As, got '(' (at line 2, column 6)
+trampoline_nested.test:76: pass
 trampoline_nested.test:90: pass
 trampoline_nested.test:93: pass
 trampoline_nested.test:96: pass
@@ -345,9 +345,9 @@ trampoline_set_operations.test:8: pass
 trampoline_set_operations.test:12: skip: expected RParen, got 'except' (at line 3, column 34)
 trampoline_set_operations.test:20: skip: expected RParen, got 'intersect' (at line 3, column 34)
 trampoline_set_operations.test:28: skip: expected RParen, got 'except' (at line 3, column 34)
-trampoline_set_operations.test:38: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 38)
-trampoline_set_operations.test:48: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 38)
-trampoline_set_operations.test:58: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 38)
+trampoline_set_operations.test:38: skip: expected RParen, got 'except' (at line 3, column 34)
+trampoline_set_operations.test:48: skip: expected RParen, got 'intersect' (at line 3, column 34)
+trampoline_set_operations.test:58: skip: expected RParen, got 'except' (at line 3, column 34)
 trampoline_sparse_labels.test:6: pass
 trampoline_sparse_labels.test:17: pass
 trampoline_sparse_labels.test:27: pass
@@ -377,7 +377,7 @@ trampoline_sparse_labels.test:246: pass
 trampoline_sparse_labels.test:255: pass
 trampoline_sparse_labels.test:264: skip: EXPLAIN
 trampoline_sparse_labels.test:275: pass
-trampoline_sparse_labels.test:286: skip: LATERAL is not supported in FROM: DbspNet has no lateral subqueries (UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns) (at line 1, column 51)
+trampoline_sparse_labels.test:286: skip: unknown column 'o.k'
 trampoline_sparse_labels.test:301: skip: CREATE TEMP
 trampoline_sparse_labels.test:308: skip: the table function 'duckdb_views' is not supported in FROM: DbspNet has no table functions (UNNEST(duckdb_views(…)) reads the elements of a list function of that name) (at line 1, column 85)
 trampoline_sparse_labels.test:313: skip: unknown table 'sparse_view'
@@ -406,7 +406,7 @@ trampoline_tee.test:37: pass
 trampoline_tee.test:51: skip: EXPLAIN
 trampoline_tee.test:60: pass
 trampoline_tee.test:71: pass
-trampoline_tee.test:80: skip: expected As, got '(' (at line 1, column 17)
+trampoline_tee.test:80: pass
 trampoline_tee.test:91: skip: derived table (subquery in FROM) requires an alias (at line 1, column 22)
 trampoline_waves.test:8: pass
 trampoline_waves.test:21: skip: ROW_NUMBER() OVER (...) requires an ORDER BY

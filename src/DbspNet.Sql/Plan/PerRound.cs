@@ -117,7 +117,7 @@ internal sealed class PerRound
         CorrelatedScalarSubqueryJoinPlan cs => CorrelatedScalar(cs),
 
         // An order, a rank or a frame is one of the round's rows.
-        TopKPlan t => TopK(t),
+        TopKPlan t => FirstRows(Lift(t.Input), Keys([]), Sort(t.SortKeys), t.Limit, t.Offset),
         PartitionedTopKPlan t => new PartitionedTopKPlan(Lift(t.Input), Keys(t.PartitionKeys), Sort(t.SortKeys), t.Function, t.Limit),
         PartitionedRankPlan r => new PartitionedRankPlan(
             Lift(r.Input), Keys(r.PartitionKeys), Sort(r.SortKeys), r.Function, Widen(r.Schema)),
@@ -326,31 +326,32 @@ internal sealed class PerRound
         return current;
     }
 
-    // The first rows of each round. An OFFSET counts from the round's first row: a rank and a filter on it.
-    private LogicalPlan TopK(TopKPlan t)
+    /// <summary>
+    /// <c>ORDER BY … LIMIT … OFFSET</c> of the rows of <paramref name="input"/> with the same
+    /// <paramref name="partition"/>. An OFFSET counts from the partition's first row: a rank and a filter on it.
+    /// </summary>
+    internal static LogicalPlan FirstRows(
+        LogicalPlan input, IReadOnlyList<ResolvedExpression> partition, IReadOnlyList<SortKey> order, long? limit, long? offset)
     {
-        var input = Lift(t.Input);
-        if (t.Offset is not > 0)
+        if (offset is not > 0)
         {
-            return t.Limit is { } limit
-                ? new PartitionedTopKPlan(input, Keys([]), Sort(t.SortKeys), RankFunction.RowNumber, limit)
-                : input;
+            return limit is { } first ? new PartitionedTopKPlan(input, partition, order, RankFunction.RowNumber, first) : input;
         }
 
         var rankType = new SqlBigintType(false);
         var ranked = new PartitionedRankPlan(
-            input, Keys([]), Sort(t.SortKeys), RankFunction.RowNumber,
+            input, partition, order, RankFunction.RowNumber,
             input.Schema.Concat(new Schema([new SchemaColumn("$rank", rankType)])));
         ResolvedExpression rank = new ResolvedColumn(input.Schema.Count, rankType);
         var boolean = new SqlBooleanType(false);
         ResolvedExpression Literal(long value) => new ResolvedLiteral(LiteralKind.Integer, value, rankType);
-        ResolvedExpression keep = new ResolvedBinary(BinaryOperator.Greater, rank, Literal(t.Offset.Value), boolean);
-        if (t.Limit is { } count)
+        ResolvedExpression keep = new ResolvedBinary(BinaryOperator.Greater, rank, Literal(offset.Value), boolean);
+        if (limit is { } count)
         {
             keep = new ResolvedBinary(
                 BinaryOperator.And,
                 keep,
-                new ResolvedBinary(BinaryOperator.LessEqual, rank, Literal(checked(t.Offset.Value + count)), boolean),
+                new ResolvedBinary(BinaryOperator.LessEqual, rank, Literal(checked(offset.Value + count)), boolean),
                 boolean);
         }
 

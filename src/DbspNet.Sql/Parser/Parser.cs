@@ -500,7 +500,15 @@ public sealed class Parser
     private SqlQuery ParseOrderByLimit(SqlQuery input)
     {
         IReadOnlyList<SortItem> orderBy = Array.Empty<SortItem>();
-        if (Peek().Kind == TokenKind.Order)
+        SortItem? byAll = null;
+        if (Peek().Kind == TokenKind.Order && PeekAt(1).Kind == TokenKind.By && PeekAt(2).Kind == TokenKind.All)
+        {
+            Advance();
+            Advance();
+            Advance();
+            byAll = ParseSortOrder(new LiteralExpression(LiteralKind.Null, null));
+        }
+        else if (Peek().Kind == TokenKind.Order)
         {
             Advance();
             Expect(TokenKind.By);
@@ -591,17 +599,18 @@ public sealed class Parser
             }
         }
 
-        if (orderBy.Count == 0 && limit is null && offset is null)
+        if (orderBy.Count == 0 && byAll is null && limit is null && offset is null)
         {
             return input;
         }
 
-        return new OrderLimitQuery(input, orderBy, limit, offset, Array.Empty<CteDefinition>());
+        return new OrderLimitQuery(input, orderBy, limit, offset, Array.Empty<CteDefinition>()) { ByAll = byAll };
     }
 
-    private SortItem ParseSortItem()
+    private SortItem ParseSortItem() => ParseSortOrder(ParseExpression());
+
+    private SortItem ParseSortOrder(Expression expr)
     {
-        var expr = ParseExpression();
         var direction = SortDirection.Ascending;
         if (Peek().Kind == TokenKind.Asc)
         {
@@ -1274,6 +1283,7 @@ public sealed class Parser
         }
 
         var name = ExpectIdentifier("CTE name");
+        var columnNames = ParseColumnNames("CTE column name");
         Expect(TokenKind.As);
 
         // AS [NOT] MATERIALIZED is a hint about how to run it; a CTE read twice is computed once here anyway.
@@ -1286,7 +1296,27 @@ public sealed class Parser
         Expect(TokenKind.LParen);
         var inner = ParseQuery();
         Expect(TokenKind.RParen);
-        return new CteDefinition(name, inner, recursive);
+        return new CteDefinition(name, inner, recursive) { ColumnNames = columnNames };
+    }
+
+    // [(name, …)] after the name of a CTE or a derived table; null without one.
+    private List<string>? ParseColumnNames(string what)
+    {
+        if (Peek().Kind != TokenKind.LParen)
+        {
+            return null;
+        }
+
+        Advance();
+        var names = new List<string> { ExpectIdentifier(what) };
+        while (Peek().Kind == TokenKind.Comma)
+        {
+            Advance();
+            names.Add(ExpectIdentifier(what));
+        }
+
+        Expect(TokenKind.RParen);
+        return names;
     }
 
     private List<SelectItem> ParseSelectItems()
@@ -1485,20 +1515,7 @@ public sealed class Parser
                 valuesAlias = Advance().Text;
             }
 
-            List<string>? columns = null;
-            if (valuesAlias is not null && Peek().Kind == TokenKind.LParen)
-            {
-                Advance();
-                columns = new List<string> { ExpectIdentifier("VALUES column name") };
-                while (Peek().Kind == TokenKind.Comma)
-                {
-                    Advance();
-                    columns.Add(ExpectIdentifier("VALUES column name"));
-                }
-
-                Expect(TokenKind.RParen);
-            }
-
+            var columns = valuesAlias is null ? null : ParseColumnNames("VALUES column name");
             return new ValuesTableReference(rows, valuesAlias, columns);
         }
 
@@ -1511,6 +1528,14 @@ public sealed class Parser
             var joined = ParseJoinExpression();
             Expect(TokenKind.RParen);
             return joined;
+        }
+
+        // `LATERAL (SELECT …) alias`: a derived table that reads the FROM items before it. An UNNEST does so anyway.
+        var lateral = IsContextualKeyword("lateral")
+            && (PeekAt(1).Kind == TokenKind.LParen || (IsContextualKeywordAt(1, "unnest") && PeekAt(2).Kind == TokenKind.LParen));
+        if (lateral)
+        {
+            Advance();
         }
 
         // `(SELECT …)` / `(WITH … SELECT …)` / `(…UNION ALL…)` in FROM
@@ -1539,7 +1564,7 @@ public sealed class Parser
                     "derived table (subquery in FROM) requires an alias", openParen.Position);
             }
 
-            return new DerivedTableReference(inner, derivedAlias);
+            return new DerivedTableReference(inner, derivedAlias, lateral, ParseColumnNames("derived table column name"));
         }
 
         // UNNEST(list) [AS] alias [(column)]: a row per element, lateral.
@@ -1569,13 +1594,6 @@ public sealed class Parser
             }
 
             return new UnnestTableReference(list, unnestAlias, column);
-        }
-
-        // LATERAL before a subquery in FROM: DbspNet reads a row in FROM only through UNNEST.
-        if (IsContextualKeyword("lateral") && PeekAt(1).Kind is TokenKind.LParen or TokenKind.Identifier)
-        {
-            throw Error(Peek(), "LATERAL is not supported in FROM: DbspNet has no lateral subqueries " +
-                "(UNNEST(list) reads a row's list; a correlated subquery in the select list or WHERE reads its columns)");
         }
 
         var name = ExpectIdentifier("table name");

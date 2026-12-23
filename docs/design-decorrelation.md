@@ -56,7 +56,8 @@ subquery's rows for that value, every correlation reference reading `D`'s column
 | `Join` | an inner join's ON conjuncts that read an outer value are pushed as a filter above it (so an equality of an outer value keys the domain's join); then `D` on the side that reads it, the keys and residual moved with it; when both sides read it, on both, matched NULL to NULL, the join's own keys keeping SQL's equality by a NOT NULL filter on each side first |
 | `VALUES` with an outer value | each row projected over `D` |
 | a subquery already decorrelated inside (a semi-join, a scalar join) | its input pushed, and its subquery too if that reads the domain, joined on `D` as well |
-| `ORDER BY … LIMIT`, a window function, the NULL-padded side of an outer join | refused by name (below) |
+| `ORDER BY … LIMIT / OFFSET`, a window function | partitioned by `D`'s columns too: an order, a rank or a frame is one of the value's rows (a LIMIT becomes a per-partition top-k, with an OFFSET a rank and a filter on it) |
+| the NULL-padded side of an outer join | refused by name (below) |
 
 The result is joined back on `D`'s columns, `SemiJoinEqui.NullSafe`: NULL matches NULL, since SQL evaluates the
 subquery for a NULL outer value as for any other (`(SELECT COUNT(*) FROM b WHERE a.x IS NULL)` counts all of `b` for
@@ -69,6 +70,35 @@ join back (`EmptyValue`), as on the fast path. A scalar subquery may return at m
 also a key no outer row has). WHERE's conjuncts that hold no subquery filter the rows before any subquery is
 evaluated, as DuckDB pushes such a filter below its joins: a subquery is not evaluated, and raises nothing, for a row
 the filter drops.
+
+## LATERAL
+
+`FROM a, LATERAL (query) t`: a subquery in FROM that reads the items before it, evaluated for each of their rows; as `JOIN
+LATERAL … ON` and `LEFT JOIN LATERAL … ON` too. Unlike a subquery in WHERE or the select list it gives rows, not a value or
+a yes, so its result need not be joined back to the outer rows: they can go through it themselves.
+
+`Resolver.DependentJoin.With(p, on)` rewrites `p`, node by node, into a plan whose rows are each outer row in front of `p`'s
+rows for it, those that meet `on`. As long as a node treats its rows one by one, it is the same node over the outer rows and
+its input:
+
+| node | rewritten |
+|---|---|
+| reads no outer value anywhere below | the outer rows joined to it on `on` |
+| `Filter` | its conjuncts that read an outer value go into `on`, down to where the rows are joined: an equality keys that join. The rest filters the input |
+| `Project` | the same over the rewritten input, `on` read through it |
+| `UNION ALL`, `VALUES`, `Unnest` | each branch, each row, the unnest over the outer rows |
+| an inner `Join` | the outer rows joined to one side, that joined to the other. The side that has to do with the outer rows first; the left if both have |
+| a left join whose right side reads nothing, a semi-join, a scalar join | the same over the rewritten input; a subquery inside that reads the outer rows is evaluated over their distinct values (`Domain`) |
+| an aggregate, `DISTINCT`, `LIMIT`, a window, any other join | evaluated for the distinct values it reads (`Domain`), joined to the outer rows on them, NULL to NULL |
+
+The last row is where the two differ from each other: `Domain` needs a set, since a row that is there twice would be counted
+twice by an aggregate; the outer rows are a multiset. Everything above it is linear in the outer rows and keeps no state but
+its joins'. That is what a trampoline needs (docs/design-trampoline.md): a branch `FROM t, LATERAL (SELECT … FROM edges WHERE
+edges.src = t.node)` stays in the linear mode.
+
+`LEFT JOIN LATERAL`: where the subquery is a condition on something that does not read the outer rows, under a choice of
+columns, it is an ordinary left join on that condition. Else it is the join, and the outer rows that are not in it, whole
+(an anti-join on all their columns), with NULLs.
 
 ## Where a scalar subquery may stand
 
@@ -98,16 +128,13 @@ unnest(t.list) …)`) `D` is the distinct lists and the leaves are their own ele
   aggregate of that query (`SELECT (SELECT SUM(a.x) FROM b) FROM a` is one row, the sum over `a`), which would have
   to be hoisted into it. Before the review of 5b3 it was grouped by the outer values, each row's own value, silently.
 
-- An outer value read below the subquery's `ORDER BY … LIMIT / OFFSET` (a per-value top-k: `PartitionedTopKPlan`
-  would carry it, not done).
-- An outer value read below a window function (its partition would need `D`'s columns).
 - An outer value read on the NULL-padded side of an outer join (it would need a null-safe outer join), and so any
   `FULL` join reading one. The preserved side, or the ON condition alone, may read it: the domain goes on the
   preserved side.
 
 ## How it is checked
 
-- `EndToEnd/CorrelatedSubqueriesDuckDbTests`: 52 queries over two tables with nullable columns and a list, after
+- `EndToEnd/CorrelatedSubqueriesDuckDbTests`: 91 queries, 34 of them with `LATERAL`, over two tables with nullable columns and a list, after
   every step of random inserts and deletes into both, every compile path's accumulated output (typed, structural,
   spine, optimized) and the batch oracle over the tables as they stand against DuckDB 2.0.1's rows. Each place an
   outer value is read, each form that reads the result, NULL outer values, two levels, the nearest name, a field of

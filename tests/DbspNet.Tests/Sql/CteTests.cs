@@ -61,7 +61,38 @@ public class CteTests
         Assert.Equal("inner_cte", ((SelectStatement)stmt.Ctes[0].Query).Ctes[0].Name);
     }
 
+    [Fact]
+    public void Parser_ParsesColumnNames()
+    {
+        var stmt = (SelectStatement)Parser.ParseStatement(
+            "WITH c(x, y) AS (SELECT a, b FROM t) SELECT x FROM c");
+        Assert.Equal(["x", "y"], Assert.Single(stmt.Ctes).ColumnNames!);
+    }
+
     // ---- Resolver-level ----
+
+    [Theory]
+    [InlineData("WITH c(x) AS (SELECT a, b FROM t) SELECT x, b FROM c")]
+    [InlineData("WITH RECURSIVE c(x) AS (SELECT a, b FROM t UNION SELECT c.x, t.b FROM c JOIN t ON c.b = t.a) SELECT x, b FROM c")]
+    public void Resolver_ColumnNames_AreOfTheFirstColumns(string query)
+    {
+        var q = Compile(["CREATE TABLE t (a INT NOT NULL, b INT NOT NULL)"], query);
+        q.Table("t").Insert(1, 2);
+        q.Step();
+        Assert.Equal(1, WeightOf(q.Current, 1, 2));
+        Assert.Equal(1, q.Current.Count);
+    }
+
+    [Theory]
+    [InlineData("WITH c(x, y, z) AS (SELECT a, b FROM t) SELECT x FROM c", "'c' names 3 columns, its query has 2")]
+    [InlineData("WITH c(x, x) AS (SELECT a, b FROM t) SELECT x FROM c", "'c' has two columns of one name: x, x")]
+    [InlineData("WITH c(b) AS (SELECT a, b FROM t) SELECT b FROM c", "'c' has two columns of one name: b, b")]
+    [InlineData("WITH RECURSIVE c(x, y) AS (SELECT a FROM t UNION SELECT x + 1 FROM c) SELECT x FROM c", "recursive CTE 'c' names 2 columns, its query has 1")]
+    public void Resolver_ColumnNames_ThatDoNotFit_AreRefused(string query, string message)
+    {
+        var e = Assert.Throws<ResolveException>(() => Compile(["CREATE TABLE t (a INT NOT NULL, b INT NOT NULL)"], query));
+        Assert.Contains(message, e.Message, StringComparison.Ordinal);
+    }
 
     [Fact]
     public void Resolver_ResolvesCteReferenceInFrom()

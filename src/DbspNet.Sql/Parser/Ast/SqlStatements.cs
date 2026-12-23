@@ -114,6 +114,7 @@ public sealed record SortItem(Expression Expression, SortDirection Direction, Nu
 /// <see cref="SetOpQuery"/>) — these clauses bind to the whole query
 /// expression per the SQL grammar. <see cref="Limit"/>/<see cref="Offset"/>
 /// are null when absent (<c>LIMIT ALL</c> also yields a null limit).
+/// <c>ORDER BY ALL</c> is <see cref="ByAll"/>, with no <see cref="OrderBy"/>.
 /// </summary>
 /// <remarks>
 /// In an incremental Z-set engine row order is unobservable in the output, so
@@ -126,7 +127,12 @@ public sealed record OrderLimitQuery(
     IReadOnlyList<SortItem> OrderBy,
     long? Limit,
     long? Offset,
-    IReadOnlyList<CteDefinition> Ctes) : SqlQuery(Ctes);
+    IReadOnlyList<CteDefinition> Ctes) : SqlQuery(Ctes)
+{
+    /// <summary><c>ORDER BY ALL [ASC | DESC] [NULLS FIRST | LAST]</c>: by every column of the result, from left to
+    /// right. Its expression says nothing.</summary>
+    public SortItem? ByAll { get; init; }
+}
 
 public enum SetOpKind
 {
@@ -187,6 +193,9 @@ public sealed record CteDefinition(
     MutuallyRecursiveClause? Mutual = null,
     TrampolineClause? Trampoline = null)
 {
+    /// <summary>The names <c>name(a, b, …) AS (…)</c> gives its first columns; null without a list.</summary>
+    public IReadOnlyList<string>? ColumnNames { get; init; }
+
     /// <summary>Every query of the definition: its body, and a trampoline's branches.</summary>
     public IEnumerable<SqlQuery> Queries => Trampoline is null ? [Query] : [Query, .. Trampoline.Branches.Select(b => b.Query)];
 }
@@ -297,7 +306,12 @@ public sealed record NoFromClause : FromClause
 /// referenceable qualifier). Inside the query body every column of the
 /// subquery is exposed qualified by <see cref="Alias"/>.
 /// </summary>
-public sealed record DerivedTableReference(SqlQuery Query, string Alias) : FromClause;
+/// <param name="Query">The subquery.</param>
+/// <param name="Alias">Its alias.</param>
+/// <param name="Lateral">Whether it is <c>LATERAL</c>: it may read the FROM items before it.</param>
+/// <param name="ColumnNames">The names <c>t(a, b, …)</c> gives its first columns; null without a list.</param>
+public sealed record DerivedTableReference(
+    SqlQuery Query, string Alias, bool Lateral = false, IReadOnlyList<string>? ColumnNames = null) : FromClause;
 
 /// <summary>
 /// Constant rows: <c>(VALUES (…), …) [AS] alias [(column, …)]</c> in FROM, and the FROM of a <c>VALUES</c>

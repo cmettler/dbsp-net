@@ -7,9 +7,8 @@ namespace DbspNet.Tests.Sql;
 
 /// <summary>
 /// What the decorrelation over the outer values refuses, by name (docs/design-decorrelation.md): an outer value read
-/// below the subquery's ORDER BY … LIMIT, below a window function, or on the NULL-padded side of an outer join. Each
-/// would need more than the push has (a per-value top-k, the domain in a window's partition, a null-safe outer join);
-/// a wrong answer instead of the refusal would be silent, so the message is asserted.
+/// on the NULL-padded side of an outer join, which would need a null-safe outer join, and a LATERAL that has no rows
+/// on its left; a wrong answer instead of the refusal would be silent, so the message is asserted.
 /// </summary>
 public class DecorrelationRefusalTests
 {
@@ -21,20 +20,16 @@ public class DecorrelationRefusalTests
         resolver.Resolve(Parser.ParseStatement(query));
     }
 
-    [Fact]
-    public void AnOuterValueBelowOrderByLimit_IsRefused()
+    [Theory]
+    [InlineData("a RIGHT JOIN LATERAL (SELECT b.y FROM b WHERE b.k = a.k) AS t ON true", "LATERAL joins only as")]
+    [InlineData("a FULL JOIN LATERAL (SELECT b.y FROM b WHERE b.k = a.k) AS t ON true", "LATERAL joins only as")]
+    [InlineData("a JOIN LATERAL (SELECT b.k FROM b WHERE b.y = a.x) AS t USING (k)", "LATERAL joins only as")]
+    [InlineData("a, (SELECT b.y FROM b WHERE b.k = a.k) AS t", "a.k")]
+    [InlineData("LATERAL (SELECT b.y FROM b WHERE b.k = a.k) AS t, a", "a.k")]
+    public void ALateralWithoutRowsOnItsLeft_IsRefused(string from, string message)
     {
-        var e = Assert.Throws<ResolveException>(() => Resolve(
-            "SELECT a.k, (SELECT b.y FROM b WHERE b.k < a.k ORDER BY b.y LIMIT 1) AS y FROM a"));
-        Assert.Contains("ORDER BY … LIMIT", e.Message, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void AnOuterValueBelowAWindowFunction_IsRefused()
-    {
-        var e = Assert.Throws<ResolveException>(() => Resolve(
-            "SELECT a.k FROM a WHERE EXISTS (SELECT SUM(b.y) OVER (PARTITION BY b.k) AS r FROM b WHERE b.k < a.k)"));
-        Assert.Contains("window function", e.Message, StringComparison.Ordinal);
+        var e = Assert.Throws<ResolveException>(() => Resolve($"SELECT 1 AS one FROM {from}"));
+        Assert.Contains(message, e.Message, StringComparison.Ordinal);
     }
 
     [Theory]

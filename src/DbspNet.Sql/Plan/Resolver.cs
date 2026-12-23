@@ -831,8 +831,13 @@ public sealed partial class Resolver
             return ResolveRecursiveCte(cte, scope);
         }
 
-        var reference = new CteRef(cte.Name, ResolveQuery(cte.Query, scope));
-        _cteQueries[reference] = cte.Query;
+        // c(a, b) AS (q) is c AS (SELECT * FROM (q) c(a, b)).
+        var query = cte.ColumnNames is null
+            ? cte.Query
+            : new SelectStatement(
+                [new StarSelectItem(null)], new DerivedTableReference(cte.Query, cte.Name, ColumnNames: cte.ColumnNames), null, [], null, []);
+        var reference = new CteRef(cte.Name, ResolveQuery(query, scope));
+        _cteQueries[reference] = query;
         return reference;
     }
 
@@ -890,6 +895,8 @@ public sealed partial class Resolver
         }
 
         var unifiedSchema = UnifyBranchSchemas(baseResolved, $"recursive CTE '{cte.Name}' base case");
+        unifiedSchema = new Schema([.. unifiedSchema.Columns.Zip(
+            Named(unifiedSchema, cte.ColumnNames, $"recursive CTE '{cte.Name}'"), (column, name) => column with { Name = name })]);
         while (true)
         {
             // The relation and its reference exist before the step branches are resolved: they
@@ -1292,6 +1299,16 @@ public sealed partial class Resolver
         var scope = DeclareCtes(query.Ctes, outerCteScope);
         var inner = ResolveQuery(query.Input, scope, outer);
         var outputSchema = inner.Schema;
+
+        if (query.ByAll is { } all)
+        {
+            query = query with
+            {
+                ByAll = null,
+                OrderBy = [.. Enumerable.Range(1, outputSchema.Count)
+                    .Select(i => all with { Expression = new LiteralExpression(LiteralKind.Integer, (long)i) })],
+            };
+        }
 
         // Classify each term against the output scope; collect the ASTs of the
         // ones that need a hidden column (resolved later against the FROM scope).
@@ -2936,7 +2953,8 @@ public sealed partial class Resolver
     /// enclosing scope's columns are visible — pass <paramref name="outer"/>
     /// through to the inner <see cref="ResolveQuery"/> so correlation refs
     /// resolve to <see cref="ResolvedCorrelationRef"/>. Top-level callers
-    /// pass <c>null</c>, preserving non-LATERAL semantics.
+    /// pass <c>null</c>; <see cref="ResolveLateralJoin"/> passes the FROM items
+    /// before it.
     /// </remarks>
     private LogicalPlan ResolveDerivedTable(
         DerivedTableReference dt,
@@ -2945,17 +2963,32 @@ public sealed partial class Resolver
     {
         var inner = ResolveQuery(dt.Query, cteScope, outer: outer);
 
+        var names = Named(inner.Schema, dt.ColumnNames, $"'{dt.Alias}'");
         var cols = new List<SchemaColumn>(inner.Schema.Count);
         var projections = new List<ProjectionItem>(inner.Schema.Count);
         for (var i = 0; i < inner.Schema.Count; i++)
         {
-            var srcCol = inner.Schema[i];
-            cols.Add(new SchemaColumn(srcCol.Name, srcCol.Type, dt.Alias));
-            projections.Add(new ProjectionItem(
-                new ResolvedColumn(i, srcCol.Type), srcCol.Name, dt.Alias));
+            var type = inner.Schema[i].Type;
+            cols.Add(new SchemaColumn(names[i], type, dt.Alias));
+            projections.Add(new ProjectionItem(new ResolvedColumn(i, type), names[i], dt.Alias));
         }
 
         return new ProjectPlan(inner, projections, new Schema(cols));
+    }
+
+    /// <summary>The names of <paramref name="schema"/>'s columns, the first ones as a column list <c>t(a, b, …)</c>
+    /// gives them; the others keep theirs.</summary>
+    private static List<string> Named(Schema schema, IReadOnlyList<string>? list, string what)
+    {
+        if (list is not null && list.Count > schema.Count)
+        {
+            throw new ResolveException($"{what} names {list.Count} columns, its query has {schema.Count}");
+        }
+
+        var names = schema.Columns.Select((c, i) => list is not null && i < list.Count ? list[i] : c.Name).ToList();
+        return list is null || names.Distinct(StringComparer.Ordinal).Count() == names.Count
+            ? names
+            : throw new ResolveException($"{what} has two columns of one name: {string.Join(", ", names)}");
     }
 
     private LogicalPlan ResolveTableReference(TableReference tr, IReadOnlyDictionary<string, CteRef> cteScope)
@@ -3012,6 +3045,11 @@ public sealed partial class Resolver
             || (LateralUnnest(join.Left) is not null && join.Type == JoinType.Inner && join.UsingColumns is null))
         {
             return ResolveUnnestJoin(join, cteScope, outer);
+        }
+
+        if (join.Right is DerivedTableReference { Lateral: true } lateral)
+        {
+            return ResolveLateralJoin(join, lateral, cteScope, outer);
         }
 
         var left = ResolveFrom(join.Left, cteScope, outer);
