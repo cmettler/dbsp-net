@@ -1370,7 +1370,7 @@ public static partial class PlanToCircuit
                     if (r.Loop.Trampoline is not null)
                     {
                         var program = new TrampolineProgram(r.Loop);
-                        return Then(true, [.. program.Imports.Select(i => i.Plan), .. program.Bodies.Select(DbspNet.Sql.Optimizer.PlanOptimizer.Optimize)]);
+                        return Then(true, [.. program.Imports.Select(i => i.Plan), .. program.Optimized()]);
                     }
 
                     Block("recursive CTE");
@@ -2410,7 +2410,7 @@ public static partial class PlanToCircuit
                                     && !ctx.CteCache.ContainsKey(c.Cte):
                 if (!ctx.InlinedCteBodies.TryGetValue(c.Cte, out var body))
                 {
-                    body = DbspNet.Sql.Optimizer.PlanOptimizer.OptimizeCteBody(c.Cte.Plan);
+                    body = OptimizedBody(c.Cte);
                     ctx.InlinedCteBodies[c.Cte] = body;
                 }
 
@@ -2419,6 +2419,10 @@ public static partial class PlanToCircuit
                 return null;
         }
     }
+
+    /// <summary>A CTE's body as it compiles.</summary>
+    internal static LogicalPlan OptimizedBody(CteRef cte) =>
+        cte.IsOptimized ? cte.Plan : DbspNet.Sql.Optimizer.PlanOptimizer.OptimizeCteBody(cte.Plan);
 
     /// <summary>
     /// Counts references under <paramref name="root"/>: each scanned name, and each CTE
@@ -3046,7 +3050,7 @@ public static partial class PlanToCircuit
                     // would compile un-optimized). Optimize is a pass-through on
                     // recursive plans, so a recursive CTE body is left intact.
                     cached = CompilePlan(
-                        builder, DbspNet.Sql.Optimizer.PlanOptimizer.OptimizeCteBody(c.Cte.Plan), ctx);
+                        builder, OptimizedBody(c.Cte), ctx);
                     ctx.CteCache[c.Cte] = cached;
                 }
 

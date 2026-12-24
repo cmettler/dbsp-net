@@ -301,6 +301,10 @@ public sealed record CompileOptions
     /// thread); null, for tests and measurements: never.</summary>
     internal DbspNet.Core.Operators.Trampoline.TrampolineTogether? TrampolineTogether { get; init; } = new();
 
+    /// <summary>Whether branches of a trampoline that look in the same table under the same key share the lookup
+    /// (docs/design-trampoline.md, One lookup for all branches); false, for tests and measurements: each has its own.</summary>
+    internal bool TrampolineSharesLookups { get; init; } = true;
+
     /// <summary>Run trampolines on the nested circuit, as the recursion they are equivalent to: the other
     /// implementation, for tests and measurements.</summary>
     internal bool TrampolinesAsRecursion { get; init; }

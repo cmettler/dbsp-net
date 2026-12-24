@@ -16,7 +16,8 @@ namespace DbspNet.Benchmarks;
 /// Trampolines (docs/design-trampoline.md) against the nested circuit that runs the same loop as a recursion: the first
 /// step over all rows, the median of steps that change one row, and the live bytes after a full GC.
 /// <c>dotnet run -c Release -- trampoline [rows] [program,..|all] [arm,..|all] [W,W,..] [ops] [rows,µs|never]</c>: <c>ops</c> to list
-/// what the inner circuit's operators cost on one worker, the last to say when one thread runs a tick for all.
+/// what the inner circuit's operators cost on one worker, the last to say when one thread runs a tick for all. The arm
+/// <c>apart</c> is <c>linear</c> with a lookup for every branch.
 /// </summary>
 internal static class TrampolineBenchmark
 {
@@ -138,6 +139,10 @@ internal static class TrampolineBenchmark
             Parts,
             MovePart),
 
+        // Few rows on their way through a big table that each of four branches looks in: what the table costs.
+        new("hops", [Edges, "CREATE TABLE s (id INT NOT NULL)"], Hops("JOIN", "e.dst = 0", "e.dst"), Hoppers, MoveNode),
+        new("hops-left", [Edges, "CREATE TABLE s (id INT NOT NULL)"], Hops("LEFT JOIN", "e.dst IS NULL", "COALESCE(e.dst, w.at)"), Hoppers, MoveNode),
+
         // A set: the nodes from which a tenth of the nodes can be reached, with cycles.
         new("reach", [Edges, "CREATE TABLE s (id INT NOT NULL)"],
             """
@@ -230,6 +235,18 @@ internal static class TrampolineBenchmark
         SELECT start, at FROM w
         """;
 
+    private static string Hops(string join, string isLast, string next) =>
+        $"""
+        WITH TRAMPOLINE w(b, start, at) BRANCH(b) AS (
+          SELECT 1 + id % 4, id, id FROM s
+        {string.Join('\n', Enumerable.Range(1, 4).Select(b =>
+            $"  BRANCH {b}: SELECT CASE WHEN {isLast} THEN 0 ELSE 1 + e.dst % 4 END, w.start, {next} FROM w {join} e ON w.at = e.src"))})
+        SELECT start, at FROM w
+        """;
+
+    private static IEnumerable<(string, object?[])> Hoppers(int n) =>
+        Tree(n).Concat(Enumerable.Range(1, n / 1000).Select(i => ("s", new object?[] { i * 999 })));
+
     private static (string, object?[]?, object?[]) MoveId(int n, Random random, HashSet<int> moved) =>
         ("t", [random.Next(1, n)], [n + random.Next(1, n)]);
 
@@ -255,7 +272,7 @@ internal static class TrampolineBenchmark
         string Arg(int i, string fallback) => args.Length > i ? args[i] : fallback;
         var rows = int.Parse(Arg(1, "20000"), CultureInfo.InvariantCulture);
         var programs = Arg(2, "all");
-        var arms = Arg(3, "all") is var a && a == "all" ? ["linear", "rounds", "nested", "recursive", "mutual"] : a.Split(',');
+        var arms = Arg(3, "all") is var a && a == "all" ? ["linear", "rounds", "apart", "nested", "recursive", "mutual"] : a.Split(',');
         _together = Arg(6, "") switch
         {
             "" => new(),
@@ -270,7 +287,7 @@ internal static class TrampolineBenchmark
             {
                 foreach (var w in workers)
                 {
-                    if (Plan(program, arm) is { } plan && (arm is "linear" or "rounds" || w == 1))
+                    if (Plan(program, arm) is { } plan && (arm is "linear" or "rounds" or "apart" || w == 1))
                     {
                         Measure(program, arm, plan, w, rows, Arg(5, "") == "ops");
                     }
@@ -285,7 +302,8 @@ internal static class TrampolineBenchmark
     private static LogicalPlan? Plan(Program program, string arm)
     {
         var isFlummi = program.Query.StartsWith('{');
-        if ((arm == "recursive" && program.Name != "reach") || (arm == "mutual" && !isFlummi))
+        if ((arm == "recursive" && program.Name != "reach") || (arm == "mutual" && !isFlummi)
+            || (arm == "apart" && program.Name is not ("ways" or "hops" or "hops-left")))
         {
             return null;
         }
@@ -342,7 +360,7 @@ internal static class TrampolineBenchmark
     private static Numbers RunOnce(Program program, string arm, LogicalPlan plan, int workers, int rows, bool profile)
     {
         var before = GC.GetTotalMemory(forceFullCollection: true);
-        var options = new CompileOptions { TrampolinesAsRecursion = arm == "nested", TrampolineTogether = _together };
+        var options = new CompileOptions { TrampolinesAsRecursion = arm == "nested", TrampolineTogether = _together, TrampolineSharesLookups = arm != "apart" };
         ParallelStructuralCompiledQuery? many = null;
         var one = workers == 1 ? PlanToCircuit.Compile(plan, options: options) : null;
         if (one is null && !PlanToCircuit.TryCompileParallel(plan, workers, out many, options: options))

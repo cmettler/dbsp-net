@@ -920,6 +920,17 @@ internal sealed class HangHarness : IDisposable
     /// working (a first step's JIT) looks stalled too.</summary>
     public static bool Waiting(WorkerPosition p) => p.State is WorkerState.AtExchange or WorkerState.AtDone;
 
+    /// <summary>The one worker that does not wait, once all others do for one that has not come: one whose peers have come,
+    /// and which has yet to say so, is about to move.</summary>
+    public static int OnlyOneNotWaiting(ParallelCircuit circuit, string what)
+    {
+        List<int> others = [];
+        WaitUntil(
+            () => (others = [.. Enumerable.Range(0, circuit.Replicas.Count).Where(w => circuit.Replicas[w].Progress.LiveWait() is null)]).Count == 1,
+            what);
+        return others[0];
+    }
+
     /// <summary>Collect until <paramref name="done"/> (a few rounds at most).</summary>
     public static void Collect(Func<bool> done)
     {

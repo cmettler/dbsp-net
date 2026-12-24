@@ -474,7 +474,7 @@ public static class PlanCse
     // explicitly; leaves fall back to record equality (correct, and never a false
     // positive). The hash is coarse — equality settles collisions.
 
-    private static bool ExprEqual(ResolvedExpression? a, ResolvedExpression? b)
+    internal static bool ExprEqual(ResolvedExpression? a, ResolvedExpression? b)
     {
         if (ReferenceEquals(a, b))
         {

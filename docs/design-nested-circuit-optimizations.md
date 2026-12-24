@@ -69,6 +69,10 @@ step's change. A variable read by several joins on one key needs one trace. For 
 1,000 of a million entries); for a program whose loop joins large fact tables it is most of the state. With it, shared
 subplans across the bodies of a loop, not only within one. A body may share a subplan with another only if both read the
 same version of each binding (`WITH MUTUALLY RECURSIVE` updates them in order).
+Within a body there is a cheaper way to the same end, a rewrite: several joins of a binding's rows with one table on one key are one
+join, over the union of the rows, each with the number of the join it is for. Trampolines have it (docs/design-trampoline.md, One
+lookup for all branches): with four branches over a table of 200,000 rows a third of the time and less than half of the memory.
+It changes one body's plan and needs nothing of the engine.
 
 **N8. No trace of an intermediate join** (BiGJoin §3.3). For `(A ⋈ B) ⋈ C` with delta queries, each change is extended
 through indexes of the other inputs, and the trace of `A ⋈ B` goes. In two dimensions the change drives over the

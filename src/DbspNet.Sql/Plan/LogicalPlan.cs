@@ -59,6 +59,10 @@ public sealed class CteRef
 
     public LogicalPlan Plan { get; internal set; }
 
+    /// <summary>Whether <see cref="Plan"/> is to compile as it stands: what it has in common with other plans are the same
+    /// instances, which optimizing it once more would make two.</summary>
+    internal bool IsOptimized { get; set; }
+
     /// <summary>
     /// What the query that declares the CTE sees outside itself, which the correlation references in
     /// <see cref="Plan"/> index; null for a query at the top. They are that query's as if the CTE were written in its

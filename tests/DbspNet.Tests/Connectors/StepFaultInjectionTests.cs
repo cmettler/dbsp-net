@@ -505,11 +505,21 @@ public sealed class StepFaultInjectionTests : IDisposable
                     block.Arm(tick, op, workers - 1, StepFaultPoint.BeforeOperator, operators);
                     HangWatch.StallTimeoutOverride = TimeSpan.FromSeconds(60);
                     var batch = Task.Run(d.NextAsync);
-                    block.WaitEntered();
-                    var circuit = d.Runner.ParallelProgram!.Circuit;
-                    HangHarness.WaitUntil(() => circuit.Progress.Count(HangHarness.Waiting) == workers - 1, what + ": the peers to wait");
-                    stuck = circuit.Progress.Single(p => !HangHarness.Waiting(p)).Worker;
-                    Assert.True(stuck == workers - 1 || (@in >= 0 && Together(name)), $"{what}: worker {stuck} is stuck");
+                    try
+                    {
+                        block.WaitEntered();
+                        var circuit = d.Runner.ParallelProgram!.Circuit;
+                        stuck = HangHarness.OnlyOneNotWaiting(circuit, what + ": the peers to wait");
+                        Assert.True(stuck == workers - 1 || (@in >= 0 && Together(name)), $"{what}: worker {stuck} is stuck");
+                    }
+                    catch
+                    {
+                        // A program cannot be disposed of while it steps.
+                        block.Release();
+                        await Record.ExceptionAsync(() => batch);
+                        throw;
+                    }
+
                     harness.MoveClock();
                     e = await Record.ExceptionAsync(() => HangHarness.Bounded(batch));
                 }

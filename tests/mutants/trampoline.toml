@@ -1,7 +1,8 @@
 # Mutants over trampolines (docs/design-trampoline.md), what a query around them reads into them
 # (docs/design-decorrelation.md) and Flummi (docs/design-flummi.md); scripts/ci/run_mutants.py.
 # Not listed: a replica that does not ask the others for the least stage (a deadlock, which costs a run its timeout);
-# clearing the rows in flight after a step that failed (the circuit is poisoned, nobody reads them).
+# clearing the rows in flight after a step that failed (the circuit is poisoned, nobody reads them);
+# sharing a lookup with one in what it finds (the compiler goes round for ever).
 
 # The driver.
 # Fed at once, a row that is taken back can keep itself alive by a way round that only the new input closes.
@@ -632,6 +633,97 @@ file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
 find    = '                j.AllowNullKeys ? left : scope.Filter(left,'
 replace = '                leftIndices.Length == 0 ? left : scope.Filter(left,'
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineCorrelatedRoundsPbtTests"
+expect  = "killed"
+
+# One lookup for all branches: which uses are one,
+[[mutant]]
+id      = "shared-lookup-mixes-outer-and-inner"
+file    = "src/DbspNet.Sql/Compiler/SharedLookups.cs"
+find    = '(a.JoinType == JoinType.Inner) == (b.JoinType == JoinType.Inner),'
+replace = 'a.JoinType == b.JoinType || b.JoinType != a.JoinType,'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.EveryStep&DisplayName~left-or-not"
+expect  = "killed"
+
+[[mutant]]
+id      = "shared-lookup-mixes-semi-and-anti"
+file    = "src/DbspNet.Sql/Compiler/SharedLookups.cs"
+find    = 'a.IsAnti == b.IsAnti,'
+replace = 'a.IsAnti == b.IsAnti || b.IsAnti,'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.EveryStep&DisplayName~exists"
+expect  = "killed"
+
+[[mutant]]
+id      = "shared-lookup-null-finds-null"
+file    = "src/DbspNet.Sql/Compiler/SharedLookups.cs"
+find    = 'k.First.Column == k.Second.Column && k.First.NullSafe == k.Second.NullSafe &&'
+replace = 'k.First.Column == k.Second.Column &&'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.EveryStep&DisplayName~intersect-or-join"
+expect  = "killed"
+
+[[mutant]]
+id      = "shared-lookup-by-another-column"
+file    = "src/DbspNet.Sql/Compiler/SharedLookups.cs"
+find    = 'k.First.Column == k.Second.Column && k.First.NullSafe'
+replace = 'k.First.Column >= 0 && k.First.NullSafe'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.EveryStep&DisplayName~not-the-same"
+expect  = "killed"
+
+[[mutant]]
+id      = "shared-lookup-of-other-rows"
+file    = "src/DbspNet.Sql/Compiler/SharedLookups.cs"
+find    = '&& IsByTheSame([Probes(a, x), Probes(b, y)], a)'
+replace = '&& Probes(a, x).Count == Probes(b, y).Count'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.EveryStep"
+expect  = "killed"
+
+# what each row is asked and what becomes of it,
+[[mutant]]
+id      = "shared-lookup-branch-condition-dropped"
+file    = "src/DbspNet.Sql/Compiler/SharedLookups.cs"
+find    = 'others.ConvertAll(o => o.Count == 0 ? Truth : ExpressionRewriter.AndAll(o))'
+replace = 'others.ConvertAll(o => o.Count >= 0 ? Truth : ExpressionRewriter.AndAll(o))'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.EveryStep&DisplayName~some-of-a-branch"
+expect  = "killed"
+
+[[mutant]]
+id      = "shared-lookup-residual-dropped"
+file    = "src/DbspNet.Sql/Compiler/SharedLookups.cs"
+find    = 'u.Residual is null ? null : Over(u.Residual, found[i])'
+replace = 'u.Residual is null || i > 0 ? null : Over(u.Residual, found[i])'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.EveryStep&DisplayName~left"
+expect  = "killed"
+
+[[mutant]]
+id      = "shared-lookup-filter-for-all"
+file    = "src/DbspNet.Sql/Compiler/SharedLookups.cs"
+find    = 'rows.Case(filters.ConvertAll(f => f ?? Truth))'
+replace = 'filters.First(f => f is not null)!'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.EveryStep"
+expect  = "killed"
+
+[[mutant]]
+id      = "shared-lookup-computes-for-others"
+file    = "src/DbspNet.Sql/Compiler/SharedLookups.cs"
+find    = 'v ?? (any is ResolvedColumn ? any : Null(any.Type))'
+replace = 'v ?? any'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.WhatABranchDividesBy_IsOfItsOwnRows"
+expect  = "killed"
+
+# and what makes two tables or two nodes one instance.
+[[mutant]]
+id      = "shared-lookup-table-imported-twice"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Trampoline.cs"
+find    = '_sharesLookups ? PlanCse.Canonicalize(AsItIsRead(plan), _imported) : plan'
+replace = '_sharesLookups && plan is ScanPlan ? PlanCse.Canonicalize(AsItIsRead(plan), _imported) : plan'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.EveryStep&DisplayName~in-a-query"
+expect  = "killed"
+
+[[mutant]]
+id      = "shared-lookup-cte-optimized-twice"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = 'cte.IsOptimized ? cte.Plan :'
+replace = 'cte.IsOptimized && cte.Plan is ScanPlan ? cte.Plan :'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests"
 expect  = "killed"
 
 # Flummi (docs/design-flummi.md).

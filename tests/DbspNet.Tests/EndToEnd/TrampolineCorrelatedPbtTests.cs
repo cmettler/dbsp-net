@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Text.RegularExpressions;
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Collections;
+using DbspNet.Sql.Compiler;
 using DbspNet.Tests.Sql;
 
 namespace DbspNet.Tests.EndToEnd;
@@ -112,6 +113,34 @@ public class TrampolineCorrelatedRoundsPbtTests
     [MemberData(nameof(Programs))]
     public void EveryOuterRow_HasTheProgramWithItsValues(string name, string query, string filtered) =>
         TrampolineCorrelated.Check(name, query, filtered, linear: false);
+
+    /// <summary>An outer row's NULL is a value like any other to what the program joins for that row.</summary>
+    [Theory]
+    [InlineData("LEFT", 1)]
+    [InlineData("LEFT", 3)]
+    [InlineData("RIGHT", 1)]
+    [InlineData("RIGHT", 3)]
+    [InlineData("FULL", 1)]
+    [InlineData("FULL", 3)]
+    public void AnOuterJoin_FindsWhatIsForTheNullOfTheOuterRow(string join, int workers)
+    {
+        var plan = TrampolineHarness.Resolve(
+            $"""
+            SELECT o.v, q.* FROM f o, LATERAL (
+              WITH TRAMPOLINE w(b, x, y) BRANCH(b) AS (
+                SELECT 1, x, y FROM t WHERE x <> COALESCE(o.v, 4)
+                BRANCH 1: SELECT 0, w.x, d.dst FROM w {join} JOIN (SELECT * FROM e WHERE dst <> COALESCE(o.v, 4)) d ON w.x = d.src)
+              SELECT x, y FROM w) q
+            """,
+            rounds: true);
+        Assert.True(PlanToCircuit.TryCompileParallel(plan, workers, out var compiled));
+        using var q = compiled!;
+        q.Table("f").Push([([1, null], 1), ([1, 5], 1)]);
+        q.Table("t").Push([([1, 1, 7], 1)]);
+        q.Table("e").Push([([1, 2], 1)]);
+        q.Step();
+        Assert.Equal("(5,1,2)*1 (NULL,1,2)*1", TrampolineHarness.Show(q.Current));
+    }
 }
 
 /// <summary><see cref="TrampolineCorrelated"/> for programs that keep waves apart.</summary>

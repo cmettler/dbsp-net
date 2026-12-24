@@ -27,7 +27,7 @@ public static partial class PlanToCircuit
     private static Stream<ZSet<StructuralRow, Z64>>?[] CompileTrampoline(CircuitBuilder builder, RecursiveLoop loop, CompileContext ctx)
     {
         var trampoline = loop.Trampoline!;
-        var program = new TrampolineProgram(loop);
+        var program = new TrampolineProgram(loop, ctx.Options.TrampolineSharesLookups);
         var options = new TrampolineOptions
         {
             Name = loop.Relations[^1].Ref.Name,
@@ -62,7 +62,7 @@ public static partial class PlanToCircuit
                 streams[TrampolineProgram.InFlight] = rows.Stream;
                 schemas[TrampolineProgram.InFlight] = flight;
 
-                var bodies = program.Bodies.Select(PlanOptimizer.Optimize).ToList();
+                var bodies = program.Optimized();
                 var whole = new UnionAllPlan(bodies, Schema.Empty); // for what is counted over the program
                 var context = new CompileContext(
                     streams,
@@ -342,13 +342,17 @@ public static partial class PlanToCircuit
         private readonly Dictionary<CteRef, CteRef> _ctes = new(ReferenceEqualityComparer.Instance);
         private readonly Dictionary<RecursiveLoop, RecursiveLoop> _loops = new(ReferenceEqualityComparer.Instance);
         private readonly Dictionary<(LogicalPlan Plan, TrampolinePolarity Polarity), ScanPlan> _scans = new(ByReference.Instance);
+        private readonly Dictionary<LogicalPlan, LogicalPlan> _imported = PlanCse.NewInterner();
+        private readonly Dictionary<CteRef, LogicalPlan> _cteScans = new(ReferenceEqualityComparer.Instance);
+        private readonly bool _sharesLookups;
         private readonly Dictionary<LogicalPlan, LogicalPlan> _closed = new(ReferenceEqualityComparer.Instance);
 
         // Whether the loop whose body is at hand, this one or one inside a branch, looks its scalar subqueries up.
         private bool _looksUp;
 
-        public TrampolineProgram(RecursiveLoop loop)
+        public TrampolineProgram(RecursiveLoop loop, bool sharesLookups = true)
         {
+            _sharesLookups = sharesLookups;
             _rows = loop.Relations[0].Ref;
             _reads = new TrampolineReads(_rows);
             Staged = loop.Trampoline!.Staged;
@@ -362,6 +366,13 @@ public static partial class PlanToCircuit
 
         /// <summary>The bodies of the loop's relations.</summary>
         public List<LogicalPlan> Bodies { get; }
+
+        /// <summary>The bodies as they compile. To be asked for once: the CTEs they read change with them.</summary>
+        public List<LogicalPlan> Optimized()
+        {
+            var bodies = Bodies.ConvertAll(PlanOptimizer.Optimize);
+            return _sharesLookups ? SharedLookups.Share(bodies, InFlight, Staged) : bodies;
+        }
 
         private LogicalPlan Close(LogicalPlan plan, TrampolinePolarity polarity)
         {
@@ -442,10 +453,11 @@ public static partial class PlanToCircuit
 
         private CteRef NewRelation(CteRef cte) => _ctes[cte] = new CteRef(cte.Name, new UnionAllPlan([], cte.Plan.Schema));
 
-        // One table per subplan, and per use of it where a step feeds the two uses at different times.
+        // One table per subplan, however often it is written, and per use of it where a step feeds the two uses at different
+        // times. It is computed as it stands: the plan around the loop may have the same instance.
         private ScanPlan Import(LogicalPlan plan, TrampolinePolarity polarity)
         {
-            var key = (plan, Staged ? TrampolinePolarity.Monotone : polarity);
+            var key = (_sharesLookups ? PlanCse.Canonicalize(AsItIsRead(plan), _imported) : plan, Staged ? TrampolinePolarity.Monotone : polarity);
             if (!_scans.TryGetValue(key, out var scan))
             {
                 scan = new ScanPlan(string.Create(CultureInfo.InvariantCulture, $"$import{Imports.Count}"), plan.Schema);
@@ -454,6 +466,30 @@ public static partial class PlanToCircuit
             }
 
             return scan;
+        }
+
+        // What are the same subplan, but not to PlanCse: two scans of a CTE, which it leaves as they are, and a plan with a
+        // projection of all its columns as they stand.
+        private LogicalPlan AsItIsRead(LogicalPlan plan)
+        {
+            var done = new Dictionary<LogicalPlan, LogicalPlan>(ReferenceEqualityComparer.Instance);
+            return Map(plan);
+
+            LogicalPlan Map(LogicalPlan p)
+            {
+                if (!done.TryGetValue(p, out var mapped))
+                {
+                    done[p] = mapped = p switch
+                    {
+                        CteScanPlan c => _cteScans.TryGetValue(c.Cte, out var scan) ? scan : _cteScans[c.Cte] = c,
+                        ProjectPlan pr when pr.Projections.Count == pr.Input.Schema.Count
+                            && pr.Projections.Select((i, at) => i.Expression is ResolvedColumn c && c.Index == at).All(same => same) => Map(pr.Input),
+                        _ => RankTopK.MapChildren(p, Map),
+                    };
+                }
+
+                return mapped;
+            }
         }
 
         private sealed class ByReference : IEqualityComparer<(LogicalPlan Plan, TrampolinePolarity Polarity)>

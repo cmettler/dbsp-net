@@ -229,6 +229,36 @@ padded if *no* row in flight finds it), and a subquery correlated by something o
 used to put all of it into rounds. Outside a trampoline, an outer join has to be incremental in both inputs at any time and
 there is no order to make use of. Here the driver says when what comes in only makes less.
 
+### One lookup for all branches
+
+Programs of many branches look in few tables. Compiled as they are written, each branch has a join of its own, so a table that
+four branches look in is held four times and four times built, and with several workers every tick has two exchanges for each
+of them. But a join is linear in the rows in flight, `σ₁F ⋈ T ∪ σ₂F ⋈ T = (σ₁F ∪ σ₂F) ⋈ T`, and a row says which branch it is
+of. So the program is rewritten before it compiles (`SharedLookups`):
+
+    BRANCH 1: SELECT f(w, e) FROM w JOIN e ON w.at = e.src                      SELECT CASE WHEN b = 1 THEN f(w, e) ELSE g(w, e) END
+    BRANCH 2: SELECT g(w, e) FROM w JOIN e ON w.at = e.src WHERE p(w, e)   →    FROM w JOIN e ON w.at = e.src
+                                                                                WHERE (b = 1 OR b = 2) AND CASE WHEN b = 2 THEN p(w, e) ELSE TRUE END
+
+- **What is one.** Joins, outer joins that keep the rows, `EXISTS`, `NOT EXISTS` and scalar subqueries, each with its own kind, that
+  look in the same table (the same subplan, however often it is written) under the same columns, and of which none needs what another
+  finds. Conditions on what is found stay each branch's own. What follows a shared lookup may be shared in its turn, so
+  branches that go from table to table together have one join for each table.
+- **Rows that do not say where they are from** (twice from one branch, or after a join) or are looked up by different columns get a
+  number: a `UNION ALL` of `$use`, the key, and the other columns, those of different branches in one where they are of one type.
+- **The same rows are read once.** If two uses look the very same rows up, there is nothing to tell apart: one node, two readers.
+  Not so for the lookups of the linear mode. There what a reader does not see of a change sends no row round, and that is
+  known for one reader only.
+- **A branch computes for its own rows only.** Where a branch has no value for a column that others have, it is NULL, not what
+  comes of their expression, which may fail for this branch's rows.
+
+The result is a plan like any other. Checkpoints, spilling, re-sharding and the one thread for small ticks know nothing of it.
+A program that names no table twice compiles to what it did.
+
+What it costs: the one join keeps the columns that any of its branches needs, for the rows of all of them. Not shared are a table
+with a filter and the same table with another one or none; an inner join and an outer one; and an entry of the
+circuit around the trampoline (Next, 2).
+
 ### Which mode
 
 Linear when every branch is and the query sets no limit of its own (a limit is on rounds, which the linear mode does not
@@ -356,7 +386,7 @@ What is held between steps:
 |---|---|---|---|
 | rows in flight | none: a step ends when there are none | none | none |
 | a branch's rows, at a join or a lookup with an import that can change | every row with its round | every row | – |
-| the import, by its key | once per join | once per join | – |
+| a table that is looked in, by its key | once for all branches | once for all branches | – |
 | aggregates, windows on `T` | per round and group | – | – |
 | results | none (exported) | none | none |
 
@@ -412,6 +442,9 @@ all of it data in batches already, so it is possible. It is not built.
 - **Programs of any shape.** The tests above have a list of programs and random data. `TrampolineShapesPbtTests` makes up the
   programs, too: how many branches, what each looks up and how, conditions, unions, loops inside branches, a query around it;
   with values that make errors, on data that has cycles, restored in the middle.
+- **Shared lookups.** Programs with something to share and with something that only looks like it, each against the definition in all
+  the ways above, and with the number of its lookups with and without sharing (`TrampolineSharedLookupsPbtTests`). For random programs
+  sharing never makes one more, and in a quarter of them there are some less.
 - **Waiting.** The pressure rises while one thread is in a long operator; a spill is stuck; a worker fails while another goes
   round alone; more ticks than the hang watch has patience for (`TrampolineWaitingTests`).
 - **By hand.** The cycles that a one-phase linear mode gets wrong; exact limits; errors by name.
@@ -499,6 +532,24 @@ On 8 workers it is the same picture: first step and one changed row take 97 ms a
 and 667 in `c-scalar`, 88 and 1,113 for 583 and 2,528 in `ways`. If the bound itself moves (`c-bound`, 5,000 rows), every row it
 was asked for is asked again: 6.2 ms for 8.8.
 
+One lookup for all branches: four branches that look in one table of 200,000 rows (`hops`, 200 rows go through it; `hops-left` with a
+`LEFT JOIN`) and `ways` from above (20,000), each branch with a lookup of its own (the arm `apart`) and with one for all. The median of three
+runs in one process:
+
+| program | workers | first step, ms | one changed row, µs | held, MB | exchanges a tick |
+|---|---|---|---|---|---|
+| `hops` | 1 | 519 → 170 | 13 → 8 | 153 → 65 | – |
+| | 4 | 379 → 89 | 116 → 78 | 154 → 65 | 8 → 2 |
+| | 8 | 358 → 74 | 276 → 193 | 155 → 65 | 8 → 2 |
+| `hops-left` | 1 | 593 → 144 | 10 → 3 | 153 → 65 | – |
+| | 4 | 364 → 106 | 75 → 66 | 154 → 65 | 8 → 2 |
+| | 8 | 378 → 98 | 229 → 217 | 155 → 65 | 8 → 2 |
+| `ways` | 1 | 195 → 156 | 316 → 263 | 28 → 21 | – |
+| | 4 | 117 → 77 | 681 → 628 | 29 → 22 | 4 → 2 |
+| | 8 | 137 → 75 | 1,043 → 878 | 29 → 22 | 4 → 2 |
+
+Each copy of the table by its key took 30 MB, and now there is one.
+
 Which numbers for the rule: `climb` over 40,000 rows on 8 workers, the median step in ms, by the rows it changes:
 
 | rows, µs | 1 | 8 | 32 | 128 | 512 | 2,048 |
@@ -536,7 +587,8 @@ and no code or program of it is here. The language has a compiler of our own (do
 ## Status and next steps
 
 Built: both syntaxes, DuckDB's semantics, both modes, runs, several workers, checkpoints and re-sharding, outer rows read from
-inside, loops inside branches, small ticks on one thread, lookups without rounds, and Flummi in front (docs/design-flummi.md).
+inside, loops inside branches, small ticks on one thread, lookups without rounds, one lookup for all branches, and Flummi in front
+(docs/design-flummi.md).
 
 Of DuckDB's own tests 240 statements give DuckDB's result and none another; the rest use something else that is not here
 (`outcomes.txt` says what, statement by statement).
@@ -546,7 +598,9 @@ Next, in the order of what they give:
 1. **Small steps on one thread.** Of a step that changes one row, most of the time now goes into waking the workers for the
    circuit around the trampoline. The thread that starts the step could run it for all workers in the same way. That is
    about every parallel circuit, not only these.
-2. **One arrangement per import and key**, for all branches and the outer circuit.
+2. **The outer circuit's own arrangement.** If the circuit around the trampoline has a trace of the table by the same key, the one
+   inside is a copy. A step would have to see that trace as it was before the change and as it is after it
+   (docs/design-nested-circuit-optimizations.md, N7).
 3. **A branch with several lookups as a delta query** (BiGJoin §3.3), without a trace of the intermediate join.
 4. **Straight-line branches joined**: dispatch only on a way back, before an exchange, or before a branch that sees waves.
    The hops saved still count as rounds where the round is seen.
