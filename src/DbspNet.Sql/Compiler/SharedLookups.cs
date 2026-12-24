@@ -17,14 +17,16 @@ namespace DbspNet.Sql.Compiler;
 /// </summary>
 /// <remarks>
 /// <para>
-/// <c>σ₁F ⋈ T ∪ σ₂F ⋈ T = (σ₁F ∪ σ₂F) ⋈ T</c>. The rows of several branches go through one join together, each with the number of the
-/// branch it is from, and what a branch does with what it finds is an arm of a <c>CASE</c> over that number. So the table is there
-/// once, and with several workers a tick has two exchanges, however many branches there are. The result is a plan like any other:
-/// checkpoints, spilling and re-sharding know nothing of it.
+/// <c>R₁ ⋈ T ∪ R₂ ⋈ T = (R₁ ∪ R₂) ⋈ T</c>. The rows of several branches go through one join together, each with the number of the
+/// use it is of, and what is found goes by that number to where the use goes on, with a filter and a projection of its own. So the
+/// table is there once, and with several workers a tick has two exchanges, however many branches there are. The result is a plan
+/// like any other: checkpoints, spilling and re-sharding know nothing of it, and that the uses take what is theirs in one pass is
+/// the compiler's matter (<see cref="PlanToCircuit"/>, Dispatch).
 /// </para>
 /// <para>
 /// A use is a join with a table, an outer join that keeps the rows, a semi- or anti-join, or a correlated scalar subquery. Two are
 /// made one if they are of the same kind, look in the same table under the same columns, and neither needs what the other gives.
+/// A table of which only the key is read is another one: it has a row per key.
 /// </para>
 /// </remarks>
 internal sealed class SharedLookups
@@ -41,6 +43,7 @@ internal sealed class SharedLookups
     // Who reads a node: null for what reads a body or a CTE.
     private readonly Dictionary<LogicalPlan, List<LogicalPlan?>> _readers = new(ReferenceEqualityComparer.Instance);
     private readonly List<LogicalPlan> _nodes = [];
+    private readonly Dictionary<LogicalPlan, HashSet<LogicalPlan>> _below = new(ReferenceEqualityComparer.Instance);
     private List<LogicalPlan> _bodies;
     private List<Use> _uses = [];
 
@@ -52,8 +55,8 @@ internal sealed class SharedLookups
     }
 
     /// <summary>
-    /// The optimized <paramref name="bodies"/> with their lookups shared; themselves if there are none to share. The CTEs they read
-    /// are the program's own and change with them.
+    /// The optimized <paramref name="bodies"/> with their lookups shared. The CTEs they read are the program's own: they are optimized,
+    /// too, and change with them.
     /// </summary>
     /// <param name="bodies">Plans over tables only: <paramref name="inFlight"/>, the rows in flight, and what is looked up.</param>
     /// <param name="inFlight">The name of the rows in flight.</param>
@@ -61,7 +64,6 @@ internal sealed class SharedLookups
     public static List<LogicalPlan> Share(List<LogicalPlan> bodies, string inFlight, bool staged)
     {
         var program = new SharedLookups(bodies, inFlight, staged);
-        var isShared = false;
         while (true)
         {
             program.Survey();
@@ -77,13 +79,6 @@ internal sealed class SharedLookups
             {
                 break;
             }
-
-            isShared = true;
-        }
-
-        if (!isShared)
-        {
-            return bodies;
         }
 
         foreach (var (cte, plan) in program._ctes)
@@ -101,6 +96,7 @@ internal sealed class SharedLookups
     {
         _nodes.Clear();
         _readers.Clear();
+        _below.Clear();
         foreach (var body in _bodies)
         {
             Visit(body, null);
@@ -109,14 +105,16 @@ internal sealed class SharedLookups
         _uses = [.. _nodes.Select(UseOf).OfType<Use>()];
     }
 
-    // Uses that look the same rows up. Not where what is found is compared as the reader sees it, so that a change it does not
-    // see sends no row round (docs/design-trampoline.md, Lookups): then each reader has rows of its own.
+    // Uses that look the same rows up, of which one reads all the columns that any of them reads: the others would have fewer
+    // rows, where some differ in what they do not read, but it has as many. Behind a lookup without rounds all have to read the same:
+    // a change of what only one of them reads takes the rows of the others back, too, and brings them again.
     private List<Use>? NextSame() => Next(
-        _uses.FindAll(u => _staged || u.Node is SemiJoinPlan or JoinPlan { JoinType: JoinType.Inner }),
-        (u, others) => IsOfTheSameRows(u, others[0]));
+        _uses,
+        (u, others) => IsOfTheSameRows(u, others[0]) && others.TrueForAll(o => ReadOfRows(u) is var a && ReadOfRows(o) is var b
+            && (_staged || SourceOf(u.Rows).Plan is ScanPlan ? a.IsSubsetOf(b) || b.IsSubsetOf(a) : a.SetEquals(b))));
 
-    // Uses that look different rows up, none in what another finds. A use comes after those it needs.
-    private List<Use>? NextAlike() => Next(_uses, (u, others) => others.TrueForAll(o => !Needs(u.Node, o.Node)));
+    // Uses that look different rows up, none in what another finds.
+    private List<Use>? NextAlike() => Next(_uses, (u, others) => others.TrueForAll(o => !Needs(u.Node, o.Node) && !Needs(o.Node, u.Node)));
 
     private static List<Use>? Next(List<Use> uses, Func<Use, List<Use>, bool> isOneWith)
     {
@@ -174,29 +172,29 @@ internal sealed class SharedLookups
 
     private bool Needs(LogicalPlan plan, LogicalPlan other)
     {
-        var seen = new HashSet<LogicalPlan>(ReferenceEqualityComparer.Instance);
-        return Search(plan);
-
-        bool Search(LogicalPlan p)
+        if (!_below.TryGetValue(plan, out var below))
         {
-            if (ReferenceEquals(p, other))
-            {
-                return true;
-            }
+            _below[plan] = below = new HashSet<LogicalPlan>(ReferenceEqualityComparer.Instance);
+            Add(plan, below);
+        }
 
+        return below.Contains(other);
+
+        void Add(LogicalPlan p, HashSet<LogicalPlan> seen)
+        {
             if (!seen.Add(p))
             {
-                return false;
+                return;
             }
 
             if (p is CteScanPlan c)
             {
-                return Search(_ctes.GetValueOrDefault(c.Cte, c.Cte.Plan));
+                Add(_ctes.GetValueOrDefault(c.Cte, c.Cte.Plan), seen);
             }
-
-            var found = false;
-            PlanToCircuit.ForEachChild(p, child => found = found || Search(child));
-            return found;
+            else
+            {
+                PlanToCircuit.ForEachChild(p, child => Add(child, seen));
+            }
         }
     }
 
@@ -213,6 +211,7 @@ internal sealed class SharedLookups
     {
         public bool IsLike(Use other) =>
             ReferenceEquals(Table, other.Table)
+            && ReadsKeysOnly == other.ReadsKeysOnly
             && Keys.Count == other.Keys.Count
             && Keys.Zip(other.Keys).All(k =>
                 k.First.Column == k.Second.Column && k.First.NullSafe == k.Second.NullSafe && IsSameType(k.First.Probe.Type, k.Second.Probe.Type))
@@ -224,6 +223,8 @@ internal sealed class SharedLookups
                     Columns[a.ScalarColumnIndex] == other.Columns[b.ScalarColumnIndex] && PlanCse.ExprEqual(a.EmptyValue, b.EmptyValue),
                 _ => false,
             };
+
+        private bool ReadsKeysOnly => Array.TrueForAll(Columns, c => Keys.Exists(k => k.Column == c));
     }
 
     private readonly record struct Key(ResolvedExpression Probe, int Column, SqlType Type, bool NullSafe);
@@ -306,12 +307,25 @@ internal sealed class SharedLookups
     {
         var (x, y) = (SourceOf(a.Rows), SourceOf(b.Rows));
         return IsSame(x.Plan, y.Plan)
-            && x.Conjuncts.Count == y.Conjuncts.Count
-            && x.Conjuncts.Zip(y.Conjuncts).All(c => PlanCse.ExprEqual(c.First, c.Second))
+            && x.Filters.Count == y.Filters.Count
+            && x.Filters.Zip(y.Filters).All(f => PlanCse.ExprEqual(f.First, f.Second))
             && IsByTheSame([Probes(a, x), Probes(b, y)], a)
             && PlanCse.ExprEqual(Residual(a, x), Residual(b, y));
 
         static ResolvedExpression? Residual(Use u, Source of) => u.Residual is null ? null : Over(u.Residual, [.. of.Columns, .. ColumnsOf(u.Table, of.Plan.Schema.Count)]);
+    }
+
+    // The columns of the relation that the rows are of, as far as they are read: to look them up, or of what is found.
+    private HashSet<int> ReadOfRows(Use use)
+    {
+        var source = SourceOf(use.Rows);
+        var read = Probes(use, source).SelectMany(ExpressionRewriter.CollectColumnIndices).ToHashSet();
+        foreach (var column in GivesOf(use).Read().Where(c => c < use.Rows.Schema.Count))
+        {
+            read.UnionWith(ExpressionRewriter.CollectColumnIndices(source.Columns[column]));
+        }
+
+        return read;
     }
 
     // All read the first one, with the columns that any of them has.
@@ -323,12 +337,11 @@ internal sealed class SharedLookups
         var probes = Probes(use, source);
         var residual = use.Residual is null ? null : Over(use.Residual, [.. source.Columns, .. ColumnsOf(use.Table, source.Plan.Schema.Count)]);
         var (rows, now) = Narrowed(
-            source.Conjuncts.Count == 0 ? source.Plan : new FilterPlan(source.Plan, ExpressionRewriter.AndAll(source.Conjuncts)),
+            source.Filters.Aggregate(source.Plan, (plan, filter) => new FilterPlan(plan, filter)),
             sources.SelectMany(s => s.Columns).Concat(probes).Append(residual));
         var (table, columns) = Narrowed(use, uses.SelectMany(u => u.Columns));
         List<ResolvedExpression?> found = [.. now, .. Found(use, rows, columns)];
-        var one = Lookup(
-            use, new TogetherRows(rows, -1, [], probes.ConvertAll(p => Over(p, now)), []), table, columns, residual is null ? null : Over(residual, found));
+        var one = Lookup(use, rows, probes.ConvertAll(p => Over(p, now)), table, columns, residual is null ? null : Over(residual, found));
         var replaced = new Dictionary<LogicalPlan, LogicalPlan>(ReferenceEqualityComparer.Instance);
         for (var i = 0; i < uses.Count; i++)
         {
@@ -350,9 +363,11 @@ internal sealed class SharedLookups
     private static IEnumerable<ResolvedExpression> ColumnsOf(LogicalPlan plan, int from = 0) =>
         plan.Schema.Columns.Select((c, i) => new ResolvedColumn(from + i, c.Type));
 
-    // The table's columns behind the rows', of which there are now some.
-    private static IEnumerable<ResolvedExpression?> Found(Use use, LogicalPlan rows, int[] columns) =>
-        use.Table.Schema.Columns.Select((c, i) => Array.IndexOf(columns, i) is >= 0 and var at ? new ResolvedColumn(rows.Schema.Count + at, c.Type) : null);
+    // The table's columns behind the rows', of which there are now some; a scalar subquery gives the one it names.
+    private static IEnumerable<ResolvedExpression?> Found(Use use, LogicalPlan rows, int[] columns) => use.Table.Schema.Columns.Select((c, i) =>
+        Array.IndexOf(use.Node is CorrelatedScalarSubqueryJoinPlan ? NamedBy(use) : columns, i) is >= 0 and var at
+            ? new ResolvedColumn(rows.Schema.Count + at, use.Node is JoinPlan { JoinType: JoinType.Inner } ? c.Type : c.Type.WithNullable(true))
+            : null);
 
     // Rows with those of their columns that are read (beyond them are a table's), and what each column is now.
     private static (LogicalPlan Rows, List<ResolvedExpression?> Now) Narrowed(LogicalPlan rows, IEnumerable<ResolvedExpression?> read)
@@ -372,29 +387,47 @@ internal sealed class SharedLookups
         return (columns.Length == use.Table.Schema.Count ? use.Table : Columns(use.Table, columns), columns);
     }
 
+    // Each reads what is found for its rows, and does with it what it did.
     private void Join(List<Use> uses)
     {
         var gives = uses.ConvertAll(GivesOf);
         var rows = AsTheyAre(uses, gives) ?? Numbered(uses, gives);
         var (table, columns) = Narrowed(uses[0], uses.SelectMany(
-            (u, i) => gives[i].Read().Where(c => c >= u.Rows.Schema.Count).Select(c => c - u.Rows.Schema.Count)));
+            (u, i) => gives[i].Read().Where(c => c >= u.Rows.Schema.Count).Select(c => c - u.Rows.Schema.Count).Concat(NamedBy(u))));
 
         // What the columns of a use are now.
         var found = uses.Select((u, i) => (IReadOnlyList<ResolvedExpression?>)[.. rows.Columns[i], .. Found(u, rows.Plan, columns)]).ToList();
         var residuals = uses.Select((u, i) => u.Residual is null ? null : Over(u.Residual, found[i])).ToList();
-        var plan = Lookup(uses[0], rows, table, columns, residuals.TrueForAll(r => r is null) ? null : rows.Case(residuals.ConvertAll(r => r ?? Truth)));
-
-        var filters = gives.Select((g, i) => g.Filter is null ? null : Over(g.Filter, found[i])).ToList();
-        if (filters.Exists(f => f is not null))
+        var one = Lookup(
+            uses[0], rows.Plan, rows.Probes, table, columns, residuals.TrueForAll(r => r is null) ? null : Case(residuals.ConvertAll(r => r ?? Truth)));
+        var replaced = new Dictionary<LogicalPlan, LogicalPlan>(ReferenceEqualityComparer.Instance);
+        for (var i = 0; i < uses.Count; i++)
         {
-            plan = new FilterPlan(plan, rows.Case(filters.ConvertAll(f => f ?? Truth)));
+            var (top, filter, values, _) = gives[i];
+            LogicalPlan own = new FilterPlan(one, rows.IsOf(i));
+            if (filter is not null)
+            {
+                own = new FilterPlan(own, Over(filter, found[i]));
+            }
+
+            replaced[top] = new ProjectPlan(own, [.. values.Select((v, c) => new ProjectionItem(Over(v, found[i]), top.Schema[c].Name))], top.Schema);
         }
 
-        var values = gives.Select((g, i) => g.Values.ConvertAll(v => Over(v, found[i]))).ToList();
-        Replace(TogetherIn(gives) is { } union
-            ? new(ReferenceEqualityComparer.Instance) { [union] = TogetherAgain(union, gives, plan, rows, values) }
-            : Apart(gives, plan, rows, values));
+        Replace(replaced);
+
+        // For a row of each use its expression; what most of them have is the ELSE.
+        ResolvedExpression Case(List<ResolvedExpression> each)
+        {
+            var most = each.MaxBy(e => each.Count(o => PlanCse.ExprEqual(e, o)))!;
+            var arms = Enumerable.Range(0, each.Count).Where(i => !PlanCse.ExprEqual(each[i], most)).Select(i => new ResolvedCaseClause(rows.IsOf(i), each[i])).ToList();
+            return arms.Count == 0 ? most : new ResolvedCaseWhen(arms, most, most.Type.WithNullable(each.Exists(e => e.Type.Nullable)));
+        }
     }
+
+    // The column of the table that a scalar subquery names, whether its result is read or not.
+    private static int[] NamedBy(Use use) => use.Node is CorrelatedScalarSubqueryJoinPlan s ? [use.Columns[s.ScalarColumnIndex]] : [];
+
+    private static ResolvedLiteral Number(int use) => new(LiteralKind.Integer, use, UseType);
 
     /// <summary>What becomes of what a use finds: the filter and the projection that alone read it, <paramref name="Top"/> the last of
     /// them, over the columns of <see cref="Use.Output"/>.</summary>
@@ -430,37 +463,30 @@ internal sealed class SharedLookups
 
     /// <summary>The rows of several uses in one plan.</summary>
     /// <param name="Plan">The plan.</param>
-    /// <param name="Column">The column that says which use a row is of,</param>
-    /// <param name="Uses">and what it then is.</param>
+    /// <param name="Column">The column of it that says which use a row is of,</param>
+    /// <param name="Numbers">and what it then is.</param>
     /// <param name="Probes">What a row is looked up by.</param>
     /// <param name="Columns">Per use, what its rows' columns are; null for one that nobody reads.</param>
     private sealed record TogetherRows(
-        LogicalPlan Plan, int Column, List<ResolvedLiteral> Uses, List<ResolvedExpression> Probes, List<List<ResolvedExpression?>> Columns)
+        LogicalPlan Plan, int Column, List<ResolvedLiteral> Numbers, List<ResolvedExpression> Probes, List<List<ResolvedExpression?>> Columns)
     {
-        /// <summary>For a row of each use, its expression of <paramref name="each"/>.</summary>
-        public ResolvedExpression Case(List<ResolvedExpression> each) => CaseOver(IsOf, each, null);
-
-        public ResolvedExpression IsOf(int use) => IsEqual(new ResolvedColumn(Column, Plan.Schema[Column].Type), Uses[use]);
+        public ResolvedBinary IsOf(int use)
+        {
+            var type = Plan.Schema[Column].Type;
+            return new(BinaryOperator.Equal, new ResolvedColumn(Column, type), Numbers[use], new SqlBooleanType(type.Nullable));
+        }
     }
 
-    // The arm that most have is the ELSE, so that what all do the same is no CASE. With `none` there may be rows of no use.
-    private static ResolvedExpression CaseOver(Func<int, ResolvedExpression> isOf, List<ResolvedExpression> each, ResolvedExpression? none)
-    {
-        var otherwise = none ?? each.MaxBy(e => each.Count(o => PlanCse.ExprEqual(e, o)))!;
-        var arms = Enumerable.Range(0, each.Count).Where(i => none is not null || !PlanCse.ExprEqual(each[i], otherwise))
-            .Select(i => new ResolvedCaseClause(isOf(i), each[i])).ToList();
-        return arms.Count == 0
-            ? otherwise
-            : new ResolvedCaseWhen(arms, otherwise, otherwise.Type.WithNullable(otherwise.Type.Nullable || each.Exists(e => e.Type.Nullable)));
-    }
-
-    /// <summary>Rows that are different ones of the same relation, a column says which, and are looked up by the same: the usual
-    /// case, the branches' rows in flight.</summary>
+    /// <summary>
+    /// The rows of one relation as they are, where a column of it tells the uses apart: as a rule the rows in flight, which have the
+    /// number of their branch. Only if each use reads all the other columns, for rows that it cannot tell apart are to be one.
+    /// </summary>
     private TogetherRows? AsTheyAre(List<Use> uses, List<Gives> gives)
     {
         var sources = uses.ConvertAll(u => SourceOf(u.Rows));
         var probes = uses.Select((u, i) => Probes(u, sources[i])).ToList();
-        if (!sources.TrueForAll(s => IsSame(s.Plan, sources[0].Plan)) || !IsByTheSame(probes, uses[0]))
+        var plan = sources[0].Plan;
+        if (!sources.TrueForAll(s => IsSame(s.Plan, plan)) || !IsByTheSame(probes, uses[0]))
         {
             return null;
         }
@@ -468,34 +494,19 @@ internal sealed class SharedLookups
         var labels = sources.ConvertAll(s => s.Labels());
         var column = labels[0].Keys.FirstOrDefault(
             c => labels.TrueForAll(l => l.ContainsKey(c)) && labels.Select(l => l[c].Value).Distinct().Count() == uses.Count, -1);
-        if (column < 0)
-        {
-            return null;
-        }
-
-        var plan = sources[0].Plan;
-        var others = sources.ConvertAll(s => s.Conjuncts.Where(c => !IsLabel(c, column, s.Labels()[column])).ToList());
-        ResolvedExpression IsOf(int i) => IsEqual(new ResolvedColumn(column, plan.Schema[column].Type), labels[i][column]);
-        var rows = new FilterPlan(
-            plan,
-            others.TrueForAll(o => o.Count == 0)
-                ? Enumerable.Range(0, uses.Count).Select(IsOf).Aggregate((a, b) => new ResolvedBinary(BinaryOperator.Or, a, b, a.Type))
-                : CaseOver(IsOf, others.ConvertAll(o => o.Count == 0 ? Truth : ExpressionRewriter.AndAll(o)), Falsehood));
-
-        // Of the columns those that are read; the one that says which use is the same for all rows of a use.
-        var columns = uses.Select((u, i) => Read(u, gives[i], c => sources[i].Columns[c] is ResolvedColumn r && r.Index == column ? labels[i][column] : sources[i].Columns[c]))
-            .ToList();
-        var (kept, now) = Narrowed(rows, columns.SelectMany(c => c).Concat(probes[0]).Append(new ResolvedColumn(column, plan.Schema[column].Type)));
-        return new TogetherRows(
-            kept,
-            ((ResolvedColumn)now[column]!).Index,
-            labels.ConvertAll(l => l[column]),
-            probes[0].ConvertAll(p => Over(p, now)),
-            columns.ConvertAll(c => c.ConvertAll(e => e is null ? null : Over(e, now))));
+        return column >= 0 && uses.TrueForAll(u => ReadOfRows(u).Append(column).Distinct().Count() == plan.Schema.Count)
+            ? new TogetherRows(
+                new UnionAllPlan([.. sources.Select(s => s.Filters.Aggregate(plan, (rows, filter) => new FilterPlan(rows, filter)))], plan.Schema),
+                column,
+                labels.ConvertAll(l => l[column]),
+                probes[0],
+                [.. uses.Select((u, i) => Read(
+                    u, gives[i], c => sources[i].Columns[c] is ResolvedColumn r && labels[i].TryGetValue(r.Index, out var label) ? label : sources[i].Columns[c]))])
+            : null;
     }
 
-    /// <summary>Any rows: with the number of the use, what they are looked up by, and their other columns, those of different uses in
-    /// one where they are of one type.</summary>
+    /// <summary>The rows with the number of the use, what they are looked up by, and their other columns, those of different uses in one
+    /// where they are of one type. What a use does not read is NULL, so that its rows are as few as they were.</summary>
     private TogetherRows Numbered(List<Use> uses, List<Gives> gives)
     {
         var keys = uses[0].Keys.Count;
@@ -561,7 +572,6 @@ internal sealed class SharedLookups
             [.. Enumerable.Range(1, keys).Select(k => new ResolvedColumn(k, schema[k].Type))],
             columns);
 
-        static ResolvedLiteral Number(int use) => new(LiteralKind.Integer, use, UseType);
         static SchemaColumn Slot(string name, SqlType type, List<ResolvedExpression?> of) =>
             new(name, type.WithNullable(of.Exists(e => e is null || e.Type.Nullable)));
     }
@@ -572,115 +582,31 @@ internal sealed class SharedLookups
         return [.. Enumerable.Range(0, use.Rows.Schema.Count).Select(c => read.Contains(c) ? value(c) : null)];
     }
 
-    private static LogicalPlan Lookup(Use use, TogetherRows rows, LogicalPlan table, int[] columns, ResolvedExpression? residual)
+    private static LogicalPlan Lookup(
+        Use use, LogicalPlan rows, List<ResolvedExpression> probes, LogicalPlan table, int[] columns, ResolvedExpression? residual)
     {
         int At(Key k) => Array.IndexOf(columns, k.Column);
-        List<SemiJoinEqui> Equi() => [.. use.Keys.Select((k, i) => new SemiJoinEqui(rows.Probes[i], At(k), k.Type, k.NullSafe))];
+        List<SemiJoinEqui> Equi() => [.. use.Keys.Select((k, i) => new SemiJoinEqui(probes[i], At(k), k.Type, k.NullSafe))];
         switch (use.Node)
         {
             case JoinPlan j:
                 var isInner = j.JoinType == JoinType.Inner;
                 return new JoinPlan(
-                    rows.Plan,
+                    rows,
                     table,
                     isInner ? JoinType.Inner : JoinType.LeftOuter,
-                    [.. use.Keys.Select((k, i) => new JoinEquality(((ResolvedColumn)rows.Probes[i]).Index, At(k), k.Type))],
+                    [.. use.Keys.Select((k, i) => new JoinEquality(((ResolvedColumn)probes[i]).Index, At(k), k.Type))],
                     residual,
-                    rows.Plan.Schema.Concat(isInner ? table.Schema : new Schema([.. table.Schema.Columns.Select(c => c with { Type = c.Type.WithNullable(true) })])),
+                    rows.Schema.Concat(isInner ? table.Schema : new Schema([.. table.Schema.Columns.Select(c => c with { Type = c.Type.WithNullable(true) })])),
                     j.AllowNullKeys);
             case SemiJoinPlan sj:
-                return new SemiJoinPlan(rows.Plan, table, Equi(), sj.IsAnti);
+                return new SemiJoinPlan(rows, table, Equi(), sj.IsAnti);
             case CorrelatedScalarSubqueryJoinPlan s:
-                // Its result has the one value behind the rows, which is where the callers look for the table's columns: there are the
-                // keys before it, unless it is asked for by its place.
-                var value = Array.IndexOf(columns, use.Columns[s.ScalarColumnIndex]);
-                var plan = new CorrelatedScalarSubqueryJoinPlan(
-                    rows.Plan, table, Equi(), value, rows.Plan.Schema.Concat(new Schema([s.Schema[^1]])), s.EmptyValue);
-                return new ProjectPlan(
-                    plan,
-                    [
-                        .. rows.Plan.Schema.Columns.Select((c, i) => new ProjectionItem(new ResolvedColumn(i, c.Type), c.Name)),
-                        .. columns.Select((c, i) => new ProjectionItem(
-                            i == value
-                                ? new ResolvedColumn(rows.Plan.Schema.Count, s.Schema[^1].Type)
-                                : Null(table.Schema[i].Type),
-                            table.Schema[i].Name)),
-                    ],
-                    rows.Plan.Schema.Concat(new Schema(
-                        [.. table.Schema.Columns.Select((c, i) => c with { Type = i == value ? s.Schema[^1].Type : c.Type.WithNullable(true) })])));
+                return new CorrelatedScalarSubqueryJoinPlan(
+                    rows, table, Equi(), Array.IndexOf(columns, NamedBy(use)[0]), rows.Schema.Concat(new Schema([s.Schema[^1]])), s.EmptyValue);
             default:
                 throw new InvalidOperationException($"internal: no lookup {use.Node.GetType().Name}");
         }
-    }
-
-    // ---- What reads them ----
-
-    // The union that reads what all of them give, and nothing else does: as a rule all that the branches send.
-    private UnionAllPlan? TogetherIn(List<Gives> gives) =>
-        OnlyReader(gives[0].Top) is UnionAllPlan union
-        && gives.TrueForAll(g => ReferenceEquals(OnlyReader(g.Top), union)
-            && g.Values.Select((v, i) => IsSameType(v.Type, union.Schema[i].Type)).All(same => same))
-            ? union
-            : null;
-
-    private static UnionAllPlan TogetherAgain(
-        UnionAllPlan union, List<Gives> gives, LogicalPlan plan, TogetherRows rows, List<List<ResolvedExpression>> values)
-    {
-        var together = new ProjectPlan(
-            plan, [.. union.Schema.Columns.Select((c, i) => new ProjectionItem(rows.Case(values.ConvertAll(v => v[i])), c.Name))], union.Schema);
-        var tops = gives.Select(g => g.Top).ToHashSet(ReferenceEqualityComparer.Instance);
-        return union with { Branches = [.. union.Branches.Where(b => !tops.Contains(b)), together] };
-    }
-
-    // Else each reads its own, by the number of the use.
-    private Dictionary<LogicalPlan, LogicalPlan> Apart(
-        List<Gives> gives, LogicalPlan plan, TogetherRows rows, List<List<ResolvedExpression>> values)
-    {
-        var use = new ResolvedColumn(rows.Column, rows.Plan.Schema[rows.Column].Type);
-        var slots = new List<List<ResolvedExpression?>>();
-        var at = values.ConvertAll(of =>
-        {
-            var taken = new HashSet<int>();
-            var index = values.IndexOf(of);
-            return of.ConvertAll(value =>
-            {
-                if (value is ResolvedLiteral)
-                {
-                    return value;
-                }
-
-                var slot = Enumerable.Range(0, slots.Count).FirstOrDefault(s => !taken.Contains(s) && IsSameType(slots[s].OfType<ResolvedExpression>().First().Type, value.Type), slots.Count);
-                if (slot == slots.Count)
-                {
-                    slots.Add([.. values.Select(_ => (ResolvedExpression?)null)]);
-                }
-
-                taken.Add(slot);
-                slots[slot][index] = value;
-                return new ResolvedColumn(1 + slot, value.Type);
-            });
-        });
-
-        // A use without a value for a slot does not mind what is there, but another's expression may fail for its rows.
-        var items = slots.ConvertAll(s =>
-        {
-            var any = s.OfType<ResolvedExpression>().First();
-            return rows.Case(s.ConvertAll(v => v ?? (any is ResolvedColumn ? any : Null(any.Type))));
-        });
-        var schema = new Schema([new SchemaColumn(UseName, use.Type), .. items.Select((e, i) => new SchemaColumn("$column" + Text(i), e.Type))]);
-        var shared = new ProjectPlan(plan, [new ProjectionItem(use, UseName), .. items.Select((e, i) => new ProjectionItem(e, schema[1 + i].Name))], schema);
-
-        var replaced = new Dictionary<LogicalPlan, LogicalPlan>(ReferenceEqualityComparer.Instance);
-        for (var i = 0; i < gives.Count; i++)
-        {
-            var top = gives[i].Top;
-            replaced[top] = new ProjectPlan(
-                new FilterPlan(shared, IsEqual(new ResolvedColumn(0, use.Type), rows.Uses[i])),
-                [.. at[i].Select((e, c) => new ProjectionItem(e, top.Schema[c].Name))],
-                top.Schema);
-        }
-
-        return replaced;
     }
 
     private void Replace(Dictionary<LogicalPlan, LogicalPlan> replaced)
@@ -706,15 +632,18 @@ internal sealed class SharedLookups
     // ---- Where rows come from ----
 
     /// <summary>A plan as a relation, what its rows satisfy, and what its columns are there: the relation's, or constants.</summary>
-    private sealed record Source(LogicalPlan Plan, List<ResolvedExpression> Conjuncts, List<ResolvedExpression> Columns)
+    /// <param name="Plan">The relation.</param>
+    /// <param name="Filters">What they satisfy, one after the other: a filter may count on what the one before it lets through.</param>
+    /// <param name="Columns">The columns.</param>
+    private sealed record Source(LogicalPlan Plan, List<ResolvedExpression> Filters, List<ResolvedExpression> Columns)
     {
         /// <summary>The relation's columns that are the same number in all of the rows.</summary>
         public Dictionary<int, ResolvedLiteral> Labels()
         {
             var labels = new Dictionary<int, ResolvedLiteral>();
-            foreach (var c in Conjuncts)
+            foreach (var c in Filters.SelectMany(ExpressionRewriter.SplitAnd))
             {
-                if (LabelOf(c) is { } label)
+                if (RowLabel.Of(c) is { } label)
                 {
                     labels.TryAdd(label.Column, label.Value);
                 }
@@ -730,7 +659,7 @@ internal sealed class SharedLookups
         {
             case FilterPlan f:
                 var filtered = SourceOf(f.Input);
-                return filtered with { Conjuncts = [.. filtered.Conjuncts, .. ExpressionRewriter.SplitAnd(Over(f.Predicate, filtered.Columns))] };
+                return filtered with { Filters = [.. filtered.Filters, Over(f.Predicate, filtered.Columns)] };
             case ProjectPlan p when p.Projections.All(i => i.Expression is ResolvedColumn or ResolvedLiteral):
                 var projected = SourceOf(p.Input);
                 return projected with { Columns = [.. p.Projections.Select(i => Over(i.Expression, projected.Columns))] };
@@ -752,25 +681,11 @@ internal sealed class SharedLookups
         _ => false,
     };
 
-    private static (int Column, ResolvedLiteral Value)? LabelOf(ResolvedExpression e) =>
-        e is ResolvedBinary { Operator: BinaryOperator.Equal, Left: ResolvedColumn c, Right: ResolvedLiteral { Value: not null } v }
-        && c.Type is SqlIntegerType or SqlBigintType && IsSameType(c.Type, v.Type)
-            ? (c.Index, v)
-            : null;
-
-    private static bool IsLabel(ResolvedExpression e, int column, ResolvedLiteral value) =>
-        LabelOf(e) is { } label && label.Column == column && Equals(label.Value.Value, value.Value);
-
     // ---- Expressions ----
 
     private static ResolvedLiteral Truth { get; } = new(LiteralKind.Boolean, true, new SqlBooleanType(false));
 
-    private static ResolvedLiteral Falsehood { get; } = new(LiteralKind.Boolean, false, new SqlBooleanType(false));
-
     private static ResolvedLiteral Null(SqlType type) => new(LiteralKind.Null, null, type.WithNullable(true));
-
-    private static ResolvedBinary IsEqual(ResolvedExpression column, ResolvedLiteral value) =>
-        new(BinaryOperator.Equal, column, value, new SqlBooleanType(column.Type.Nullable));
 
     private static bool IsSameType(SqlType a, SqlType b) => a.WithNullable(false).EqualsExactly(b.WithNullable(false));
 

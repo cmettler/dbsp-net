@@ -2,6 +2,7 @@
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using CsCheck;
 using DbspNet.Core.Operators.Trampoline;
+using DbspNet.Persistence;
 using DbspNet.Sql.Compiler;
 using DbspNet.Sql.Plan;
 using DbspNet.Tests.Sql;
@@ -17,7 +18,8 @@ public class TrampolineSharedLookupsPbtTests
     public static TheoryData<string, string, bool, int, int> Shared => new()
     {
         {
-            // What the branches have in common and what not: a filter on what is found, the columns that are read.
+            // What the branches have in common and what not: a filter on what is found, the columns that are read. The last one reads the
+            // key only, of which there is a table of its own.
             "ways",
             """
             WITH TRAMPOLINE w(b, n, start, at) BRANCH(b) AS (
@@ -27,7 +29,7 @@ public class TrampolineSharedLookupsPbtTests
               BRANCH 3: SELECT 0, w.n, 7, w.at FROM w JOIN e ON e.src = w.at)
             SELECT * FROM w
             """,
-            true, 3, 1
+            true, 3, 2
         },
         {
             // More than the number of the branch says which rows a branch takes.
@@ -40,6 +42,19 @@ public class TrampolineSharedLookupsPbtTests
             SELECT * FROM w
             """,
             true, 2, 1
+        },
+        {
+            // Each branch reads the whole row, so the rows go in as they are, with the branch's number for the use's.
+            "the-whole-row",
+            """
+            WITH TRAMPOLINE w(b, n, x, y) BRANCH(b) AS (
+              SELECT CAST(1 + id % 3 AS BIGINT), 3, x, y FROM t
+              BRANCH 1: SELECT CASE WHEN w.n > 0 THEN 2 ELSE 0 END, w.n - 1, COALESCE(f.v, 1), w.x + w.y FROM w LEFT JOIN f ON w.x = f.k WHERE w.y > 0 OR w.x > 1
+              BRANCH 2: SELECT CASE WHEN w.n > 0 THEN 3 ELSE 0 END, w.n - 1, w.y, COALESCE(f.v, w.x) FROM w LEFT JOIN f ON w.x = f.k
+              BRANCH 3: SELECT CASE WHEN w.n > 0 THEN 1 ELSE 0 END, w.n - 1, w.y, w.x FROM w LEFT JOIN f ON w.x = f.k WHERE f.v IS NULL OR f.v > w.y)
+            SELECT * FROM w
+            """,
+            true, 3, 1
         },
         {
             // Rows of one branch, which no column tells apart, and by another column.
@@ -216,6 +231,44 @@ public class TrampolineSharedLookupsPbtTests
             true, 2, 1
         },
         {
+            // Nobody reads the value, but the table has it still.
+            "scalar-that-nobody-reads",
+            """
+            WITH TRAMPOLINE w(b, n, x, y) BRANCH(b) AS (
+              SELECT 1 + id % 2, 2, x, y FROM t
+              BRANCH 1: SELECT CASE WHEN q.n > 0 THEN 2 ELSE 0 END, q.n - 1, q.x, q.y FROM (SELECT n, x, y, (SELECT MAX(v) FROM f WHERE f.k = w.x) AS m FROM w) q
+              BRANCH 2: SELECT CASE WHEN q.n > 0 THEN 1 ELSE 0 END, q.n - 1, q.y, q.x FROM (SELECT n, x, y, (SELECT MAX(v) FROM f WHERE f.k = w.x) AS m FROM w) q)
+            SELECT * FROM w
+            """,
+            true, 2, 1
+        },
+        {
+            // The rows of both are the same, but behind the first lookup only one of them says what was found.
+            "one-tells-more",
+            """
+            WITH TRAMPOLINE w(b, n, x, y) BRANCH(b) AS (
+              SELECT 1, 2, x, id FROM t
+              BRANCH 1: SELECT CASE WHEN c.n > 0 THEN 1 ELSE 0 END, c.n - 1, e.dst, c.m FROM (SELECT n, x, (SELECT MAX(v) FROM f WHERE f.k = w.x) AS m FROM w) c JOIN e ON c.x = e.src
+                        UNION ALL
+                        SELECT CASE WHEN c.n > 0 THEN 1 ELSE 0 END, c.n - 1, e.dst, 7 FROM (SELECT n, x, (SELECT MAX(v) FROM f WHERE f.k = w.x) AS m FROM w) c JOIN e ON c.x = e.src)
+            SELECT * FROM w
+            """,
+            true, 4, 2
+        },
+        {
+            // In rounds each branch groups all that it finds, which takes one pass over all. The condition on the table makes it another.
+            "each-groups",
+            """
+            WITH TRAMPOLINE w(b, n, x, c) BRANCH(b) AS (
+              SELECT 1 + id % 3, 3, x, 0 FROM t
+              BRANCH 1: SELECT CASE WHEN w.n > 0 THEN 2 ELSE 0 END, w.n - 1, w.x, MAX(e.dst + 1) FROM w JOIN e ON w.x = e.src GROUP BY w.n, w.x
+              BRANCH 2: SELECT CASE WHEN w.n > 0 THEN 3 ELSE 0 END, w.n - 1, MIN(e.dst), w.c FROM w JOIN e ON w.x = e.src WHERE e.dst > 0 GROUP BY w.n, w.c
+              BRANCH 3: SELECT DISTINCT CASE WHEN w.n > 0 THEN 1 ELSE 0 END, w.n - 1, e.dst, 0 FROM w JOIN e ON w.x = e.src)
+            SELECT * FROM w
+            """,
+            false, 3, 2
+        },
+        {
             "exists",
             """
             WITH TRAMPOLINE w(b, n, x, y) BRANCH(b) AS (
@@ -264,6 +317,35 @@ public class TrampolineSharedLookupsPbtTests
             """,
             false, 2, 1
         },
+        {
+            // Of the two parts that are grouped together only one has the key in the first column. What is grouped is computed of both,
+            // behind them.
+            "two-in-one-group",
+            """
+            WITH TRAMPOLINE w(b, n, x, c) BRANCH(b) AS (
+              SELECT 1 + id % 2, 3, x, 0 FROM t
+              BRANCH 1: WITH u AS (SELECT w.n AS n, w.x AS k, e.dst AS v FROM w JOIN e ON w.x = e.src WHERE w.c < 2
+                                   UNION ALL SELECT w.n, e.dst, w.x FROM w JOIN e ON w.x = e.src WHERE w.c > 0),
+                             d AS (SELECT n, k, v * 2 + 1 AS v FROM u WHERE v <> 3)
+                        SELECT CASE WHEN d.n > 0 THEN 2 ELSE 0 END, d.n - 1, d.k, MAX(d.v) FROM d GROUP BY d.n, d.k
+              BRANCH 2: SELECT CASE WHEN w.n > 0 THEN 1 ELSE 0 END, w.n - 1, e.dst, w.c + 1 FROM w JOIN e ON w.x = e.src)
+            SELECT * FROM w
+            """,
+            false, 3, 1
+        },
+        {
+            // Rows of one lookup, some by the one column of them and some by the other.
+            "by-either-column",
+            """
+            WITH TRAMPOLINE w(b, n, x, y) BRANCH(b) AS (
+              SELECT 1, 2, x, id FROM t
+              BRANCH 1: SELECT CASE WHEN c.x > 1 THEN 1 ELSE 0 END, c.n - 1, c.x, c.m FROM (SELECT n, x, y, (SELECT MAX(v) FROM f WHERE f.k = w.x) AS m FROM w) c WHERE c.n = 2 AND c.m > 0
+                        UNION ALL
+                        SELECT 0, c.n, c.y, c.m FROM (SELECT n, x, y, (SELECT MAX(v) FROM f WHERE f.k = w.x) AS m FROM w) c WHERE c.y = 1 AND c.m < 9)
+            SELECT * FROM w
+            """,
+            true, 2, 1
+        },
     };
 
     private static readonly string[] Kinds = ["IncrementalJoinOp", "IncrementalLeftJoinOp", "BlockedJoinOp", "TrampolineLookupOp"];
@@ -296,9 +378,19 @@ public class TrampolineSharedLookupsPbtTests
         Assert.True(PlanToCircuit.TryCompileParallel(plan, 4, out var q, options: new CompileOptions { TrampolineSharesLookups = shares }));
         using (q)
         {
-            Assert.All(q!.Circuit.Replicas, r => Assert.Equal(
-                exchanges,
-                Assert.Single(r.Operators.OfType<TrampolineOp>()).Circuit.Operators.Count(o => o.GetType().Name.StartsWith("Exchange", StringComparison.Ordinal))));
+            Assert.All(q!.Circuit.Replicas, r => Assert.Equal(exchanges, Exchanges(r)));
+        }
+    }
+
+    private static int Exchanges(Core.Circuit.RootCircuit replica) => Assert.Single(replica.Operators.OfType<TrampolineOp>())
+        .Circuit.Operators.Count(o => o.GetType().Name.StartsWith("Exchange", StringComparison.Ordinal));
+
+    private static int Exchanges(LogicalPlan plan, bool shares)
+    {
+        Assert.True(PlanToCircuit.TryCompileParallel(plan, 4, out var q, options: new CompileOptions { TrampolineSharesLookups = shares }));
+        using (q)
+        {
+            return Exchanges(q!.Circuit.Replicas[0]);
         }
     }
 
@@ -321,6 +413,305 @@ public class TrampolineSharedLookupsPbtTests
         q.Table("t").Push([([0, 1, 7], 1), ([1, 2, 1], 1)]);
         q.Step();
         Assert.Equal("(3,0)*1 (7,9)*1", TrampolineHarness.Show(q.Current));
+    }
+
+    /// <summary>A filter that divides, over one that sees to it that it can, is asked second, whether the rows of the two are the same
+    /// or not.</summary>
+    [Theory]
+    [InlineData("1", "c AS (SELECT n, x, y FROM w WHERE y > 1)", "", "12 / c.x > 1", "(1,1,5)*1 (2,2,6)*1 (9,2,5)*1 (9,3,6)*1")]
+    [InlineData("1 + id % 2", "c AS (SELECT n, x, y FROM w WHERE y > 1)", "c.n = 1 AND ", "c.n = 2", "(1,2,6)*1 (9,3,5)*1")]
+    [InlineData("1", "a AS (SELECT n, x, y FROM w WHERE y > 1), c AS (SELECT n, x, y FROM a WHERE 12 / x > 1)", "", "12 / c.x > 1", "(1,1,5)*1 (2,2,6)*1 (9,2,5)*1 (9,3,6)*1")]
+    public void AFilterOverAnother_IsAskedSecond(string n, string of, string first, string second, string expected)
+    {
+        foreach (var (rounds, shares) in new[] { (false, false), (false, true), (true, false), (true, true) })
+        {
+            var q = PlanToCircuit.Compile(
+                TrampolineHarness.Resolve($"""
+                    WITH TRAMPOLINE w(b, n, x, y) BRANCH(b) AS (
+                      SELECT 1, {n}, x, y FROM t
+                      BRANCH 1: WITH {of}
+                                SELECT 0, c.n{(first.Length == 0 ? " * c.x" : "")}, c.x, f.v FROM c JOIN f ON c.x = f.k WHERE {first}12 / c.x > 1
+                                UNION ALL SELECT 0, 9, c.x + c.n, f.v FROM c JOIN f ON c.x = f.k WHERE {second})
+                    SELECT n, x, y FROM w
+                    """, rounds),
+                options: new CompileOptions { TrampolineSharesLookups = shares });
+            q.Table("t").Push([([0, 0, null], 1), ([1, 1, 2], 1), ([2, 2, 4], 1)]);
+            q.Table("f").Push([([1, 5], 1), ([2, 6], 1), ([0, 8], 1), ([4, 4], 1)]);
+            q.Step();
+            Assert.Equal(expected, TrampolineHarness.Show(q.Current));
+        }
+    }
+
+    /// <summary>What the rows of a branch find is grouped where it was found, if that is by the key: there is no third exchange for each
+    /// of them.</summary>
+    [Theory]
+    [InlineData("w.at", 4, 2)]
+    [InlineData("e.dst", 6, 4)]
+    public void WhatIsGroupedByTheKey_IsWhereItIsFound(string by, int apart, int shared)
+    {
+        var plan = TrampolineHarness.Resolve($"""
+            WITH TRAMPOLINE w(b, n, at) BRANCH(b) AS (
+              SELECT 1 + id % 2, 2, x FROM t
+              BRANCH 1: SELECT CASE WHEN w.n > 0 THEN 2 ELSE 0 END, w.n - 1, MAX(e.dst) FROM w JOIN e ON w.at = e.src GROUP BY w.n, {by}
+              BRANCH 2: SELECT CASE WHEN w.n > 0 THEN 1 ELSE 0 END, w.n - 1, MIN(e.dst) FROM w JOIN e ON w.at = e.src GROUP BY w.n, {by})
+            SELECT * FROM w
+            """);
+        Assert.Equal((apart, shared), (Exchanges(plan, false), Exchanges(plan, true)));
+    }
+
+    /// <summary>But if two parts are grouped together, by the key in the one and by what was found in the other, the rows of a group come
+    /// from more than one worker.</summary>
+    [Fact]
+    public void WhatIsGroupedByTheKeyInOnePartOnly_IsBroughtTogether()
+    {
+        var plan = TrampolineHarness.Resolve("""
+            WITH TRAMPOLINE w(b, x, y) BRANCH(b) AS (
+              SELECT 1, x, y FROM t
+              BRANCH 1: SELECT 0, u.k, SUM(u.v) FROM (SELECT w.x AS k, e.dst AS v FROM w JOIN e ON w.x = e.src WHERE w.y < 2
+                                                      UNION ALL SELECT e.dst, w.x FROM w JOIN e ON w.x = e.src WHERE w.y > 0) u GROUP BY u.k
+              BRANCH 2: SELECT 0, e.dst, w.y FROM w JOIN e ON w.x = e.src)
+            SELECT x, y FROM w
+            """);
+        Assert.True(PlanToCircuit.TryCompileParallel(plan, 4, out var q));
+        using (q)
+        {
+            q!.Table("t").Push(Enumerable.Range(0, 20).Select(i => (new object?[] { i, i, 1 }, 1L)));
+            q.Table("e").Push(Enumerable.Range(0, 20).Select(i => (new object?[] { i, (i + 1) % 20 }, 1L)));
+            q.Step();
+            var sums = Enumerable.Range(0, 20).Select(k => $"({k},{((k + 1) % 20) + ((k + 19) % 20)})*1");
+            Assert.Equal(string.Join(" ", sums.Order(StringComparer.Ordinal)), TrampolineHarness.Show(q.Current));
+        }
+    }
+
+    /// <summary>Rows that have a default where a key is missing are most of them: they stay on their workers, also where the branches look
+    /// them up together.</summary>
+    [Theory]
+    [InlineData(false, 2)]
+    [InlineData(true, 1)]
+    public void AKeyThatMostRowsHave_IsSplit(bool shares, int splits)
+    {
+        var plan = TrampolineHarness.Resolve(
+            """
+            WITH TRAMPOLINE w(b, n, id, at) BRANCH(b) AS (
+              SELECT 1 + id % 2, 2, id, x FROM t
+              BRANCH 1: SELECT CASE WHEN w.n > 0 THEN 2 ELSE 0 END, w.n - 1, w.id + COALESCE(e.dst, 0), w.at FROM w LEFT JOIN e ON e.src = COALESCE(w.at, -1)
+              BRANCH 2: SELECT CASE WHEN w.n > 0 THEN 1 ELSE 0 END, w.n - 1, w.id - COALESCE(e.dst, 1), w.at FROM w LEFT JOIN e ON e.src = COALESCE(w.at, -1))
+            SELECT * FROM w
+            """,
+            rounds: true);
+        var before = HotKeySplitMode.BuiltOnThisThread;
+        Assert.True(PlanToCircuit.TryCompileParallel(plan, 4, out var q, options: new CompileOptions { TrampolineSharesLookups = shares }));
+        using (q)
+        {
+            Assert.Equal(4 * splits, HotKeySplitMode.BuiltOnThisThread - before);
+            q!.Table("t").Push(Enumerable.Range(0, 4000).Select(i => (new object?[] { i, i % 20 == 0 ? i % 100 : null, 0 }, 1L)));
+            q.Table("e").Push(Enumerable.Range(0, 100).Select(i => (new object?[] { i, i + 1 }, 1L)));
+            q.Step();
+            var one = PlanToCircuit.Compile(plan);
+            one.Table("t").Push(Enumerable.Range(0, 4000).Select(i => (new object?[] { i, i % 20 == 0 ? i % 100 : null, 0 }, 1L)));
+            one.Table("e").Push(Enumerable.Range(0, 100).Select(i => (new object?[] { i, i + 1 }, 1L)));
+            one.Step();
+            Assert.Equal(TrampolineHarness.Show(one.Current), TrampolineHarness.Show(q.Current));
+        }
+    }
+
+    /// <summary>Each of many lookups in a row is read by all branches. There are 4¹⁶ ways through them, and no part of the compiler
+    /// takes them all.</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public void ManyLookupsInARow_AreCompiledOnce(int workers)
+    {
+        const int depth = 16;
+        var joins = string.Concat(Enumerable.Range(1, depth).Select(i => $" JOIN e e{i} ON e{i}.src = {(i == 1 ? "w.x" : $"e{i - 1}.dst")}"));
+        var branches = string.Concat(Enumerable.Range(1, 4).Select(b => $" BRANCH {b}: SELECT 0, w.x + {b}, e{depth}.dst FROM w{joins}"));
+        var plan = TrampolineHarness.Resolve(
+            $"WITH TRAMPOLINE w(b, x, y) BRANCH(b) AS (SELECT 1 + id % 4, x, 0 FROM t{branches}) SELECT x, y FROM w");
+        Assert.Equal((4 * depth, depth), (Lookups(plan, false), Lookups(plan, true)));
+        Assert.True(PlanToCircuit.TryCompileParallel(plan, workers, out var q, ArrowSqlSnapshotCodecs.Instance));
+        using (q)
+        {
+            q!.Table("e").Push([([1, 2], 1), ([2, 1], 1)]);
+            q.Table("t").Push(Enumerable.Range(0, 4).Select(i => (new object?[] { i, 1, 0 }, 1L)));
+            q.Step();
+            Assert.Equal("(2,1)*1 (3,1)*1 (4,1)*1 (5,1)*1", TrampolineHarness.Show(q.Current));
+        }
+    }
+
+    /// <summary>With inputs that may be less than nothing nothing is shared: a row that finds two entries which make up for each other has
+    /// found something for one of the branches and nothing for the other.</summary>
+    [Fact]
+    public void SignedInputs_ShareNothing()
+    {
+        SignedInputsMode.Enabled = true;
+        try
+        {
+            var plan = TrampolineHarness.Resolve("""
+                WITH TRAMPOLINE w(b, n, x, y) BRANCH(b) AS (
+                  SELECT 1 + id % 2, 1, x, y FROM t
+                  BRANCH 1: SELECT 0, w.n, f.k, 1 FROM w LEFT JOIN f ON f.k = w.x
+                  BRANCH 2: SELECT 0, 5, f.k, 1 FROM w LEFT JOIN f ON f.k = w.y)
+                SELECT n, x, y FROM w
+                """);
+            Assert.Equal(2, Lookups(plan, true));
+            var q = PlanToCircuit.Compile(plan);
+            q.Table("t").Push([([0, 1, 2], 1), ([1, 1, 2], 1)]);
+            q.Table("f").Push([([1, 5], 1), ([1, 6], -1)]);
+            q.Step();
+            Assert.Equal("(5,NULL,1)*1", TrampolineHarness.Show(q.Current));
+        }
+        finally
+        {
+            SignedInputsMode.Reset();
+        }
+    }
+
+    /// <summary>A recursion in a branch reads what a lookup finds before the query around it does.</summary>
+    [Fact]
+    public void ARecursionOverWhatIsFound_IsCompiled()
+    {
+        var q = PlanToCircuit.Compile(TrampolineHarness.Resolve("""
+            WITH TRAMPOLINE w(b, x) BRANCH(b) AS (
+              SELECT 1, x FROM t
+              BRANCH 1: WITH c AS (SELECT e.dst AS d FROM w JOIN e ON w.x = e.src)
+                        SELECT 0, e.dst FROM (WITH RECURSIVE p(d) AS (SELECT d FROM c UNION SELECT p.d FROM p WHERE p.d < 0) SELECT * FROM p) q JOIN e ON q.d = e.src
+                        UNION ALL SELECT 0, c.d FROM c)
+            SELECT x FROM w
+            """));
+        q.Table("t").Insert(0, 1, 2);
+        q.Table("e").Push([([1, 2], 1), ([2, 3], 1)]);
+        q.Step();
+        Assert.Equal("(2)*1 (3)*1", TrampolineHarness.Show(q.Current));
+    }
+
+    /// <summary>What changes in a table and none of the readers sees sends nothing round, and what one of them sees only its rows.</summary>
+    [Theory]
+    [InlineData("t", "c.x < (SELECT MAX(id) FROM t)", "c.x < (SELECT MAX(id) FROM t)", 0)]
+    [InlineData("f", "c.m > 2", "TRUE", 0)]
+    [InlineData("f", "c.m > 6", "TRUE", 1)]
+    [InlineData("f", "c.m <> 1", "c.m > 6", 1)]
+    public void AChange_GoesRoundForThoseWhoSeeIt(string changed, string first, string second, int rows)
+    {
+        const string C = "(SELECT n, x, (SELECT MAX(v) FROM f WHERE f.k = w.x) AS m FROM w) c";
+        var plan = TrampolineHarness.Resolve($"""
+            WITH TRAMPOLINE w(b, n, x) BRANCH(b) AS (
+              SELECT 1, 1, src FROM e
+              BRANCH 1: SELECT 2, c.n, c.x + 1 FROM {C} WHERE {first} UNION ALL SELECT 2, c.n, c.x + 2 FROM {C} WHERE {second}
+              BRANCH 2: SELECT 0, n, x FROM w)
+            SELECT * FROM w
+            """);
+        var seen = "";
+        foreach (var shares in new[] { false, true })
+        {
+            var q = PlanToCircuit.Compile(plan, options: new CompileOptions { TrampolineSharesLookups = shares });
+            Insert(q, "t", 100, 0, 0);
+            q.Table("e").Push(Enumerable.Range(0, 10).Select(i => (new object?[] { i, 0 }, 1L)));
+            q.Table("f").Push(Enumerable.Range(0, 10).Select(i => (new object?[] { i, 5 }, 1L)));
+            q.Step();
+            q.Table(changed).Insert(changed == "t" ? [101, 0, 0] : [3, 9]);
+            q.Step();
+            seen += $"{shares} {q.Circuit.Operators.OfType<TrampolineOp>().Single().LastInFlight}; ";
+        }
+
+        Assert.Equal($"False {rows}; True {rows}; ", seen);
+    }
+
+    /// <summary>Two look the same rows up in one table, but only the one says what an earlier lookup found: if that changes, the other's
+    /// stay.</summary>
+    [Fact]
+    public void AChange_GoesRoundForTheOneOfTwoThatTellsIt()
+    {
+        const string C = "(SELECT n, x, (SELECT MAX(v) FROM f WHERE f.k = w.x) AS m FROM w) c JOIN e ON c.x = e.src";
+        var plan = TrampolineHarness.Resolve($"""
+            WITH TRAMPOLINE w(b, n, x, y) BRANCH(b) AS (
+              SELECT 1, 1, src, 0 FROM e
+              BRANCH 1: SELECT 2, c.n, c.x + e.dst, c.m FROM {C} UNION ALL SELECT 2, c.n, c.x + e.dst + 100, 7 FROM {C}
+              BRANCH 2: SELECT 0, n, x, y FROM w)
+            SELECT * FROM w
+            """);
+        foreach (var shares in new[] { false, true })
+        {
+            var q = PlanToCircuit.Compile(plan, options: new CompileOptions { TrampolineSharesLookups = shares });
+            q.Table("e").Push(Enumerable.Range(0, 10).Select(i => (new object?[] { i, 0 }, 1L)));
+            q.Table("f").Push(Enumerable.Range(0, 10).Select(i => (new object?[] { i, 5 }, 1L)));
+            q.Step();
+            q.Table("f").Insert(3, 9);
+            q.Step();
+            Assert.Equal("(2,1,3,5)*-1 (2,1,3,9)*1", TrampolineHarness.Show(q.Current));
+
+            // One that goes and one that comes, both of the first.
+            Assert.Equal((shares, 2), (shares, q.Circuit.Operators.OfType<TrampolineOp>().Single().LastInFlight));
+        }
+    }
+
+    /// <summary>The rows of two uses are read once if one of them has all the columns that are read. If neither has, they are not: there
+    /// would be a row for each pair of what the two read.</summary>
+    [Theory]
+    [InlineData("w.y", "w.n", true)]
+    [InlineData("w.y", "w.y + w.z", true)]
+    [InlineData("w.y", "w.z", false)]
+    public void TheSameRows_AreReadOnceIfOneTellsAll(string first, string second, bool once)
+    {
+        var plan = TrampolineHarness.Resolve($"""
+            WITH TRAMPOLINE w(b, n, x, y, z) BRANCH(b) AS (
+              SELECT 1, 1, x, y, id FROM t
+              BRANCH 1: SELECT 0, w.n, e.dst, {first}, 0 FROM w JOIN e ON w.x = e.src UNION ALL SELECT 0, w.n, e.dst, 0, {second} FROM w JOIN e ON w.x = e.src)
+            SELECT * FROM w
+            """);
+        Assert.Equal(once, TheJoin(plan).Left is not UnionAllPlan);
+    }
+
+    /// <summary>Rows in flight go into a shared lookup as they are if the branch's number tells the uses apart and each reads the rest of
+    /// the row: with less there would be more rows than one that it cannot tell apart.</summary>
+    [Theory]
+    [InlineData("", "w.y", "w.x = e.src", true)]
+    [InlineData("WHERE w.n > 0", "w.y", "w.x = e.src WHERE w.y > 1", true)]
+    [InlineData("", "7", "w.x = e.src", false)]
+    [InlineData("", "7", "w.x = e.src WHERE w.y > 1", false)]
+    [InlineData("", "w.x", "w.y = e.src", false)]
+    [InlineData("WHERE w.n > 0 UNION ALL SELECT 2, w.n, w.y, e.dst FROM w JOIN e ON w.x = e.src WHERE w.n < 0", "w.y", "w.x = e.src", false)]
+    public void TheWholeRow_GoesInAsItIs(string first, string read, string second, bool asItIs)
+    {
+        var plan = TrampolineHarness.Resolve($"""
+            WITH TRAMPOLINE w(b, n, x, y) BRANCH(b) AS (
+              SELECT 1 + id % 2, 1, x, y FROM t
+              BRANCH 1: SELECT 2, w.n - 1, w.y, e.dst FROM w JOIN e ON w.x = e.src {first}
+              BRANCH 2: SELECT 0, w.n, e.dst, {read} FROM w JOIN e ON {second})
+            SELECT * FROM w
+            """);
+        var rows = Assert.IsType<UnionAllPlan>(TheJoin(plan).Left).Branches;
+        Assert.Equal((asItIs, true), (rows.All(r => r is FilterPlan), rows.All(r => r is FilterPlan) || rows.All(r => r is ProjectPlan)));
+    }
+
+    // The one join that a trampoline is left with.
+    private static JoinPlan TheJoin(LogicalPlan plan)
+    {
+        var joins = new HashSet<LogicalPlan>(ReferenceEqualityComparer.Instance);
+        new PlanToCircuit.TrampolineProgram(Assert.Single(TrampolineHarness.Loops(plan)), CompileOptions.Default).Optimized().ForEach(Find);
+        return Assert.IsType<JoinPlan>(Assert.Single(joins));
+
+        void Find(LogicalPlan p)
+        {
+            if (p is JoinPlan)
+            {
+                joins.Add(p);
+            }
+
+            if (p is CteScanPlan c)
+            {
+                Find(c.Cte.Plan);
+            }
+
+            PlanToCircuit.ForEachChild(p, Find);
+        }
+    }
+
+    private static void Insert(CompiledQuery q, string table, params object?[] row)
+    {
+        if (q.Inputs.ContainsKey(table))
+        {
+            q.Table(table).Insert(row);
+        }
     }
 
     /// <summary>Random programs, also in others: sharing never makes a lookup more, and often some fewer.</summary>

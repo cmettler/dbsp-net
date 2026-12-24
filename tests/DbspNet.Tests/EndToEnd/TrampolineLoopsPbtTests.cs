@@ -22,6 +22,19 @@ public class TrampolineLoopsPbtTests
             """
         },
         {
+            // What a branch finds is read by a trampoline of its own, and by what is around that.
+            "trampoline-over-what-a-branch-finds",
+            """
+            WITH TRAMPOLINE w(b INTEGER, x INTEGER) BRANCH(b) AS (
+              SELECT 1, x FROM t
+              BRANCH 1: WITH c AS (SELECT e.dst AS d FROM w JOIN e ON w.x = e.src)
+                        SELECT 0, e.dst FROM (WITH TRAMPOLINE p(b INTEGER, d INTEGER) BRANCH(b) AS (SELECT 1, d FROM c BRANCH 1: SELECT 0, p.d FROM p) SELECT d FROM p) q
+                          JOIN e ON q.d = e.src
+                        UNION ALL SELECT 0, c.d FROM c)
+            SELECT * FROM w
+            """
+        },
+        {
             // Every way is a row of its own.
             "recursion-that-counts",
             """

@@ -10,18 +10,22 @@ using DbspNet.Core.Operators.Stateful.Blocks;
 namespace DbspNet.Core.Operators.Trampoline;
 
 /// <summary>What a lookup gives for a row: a row for each entry of the table that matches it, or, if none does, one for that.
-/// Each is null where a filter behind the lookup drops it.</summary>
+/// Who reads it does so along ways, by numbers from 0, and each makes something of its own of what is found; null where a filter
+/// drops it.</summary>
 internal interface ITrampolineLookup<TKey, TRow, TEntry, TOut>
     where TOut : class
 {
+    /// <summary>The ways that what is found for <paramref name="row"/> goes.</summary>
+    int[] WaysOf(TRow row);
+
     /// <summary>Whether <paramref name="entry"/>, which is under the row's key, matches it.</summary>
     bool Matches(TRow row, TEntry entry);
 
-    /// <summary>What <paramref name="row"/> gives for an entry that matches.</summary>
-    TOut? Found(TRow row, TEntry entry);
+    /// <summary>What <paramref name="row"/> gives, on a <paramref name="way"/> of its, for an entry that matches.</summary>
+    TOut? Found(int way, TRow row, TEntry entry);
 
-    /// <summary>What it gives when none does.</summary>
-    TOut? NotFound(TRow row);
+    /// <summary>What it gives there when none does.</summary>
+    TOut? NotFound(int way, TRow row);
 
     /// <summary>Whether <paramref name="error"/> comes of the values looked at, so that it is none if they never meet.</summary>
     bool IsOfTheData(Exception error);
@@ -42,6 +46,10 @@ internal interface ITrampolineLookup<TKey, TRow, TEntry, TOut>
 /// second waits.
 /// </para>
 /// <para>
+/// Each reader compares for itself, what it makes of a row before and after: a change that one of them does not see is none for it,
+/// though others see it. So each has an output of its own.
+/// </para>
+/// <para>
 /// State: the rows and the table, each by the key, as a join has them. What is held from phase to phase is empty between steps, so it
 /// is in no checkpoint.
 /// </para>
@@ -57,7 +65,6 @@ internal sealed class TrampolineLookupOp<TKey, TRow, TEntry, TOut> : IOperator, 
 
     private readonly Stream<IndexedZSet<TKey, TRow, Z64>> _rowsIn;
     private readonly Stream<IndexedZSet<TKey, TEntry, Z64>> _tableIn;
-    private readonly Stream<ZSet<TOut, Z64>> _output;
     private readonly ITrampolineLookup<TKey, TRow, TEntry, TOut> _lookup;
     private readonly TrampolinePhase _phase;
     private readonly IGroupTrace<TKey, TRow, Z64> _rows;
@@ -66,20 +73,24 @@ internal sealed class TrampolineLookupOp<TKey, TRow, TEntry, TOut> : IOperator, 
     private readonly IIndexedZSetTraceCodec<TKey, TEntry, Z64>? _tableCodec;
     private readonly NetRows _difference = new();
 
+    // Where each way leads, and per output what it gives in this tick, once there is something, and the size of that in the last.
+    private readonly List<int> _outputOf = [];
+    private readonly List<Output> _outputs = [];
+
     // During the first phase of a step in which the table changes: the change, which is not yet in the table, what the rows that
     // are here will give more, and the keys at which an error may be one of a row that is about to go.
     private readonly HashSet<TKey> _unsure = [];
 
     // The entry that last matched a row of the key at hand (AnyOtherMatches), if there is one.
     private readonly List<TEntry> _matched = new(1);
+
+    // What the row at hand meets (Meet).
+    private readonly List<(TEntry Entry, long Times)> _met = [];
     private IndexedZSet<TKey, TEntry, Z64> _change = IndexedZSet<TKey, TEntry, Z64>.Empty;
-    private ZSetBuilder<TOut, Z64>? _later;
-    private int _lastOutputSize;
 
     public TrampolineLookupOp(
         Stream<IndexedZSet<TKey, TRow, Z64>> rowsIn,
         Stream<IndexedZSet<TKey, TEntry, Z64>> tableIn,
-        Stream<ZSet<TOut, Z64>> output,
         ITrampolineLookup<TKey, TRow, TEntry, TOut> lookup,
         TrampolinePhase phase,
         IGroupTrace<TKey, TRow, Z64> rows,
@@ -89,13 +100,25 @@ internal sealed class TrampolineLookupOp<TKey, TRow, TEntry, TOut> : IOperator, 
     {
         _rowsIn = rowsIn;
         _tableIn = tableIn;
-        _output = output;
         _lookup = lookup;
         _phase = phase;
         _rows = rows;
         _table = table;
         _rowsCodec = rowsCodec;
         _tableCodec = tableCodec;
+    }
+
+    /// <summary>One more reader: <paramref name="ways"/> more, which lead to one output. Added while the circuit is built, before the
+    /// operators that read it.</summary>
+    public Stream<ZSet<TOut, Z64>> Read(int ways)
+    {
+        for (var i = 0; i < ways; i++)
+        {
+            _outputOf.Add(_outputs.Count);
+        }
+
+        _outputs.Add(new Output());
+        return _outputs[^1].Stream;
     }
 
     /// <summary>Whether both traces are held as blocks.</summary>
@@ -121,41 +144,34 @@ internal sealed class TrampolineLookupOp<TKey, TRow, TEntry, TOut> : IOperator, 
         {
             _rows.Idle();
             _table.Idle();
-            _lastOutputSize = 0;
-            _output.SetCurrent(ZSet<TOut, Z64>.Empty);
+            Give();
             return;
         }
 
-        ZSetBuilder<TOut, Z64> output;
         if (isSecond)
         {
-            output = _later!;
             CheckUnsure();
             _table.Integrate(_change);
             _change = IndexedZSet<TKey, TEntry, Z64>.Empty;
-            _later = null;
+            foreach (var output in _outputs)
+            {
+                (output.Now, output.Later) = (output.Later, null);
+            }
         }
         else
         {
-            output = DeltaSpill.For<TOut, Z64>(_output.DeltaFormat, _lastOutputSize);
-            if (!change.IsEmpty)
+            foreach (var (key, entries) in change)
             {
-                _later = DeltaSpill.For<TOut, Z64>(_output.DeltaFormat, 0);
-                foreach (var (key, entries) in change)
-                {
-                    Revise(output, key, entries);
-                }
+                Revise(key, entries);
             }
         }
 
         foreach (var (key, group) in rows)
         {
-            Look(output, key, group);
+            Look(key, group);
         }
 
-        var result = output.Build();
-        _lastOutputSize = result.Count;
-        _output.SetCurrent(result);
+        Give();
         _rows.Integrate(rows);
         if (!isSecond)
         {
@@ -163,32 +179,59 @@ internal sealed class TrampolineLookupOp<TKey, TRow, TEntry, TOut> : IOperator, 
         }
     }
 
+    private void Give()
+    {
+        foreach (var output in _outputs)
+        {
+            var result = output.Now?.Build() ?? ZSet<TOut, Z64>.Empty;
+            (output.Now, output.Size) = (null, result.Count);
+            output.Stream.SetCurrent(result);
+        }
+    }
+
+    private ZSetBuilder<TOut, Z64> Now(int way)
+    {
+        var output = _outputs[_outputOf[way]];
+        return output.Now ??= DeltaSpill.For<TOut, Z64>(output.Stream.DeltaFormat, output.Size, _outputs.Count);
+    }
+
+    private ZSetBuilder<TOut, Z64> Later(int way)
+    {
+        var output = _outputs[_outputOf[way]];
+        return output.Later ??= DeltaSpill.For<TOut, Z64>(output.Stream.DeltaFormat, 0, _outputs.Count);
+    }
+
     // What the rows that are here give less and will give more, now that the entries of their key change. A row that went in an
     // earlier step may still be there twice, once taken back; both give the same, also if that is an error.
-    private void Revise(ZSetBuilder<TOut, Z64> output, TKey key, ZSet<TEntry, Z64> change)
+    private void Revise(TKey key, ZSet<TEntry, Z64> change)
     {
         ZSet<TEntry, Z64>? old = null;
         _matched.Clear();
         foreach (var (row, weight) in _rows.EntriesFor(key))
         {
             old ??= _table.GroupFor(key);
-            Split(output, key, row, weight, old, change);
+            Split(key, row, weight, _lookup.WaysOf(row), old, change);
         }
     }
 
-    private void Split(ZSetBuilder<TOut, Z64> output, TKey key, TRow row, Z64 weight, ZSet<TEntry, Z64> old, ZSet<TEntry, Z64> change)
+    private void Split(TKey key, TRow row, Z64 weight, int[] ways, ZSet<TEntry, Z64> old, ZSet<TEntry, Z64> change)
     {
-        if (Compare(row, old, change) is not null)
+        var (none, error) = Meet(row, old, change);
+        foreach (var way in ways)
         {
-            _unsure.Add(key);
+            error = Compare(way, row, none) ?? error;
+            foreach (var (given, difference) in _difference.Rows)
+            {
+                if (difference != 0)
+                {
+                    (difference < 0 ? Now(way) : Later(way)).AddProduct(given, weight, new Z64(difference));
+                }
+            }
         }
 
-        foreach (var (given, difference) in _difference.Rows)
+        if (error is not null)
         {
-            if (difference != 0)
-            {
-                (difference < 0 ? output : _later!).AddProduct(given, weight, new Z64(difference));
-            }
+            _unsure.Add(key);
         }
     }
 
@@ -202,7 +245,13 @@ internal sealed class TrampolineLookupOp<TKey, TRow, TEntry, TOut> : IOperator, 
             Dictionary<TRow, (Int128 Weight, Exception Error)>? errors = null;
             foreach (var (row, weight) in _rows.EntriesFor(key))
             {
-                if (Compare(row, old, change) is { } error)
+                var (none, error) = Meet(row, old, change);
+                foreach (var way in _lookup.WaysOf(row))
+                {
+                    error ??= Compare(way, row, none);
+                }
+
+                if (error is not null)
                 {
                     errors ??= [];
                     errors[row] = errors.TryGetValue(row, out var held) ? (held.Weight + weight.Value, held.Error) : (weight.Value, error);
@@ -222,47 +271,55 @@ internal sealed class TrampolineLookupOp<TKey, TRow, TEntry, TOut> : IOperator, 
     }
 
     // What rows that arrive give. While the table's change is held, that is what they give before it and after.
-    private void Look(ZSetBuilder<TOut, Z64> output, TKey key, ZSet<TRow, Z64> rows)
+    private void Look(TKey key, ZSet<TRow, Z64> rows)
     {
         var entries = _table.GroupFor(key);
         var change = _change.IsEmpty ? ZSet<TEntry, Z64>.Empty : _change.GroupFor(key);
         _matched.Clear();
         foreach (var (row, weight) in rows)
         {
+            var ways = _lookup.WaysOf(row);
             var isFound = false;
             foreach (var (entry, times) in entries)
             {
                 if (_lookup.Matches(row, entry))
                 {
                     isFound = true;
-                    if (_lookup.Found(row, entry) is { } found)
+                    foreach (var way in ways)
                     {
-                        output.AddProduct(found, weight, times);
+                        if (_lookup.Found(way, row, entry) is { } found)
+                        {
+                            Now(way).AddProduct(found, weight, times);
+                        }
                     }
                 }
             }
 
-            if (!isFound && _lookup.NotFound(row) is { } notFound)
+            if (!isFound)
             {
-                output.Add(notFound, weight);
+                foreach (var way in ways)
+                {
+                    if (_lookup.NotFound(way, row) is { } notFound)
+                    {
+                        Now(way).Add(notFound, weight);
+                    }
+                }
             }
 
             if (!change.IsEmpty)
             {
-                Split(output, key, row, weight, entries, change);
+                Split(key, row, weight, ways, entries, change);
             }
         }
     }
 
-    // _difference: what the row gives over `old` + `change` less what it gives over `old`; and an error that the row makes with
-    // what is new. The row may be about to go and never meet it, so then it is taken to give as little as it can: nothing for that
-    // entry, and nothing for having found none.
-    private Exception? Compare(TRow row, ZSet<TEntry, Z64> old, ZSet<TEntry, Z64> change)
+    // What a row meets on any way: _met, the entries that match it, of those that change; how much more often than over `old` it finds
+    // none over `old` + `change`; and an error that it makes with what is new. The row may be about to go and never meet it, so then it
+    // is taken to give as little as it can: nothing for that entry, and nothing for having found none.
+    private (int None, Exception? Error) Meet(TRow row, ZSet<TEntry, Z64> old, ZSet<TEntry, Z64> change)
     {
         Exception? error = null;
-        _difference.Clear();
-
-        // Whether an entry that changes matches the row: before, and after.
+        _met.Clear();
         var (was, isFound) = (false, false);
         foreach (var (entry, times) in change)
         {
@@ -273,10 +330,7 @@ internal sealed class TrampolineLookupOp<TKey, TRow, TEntry, TOut> : IOperator, 
                     var before = old.WeightOf(entry);
                     was |= before.Value != 0;
                     isFound |= (before + times).Value != 0;
-                    if (_lookup.Found(row, entry) is { } found)
-                    {
-                        _difference.Add(found, times.Value);
-                    }
+                    _met.Add((entry, times.Value));
                 }
             }
             catch (Exception e) when (_lookup.IsOfTheData(e))
@@ -290,19 +344,39 @@ internal sealed class TrampolineLookupOp<TKey, TRow, TEntry, TOut> : IOperator, 
         // all the time.
         if (was == isFound)
         {
-            return error;
+            return (0, error);
         }
 
         try
         {
-            if (!AnyOtherMatches(row, old, change) && _lookup.NotFound(row) is { } notFound)
-            {
-                _difference.Add(notFound, isFound ? -1 : 1);
-            }
+            return (AnyOtherMatches(row, old, change) ? 0 : isFound ? -1 : 1, error);
         }
         catch (Exception e) when (_lookup.IsOfTheData(e))
         {
-            error ??= e;
+            return (0, error ?? e);
+        }
+    }
+
+    // _difference: what the row gives on a way over `old` + `change` less what it gives over `old`, by what it meets there; and an error
+    // that it makes of it, which gives nothing.
+    private Exception? Compare(int way, TRow row, int none)
+    {
+        Exception? error = null;
+        _difference.Clear();
+        for (var i = none == 0 ? 0 : -1; i < _met.Count; i++)
+        {
+            try
+            {
+                var (given, times) = i < 0 ? (_lookup.NotFound(way, row), none) : (_lookup.Found(way, row, _met[i].Entry), _met[i].Times);
+                if (given is not null)
+                {
+                    _difference.Add(given, times);
+                }
+            }
+            catch (Exception e) when (_lookup.IsOfTheData(e))
+            {
+                error ??= e;
+            }
         }
 
         return error;
@@ -360,11 +434,23 @@ internal sealed class TrampolineLookupOp<TKey, TRow, TEntry, TOut> : IOperator, 
 
     public MemoryEstimate Memory => _rows.Memory + _table.Memory;
 
-    public long LastOutputRows => _output.LastCount;
+    public long LastOutputRows => _outputs.Sum(o => (long)o.Stream.LastCount);
 
     public long? GcFrontier => null;
 
     public long GcDroppedTotal => 0;
+
+    private sealed class Output
+    {
+        public Stream<ZSet<TOut, Z64>> Stream { get; } = new(ZSet<TOut, Z64>.Empty);
+
+        /// <summary>What the tick gives, and, during a step's first phase, what the second will.</summary>
+        public ZSetBuilder<TOut, Z64>? Now { get; set; }
+
+        public ZSetBuilder<TOut, Z64>? Later { get; set; }
+
+        public int Size { get; set; }
+    }
 
     /// <summary>A few rows and how often each is there, summed. Mostly there are two, so they are compared, not hashed.</summary>
     private sealed class NetRows

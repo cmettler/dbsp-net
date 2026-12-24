@@ -14,13 +14,18 @@ namespace DbspNet.Tests.EndToEnd;
 /// <param name="r">What decides.</param>
 /// <param name="errors">Whether it divides by what may be zero.</param>
 /// <param name="cyclic">Whether rows go on until a lookup says that they end. Else each has a number of rounds.</param>
-internal sealed class TrampolineShape(Random r, bool errors, bool cyclic)
+/// <param name="alike">Whether most joins look in one table by one column, so that branches can share them.</param>
+/// <param name="groups">Whether some branches aggregate, each for itself.</param>
+internal sealed class TrampolineShape(Random r, bool errors, bool cyclic, bool alike = false, bool groups = false)
 {
     /// <summary>A table beside those of <see cref="TrampolineHarness"/>, of the other types.</summary>
     public const string G = "CREATE TABLE g (k BIGINT, d DECIMAL(6,2), s VARCHAR, r DOUBLE)";
 
     private int _alias;
     private int _depth;
+    private string _text = "";
+    private int? _table;
+    private string? _kind;
 
     private string New() => "q" + _alias++;
 
@@ -34,7 +39,7 @@ internal sealed class TrampolineShape(Random r, bool errors, bool cyclic)
     /// <summary>The program.</summary>
     public string Build()
     {
-        var branches = Pick(1, 1, 2, 2, 3);
+        var branches = alike ? Pick(2, 3, 3, 4) : Pick(1, 1, 2, 2, 3);
         var sb = new StringBuilder("WITH TRAMPOLINE w(b INTEGER, n INTEGER, x INTEGER, y INTEGER, s VARCHAR, r DOUBLE) BRANCH(b) AS (\n  ");
         var rounds = cyclic ? 0 : Pick(1, 2, 3);
         var text = Pick("CAST(x AS VARCHAR)", "CASE WHEN y > 1 THEN 'a' END", "'b'");
@@ -44,8 +49,11 @@ internal sealed class TrampolineShape(Random r, bool errors, bool cyclic)
             sb.Append(CultureInfo.InvariantCulture, $"\n  BRANCH {i}: {Branch(branches)}");
         }
 
-        return sb.Append(")\nSELECT * FROM w").ToString();
+        return _text = sb.Append(")\nSELECT * FROM w").ToString();
     }
+
+    /// <summary>The program that was built.</summary>
+    public override string ToString() => _text;
 
     /// <summary><paramref name="sql"/> in another query, or in a branch of another trampoline.</summary>
     public string Within(string sql) => r.Next(9) switch
@@ -132,6 +140,14 @@ internal sealed class TrampolineShape(Random r, bool errors, bool cyclic)
                 $"{Pick("'c'", $"{name}.s")}, 0.5 FROM {source}{(where.Length == 0 ? " WHERE " : where + " AND ")}{on}";
         }
 
+        if (groups && Chance(50))
+        {
+            var (key, value) = (Int(scope, simple: true), Int(scope, simple: true));
+            return $"SELECT CASE WHEN {name}.n > 0 THEN {r.Next(1, branches + 1)} ELSE 0 END, {name}.n - 1, {key}, " +
+                $"CAST({Pick("COUNT(*)", $"COUNT({value})", $"MIN({value})", $"MAX({value})", $"SUM({value})")} AS INTEGER) % 7, MIN({Str(scope)}), MAX({Dbl(scope)}) " +
+                $"FROM {source}{where} GROUP BY {name}.n, {key}";
+        }
+
         var label = branches == 1 || Chance(50) ? r.Next(1, branches + 1).ToString(CultureInfo.InvariantCulture)
             : $"CASE WHEN {Bool(scope)} THEN {r.Next(1, branches + 1)} ELSE {r.Next(0, branches + 1)} END";
         return $"SELECT CASE WHEN {name}.n > 0 THEN {label} ELSE 0 END, {name}.n - 1, {Int(scope)}, {Int(scope)}, {Str(scope)}, {Dbl(scope)} FROM {source}{where}";
@@ -141,7 +157,13 @@ internal sealed class TrampolineShape(Random r, bool errors, bool cyclic)
     {
         var a = New();
         Scope Two(string k, string v) => new([$"{a}.{k}", $"{a}.{v}"], [], [], []);
-        return r.Next(11) switch
+        var which = r.Next(11);
+        if (alike && Chance(85))
+        {
+            which = _table ??= which;
+        }
+
+        return which switch
         {
             0 or 1 => ($"f {a}", Two("k", "v")),
             2 or 3 => ($"e {a}", Two("src", "dst")),
@@ -182,6 +204,11 @@ internal sealed class TrampolineShape(Random r, bool errors, bool cyclic)
 
                 var (table, has) = Table();
                 var kind = Pick("JOIN", "LEFT JOIN", "LEFT JOIN", "LEFT JOIN");
+                if (alike && Chance(85))
+                {
+                    kind = _kind ??= Pick("JOIN", "LEFT JOIN");
+                }
+
                 var condition = On(scope, has);
                 sb.Append(CultureInfo.InvariantCulture, $" {kind} {table} ON {condition}");
                 Add(scope, has);
@@ -210,6 +237,12 @@ internal sealed class TrampolineShape(Random r, bool errors, bool cyclic)
     {
         var parts = new List<string>();
         var keys = Pick(0, 1, 1, 1, 1, 2);
+        if (alike && Chance(75))
+        {
+            keys = 0;
+            parts.Add($"{(table.Ints.Count > 0 ? table.Ints[0] : table.Wide[0])} = {Int(rows, simple: true)}");
+        }
+
         for (var i = 0; i < keys; i++)
         {
             var eq = Pick("=", "=", "=", "IS NOT DISTINCT FROM");
@@ -228,7 +261,7 @@ internal sealed class TrampolineShape(Random r, bool errors, bool cyclic)
             }
         }
 
-        if (keys == 0 || Chance(35))
+        if (parts.Count == 0 || Chance(35))
         {
             var i = table.Ints.Count > 0 ? Pick([.. table.Ints]) : Pick([.. table.Wide]);
             parts.Add(r.Next(errors ? 6 : 5) switch

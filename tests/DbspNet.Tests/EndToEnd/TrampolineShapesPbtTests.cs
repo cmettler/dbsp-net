@@ -19,9 +19,8 @@ using DbspNet.Tests.Sql;
 namespace DbspNet.Tests.EndToEnd;
 
 /// <summary>
-/// Random trampolines (<see cref="TrampolineShape"/>) over random steps of inserts and deletes. Those without rounds, on one
-/// worker and on several, a few rows a tick, with deltas spilled, and from checkpoints, give what the batch evaluation of the
-/// same program by rounds gives.
+/// Random trampolines (<see cref="TrampolineShape"/>) over random steps of inserts and deletes. On one worker and on several, a few
+/// rows a tick, with deltas spilled, and from checkpoints, they give what the batch evaluation of the same program by rounds gives.
 /// </summary>
 [Trait("Category", OracleDepth.Category)]
 public class TrampolineShapesPbtTests
@@ -31,7 +30,7 @@ public class TrampolineShapesPbtTests
     /// <summary>What one kind of test has met, to say that it was not nothing.</summary>
     private sealed class Counts
     {
-        public int Linear, Lookups, Steps, Failing, Restores;
+        public int Programs, Lookups, Steps, Failing, Restores;
     }
 
     private readonly record struct Change(string Table, object?[] Row, long Weight)
@@ -44,8 +43,16 @@ public class TrampolineShapesPbtTests
     public void ByNumber()
     {
         var counts = Sample(400, r => new TrampolineShape(r, errors: false, cyclic: false).Build());
-        Assert.True(counts.Lookups > counts.Linear && counts.Steps > 2 * counts.Linear, $"{counts.Lookups} lookups and {counts.Steps} steps of {counts.Linear}");
+        Assert.True(counts.Lookups > counts.Programs && counts.Steps > 2 * counts.Programs, $"{counts.Lookups} lookups and {counts.Steps} steps of {counts.Programs}");
     }
+
+    /// <summary>Most branches look in one table by one column.</summary>
+    [Fact]
+    public void Alike() => Sample(400, r => new TrampolineShape(r, errors: false, cyclic: false, alike: true).Build());
+
+    /// <summary>The same where branches aggregate what they find, round by round.</summary>
+    [Fact]
+    public void AlikeInRounds() => Sample(400, r => new TrampolineShape(r, errors: false, cyclic: false, alike: true, groups: true).Build(), staged: true);
 
     /// <summary>What is divided by is zero at times: a step fails only if the evaluation of what is there after it does.</summary>
     [Fact]
@@ -73,20 +80,66 @@ public class TrampolineShapesPbtTests
     {
         var counts = new Counts();
         Gen.Int.Sample(seed => CheckRestored(seed, counts), iter: OracleDepth.Iterations(400));
-        Assert.True(counts.Restores > counts.Linear / 2, $"{counts.Restores} restores of {counts.Linear}");
+        Assert.True(counts.Restores > counts.Programs / 2, $"{counts.Restores} restores of {counts.Programs}");
     }
 
-    private static Counts Sample(long full, Func<Random, string> build, bool errors = false, bool cyclic = false)
+    /// <summary>That branches share a lookup sends no row round that would not go round if each had its own
+    /// (docs/design-trampoline.md, One lookup for all branches).</summary>
+    [Fact]
+    public void Shared_NoMoreRowsGoRound()
+    {
+        var (programs, share) = (0, 0);
+        Gen.Int.Sample(
+            seed =>
+            {
+                var r = new Random(seed);
+                var shape = new TrampolineShape(r, errors: false, cyclic: false, alike: r.Next(4) > 0, groups: r.Next(4) == 0);
+                var plan = TrampolineHarness.Resolve(shape.Build(), rounds: r.Next(4) == 0, TrampolineShape.G);
+                var (apart, shared) = (Compiled(false), Compiled(true));
+                if (!apart.Circuit.Operators.OfType<TrampolineOp>().Any())
+                {
+                    // It looks nothing up, and its rows run on their own.
+                    return;
+                }
+
+                Interlocked.Increment(ref programs);
+                Interlocked.Add(ref share, Of(apart).Circuit.Operators.Count == Of(shared).Circuit.Operators.Count ? 0 : 1);
+                foreach (var step in Steps(r))
+                {
+                    foreach (var q in new[] { apart, shared })
+                    {
+                        foreach (var (table, row, weight) in step.Where(c => q.Inputs.ContainsKey(c.Table)))
+                        {
+                            q.Table(table).Push([(row, weight)]);
+                        }
+
+                        q.Step();
+                    }
+
+                    var (a, b) = (Of(apart), Of(shared));
+                    Assert.True(
+                        b.LastTicks <= a.LastTicks && b.LastInFlight <= a.LastInFlight,
+                        $"{b.LastTicks} ticks instead of {a.LastTicks}, {b.LastInFlight} rows instead of {a.LastInFlight}, after {string.Join(" ", step)}\n{shape}");
+                }
+
+                CompiledQuery Compiled(bool shares) => PlanToCircuit.Compile(plan, options: new CompileOptions { TrampolineSharesLookups = shares });
+                static TrampolineOp Of(CompiledQuery q) => q.Circuit.Operators.OfType<TrampolineOp>().Single();
+            },
+            iter: OracleDepth.Iterations(1200));
+        Assert.True(share * 3 > programs, $"{share} of {programs} programs share");
+    }
+
+    private static Counts Sample(long full, Func<Random, string> build, bool errors = false, bool cyclic = false, bool staged = false)
     {
         var counts = new Counts();
         Gen.Int.Sample(
             seed =>
             {
                 var r = new Random(seed);
-                Check(build(r), Steps(r, cyclic), errors, cyclic, counts);
+                Check(build(r), Steps(r, cyclic), errors, cyclic, staged, counts);
             },
             iter: OracleDepth.Iterations(full));
-        Assert.True(counts.Linear * 3 > OracleDepth.Iterations(full), $"only {counts.Linear} without rounds");
+        Assert.True(counts.Programs * 3 > OracleDepth.Iterations(full), $"only {counts.Programs} {(staged ? "in" : "without")} rounds");
         return counts;
     }
 
@@ -209,15 +262,15 @@ public class TrampolineShapesPbtTests
         public void Dispose() => _many?.Dispose();
     }
 
-    private static void Check(string sql, List<Change>[] steps, bool errors, bool cyclic, Counts counts)
+    private static void Check(string sql, List<Change>[] steps, bool errors, bool cyclic, bool staged, Counts counts)
     {
         var plan = TrampolineHarness.Resolve(sql, false, TrampolineShape.G);
-        if (TrampolineHarness.Loops(plan).All(l => l.Trampoline!.Staged))
+        if (TrampolineHarness.Loops(plan).All(l => l.Trampoline!.Staged) != staged)
         {
             return;
         }
 
-        Interlocked.Increment(ref counts.Linear);
+        Interlocked.Increment(ref counts.Programs);
         var rounds = TrampolineHarness.Resolve(sql, true, TrampolineShape.G);
         var tables = Names.ToDictionary(n => n, _ => ZSet<StructuralRow, Z64>.Empty, StringComparer.Ordinal);
         var taken = new List<(List<Change> Changes, string Expected)>();
@@ -401,16 +454,11 @@ public class TrampolineShapesPbtTests
     private static void CheckRestored(int seed, Counts counts)
     {
         var r = new Random(seed);
-        var shape = new TrampolineShape(r, errors: false, cyclic: false);
+        var shape = new TrampolineShape(r, errors: false, cyclic: false, alike: r.Next(2) == 0, groups: r.Next(3) == 0);
         var sql = shape.Build();
         if (r.Next(2) == 0)
         {
             sql = shape.Within(sql);
-        }
-
-        if (TrampolineHarness.Loops(TrampolineHarness.Resolve(sql, false, TrampolineShape.G)).All(l => l.Trampoline!.Staged))
-        {
-            return;
         }
 
         var rounds = TrampolineHarness.Resolve(sql, true, TrampolineShape.G);
@@ -435,7 +483,7 @@ public class TrampolineShapesPbtTests
             expected.Add(Show(result));
         }
 
-        Interlocked.Increment(ref counts.Linear);
+        Interlocked.Increment(ref counts.Programs);
         bool Either() => r.Next(2) == 0;
         var options = new CompileOptions
         {

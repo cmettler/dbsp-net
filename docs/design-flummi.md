@@ -125,16 +125,16 @@ row:
 
 | program | target | first step | one changed row | held |
 |---|---|---|---|---|
-| `f-collatz`: each number's steps to 1 | trampoline, runs | 43 ms | 13 µs | the results |
-| | mutual recursion | 3,624 ms | 435 µs | |
-| `f-climb`: each node to its root, a FORK over the parents | trampoline, linear | 353 ms | 96 µs | 39 MB |
-| | mutual recursion | 574 ms | 3,156 µs | 45 MB |
-| `f-let`: the same climb, the parent by `LET at = (SELECT …)` | trampoline, linear | 358 ms | 86 µs | 51 MB |
-| | mutual recursion | 757 ms | 6,850 µs | 77 MB |
-| `f-gather`: siblings that meet at a node are added up | trampoline, rounds | 218 ms | 188 µs | 47 MB |
-| | mutual recursion | 330 ms | 328 µs | 56 MB |
+| `f-collatz`: each number's steps to 1 | trampoline, runs | 45 ms | 13 µs | the results |
+| | mutual recursion | 3,484 ms | 404 µs | |
+| `f-climb`: each node to its root, a FORK over the parents | trampoline, linear | 305 ms | 82 µs | 39 MB |
+| | mutual recursion | 525 ms | 2,701 µs | 45 MB |
+| `f-let`: the same climb, the parent by `LET at = (SELECT …)` | trampoline, linear | 265 ms | 72 µs | 51 MB |
+| | mutual recursion | 599 ms | 4,744 µs | 77 MB |
+| `f-gather`: siblings that meet at a node are added up | trampoline, rounds | 197 ms | 170 µs | 47 MB |
+| | mutual recursion | 303 ms | 251 µs | 56 MB |
 
-Much the same loops written as trampolines by hand (`collatz`, `climb`) take 45 ms and 250 ms. How much the mutual
+Much the same loops written as trampolines by hand (`collatz`, `climb`) take 42 ms and 187 ms. How much the mutual
 recursion loses depends on how many rows are in flight and for how many rounds; where siblings meet and become one in
 every round, as in the last program, it loses least. It is not the round column that makes it so there: `f-collatz` and
 `f-climb` with such a column added take as long as without.

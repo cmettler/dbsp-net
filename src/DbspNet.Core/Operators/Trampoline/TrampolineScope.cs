@@ -24,6 +24,10 @@ internal sealed record TrampolineOptions
     /// <summary>The name errors give it.</summary>
     public string? Name { get; init; }
 
+    /// <summary>What it computes, in short: a checkpoint of a trampoline that computes something else does not fit, though its
+    /// state may look the same. Null without checkpoints.</summary>
+    public string? Program { get; init; }
+
     /// <summary>The error of a step that <see cref="MaxRounds"/> stops.</summary>
     internal InvalidOperationException DidNotEnd() => new(
         (Name is null ? "a trampoline" : $"trampoline '{Name}'")
@@ -117,7 +121,7 @@ internal sealed class TrampolineScope
         // A trampoline whose rows all stay where they are runs its ticks alone.
         var (driver, worker, _) = (exchanges > 0 ? builder.Shared((workers, abort) => new TrampolineDriver(workers, _options, abort)) : null)
             ?? (new TrampolineDriver(1, _options, builder.Abort), 0, default);
-        return new TrampolineOp(circuit, [.. _imports], [.. _variables], [.. _exports], _staged!.Value, Phase, driver, worker, exchanges);
+        return new TrampolineOp(circuit, [.. _imports], [.. _variables], [.. _exports], _staged!.Value, Phase, driver, worker, exchanges, _options.Program);
     }
 
     private InnerInput<TRow> Input<TRow>()

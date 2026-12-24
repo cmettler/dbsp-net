@@ -128,7 +128,7 @@ public static partial class PlanToCircuit
         // it against the global frontier), and so are temporal filters: the logical
         // clock is the same on every replica and the filter is per row
         // (docs/design-parallel-frontier.md).
-        if (!CanCompileParallel(plan))
+        if (!CanCompileParallel(plan, options))
         {
             return false;
         }
@@ -914,7 +914,7 @@ public static partial class PlanToCircuit
             }
 
             var optimized = DbspNet.Sql.Optimizer.PlanOptimizer.Optimize(viewQuery);
-            if (!CanCompileParallel(optimized))
+            if (!CanCompileParallel(optimized, options))
             {
                 return false;
             }
@@ -1262,8 +1262,8 @@ public static partial class PlanToCircuit
     /// Everything not explicitly handled — a recursive CTE, a trampoline aside — is
     /// refused so the caller falls back to the serial single circuit.
     /// </summary>
-    private static bool CanCompileParallel(LogicalPlan plan) =>
-        CollectParallelBlockers(plan, blockers: null, new Dictionary<object, bool>(ReferenceEqualityComparer.Instance));
+    private static bool CanCompileParallel(LogicalPlan plan, CompileOptions options) =>
+        CollectParallelBlockers(plan, options, blockers: null, new Dictionary<object, bool>(ReferenceEqualityComparer.Instance));
 
     /// <summary>
     /// Every construct in <paramref name="plan"/> (an optimized view plan) that keeps the
@@ -1271,19 +1271,19 @@ public static partial class PlanToCircuit
     /// same rules as <see cref="CanCompileParallel"/>, but it keeps walking past the first
     /// blocker, so a view's whole to-do list shows (the ivm-bench parallel census).
     /// </summary>
-    internal static IReadOnlyList<string> ParallelBlockers(LogicalPlan plan)
+    internal static IReadOnlyList<string> ParallelBlockers(LogicalPlan plan, CompileOptions? options = null)
     {
         var blockers = new List<string>();
-        CollectParallelBlockers(plan, blockers, new Dictionary<object, bool>(ReferenceEqualityComparer.Instance));
+        CollectParallelBlockers(plan, options ?? CompileOptions.Default, blockers, new Dictionary<object, bool>(ReferenceEqualityComparer.Instance));
         return blockers;
     }
 
     // With blockers == null this short-circuits on the first blocker (CanCompileParallel);
-    // with a list it records each blocker and keeps walking. `seen` holds the verdict of each CTE
+    // with a list it records each blocker and keeps walking. `seen` holds the verdict of each node, each CTE
     // and each recursive loop already walked: a CTE read twice is walked once, and a scan in a loop's
     // body that leads back into the loop stops there (2026-12-20; the walk used to go round the loop
     // until the stack overflowed).
-    private static bool CollectParallelBlockers(LogicalPlan plan, List<string>? blockers, Dictionary<object, bool> seen)
+    private static bool CollectParallelBlockers(LogicalPlan plan, CompileOptions options, List<string>? blockers, Dictionary<object, bool> seen)
     {
         bool Block(string why)
         {
@@ -1291,7 +1291,9 @@ public static partial class PlanToCircuit
             return false;
         }
 
-        bool Walk(LogicalPlan child) => CollectParallelBlockers(child, blockers, seen);
+        // A node that several read is walked for the first.
+        bool Walk(LogicalPlan child) =>
+            seen.TryGetValue(child, out var verdict) ? verdict : seen[child] = CollectParallelBlockers(child, options, blockers, seen);
 
         // The verdict of a CTE or loop walked before; one in progress (a cycle back into it) adds nothing.
         bool Once(object key, Func<bool> walk)
@@ -1369,7 +1371,7 @@ public static partial class PlanToCircuit
                     // (docs/design-trampoline.md, Scaling out).
                     if (r.Loop.Trampoline is not null)
                     {
-                        var program = new TrampolineProgram(r.Loop);
+                        var program = new TrampolineProgram(r.Loop, options);
                         return Then(true, [.. program.Imports.Select(i => i.Plan), .. program.Optimized()]);
                     }
 
@@ -1781,6 +1783,19 @@ public static partial class PlanToCircuit
         /// <see cref="Optimizer.PlanCse"/> shares them), from <see cref="SharedPlanNodes"/>.
         /// Null where not computed: a join then never folds its consumer's projection.</summary>
         public IReadOnlySet<LogicalPlan>? SharedPlans { get; init; }
+
+        /// <summary>Who reads each plan of a trampoline that tells them apart in one pass (<see cref="ReadersOf"/>); null in any
+        /// other circuit, where each looks at all the rows.</summary>
+        public IReadOnlyDictionary<LogicalPlan, List<LogicalPlan?>>? Readers { get; init; }
+
+        /// <summary>A union as chains (<see cref="ChainsOf"/>), so that each is collected once.</summary>
+        public Dictionary<LogicalPlan, List<LinearChain>> Unions { get; } = new(ReferenceEqualityComparer.Instance);
+
+        /// <summary>What several who read a plan are given each of their own.</summary>
+        public Dictionary<LogicalPlan, DispatchedPlan> Dispatches { get; } = new(ReferenceEqualityComparer.Instance);
+
+        /// <summary>The lookups of a trampoline without rounds, for who reads them.</summary>
+        public Dictionary<LogicalPlan, CompiledLookup> Lookups { get; } = new(ReferenceEqualityComparer.Instance);
 
         /// <summary>Optimized bodies of inlined CTEs, so each is optimized once.</summary>
         public Dictionary<CteRef, LogicalPlan> InlinedCteBodies { get; } = new();
@@ -2428,7 +2443,9 @@ public static partial class PlanToCircuit
     /// Counts references under <paramref name="root"/>: each scanned name, and each CTE
     /// (a CTE's body is walked once, at its first reference). Scans of a view in
     /// <paramref name="inlineViews"/> also count that view's body, which compiles in place.
-    /// Self-references of recursive CTEs are reported separately: never inlinable.
+    /// Self-references of recursive CTEs are reported separately: never inlinable. What is
+    /// under a node that several read counts for each of them, up to two: a count says whether
+    /// there is one reference or more, and the ways to a node can be exponentially many.
     /// </summary>
     internal static (Dictionary<string, int> Scans, Dictionary<CteRef, int> Ctes, HashSet<CteRef> Recursive)
         CountReferences(LogicalPlan root, IReadOnlyDictionary<string, LogicalPlan>? inlineViews = null)
@@ -2436,11 +2453,17 @@ public static partial class PlanToCircuit
         var scans = new Dictionary<string, int>(StringComparer.Ordinal);
         var ctes = new Dictionary<CteRef, int>();
         var recursive = new HashSet<CteRef>();
+        var visits = new Visits(2);
         Walk(root);
         return (scans, ctes, recursive);
 
         void Walk(LogicalPlan p)
         {
+            if (visits.AreEnough(p))
+            {
+                return;
+            }
+
             switch (p)
             {
                 case ScanPlan s:
@@ -2472,6 +2495,20 @@ public static partial class PlanToCircuit
                     ForEachChild(p, Walk);
                     break;
             }
+        }
+    }
+
+    /// <summary>How often a walk has come to each node of a plan, for one that need not take every way to a node.</summary>
+    private sealed class Visits(int most)
+    {
+        private readonly Dictionary<LogicalPlan, int> _of = new(ReferenceEqualityComparer.Instance);
+
+        /// <summary>One more visit of <paramref name="plan"/>: whether there have been as many as it takes before.</summary>
+        public bool AreEnough(LogicalPlan plan)
+        {
+            var before = _of.GetValueOrDefault(plan);
+            _of[plan] = before + 1;
+            return before >= most;
         }
     }
 
@@ -2631,11 +2668,17 @@ public static partial class PlanToCircuit
         var result = new Dictionary<string, ScanInfo>(StringComparer.Ordinal);
         var temporal = new List<TemporalFrontierSpec>();
         var visitedCtes = new HashSet<CteRef>();
+        var visits = new Visits(1);
         Walk(plan);
         return (result, temporal);
 
         void Walk(LogicalPlan p)
         {
+            if (visits.AreEnough(p))
+            {
+                return;
+            }
+
             switch (p)
             {
                 case ScanPlan s:
@@ -2793,6 +2836,7 @@ public static partial class PlanToCircuit
     {
         var counts = new Dictionary<ArrangementKey, int>();
         var visitedCtes = new HashSet<CteRef>();
+        var visits = new Visits(2);
         Walk(plan);
 
         var shareable = new HashSet<ArrangementKey>();
@@ -2825,6 +2869,11 @@ public static partial class PlanToCircuit
 
         void Walk(LogicalPlan p)
         {
+            if (visits.AreEnough(p))
+            {
+                return;
+            }
+
             switch (p)
             {
                 case ScanPlan or ValuesPlan:
@@ -3022,9 +3071,9 @@ public static partial class PlanToCircuit
         LogicalPlan plan,
         CompileContext ctx)
     {
-        if (ctx.Phase is { } phase && Lookup.Of(plan) is { } lookup)
+        if (ctx.Phase is not null && LookupOf(builder, plan, ctx) is { } lookup)
         {
-            return CompileLookup(builder, lookup, [], phase, ctx);
+            return lookup.Read(new LinearChain(plan, [], null, 1), plan.Schema, ctx);
         }
 
         switch (plan)
@@ -3097,6 +3146,22 @@ public static partial class PlanToCircuit
 
             case CorrelatedScalarSubqueryJoinPlan csp:
                 return CompileCorrelatedScalarSubqueryJoin(builder, csp, ctx);
+
+            case UnionAllPlan u when ctx.Readers is not null:
+                {
+                    // What reads the same is read once for all.
+                    Stream<ZSet<StructuralRow, Z64>>? sum = null;
+                    foreach (var chain in ChainsOf(u, ctx))
+                    {
+                        var part = chain.Stages.Count == 0 ? CompilePlan(builder, chain.Input, ctx) : CompileLinearChain(builder, u, chain, ctx);
+                        AttachDeltaFormat(part, u.Schema);
+                        sum = sum is null
+                            ? part
+                            : MarkSettled(ctx, builder.Union(sum, part), ctx.GetPartition(sum).IsSettled && ctx.GetPartition(part).IsSettled);
+                    }
+
+                    return sum!;
+                }
 
             case UnionAllPlan u:
                 {
@@ -3863,16 +3928,24 @@ public static partial class PlanToCircuit
     {
         Filter,
         Map,
+        Dispatch,
     }
 
     /// <summary>One stage of a fused linear chain — either a row-dropping
     /// predicate (<see cref="LinearStageKind.Filter"/>) or a row-rewriting
-    /// projection (<see cref="LinearStageKind.Map"/>).</summary>
+    /// projection (<see cref="LinearStageKind.Map"/>), or, in a trampoline, stages of
+    /// its own for the rows with a number (<see cref="LinearStageKind.Dispatch"/>).</summary>
     private readonly record struct LinearStage(
         LinearStageKind Kind,
         Func<IReadOnlyList<object?>, bool>? Predicate,
         Func<IReadOnlyList<object?>, object?>[]? Delegates,
-        Schema? OutSchema);
+        Schema? OutSchema)
+    {
+        /// <summary>For each column of a projection the one of the input that it is, or -1.</summary>
+        public int[]? Columns { get; init; }
+
+        public Dispatch? Dispatch { get; init; }
+    }
 
     /// <summary>
     /// Compiles a maximal run of consecutive <see cref="FilterPlan"/> /
@@ -3895,12 +3968,25 @@ public static partial class PlanToCircuit
     private static Stream<ZSet<StructuralRow, Z64>> CompileLinearChain(
         CircuitBuilder builder,
         LogicalPlan plan,
+        CompileContext ctx) =>
+        CompileLinearChain(builder, plan, CollectLinearStages(plan, ctx), ctx);
+
+    // `chain` is the plan `plan`, or a part of it if that is a union.
+    private static Stream<ZSet<StructuralRow, Z64>> CompileLinearChain(
+        CircuitBuilder builder,
+        LogicalPlan plan,
+        LinearChain chain,
         CompileContext ctx)
     {
-        var (inputPlan, stages) = CollectLinearStages(plan, ctx);
-        var hasMap = stages.Exists(st => st.Kind == LinearStageKind.Map);
+        var (inputPlan, stages) = (chain.Input, chain.Stages.ToList());
+        var hasMap = stages.Exists(st => st.Kind != LinearStageKind.Filter);
         Stream<ZSet<StructuralRow, Z64>> input;
-        if (TryFoldIntoJoin(builder, plan, inputPlan, stages, ctx) is { } folded)
+        if (ReadWithOthers(builder, chain, plan.Schema, ctx) is { } mine)
+        {
+            return mine;
+        }
+
+        if (TryFoldIntoJoin(builder, plan, chain, stages, ctx) is { } folded)
         {
             // The join built the first projection's rows; the rest of the chain runs as before.
             input = folded;
@@ -3934,16 +4020,25 @@ public static partial class PlanToCircuit
                 var predicate = only.Predicate!;
                 result = builder.Filter(input, row => predicate(row));
             }
-            else
+            else if (only.Kind == LinearStageKind.Map)
             {
                 result = builder.MapRows(input, row => ApplyMap(only, row, codec));
+            }
+            else
+            {
+                result = RunAll();
             }
         }
         else
         {
-            var chain = stages.ToArray();
-            result = builder.MapFilterRows<StructuralRow, StructuralRow, Z64>(input, row =>
-                RunStages(chain, row, codec) is { } kept ? (true, kept) : (false, null!));
+            result = RunAll();
+        }
+
+        Stream<ZSet<StructuralRow, Z64>> RunAll()
+        {
+            var all = stages.ToArray();
+            return builder.MapFilterRows<StructuralRow, StructuralRow, Z64>(input, row =>
+                RunStages(all, row, codec) is { } kept ? (true, kept) : (false, null!));
         }
 
         // Partition state survives a filters-only chain unchanged (filters touch
@@ -3972,15 +4067,22 @@ public static partial class PlanToCircuit
     /// Walks a maximal run of <see cref="FilterPlan"/> / <see cref="ProjectPlan"/> nodes
     /// top→down. Returns the first non-linear node (the chain's input) and the runtime
     /// stages in data-flow order (innermost first). Identity projections are pure renames
-    /// and contribute no stage.
+    /// and contribute no stage. In a trampoline the walk ends at a node that others read too, and
+    /// goes on through a union that is one <see cref="Dispatch"/>.
     /// </summary>
-    private static (LogicalPlan Input, List<LinearStage> Stages) CollectLinearStages(
-        LogicalPlan plan, CompileContext ctx)
+    private static LinearChain CollectLinearStages(LogicalPlan plan, CompileContext ctx)
     {
         var stages = new List<LinearStage>();
+        FilterPlan? first = null;
+        var readers = 1;
         var node = plan;
         while (true)
         {
+            if (!ReferenceEquals(node, plan) && IsReadBySeveral(node, ctx))
+            {
+                break;
+            }
+
             if (Unwrap(node, ctx) is { } inlined)
             {
                 // A single-use CTE / view reference: keep walking into its body, so the
@@ -3989,18 +4091,16 @@ public static partial class PlanToCircuit
             }
             else if (node is FilterPlan f)
             {
-                stages.Add(new LinearStage(
-                    LinearStageKind.Filter,
-                    ExpressionCompiler.CompilePredicate(f.Predicate),
-                    null,
-                    null));
+                stages.Add(FilterStage(f.Predicate));
+                first = f;
                 node = f.Input;
             }
             else if (node is ProjectPlan p)
             {
                 // Compose with projections directly beneath (through inlined references),
                 // so the chain builds one row instead of one per projection.
-                while ((Unwrap(p.Input, ctx) ?? p.Input) is ProjectPlan inner
+                while (!IsReadBySeveral(p.Input, ctx)
+                       && (Unwrap(p.Input, ctx) ?? p.Input) is ProjectPlan inner
                        && TryComposeProjections(p, inner) is { } composed)
                 {
                     p = composed;
@@ -4018,8 +4118,18 @@ public static partial class PlanToCircuit
                     delegates[i] = ExpressionCompiler.CompileScalar(p.Projections[i].Expression);
                 }
 
-                stages.Add(new LinearStage(LinearStageKind.Map, null, delegates, p.Schema));
+                stages.Add(new LinearStage(LinearStageKind.Map, null, delegates, p.Schema)
+                {
+                    Columns = [.. p.Projections.Select(i => i.Expression is ResolvedColumn c ? c.Index : -1)],
+                });
+                first = null;
                 node = p.Input;
+            }
+            else if (ctx.Readers is not null && node is UnionAllPlan u && ChainsOf(u, ctx) is [{ Stages.Count: > 0 } whole])
+            {
+                stages.AddRange(whole.Stages.AsEnumerable().Reverse());
+                (node, first, readers) = (whole.Input, whole.First, whole.Readers);
+                break;
             }
             else
             {
@@ -4029,7 +4139,7 @@ public static partial class PlanToCircuit
 
         // Collected outermost-first; data flows from the input upward.
         stages.Reverse();
-        return (node, stages);
+        return new LinearChain(node, stages, first, readers);
     }
 
     /// <summary>
@@ -4088,9 +4198,13 @@ public static partial class PlanToCircuit
                     return false;
                 }
             }
-            else
+            else if (stage.Kind == LinearStageKind.Map)
             {
                 result = ApplyMap(stage, result, codec);
+            }
+            else if (stage.Dispatch!.Of(result[stage.Dispatch.Column]) is not { } arm || !RunStages(arm, result, codec, out result))
+            {
+                return false;
             }
         }
 
@@ -4196,20 +4310,21 @@ public static partial class PlanToCircuit
         Stream<ZSet<StructuralRow, Z64>> input;
         LinearStage[] chain = [];
         var projects = false;
-        if (plan is FilterPlan or ProjectPlan && !ctx.PlanCache.ContainsKey(plan))
+        if ((plan is FilterPlan or ProjectPlan || (ctx.Readers is not null && plan is UnionAllPlan u && ChainsOf(u, ctx).Count == 1))
+            && !ctx.PlanCache.ContainsKey(plan) && !IsReadBySeveral(plan, ctx))
         {
-            var (inputPlan, stages) = CollectLinearStages(plan, ctx);
-            projects = stages.Exists(st => st.Kind == LinearStageKind.Map);
-            if (TryFoldIntoJoin(builder, plan, inputPlan, stages, ctx) is { } folded)
+            var collected = CollectLinearStages(plan, ctx);
+            if (ReadWithOthers(builder, collected, plan.Schema, ctx) is { } mine)
             {
-                input = folded;
+                input = mine;
             }
             else
             {
-                input = CompilePlan(builder, inputPlan, ctx);
+                var stages = collected.Stages.ToList();
+                projects = stages.Exists(st => st.Kind != LinearStageKind.Filter);
+                input = TryFoldIntoJoin(builder, plan, collected, stages, ctx) ?? CompilePlan(builder, collected.Input, ctx);
+                chain = stages.ToArray();
             }
-
-            chain = stages.ToArray();
         }
         else
         {
@@ -4234,33 +4349,16 @@ public static partial class PlanToCircuit
     /// extended TPC-DS chains 15 LEFT joins over 36M fact rows, each projecting (join column
     /// pruning) before the next. Folds only when <paramref name="stages"/> starts with that
     /// projection (no filter between) and no node from <paramref name="top"/> down to the join
-    /// has another parent, so the join compiles exactly once. Null when it does not fold.
-    /// <para>A trampoline's lookup (<see cref="CompileLookup"/>) takes all of <paramref name="stages"/>. The stages taken are
-    /// removed.</para>
+    /// has another parent, so the join compiles exactly once. Null when it does not fold; else the projection is no longer one of
+    /// <paramref name="stages"/>.
     /// </summary>
     private static Stream<ZSet<StructuralRow, Z64>>? TryFoldIntoJoin(
-        CircuitBuilder builder, LogicalPlan top, LogicalPlan inputPlan, List<LinearStage> stages, CompileContext ctx)
+        CircuitBuilder builder, LogicalPlan top, LinearChain chain, List<LinearStage> stages, CompileContext ctx)
     {
-        if (stages.Count == 0)
-        {
-            return null;
-        }
-
-        if (ctx.Phase is { } phase)
-        {
-            if (Lookup.Of(inputPlan) is not { } lookup || !IsReadOnlyBy(top, inputPlan, ctx))
-            {
-                return null;
-            }
-
-            LinearStage[] after = [.. stages];
-            stages.Clear();
-            return CompileLookup(builder, lookup, after, phase, ctx);
-        }
-
         if (!JoinProjectionFoldMode.Enabled
+            || stages.Count == 0
             || stages[0].Kind != LinearStageKind.Map
-            || inputPlan is not JoinPlan { JoinType: DbspNet.Sql.Parser.Ast.JoinType.LeftOuter } join
+            || chain.Input is not JoinPlan { JoinType: DbspNet.Sql.Parser.Ast.JoinType.LeftOuter } join
             || !IsReadOnlyBy(top, join, ctx))
         {
             return null;
@@ -4274,6 +4372,12 @@ public static partial class PlanToCircuit
     // Whether no node from `top` down to `input`, on the walk CollectLinearStages took, has another parent.
     private static bool IsReadOnlyBy(LogicalPlan top, LogicalPlan input, CompileContext ctx)
     {
+        if (ctx.Readers is { } readers)
+        {
+            // The walk ends at a node that has.
+            return !ctx.PlanCache.ContainsKey(input) && readers.TryGetValue(input, out var by) && by.Count == 1;
+        }
+
         if (ctx.SharedPlans is not { } shared || ctx.PlanCache.ContainsKey(input) || shared.Contains(input))
         {
             return false;
@@ -4795,7 +4899,7 @@ public static partial class PlanToCircuit
         // indexed too (a NULL key hashes to its fixed sentinel, as the plain exchange sent it), and the
         // other side's chain and NULL-key drop run in its exchange's sender.
         var hot = ctx.Workers > 1 && !broadcastRight && gcFrontier is null && !plan.AllowNullKeys && HotKeySplitMode.Enabled
-            ? HotLeftKey(plan, leftIndices, leftKeySchema, ctx)
+            ? HotLeftKey(plan.Left, leftIndices, leftKeySchema, ctx)
             : null;
         var fuseExchange = FusesExchange(ctx) && !broadcastRight && gcFrontier is null && hot is null;
         var fuseLeft = ((ctx.Workers <= 1 || broadcastRight) && IndexFusionMode.Enabled && gcFrontier is null) || fuseExchange;

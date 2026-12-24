@@ -233,31 +233,53 @@ there is no order to make use of. Here the driver says when what comes in only m
 
 Programs of many branches look in few tables. Compiled as they are written, each branch has a join of its own, so a table that
 four branches look in is held four times and four times built, and with several workers every tick has two exchanges for each
-of them. But a join is linear in the rows in flight, `σ₁F ⋈ T ∪ σ₂F ⋈ T = (σ₁F ∪ σ₂F) ⋈ T`, and a row says which branch it is
-of. So the program is rewritten before it compiles (`SharedLookups`):
+of them. But a join is linear in the rows in flight, `σ₁F ⋈ T ∪ σ₂F ⋈ T = (σ₁F ∪ σ₂F) ⋈ T`. So the program is rewritten before it
+compiles (`SharedLookups`): the rows of the branches are looked up together, each with the number of the branch it is for, and what
+is found goes back by that number, like a call that returns.
 
-    BRANCH 1: SELECT f(w, e) FROM w JOIN e ON w.at = e.src                      SELECT CASE WHEN b = 1 THEN f(w, e) ELSE g(w, e) END
-    BRANCH 2: SELECT g(w, e) FROM w JOIN e ON w.at = e.src WHERE p(w, e)   →    FROM w JOIN e ON w.at = e.src
-                                                                                WHERE (b = 1 OR b = 2) AND CASE WHEN b = 2 THEN p(w, e) ELSE TRUE END
+    BRANCH 1: SELECT f(w, e) FROM w JOIN e ON w.at = e.src                     BRANCH 1: SELECT f(x) FROM x WHERE $use = 0
+    BRANCH 2: SELECT g(w, e) FROM w JOIN e ON w.at = e.src WHERE p(w, e)   →   BRANCH 2: SELECT g(x) FROM x WHERE $use = 1 AND p(x)
+
+    x = (SELECT 0 AS $use, at AS $key, … FROM w WHERE b = 1 UNION ALL SELECT 1, at, … FROM w WHERE b = 2) JOIN e ON $key = e.src
 
 - **What is one.** Joins, outer joins that keep the rows, `EXISTS`, `NOT EXISTS` and scalar subqueries, each with its own kind, that
   look in the same table (the same subplan, however often it is written) under the same columns, and of which none needs what another
   finds. Conditions on what is found stay each branch's own. What follows a shared lookup may be shared in its turn, so
-  branches that go from table to table together have one join for each table.
-- **Rows that do not say where they are from** (twice from one branch, or after a join) or are looked up by different columns get a
-  number: a `UNION ALL` of `$use`, the key, and the other columns, those of different branches in one where they are of one type.
-- **The same rows are read once.** If two uses look the very same rows up, there is nothing to tell apart: one node, two readers.
-  Not so for the lookups of the linear mode. There what a reader does not see of a change sends no row round, and that is
-  known for one reader only.
-- **A branch computes for its own rows only.** Where a branch has no value for a column that others have, it is NULL, not what
-  comes of their expression, which may fail for this branch's rows.
+  branches that go from table to table together have one join for each table. It need not be branches: a branch that looks in a
+  table twice, by two columns, has two uses of one lookup.
+- **A row has the columns that its use reads**, those of different uses in one where they are of one type. The others are NULL, so that
+  rows which differ in nothing that is read are one, as they were.
+- **Rows that are read whole go in as they are.** If every branch reads all of a row in flight, the number of the branch, which the row
+  has, is that of the use, and no row is made for it. (With a new row for each, one changed row took `ways` 12 to 21 % longer.)
+- **The very same rows are read once.** If one use reads all that another reads of them, there is nothing to tell apart: one node,
+  two readers. In the linear mode, behind another lookup, only if they read the same: else a change that one of them does not see
+  would take its rows round.
+- **A branch computes for its own rows only**, by what it does with them after the number is asked.
 
-The result is a plan like any other. Checkpoints, spilling, re-sharding and the one thread for small ticks know nothing of it.
-A program that names no table twice compiles to what it did.
+**One pass, whoever reads it.** `∪ᵢ πᵢσ₍c₌ᵢ₎(X)`, compiled as it is written, looks at every row of `X` once for every branch. A number
+is what a jump table is for, so the compiler makes one pass of it, in which the number says what becomes of a row
+(`PlanToCircuit.Dispatch`, `RowWays`). There are three places for that:
 
-What it costs: the one join keeps the columns that any of its branches needs, for the rows of all of them. Not shared are a table
-with a filter and the same table with another one or none; an inner join and an outer one; and an entry of the
-circuit around the trampoline (Next, 2).
+- where the parts are summed again, as most branches are, it is one step in a chain of filters and projections;
+- where each goes its own way, a `GROUP BY` for each branch say, it is one operator with an output for each (`DispatchOp`);
+- in the linear mode it is the lookup's own work. What a row gives is compared before and after a change of the table (§ Lookups), and
+  that behind the filters and projections of each reader. So a bound that moves sends round the rows of those that see it.
+
+Each row that is found is put in one place, so the outputs of a tick hold together what one of them would. A row stays on its worker
+on the way, so a `GROUP BY` by the key it was looked up by needs no exchange.
+
+*The law*: that lookups are shared sends no row round that would not go round if each branch had its own. The random programs are
+asked for it after every step (`Shared_NoMoreRowsGoRound`).
+
+The result is a plan like any other. Spilling, re-sharding and the one thread for small ticks know nothing of it. A program that
+names no table twice compiles to what it did. But it is more of a graph than plans were: with `b` branches that all go through `n`
+lookups there are `bⁿ` ways to the first one. So what walks a plan in the compiler counts its nodes and not the ways to them.
+
+What it costs: the one join keeps the columns of the table that any of its branches needs. Not shared are a table with a filter and
+the same table with another one or none; a table of which a branch asks only whether the key is there, and the table with its
+columns; an inner join and an outer one; and an entry of the circuit around the trampoline (Next, 2). With
+`DBSPNET_SIGNED_INPUTS` nothing is shared: whether entries that sum to nothing are there depends on the columns that are read. And if
+rows of two branches have a frequent key each and not the same, only the first one's is spread over the workers.
 
 ### Which mode
 
@@ -408,7 +430,9 @@ Principles, each a decision the plan can carry:
 A checkpoint is taken between outer steps, when nothing is in flight. So the state of a trampoline is the state of its
 inner operators and nothing else: `TrampolineOp` saves each inner operator under a name of its own (`inner{i}.`), through
 the same codecs and run chains; unchanged runs are not written again. The fingerprint covers the inner operators, the mode,
-imports and variables: a trampoline whose program changed does not restore. A checkpoint of `n` workers restores on `m`:
+imports and variables, and a digest of the whole program (`PlanDigest`): a trampoline whose program changed, be it by a constant, does
+not restore, for what its operators hold is of rows that the new one would never have sent. Only the names of tables and CTEs do
+not count. A checkpoint of `n` workers restores on `m`:
 the inner operators re-shard like outer ones, each asked for the order and the store of its own files
 (`ISnapshotOwner.OwnerOf` finds it by the prefix). Runs have no state to save.
 
@@ -444,10 +468,12 @@ all of it data in batches already, so it is possible. It is not built.
   with values that make errors, on data that has cycles, restored in the middle.
 - **Shared lookups.** Programs with something to share and with something that only looks like it, each against the definition in all
   the ways above, and with the number of its lookups with and without sharing (`TrampolineSharedLookupsPbtTests`). For random programs
-  sharing never makes one more, and in a quarter of them there are some less.
+  sharing never makes one more, and in a quarter of them there are some less; and it sends no more rows round. One kind of random
+  program has branches that look in one table by one column, the kind that goes wrong if they are mixed up.
 - **Waiting.** The pressure rises while one thread is in a long operator; a spill is stuck; a worker fails while another goes
   round alone; more ticks than the hang watch has patience for (`TrampolineWaitingTests`).
-- **By hand.** The cycles that a one-phase linear mode gets wrong; exact limits; errors by name.
+- **By hand.** The cycles that a one-phase linear mode gets wrong; exact limits; errors by name; checkpoints given to programs that
+  differ in a constant, a branch or a column.
 
 ## Measurements
 
@@ -460,109 +486,111 @@ takes (the JIT compiler goes by the profile of what it has seen).
 
 | program | mode | first step | one changed row | held |
 |---|---|---|---|---|
-| `collatz`: each number's steps to 1 | runs | 38 ms | 11 µs | the results |
-| | nested | 1,954 ms | 233 µs | |
-| `climb`: each node to its root, joining the parents | linear | 194 ms | 52 µs | 32 MB |
-| | nested | 425 ms | 2,524 µs | 54 MB |
-| `reach`: nodes that can be reached, `BRANCH 1 DISTINCT` | rounds | 86 ms | 28 µs | 28 MB |
-| | nested | 253 ms | 56 µs | 50 MB |
-| `labels`: the least label of a component, `MERGE` | rounds | 1,240 ms | 315 µs | 234 MB |
-| | nested | 3,693 ms | 980 µs | 501 MB |
+| `collatz`: each number's steps to 1 | runs | 42 ms | 17 µs | the results |
+| | nested | 1,902 ms | 212 µs | |
+| `climb`: each node to its root, joining the parents | linear | 187 ms | 50 µs | 32 MB |
+| | nested | 428 ms | 2,504 µs | 54 MB |
+| `reach`: nodes that can be reached, `BRANCH 1 DISTINCT` | rounds | 100 ms | 26 µs | 28 MB |
+| | nested | 246 ms | 56 µs | 50 MB |
+| `labels`: the least label of a component, `MERGE` | rounds | 1,228 ms | 306 µs | 234 MB |
+| | nested | 3,593 ms | 1,020 µs | 501 MB |
 
-`reach` as a plain `WITH RECURSIVE … UNION` takes 64 ms, 22 µs and 22 MB on the nested circuit: a relation that only grows
+`reach` as a plain `WITH RECURSIVE … UNION` takes 66 ms, 16 µs and 22 MB on the nested circuit: a relation that only grows
 is what that circuit is for, and still the better way to write it.
 
 100,000 rows (`labels` 20,000), the first step in ms on 1, 2, 4 and 8 workers:
 
 | program | 1 | 2 | 4 | 8 |
 |---|---|---|---|---|
-| `collatz` | 178 | 110 | 85 | 61 |
-| `climb`, linear | 1,300 | 905 | 660 | 512 |
-| `climb`, rounds | 1,537 | 1,035 | 784 | 628 |
-| `reach` | 695 | 414 | 308 | 252 |
-| `labels` | 1,179 | 838 | 588 | 507 |
+| `collatz` | 184 | 108 | 84 | 63 |
+| `climb`, linear | 1,222 | 906 | 643 | 524 |
+| `climb`, rounds | 1,537 | 1,123 | 745 | 659 |
+| `reach` | 691 | 448 | 311 | 250 |
+| `labels` | 1,231 | 847 | 522 | 497 |
 
 One changed row in µs, the same sizes, and what it takes if every worker runs its part of every tick:
 
 | program | ticks | 1 | 2 | 4 | 8 | every worker: 2 | 4 | 8 |
 |---|---|---|---|---|---|---|---|---|
-| `climb`, linear | 23 | 69 | 140 | 198 | 368 | 140 | 190 | 1,926 |
-| `reach` | 4 | 27 | 118 | 162 | 284 | 147 | 238 | 653 |
-| `labels` | 10 | 305 | 489 | 602 | 845 | 447 | 506 | 1,978 |
+| `climb`, linear | 23 | 64 | 161 | 215 | 371 | 165 | 215 | 976 |
+| `reach` | 4 | 25 | 132 | 216 | 292 | 170 | 251 | 530 |
+| `labels` | 10 | 311 | 529 | 615 | 817 | 474 | 492 | 1,831 |
 
-With 8 workers one thread takes less than half the time, in `climb` a fifth. With 2 and 4 it is a draw, from a third faster to a
-fifth slower: so few threads all go on spinning between two ticks, a meeting costs next to nothing then (below), and what is left
-is that one does the work of all. The rule is the same for any number of workers nevertheless. What it costs here is 100 µs at
+With 8 workers one thread takes about half the time or less. With 2 and 4 it is a draw, from a quarter faster to a
+quarter slower: so few threads all go on spinning between two ticks, a meeting costs next to nothing then (below), and what is left
+is that one does the work of all. The rule is the same for any number of workers nevertheless. What it costs here is 120 µs at
 most, and whether threads get to spin is not for the engine to say when other programs run on the machine.
 
-All these ticks are one thread's. What is left over one worker is mostly not theirs: of 396 µs of a step of `climb` on 8
-workers (over 5,000 rows), 181 were the trampoline's shared part, and most of the rest is waking the workers for the circuit around it.
+All these ticks are one thread's. What is left over one worker is mostly not theirs: on 8 workers a step of an empty circuit
+already takes 197 µs (below), which is waking the workers, here for the circuit around the trampoline.
 
 What it costs that workers meet (`DbspNet.Benchmarks rendezvous`), in µs, by how long the last one lets the others wait, and
 for a step of an empty circuit after a pause of 2 ms:
 
 | workers | 0 | 5 µs | 20 µs | 100 µs | 500 µs | empty step |
 |---|---|---|---|---|---|---|
-| 2 | 0.2 | 0.6 | 2.5 | 3.3 | 3.9 | 50 |
-| 4 | 0.4 | 0.3 | 7.3 | 20 | 8.5 | 81 |
-| 8 | 1.8 | 3.1 | 24 | 21 | 19 | 171 |
-| 12 | 119 | 127 | 103 | 49 | 136 | 288 |
+| 2 | 0.2 | 0.2 | 3.6 | 2.7 | 3.1 | 33 |
+| 4 | 0.4 | 0.7 | 7.1 | 7.5 | 6.7 | 67 |
+| 8 | 1.2 | 1.9 | 15 | 17 | 17 | 197 |
+| 12 | 77 | 71 | 63 | 24 | 25 | 341 |
 
 Threads that still spin meet for next to nothing, parked ones do not, and with 12 of them on 10 cores some always are.
 
-Lookups: programs that ran in rounds before there was the operator, 20,000 rows, one worker, before and with it, the median of five
+Lookups: programs that ran in rounds before there was the operator, 20,000 rows, one worker, before and with it, the median of three
 processes:
 
 | program | first step, ms | one changed row, µs | held, MB |
 |---|---|---|---|
-| `c-left`: `climb` with a `LEFT JOIN` | 284 → 240 | 68 → 65 | 40 → 35 |
-| `c-scalar`: with a scalar subquery | 309 → 250 | 74 → 82 | 51 → 45 |
-| `f-let`: with `LET` in Flummi | 435 → 358 | 103 → 86 | 57 → 51 |
-| `c-bound`: until a bound, `(SELECT MAX(id) FROM s)` | 273 → 251 | 71 → 82 | 53 → 43 |
-| `c-notin`: past a `NOT IN` over a nullable column | 511 → 441 | 185 → 147 | 120 → 86 |
-| `parts`: what every part is made of in the end, many ways to each | 279 → 194 | 574 → 332 | 30 → 21 |
-| `ways`: the same in two branches | 1,450 → 232 | 940 → 410 | 178 → 28 |
+| `c-left`: `climb` with a `LEFT JOIN` | 232 → 176 | 51 → 53 | 40 → 35 |
+| `c-scalar`: with a scalar subquery | 262 → 190 | 63 → 69 | 51 → 45 |
+| `f-let`: with `LET` in Flummi | 346 → 274 | 93 → 86 | 57 → 51 |
+| `c-bound`: until a bound, `(SELECT MAX(id) FROM s)` | 227 → 224 | 61 → 69 | 53 → 43 |
+| `c-notin`: past a `NOT IN` over a nullable column | 425 → 351 | 133 → 118 | 120 → 86 |
+| `parts`: what every part is made of in the end, many ways to each | 173 → 151 | 425 → 235 | 30 → 21 |
+| `ways`: the same in two branches, which share their lookups (below) | 1,170 → 169 | 729 → 259 | 178 → 21 |
 
 What it gives depends on the data. In a tree no node is met in two rounds, so there is only the round column to save, and the two
 phases take almost twice the ticks (21 for 12): one changed row takes about as long as before. Where many ways lead to one node, the
 rows of all of them are one. In `ways` a branch with a `LEFT JOIN` counted as one that sees its wave, so before, every row
 carried the way it came too.
 
-On 8 workers it is the same picture: first step and one changed row take 97 ms and 478 µs for 119 and 513 in `c-left`, 101 and 505 for 144
-and 667 in `c-scalar`, 88 and 1,113 for 583 and 2,528 in `ways`. If the bound itself moves (`c-bound`, 5,000 rows), every row it
-was asked for is asked again: 6.2 ms for 8.8.
+On 8 workers it is the same picture: first step and one changed row take 82 ms and 329 µs for 84 and 364 in `c-left`, 85 and 366 for 106
+and 446 in `c-scalar`, 68 and 911 for 517 and 1,721 in `ways`. If the bound itself moves (`c-bound`, 5,000 rows), every row it
+was asked for is asked again: 4.4 ms for 8.4.
 
 One lookup for all branches: four branches that look in one table of 200,000 rows (`hops`, 200 rows go through it; `hops-left` with a
-`LEFT JOIN`) and `ways` from above (20,000), each branch with a lookup of its own (the arm `apart`) and with one for all. The median of three
-runs in one process:
+`LEFT JOIN`) and `ways` from above (20,000), each branch with a lookup of its own (the arm `apart`) and with one for all, the median of three processes:
 
 | program | workers | first step, ms | one changed row, µs | held, MB | exchanges a tick |
 |---|---|---|---|---|---|
-| `hops` | 1 | 519 → 170 | 13 → 8 | 153 → 65 | – |
-| | 4 | 379 → 89 | 116 → 78 | 154 → 65 | 8 → 2 |
-| | 8 | 358 → 74 | 276 → 193 | 155 → 65 | 8 → 2 |
-| `hops-left` | 1 | 593 → 144 | 10 → 3 | 153 → 65 | – |
-| | 4 | 364 → 106 | 75 → 66 | 154 → 65 | 8 → 2 |
-| | 8 | 378 → 98 | 229 → 217 | 155 → 65 | 8 → 2 |
-| `ways` | 1 | 195 → 156 | 316 → 263 | 28 → 21 | – |
-| | 4 | 117 → 77 | 681 → 628 | 29 → 22 | 4 → 2 |
-| | 8 | 137 → 75 | 1,043 → 878 | 29 → 22 | 4 → 2 |
+| `hops` | 1 | 579 → 166 | 16 → 12 | 153 → 65 | – |
+| | 4 | 361 → 106 | 77 → 102 | 154 → 65 | 8 → 2 |
+| | 8 | 318 → 80 | 233 → 171 | 155 → 65 | 8 → 2 |
+| `hops-left` | 1 | 602 → 169 | 11 → 3 | 153 → 65 | – |
+| | 4 | 399 → 109 | 79 → 84 | 154 → 65 | 8 → 2 |
+| | 8 | 353 → 100 | 225 → 235 | 155 → 65 | 8 → 2 |
+| `ways` | 1 | 209 → 163 | 366 → 272 | 28 → 21 | – |
+| | 4 | 110 → 87 | 706 → 626 | 29 → 22 | 4 → 2 |
+| | 8 | 91 → 66 | 1,064 → 856 | 30 → 22 | 4 → 2 |
 
-Each copy of the table by its key took 30 MB, and now there is one.
+Each copy of the table by its key took 30 MB, and now there is one. A changed row that meets a few rows of `hops` takes as long as
+before, within what one process differs from the next (57 to 116 µs on 4 workers).
 
-Which numbers for the rule: `climb` over 40,000 rows on 8 workers, the median step in ms, by the rows it changes:
+Which numbers for the rule: `climb` over 40,000 rows on 8 workers, the median step in ms, by the nodes that move in it, the mean of
+two runs:
 
 | rows, µs | 1 | 8 | 32 | 128 | 512 | 2,048 |
 |---|---|---|---|---|---|---|
-| every worker, always | 4.0 | 4.8 | 6.2 | 7.5 | 11.5 | 24.7 |
-| 64, 100 | 0.6 | 1.2 | 2.5 | 5.5 | 9.7 | 24.2 |
-| **256, 100** | 0.5 | 1.0 | 2.0 | 5.3 | 10.3 | 21.5 |
-| 256, 300 | 0.4 | 0.9 | 2.1 | 5.7 | 9.7 | 24.0 |
-| 1,024, 100 | 0.4 | 0.9 | 2.4 | 5.2 | 10.7 | 23.7 |
-| 1,024, 1,000 | 0.4 | 0.9 | 2.0 | 5.6 | 17.5 | 22.8 |
-| one worker | 0.2 | 0.6 | 1.7 | 4.5 | 17.0 | 58.3 |
+| every worker, always | 2.0 | 1.9 | 3.3 | 5.1 | 26 | 76 |
+| 64, 100 | 0.5 | 1.2 | 2.2 | 4.4 | 26 | 70 |
+| **256, 100** | 0.3 | 0.9 | 2.1 | 5.7 | 26 | 78 |
+| 256, 300 | 0.3 | 0.9 | 1.9 | 6.2 | 28 | 73 |
+| 1,024, 100 | 0.4 | 0.9 | 2.0 | 5.8 | 28 | 76 |
+| 1,024, 1,000 | 0.4 | 0.9 | 1.9 | 5.0 | 28 | 75 |
+| one worker | 0.1 | 0.5 | 1.4 | 3.6 | 23 | 84 |
 
-Only a budget of 1,000 µs shows (512 rows). The others differ by less than two runs of one of them.
+What shows is that one thread may take the small ticks. The numbers do not: they differ by no more than two runs of one of them.
+Nor do 8 workers gain anything on one in steps of this size.
 
 Programs that a compiler wrote, against mutual recursion in Materialize's form: docs/design-flummi.md, Measurements.
 
@@ -574,7 +602,8 @@ measurements are decisions here: setting up a wave to run in parallel (0.2 to 0.
 4.8 times slower; running independent branches at the same time was a net loss, so we do not; a buffer per wave failed on
 memory, so a wave here is a hash in a row.
 
-**BiGJoin** (Ammar et al.). Rows in flight bounded by a batch, the deepest first (§ Memory, 3).
+**BiGJoin** (Ammar et al.). Rows in flight bounded by a batch, the deepest first (§ Memory, 3). Its answer to frequent keys is not
+taken yet (Next, 10).
 
 **Trampolined Style** (Ganz et al.), **Stackless Scala** (Bjarnason). A thread in flight is a continuation as data, and the
 scheduler is a separate part that can be exchanged: here `ITrampolinePending`. Not taken: a closure per bounce, which is
@@ -610,6 +639,15 @@ Next, in the order of what they give:
    join back.
 8. **Joins as lookups.** An inner join is a lookup that gives nothing for nothing. A changed table would then send round only the
    rows for which the join and what follows it give something else.
+9. **The rows in flight put before their branches.** DuckDB puts a row in its branch's buffer when it arrives. Here a branch whose rows
+   are summed with the others' has them from the one pass (§ One lookup for all branches), but one that aggregates the rows in
+   flight, or looks them up in a table of its own, still filters them for itself.
+10. **One question for each key.** The rows with one key all go to the worker that has it, so if most have the same, that one works
+   and the others wait. BiGJoin leaves the rows where they are and sends each key once, with the answers coming back: at most as many
+   questions for a key as there are workers. For an inner join and a `LEFT JOIN` in rounds a frequent key is spread
+   (docs/design-bounded-memory.md §5.49) if it is a constant of the query; this would do for any.
+11. **Work stealing for runs.** Runs have no state, so a worker that is done could take rows from one that is not. It would help
+   where some rows run much longer than others.
 
 ## References
 

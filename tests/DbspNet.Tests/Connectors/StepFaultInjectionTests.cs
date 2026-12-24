@@ -122,6 +122,10 @@ public sealed class StepFaultInjectionTests : IDisposable
             "CREATE VIEW ends AS WITH RECURSIVE t(b, x) USING TRAMPOLINE (b) AS (SELECT 1, src FROM edges BRANCH 1: SELECT CASE WHEN e.dst IS NULL THEN 0 ELSE 1 END, COALESCE(e.dst, t.x) FROM t LEFT JOIN edges e ON t.x = e.src) SELECT x FROM t",
             "CREATE VIEW paths AS WITH RECURSIVE t(b, x, n) USING TRAMPOLINE (b) AS (SELECT 2, src, 1::BIGINT FROM edges BRANCH 1: SELECT 2, e.dst, t.n FROM t JOIN edges e ON t.x = e.src " +
                 "BRANCH 2 MERGE TEE: SELECT 1, x, COUNT(*) FROM t GROUP BY x) SELECT x, n FROM t",
+            // One lookup for both branches, and each groups what is found for its own rows.
+            "CREATE VIEW each_groups AS WITH RECURSIVE t(b, x, n) USING TRAMPOLINE (b) AS (SELECT 1 + src % 2, src, 1::BIGINT FROM edges " +
+                "BRANCH 1: SELECT e.dst % 3, e.dst, COUNT(*) FROM t JOIN edges e ON t.x = e.src GROUP BY e.dst " +
+                "BRANCH 2: SELECT e.dst % 3, e.dst, MAX(t.n) FROM t JOIN edges e ON t.x = e.src GROUP BY e.dst) SELECT x, n FROM t",
             "CREATE VIEW down AS WITH RECURSIVE t(b, x) USING TRAMPOLINE (b) AS (SELECT 1, src FROM edges BRANCH 1: SELECT CASE WHEN x > 0 THEN 1 ELSE 0 END, x - 1 FROM t) SELECT x FROM t",
         ]),
     ];

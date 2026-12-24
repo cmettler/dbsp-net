@@ -29,6 +29,7 @@ internal sealed class TrampolineOp : IMeetingOperator, ISnapshotable, ISnapshotO
     private readonly int _worker;
     private readonly int _exchanges;
     private long _imported;
+    private readonly string? _program;
     private string? _fingerprint;
 
     /// <param name="circuit">The inner circuit.</param>
@@ -41,6 +42,7 @@ internal sealed class TrampolineOp : IMeetingOperator, ISnapshotable, ISnapshotO
     /// <param name="worker">Which of the driver's replicas this is.</param>
     /// <param name="exchanges">The coordinators that the inner circuit's operators share with their replicas; 0 when no row
     /// moves between workers.</param>
+    /// <param name="program"><see cref="TrampolineOptions.Program"/>.</param>
     internal TrampolineOp(
         RootCircuit circuit,
         ITrampolineImport[] imports,
@@ -50,9 +52,11 @@ internal sealed class TrampolineOp : IMeetingOperator, ISnapshotable, ISnapshotO
         TrampolinePhase phase,
         TrampolineDriver driver,
         int worker,
-        int exchanges)
+        int exchanges,
+        string? program)
     {
         _circuit = circuit;
+        _program = program;
         _imports = imports;
         _variables = variables;
         _exports = exports;
@@ -79,6 +83,9 @@ internal sealed class TrampolineOp : IMeetingOperator, ISnapshotable, ISnapshotO
     /// <summary>The most rows in flight between two ticks of the last step, at this worker.</summary>
     internal long LastPeakInFlight { get; private set; }
 
+    /// <summary>The rows in flight between two ticks of the last step, over all of them, at this worker.</summary>
+    internal long LastInFlight { get; private set; }
+
     public void Step()
     {
         Send();
@@ -95,6 +102,7 @@ internal sealed class TrampolineOp : IMeetingOperator, ISnapshotable, ISnapshotO
     {
         LastTicks = 0;
         LastPeakInFlight = 0;
+        LastInFlight = 0;
         foreach (var export in _exports)
         {
             export.Start();
@@ -234,6 +242,7 @@ internal sealed class TrampolineOp : IMeetingOperator, ISnapshotable, ISnapshotO
         }
 
         LastPeakInFlight = Math.Max(LastPeakInFlight, inFlight);
+        LastInFlight += inFlight;
         foreach (var export in _exports)
         {
             export.Collect();
@@ -303,7 +312,7 @@ internal sealed class TrampolineOp : IMeetingOperator, ISnapshotable, ISnapshotO
     private string Fingerprint()
     {
         var sb = new StringBuilder("trampoline(").Append(_staged ? "rounds" : "linear");
-        sb.Append(CultureInfo.InvariantCulture, $",{_imports.Length},{_variables.Length},{_exports.Length})");
+        sb.Append(CultureInfo.InvariantCulture, $",{_imports.Length},{_variables.Length},{_exports.Length},{_program})");
         for (var i = 0; i < _circuit.Operators.Count; i++)
         {
             var op = _circuit.Operators[i];

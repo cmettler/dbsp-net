@@ -23,12 +23,18 @@ public static partial class PlanToCircuit
     /// The key column is traced down through projections to the expression that computes it; null when
     /// it does not reach one, when the expression reads no nullable column, or when NULL inputs give NULL.
     /// </summary>
-    private static StructuralRow? HotLeftKey(JoinPlan plan, int[] leftIndices, Schema leftKeySchema, CompileContext ctx)
+    private static StructuralRow? HotLeftKey(LogicalPlan left, int[] leftIndices, Schema leftKeySchema, CompileContext ctx)
     {
+        // The rows of a trampoline's branches that are looked up together: that of the first which has one.
+        if (ctx.Readers is not null && left is UnionAllPlan union)
+        {
+            return union.Branches.Select(b => HotLeftKey(b, leftIndices, leftKeySchema, ctx)).FirstOrDefault(key => key is not null);
+        }
+
         var values = new object?[leftIndices.Length];
         for (var c = 0; c < leftIndices.Length; c++)
         {
-            var (expr, below) = ColumnSource(plan.Left, leftIndices[c], ctx);
+            var (expr, below) = ColumnSource(left, leftIndices[c], ctx);
             var reads = ExpressionRewriter.CollectColumnIndices(expr);
             if (reads.Count == 0 || !reads.Any(i => below.Schema[i].Type.Nullable))
             {

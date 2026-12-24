@@ -27,7 +27,7 @@ public static partial class PlanToCircuit
     private static Stream<ZSet<StructuralRow, Z64>>?[] CompileTrampoline(CircuitBuilder builder, RecursiveLoop loop, CompileContext ctx)
     {
         var trampoline = loop.Trampoline!;
-        var program = new TrampolineProgram(loop, ctx.Options.TrampolineSharesLookups);
+        var program = new TrampolineProgram(loop, ctx.Options);
         var options = new TrampolineOptions
         {
             Name = loop.Relations[^1].Ref.Name,
@@ -39,6 +39,12 @@ public static partial class PlanToCircuit
         if (ctx.Options.TrampolineRuns is { } runs && TrampolineRun.Of(program) is { } run)
         {
             return CompileRun(builder, run, options, runs, ctx);
+        }
+
+        var bodies = program.Optimized();
+        if (ctx.SnapshotCodecs is not null)
+        {
+            options = options with { Program = PlanDigest.Of([.. bodies, .. program.Imports.SelectMany(i => new object[] { i.Plan, i.Polarity })]) };
         }
 
         var imports = program.Imports.Select(i => Settle(builder, CompilePlan(builder, i.Plan, ctx), i.Plan.Schema, ctx)).ToList();
@@ -62,7 +68,6 @@ public static partial class PlanToCircuit
                 streams[TrampolineProgram.InFlight] = rows.Stream;
                 schemas[TrampolineProgram.InFlight] = flight;
 
-                var bodies = program.Optimized();
                 var whole = new UnionAllPlan(bodies, Schema.Empty); // for what is counted over the program
                 var context = new CompileContext(
                     streams,
@@ -77,6 +82,7 @@ public static partial class PlanToCircuit
                 {
                     SingleUseCtes = SingleUseCtes(whole),
                     SharedPlans = SharedPlanNodes(whole),
+                    Readers = program.SharesLookups ? ReadersOf(whole) : null,
                     Reshard = inner,
                     InTrampoline = true,
                     Phase = program.Staged ? null : scope.Phase,
@@ -344,15 +350,16 @@ public static partial class PlanToCircuit
         private readonly Dictionary<(LogicalPlan Plan, TrampolinePolarity Polarity), ScanPlan> _scans = new(ByReference.Instance);
         private readonly Dictionary<LogicalPlan, LogicalPlan> _imported = PlanCse.NewInterner();
         private readonly Dictionary<CteRef, LogicalPlan> _cteScans = new(ReferenceEqualityComparer.Instance);
-        private readonly bool _sharesLookups;
         private readonly Dictionary<LogicalPlan, LogicalPlan> _closed = new(ReferenceEqualityComparer.Instance);
 
         // Whether the loop whose body is at hand, this one or one inside a branch, looks its scalar subqueries up.
         private bool _looksUp;
 
-        public TrampolineProgram(RecursiveLoop loop, bool sharesLookups = true)
+        public TrampolineProgram(RecursiveLoop loop, CompileOptions options)
         {
-            _sharesLookups = sharesLookups;
+            // An outer join takes a table with less than nothing of a row by whether its rows sum to nothing, over the columns that
+            // it reads; a shared one reads those of all.
+            SharesLookups = options.TrampolineSharesLookups && !SignedInputsMode.Enabled;
             _rows = loop.Relations[0].Ref;
             _reads = new TrampolineReads(_rows);
             Staged = loop.Trampoline!.Staged;
@@ -361,6 +368,10 @@ public static partial class PlanToCircuit
         }
 
         public bool Staged { get; }
+
+        /// <summary>Whether lookups are shared, and what is read for several uses is told apart in one pass
+        /// (docs/design-trampoline.md, One lookup for all branches).</summary>
+        public bool SharesLookups { get; }
 
         public List<(string Name, LogicalPlan Plan, TrampolinePolarity Polarity)> Imports { get; } = [];
 
@@ -371,7 +382,7 @@ public static partial class PlanToCircuit
         public List<LogicalPlan> Optimized()
         {
             var bodies = Bodies.ConvertAll(PlanOptimizer.Optimize);
-            return _sharesLookups ? SharedLookups.Share(bodies, InFlight, Staged) : bodies;
+            return SharesLookups ? SharedLookups.Share(bodies, InFlight, Staged) : bodies;
         }
 
         private LogicalPlan Close(LogicalPlan plan, TrampolinePolarity polarity)
@@ -457,7 +468,7 @@ public static partial class PlanToCircuit
         // times. It is computed as it stands: the plan around the loop may have the same instance.
         private ScanPlan Import(LogicalPlan plan, TrampolinePolarity polarity)
         {
-            var key = (_sharesLookups ? PlanCse.Canonicalize(AsItIsRead(plan), _imported) : plan, Staged ? TrampolinePolarity.Monotone : polarity);
+            var key = (SharesLookups ? PlanCse.Canonicalize(AsItIsRead(plan), _imported) : plan, Staged ? TrampolinePolarity.Monotone : polarity);
             if (!_scans.TryGetValue(key, out var scan))
             {
                 scan = new ScanPlan(string.Create(CultureInfo.InvariantCulture, $"$import{Imports.Count}"), plan.Schema);

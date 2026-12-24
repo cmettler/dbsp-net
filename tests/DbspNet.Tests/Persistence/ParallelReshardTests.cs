@@ -301,6 +301,8 @@ public class ParallelReshardTests
     [InlineData("w WHERE w.at % 10 <> (SELECT MAX(a) FROM u)", 4, 2)]
     [InlineData("w CROSS JOIN (SELECT MAX(a) AS m FROM u) g WHERE w.at % 10 <> g.m", 2, 3)]
     [InlineData("w CROSS JOIN (SELECT MAX(a) AS m FROM u) g WHERE w.at % 10 <> g.m", 4, 2)]
+    [InlineData("w CROSS JOIN (SELECT MAX(a) AS m FROM u) g WHERE w.at % 10 <> g.m BRANCH 2: SELECT DISTINCT 0, w.at + g.m FROM w CROSS JOIN (SELECT MAX(a) AS m FROM u) g", 2, 3)]
+    [InlineData("w CROSS JOIN (SELECT MAX(a) AS m FROM u) g WHERE w.at % 10 <> g.m BRANCH 2: SELECT DISTINCT 0, w.at + g.m FROM w CROSS JOIN (SELECT MAX(a) AS m FROM u) g", 4, 2)]
     public async Task Reshard_RowsKeptAnywhereInATrampoline_DoNotGoRoundOnTheirOwn(string from, int oldW, int newW)
     {
         string[] sql =

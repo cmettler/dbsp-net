@@ -99,11 +99,34 @@ public static partial class PlanToCircuit
     }
 
     /// <summary>
-    /// The lookup <paramref name="plan"/>, and <paramref name="after"/> it the filters and projections that alone read it: the
-    /// operator compares what a row gives before and after a change behind these, so that a change they do not let through is none.
+    /// A lookup, for those who read it. What each makes of what is found is the operator's part: it compares what a row gives before
+    /// and after a change behind these filters and projections, so that a change they do not let through is none.
     /// </summary>
-    private static Stream<ZSet<StructuralRow, Z64>> CompileLookup(
-        CircuitBuilder builder, Lookup plan, LinearStage[] after, TrampolinePhase phase, CompileContext ctx)
+    private sealed class CompiledLookup(
+        TrampolineLookupOp<StructuralRow, StructuralRow, StructuralRow, StructuralRow> op, RowLookup rows, bool settled)
+    {
+        /// <summary>What <paramref name="chain"/>, whose input is the lookup, makes of it.</summary>
+        public Stream<ZSet<StructuralRow, Z64>> Read(LinearChain chain, Schema schema, CompileContext ctx)
+        {
+            var output = op.Read(rows.Add(chain));
+            AttachDeltaFormat(output, schema);
+
+            // What a row gives comes and goes where the row does.
+            return MarkSettled(ctx, output, settled);
+        }
+    }
+
+    private static CompiledLookup? LookupOf(CircuitBuilder builder, LogicalPlan plan, CompileContext ctx)
+    {
+        if (!ctx.Lookups.TryGetValue(plan, out var compiled) && Lookup.Of(plan) is { } lookup)
+        {
+            ctx.Lookups[plan] = compiled = CompileLookup(builder, lookup, ctx.Phase!, ctx);
+        }
+
+        return compiled;
+    }
+
+    private static CompiledLookup CompileLookup(CircuitBuilder builder, Lookup plan, TrampolinePhase phase, CompileContext ctx)
     {
         // Without a key, or in a small table, every worker looks up in a copy of its own, and the rows stay where they are.
         var isCopied = ctx.Workers > 1 && (plan.Keys.Length == 0 || ShouldBroadcastRight(plan.Table, ctx));
@@ -141,23 +164,20 @@ public static partial class PlanToCircuit
         var place = !isCopied ? null : projects ? ReshardPlacement.Anywhere : KeptWhereItCame(ctx, rows);
         var rowsCodec = ctx.SnapshotCodecs?.CreateIndexedZSetTraceCodec(plan.RowKey, plan.Rows.Schema);
         var tableCodec = ctx.SnapshotCodecs?.CreateIndexedZSetTraceCodec(plan.TableKey, plan.Table.Schema);
-        var output = new Stream<ZSet<StructuralRow, Z64>>(ZSet<StructuralRow, Z64>.Empty);
-        Recorded(
+        var found = new RowLookup(plan, codec);
+        var op = Recorded(
             builder,
             ctx,
             () =>
             {
-                builder.AddRawOperator(new TrampolineLookupOp<StructuralRow, StructuralRow, StructuralRow, StructuralRow>(
-                    rowsIndexed, tableIndexed, output, new RowLookup(plan, after, codec), phase,
-                    Trace(rowsFormat), Trace(tableFormat), rowsCodec, tableCodec));
-                return output;
+                var lookup = new TrampolineLookupOp<StructuralRow, StructuralRow, StructuralRow, StructuralRow>(
+                    rowsIndexed, tableIndexed, found, phase, Trace(rowsFormat), Trace(tableFormat), rowsCodec, tableCodec);
+                builder.AddRawOperator(lookup);
+                return lookup;
             },
             IZ("left.arrows", ctx.Workers <= 1 ? null : place ?? ReshardPlacement.WholeRow(plan.RowKey), rowsCodec),
             IZ("right.arrows", ctx.Workers <= 1 ? null : isCopied ? ReshardPlacement.OnEveryWorker : ReshardPlacement.WholeRow(plan.TableKey), tableCodec));
-        AttachDeltaFormat(output, after.LastOrDefault(s => s.Kind == LinearStageKind.Map).OutSchema ?? plan.Schema);
-
-        // What a row gives comes and goes where the row does.
-        return MarkSettled(ctx, output, place is null || LeftWhereItCame(projects ? default : ctx.GetPartition(rows), place).IsSettled);
+        return new CompiledLookup(op, found, place is null || LeftWhereItCame(projects ? default : ctx.GetPartition(rows), place).IsSettled);
 
         Stream<IndexedZSet<StructuralRow, StructuralRow, Z64>> Index(
             Stream<ZSet<StructuralRow, Z64>> input, Func<StructuralRow, StructuralRow?>? before, Func<StructuralRow, StructuralRow> keyOf, Schema key)
@@ -196,27 +216,53 @@ public static partial class PlanToCircuit
     }
 
     /// <summary>A lookup's rows. It is the joined row itself, read in place, so that none is built only to be read once.</summary>
+    /// <remarks>A way is what is made of the rows, or of those with a number in a column that the rows in flight have.</remarks>
     private sealed class RowLookup : ITrampolineLookup<StructuralRow, StructuralRow, StructuralRow, StructuralRow>, IReadOnlyList<object?>
     {
         private readonly int[] _layout;
         private readonly Schema _schema;
         private readonly Func<IReadOnlyList<object?>, bool>? _residual;
         private readonly Func<object?>? _ifNone;
-        private readonly LinearStage[] _after;
+        private readonly List<LinearStage[]> _after = [];
+        private readonly RowWays _ways = new();
         private readonly IRowCodec<StructuralRow> _codec;
+        private int _numbers = -1;
         private StructuralRow _row = null!;
         private StructuralRow? _entry;
         private object? _none;
 
-        public RowLookup(Lookup plan, LinearStage[] after, IRowCodec<StructuralRow> codec)
+        public RowLookup(Lookup plan, IRowCodec<StructuralRow> codec)
         {
             _layout = plan.Layout;
             _schema = plan.Schema;
             _residual = plan.Residual is null ? null : ExpressionCompiler.CompilePredicate(plan.Residual);
             _ifNone = plan.IfNone;
-            _after = after;
             _codec = codec;
         }
+
+        /// <summary>The ways of one more reader, and how many they are. All who go by a number go by the same column.</summary>
+        public int Add(LinearChain chain)
+        {
+            var by = chain.Numbers().FirstOrDefault(n => _numbers >= 0 ? _layout[n.Column] == _numbers : _layout[n.Column] >= 0);
+            if (by.Arms is null)
+            {
+                _ways.Add(_after.Count, null);
+                _after.Add([.. chain.Stages]);
+                return 1;
+            }
+
+            _numbers = _layout[by.Column];
+            var arms = by.Arms();
+            foreach (var (number, stages) in arms)
+            {
+                _ways.Add(_after.Count, number);
+                _after.Add(stages);
+            }
+
+            return arms.Count;
+        }
+
+        public int[] WaysOf(StructuralRow row) => _ways.Of(_numbers >= 0 ? RowLabel.NumberOf(row[_numbers]) : null);
 
         public int Count => _layout.Length;
 
@@ -234,16 +280,16 @@ public static partial class PlanToCircuit
             return _residual(this);
         }
 
-        public StructuralRow? Found(StructuralRow row, StructuralRow entry)
+        public StructuralRow? Found(int way, StructuralRow row, StructuralRow entry)
         {
             (_row, _entry) = (row, entry);
-            return Give();
+            return Give(way);
         }
 
-        public StructuralRow? NotFound(StructuralRow row)
+        public StructuralRow? NotFound(int way, StructuralRow row)
         {
             (_row, _entry, _none) = (row, null, _ifNone?.Invoke());
-            return Give();
+            return Give(way);
         }
 
         public bool IsOfTheData(Exception error) => DeferredResidualErrors<Z64>.IsDataError(error) || error is InputContractException;
@@ -258,9 +304,9 @@ public static partial class PlanToCircuit
 
         IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
 
-        private StructuralRow? Give()
+        private StructuralRow? Give(int way)
         {
-            if (!RunStages(_after, this, _codec, out var row))
+            if (!RunStages(_after[way], this, _codec, out var row))
             {
                 return null;
             }

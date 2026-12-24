@@ -13,7 +13,8 @@ namespace DbspNet.Tests.Operators;
 public class TrampolineLookupOpTests
 {
     // A row matches the entries that are no less than it. What it gives says little of the entry, so that one often gives what
-    // another did, and some of it a filter drops.
+    // another did, and some of it a filter drops. One reads it all, on way 0; one makes something of the rows whose number is 0
+    // or 1, on way 1 or 2, and nothing of the others.
     private sealed class Lookup : ITrampolineLookup<int, (int Id, int Least), int, string>
     {
         /// <summary>How often a pair was looked at.</summary>
@@ -25,9 +26,21 @@ public class TrampolineLookupOpTests
             return entry >= row.Least;
         }
 
-        public string? Found((int Id, int Least) row, int entry) => entry % 5 == 4 ? null : $"{row.Id}:{entry % 12}";
+        public int[] WaysOf((int Id, int Least) row) => (row.Id % 3) switch { 0 => [0, 1], 1 => [0, 2], _ => [0] };
 
-        public string? NotFound((int Id, int Least) row) => row.Id % 4 == 3 ? null : $"{row.Id}:0";
+        public string? Found(int way, (int Id, int Least) row, int entry) => way switch
+        {
+            0 => entry % 5 == 4 ? null : $"{row.Id}:{entry % 12}",
+            1 => $"one {row.Id / 6}:{entry % 2}",
+            _ => entry % 3 > 0 ? null : $"two {row.Id}",
+        };
+
+        public string? NotFound(int way, (int Id, int Least) row) => way switch
+        {
+            0 => row.Id % 4 == 3 ? null : $"{row.Id}:0",
+            1 => $"one {row.Id / 6}:0",
+            _ => null,
+        };
 
         public bool IsOfTheData(Exception error) => false;
     }
@@ -36,40 +49,47 @@ public class TrampolineLookupOpTests
     {
         private readonly Stream<IndexedZSet<int, (int Id, int Least), Z64>> _rows = new(IndexedZSet<int, (int, int), Z64>.Empty);
         private readonly Stream<IndexedZSet<int, int, Z64>> _table = new(IndexedZSet<int, int, Z64>.Empty);
-        private readonly Stream<ZSet<string, Z64>> _output = new(ZSet<string, Z64>.Empty);
+        private readonly Stream<ZSet<string, Z64>>[] _outputs;
         private readonly TrampolinePhase _phase = new();
         private readonly TrampolineLookupOp<int, (int Id, int Least), int, string> _op;
 
         public Lookup Lookup { get; } = new();
 
-        public Running() => _op = new(
-            _rows, _table, _output, Lookup, _phase, new ManagedGroupTrace<int, (int Id, int Least), Z64>(), new ManagedGroupTrace<int, int, Z64>(), null, null);
+        public Running()
+        {
+            _op = new(
+                _rows, _table, Lookup, _phase, new ManagedGroupTrace<int, (int Id, int Least), Z64>(), new ManagedGroupTrace<int, int, Z64>(), null, null);
+            _outputs = [_op.Read(1), _op.Read(2)];
+        }
 
-        public ZSet<string, Z64> Tick(TrampolineFeed phase, IndexedZSet<int, (int Id, int Least), Z64> rows, IndexedZSet<int, int, Z64> table)
+        public ZSet<string, Z64>[] Tick(TrampolineFeed phase, IndexedZSet<int, (int Id, int Least), Z64> rows, IndexedZSet<int, int, Z64> table)
         {
             _phase.Now = phase;
             _rows.SetCurrent(rows);
             _table.SetCurrent(table);
             _op.Step();
-            return _output.Current;
+            return [.. _outputs.Select(o => o.Current)];
         }
     }
 
-    private static ZSet<string, Z64> Expected(Dictionary<(int Key, int Id, int Least), long> rows, Dictionary<(int Key, int Entry), long> table)
+    private static ZSet<string, Z64> Expected(int reader, Dictionary<(int Key, int Id, int Least), long> rows, Dictionary<(int Key, int Entry), long> table)
     {
         var lookup = new Lookup();
         var result = ZSet<string, Z64>.Empty;
         foreach (var ((key, id, least), weight) in rows)
         {
             var found = table.Where(e => e.Key.Key == key && lookup.Matches((id, least), e.Key.Entry)).ToList();
-            foreach (var (entry, times) in found)
+            foreach (var way in lookup.WaysOf((id, least)).Where(way => way > 0 == reader > 0))
             {
-                Add(lookup.Found((id, least), entry.Entry), weight * times);
-            }
+                foreach (var (entry, times) in found)
+                {
+                    Add(lookup.Found(way, (id, least), entry.Entry), weight * times);
+                }
 
-            if (found.Count == 0)
-            {
-                Add(lookup.NotFound((id, least)), weight);
+                if (found.Count == 0)
+                {
+                    Add(lookup.NotFound(way, (id, least)), weight);
+                }
             }
         }
 
@@ -99,7 +119,7 @@ public class TrampolineLookupOpTests
     }
 
     /// <summary>The first phase only takes away, the second only adds, together they are the change; and what a row that stays gives
-    /// before and after is in neither.</summary>
+    /// before and after is in neither. So it is for each reader.</summary>
     [Fact]
     public void EveryPhase_OnlyTakesAway_OrOnlyAdds()
     {
@@ -119,26 +139,30 @@ public class TrampolineLookupOpTests
                         .Select(e => (e.Key, e.Entry, tableAfter.GetValueOrDefault(e) - table.GetValueOrDefault(e))));
                     many += change.GroupFor(0).Count > 9 ? 1 : 0;
 
-                    var sum = ZSet<string, Z64>.Empty;
-                    var taken = ZSet<string, Z64>.Empty;
+                    ZSet<string, Z64>[] sum = [ZSet<string, Z64>.Empty, ZSet<string, Z64>.Empty];
+                    ZSet<string, Z64>[] taken = [.. sum];
                     foreach (var phase in new[] { TrampolineFeed.Down, TrampolineFeed.Up })
                     {
                         // The table's change is there in the first tick, whether rows are or not; the second phase has a tick if it changed.
                         var chunks = Rows(phase == TrampolineFeed.Down).Chunk(perTick).ToList();
                         for (var i = 0; i < Math.Max(chunks.Count, 1); i++)
                         {
-                            var output = op.Tick(
+                            var outputs = op.Tick(
                                 phase,
                                 i < chunks.Count ? Indexed(chunks[i]) : IndexedZSet<int, (int, int), Z64>.Empty,
                                 i == 0 && phase == TrampolineFeed.Down ? change : IndexedZSet<int, int, Z64>.Empty);
-                            Assert.All(output, o => Assert.True(o.Value.Value < 0 == (phase == TrampolineFeed.Down), $"{phase}: {o.Key}*{o.Value.Value}"));
-                            sum += output;
-                            taken += phase == TrampolineFeed.Down ? output : ZSet<string, Z64>.Empty;
-                            Assert.True(!sameRows || phase == TrampolineFeed.Down || output.All(o => !taken.Contains(o.Key)) || SharedIds(rows));
+                            foreach (var (reader, output) in outputs.Index())
+                            {
+                                Assert.All(output, o => Assert.True(o.Value.Value < 0 == (phase == TrampolineFeed.Down), $"{phase}: {o.Key}*{o.Value.Value}"));
+                                sum[reader] += output;
+                                taken[reader] += phase == TrampolineFeed.Down ? output : ZSet<string, Z64>.Empty;
+                                Assert.True(
+                                    !sameRows || phase == TrampolineFeed.Down || output.All(o => !taken[reader].Contains(o.Key)) || SharedIds(rows, reader > 0 ? 6 : 1));
+                            }
                         }
                     }
 
-                    Assert.Equal(Expected(rowsAfter, tableAfter), Expected(rows, table) + sum);
+                    Assert.All(sum.Index(), s => Assert.Equal(Expected(s.Index, rowsAfter, tableAfter), Expected(s.Index, rows, table) + s.Item));
                     (rows, table) = (rowsAfter, tableAfter);
                 }
             },
@@ -146,9 +170,9 @@ public class TrampolineLookupOpTests
         Assert.True(many > 20, $"only {many} changes of many entries");
     }
 
-    // Two rows with one id may give the same, one of them less and the other more of it.
-    private static bool SharedIds(Dictionary<(int Key, int Id, int Least), long> rows) =>
-        rows.Keys.Select(r => r.Id).Distinct().Count() < rows.Count;
+    // Two rows with one id, or what is made of it, may give the same, one of them less and the other more of it.
+    private static bool SharedIds(Dictionary<(int Key, int Id, int Least), long> rows, int by) =>
+        rows.Keys.Select(r => r.Id / by).Distinct().Count() < rows.Count;
 
     /// <summary>An entry that comes or goes is looked at with every row of its key. The other entries only are where it says
     /// something else of a row than before, and then up to the first that matches, often the one that did for the last row.</summary>
@@ -167,12 +191,12 @@ public class TrampolineLookupOpTests
             TrampolineFeed.Down,
             IndexedZSet<int, (int, int), Z64>.Empty,
             Indexed(Enumerable.Range(0, entries).Select(e => (0, 100 + e, 1L)).Concat(weight < 0 ? [(0, entry, 1L)] : [])));
-        op.Tick(TrampolineFeed.Up, Indexed(Enumerable.Range(0, rows).Select(i => (0, (4 * i, least), 1L))), IndexedZSet<int, int, Z64>.Empty);
+        op.Tick(TrampolineFeed.Up, Indexed(Enumerable.Range(0, rows).Select(i => (0, (12 * i, least), 1L))), IndexedZSet<int, int, Z64>.Empty);
         var before = op.Lookup.Pairs;
 
         var down = op.Tick(TrampolineFeed.Down, IndexedZSet<int, (int, int), Z64>.Empty, Indexed([(0, entry, (long)weight)]));
         var up = op.Tick(TrampolineFeed.Up, IndexedZSet<int, (int, int), Z64>.Empty, IndexedZSet<int, int, Z64>.Empty);
-        Assert.Equal(given == 0 ? 0 : rows, down.Count + up.Count);
+        Assert.Equal(given == 0 ? 0 : rows, down[0].Count + up[0].Count);
         Assert.InRange(op.Lookup.Pairs - before, rows, most + entries);
     }
 

@@ -55,7 +55,7 @@ public static partial class PlanToCircuit
                 query = DbspNet.Sql.Optimizer.PlanColumnLiveness.PruneDeadColumns(query, liveOut);
             }
 
-            var blockers = ParallelBlockers(DbspNet.Sql.Optimizer.PlanOptimizer.Optimize(query));
+            var blockers = ParallelBlockers(DbspNet.Sql.Optimizer.PlanOptimizer.Optimize(query), options);
             if (blockers.Count > 0)
             {
                 result.Add((v.ViewName, blockers));
