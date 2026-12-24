@@ -119,6 +119,7 @@ public sealed class StepFaultInjectionTests : IDisposable
         new("trampoline", ["CREATE TABLE edges (src INT NOT NULL, dst INT NOT NULL)"],
         [
             "CREATE VIEW walk AS WITH RECURSIVE t(b, x) USING TRAMPOLINE (b) AS (SELECT 1, src FROM edges BRANCH 1: SELECT 0, x FROM t UNION ALL SELECT 1, e.dst FROM t JOIN edges e ON t.x = e.src) SELECT x FROM t",
+            "CREATE VIEW ends AS WITH RECURSIVE t(b, x) USING TRAMPOLINE (b) AS (SELECT 1, src FROM edges BRANCH 1: SELECT CASE WHEN e.dst IS NULL THEN 0 ELSE 1 END, COALESCE(e.dst, t.x) FROM t LEFT JOIN edges e ON t.x = e.src) SELECT x FROM t",
             "CREATE VIEW paths AS WITH RECURSIVE t(b, x, n) USING TRAMPOLINE (b) AS (SELECT 2, src, 1::BIGINT FROM edges BRANCH 1: SELECT 2, e.dst, t.n FROM t JOIN edges e ON t.x = e.src " +
                 "BRANCH 2 MERGE TEE: SELECT 1, x, COUNT(*) FROM t GROUP BY x) SELECT x, n FROM t",
             "CREATE VIEW down AS WITH RECURSIVE t(b, x) USING TRAMPOLINE (b) AS (SELECT 1, src FROM edges BRANCH 1: SELECT CASE WHEN x > 0 THEN 1 ELSE 0 END, x - 1 FROM t) SELECT x FROM t",
@@ -670,11 +671,11 @@ public sealed class StepFaultInjectionTests : IDisposable
         foreach (var c in AllCases())
         {
             using var mode = Mode(c);
-            covered.UnionWith(Serial(c).Circuit.Operators.Select(o => Strip(o.GetType().Name)));
+            covered.UnionWith(Kinds(Serial(c).Circuit).Select(k => k.Kind));
             using var parallel = Parallel(c, 2);
             if (parallel is not null)
             {
-                covered.UnionWith(parallel.Circuit.Replicas[0].Operators.Select(o => Strip(o.GetType().Name)));
+                covered.UnionWith(Kinds(parallel.Circuit.Replicas[0]).Select(k => k.Kind));
             }
         }
 

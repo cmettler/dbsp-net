@@ -4461,7 +4461,7 @@ public sealed partial class Resolver
     /// (the LEFT JOIN null-pad covers correlation groups with no inner rows), and a NULL count means
     /// zero.
     /// </remarks>
-    private static LogicalPlan LayerNullCountAndFilter(
+    private LogicalPlan LayerNullCountAndFilter(
         LogicalPlan plan,
         LogicalPlan decorrelated,
         IReadOnlyList<SemiJoinEqui> correlationKeys,
@@ -4497,7 +4497,7 @@ public sealed partial class Resolver
     /// <paramref name="correlationKeys"/> is empty) as a hidden nullable BIGINT column at the end of
     /// <paramref name="plan"/>'s schema; <paramref name="column"/> refers to it.
     /// </summary>
-    private static LogicalPlan LayerGroupCount(
+    private LogicalPlan LayerGroupCount(
         LogicalPlan plan,
         LogicalPlan source,
         IReadOnlyList<SemiJoinEqui> correlationKeys,
@@ -4517,6 +4517,7 @@ public sealed partial class Resolver
         var aggSchemaCols = new List<SchemaColumn>(groupKeyCols) { new SchemaColumn("__count", countType) };
         LogicalPlan countPlan = new AggregatePlan(
             source, groupKeys, [new AggregateCall(AggregateKind.CountStar, Argument: null, countType)], new Schema(aggSchemaCols));
+        countPlan = AskedWhetherAny(countPlan);
 
         // The uncorrelated ScalarSubqueryJoinPlan takes a single-column subquery (no group keys); the
         // correlated one reads the last column of [__null_corr_0..N, __count].
@@ -5398,7 +5399,7 @@ public sealed partial class Resolver
         var aggCols = new List<SchemaColumn>(groupKeyCols.Count + 1);
         aggCols.AddRange(groupKeyCols);
         aggCols.Add(new SchemaColumn("__b_count", countType));
-        LogicalPlan countPlan = new AggregatePlan(decorrelated, groupKeys, aggregates, new Schema(aggCols));
+        var countPlan = AskedWhetherAny(new AggregatePlan(decorrelated, groupKeys, aggregates, new Schema(aggCols)));
 
         // Layer as a hidden column on plan.
         var hiddenColType = countType.WithNullable(true);
@@ -5491,8 +5492,8 @@ public sealed partial class Resolver
         var aggCols = new List<SchemaColumn>(groupKeyCols.Count + 1);
         aggCols.AddRange(groupKeyCols);
         aggCols.Add(new SchemaColumn("__nin_null_count", countType));
-        LogicalPlan nullCountPlan = new AggregatePlan(
-            nullsOnly, groupKeys, aggregates, new Schema(aggCols));
+        var nullCountPlan = AskedWhetherAny(new AggregatePlan(
+            nullsOnly, groupKeys, aggregates, new Schema(aggCols)));
 
         var hiddenColType = countType.WithNullable(true);
         var hiddenColName = $"$nincnt{plan.Schema.Count}";

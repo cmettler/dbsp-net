@@ -102,6 +102,11 @@ public class PersistenceConformanceTests : IDisposable
                          "BRANCH 1: SELECT CASE WHEN w.n > 1 THEN 1 ELSE 0 END, w.n - 1, w.k, w.at + 1 FROM w JOIN u ON w.at = u.k " +
                          "WHERE NOT EXISTS (SELECT 1 FROM t WHERE t.k = w.at + 1 AND t.g > 25) " +
                          "UNION ALL SELECT 0, w.n, w.k, w.at FROM w) SELECT k, at, n FROM w",
+        // Lookups in a table that may hold nothing: a LEFT JOIN, a scalar subquery and the NULLs a NOT IN asks for.
+        ["trampoline_lookup"] = "WITH TRAMPOLINE w(b, n, k, at) BRANCH(b) AS (SELECT 1, 4, k, k FROM t " +
+                                "BRANCH 1: SELECT CASE WHEN w.n > 1 THEN 2 ELSE 0 END, w.n - 1, w.k, COALESCE(u.k, w.at) + 1 FROM w LEFT JOIN u ON w.at = u.k AND u.w > w.n " +
+                                "BRANCH 2: SELECT CASE WHEN w.at > (SELECT AVG(g) FROM t) THEN 0 ELSE 1 END, w.n, w.k, w.at FROM w " +
+                                "WHERE w.at NOT IN (SELECT NULLIF(k, 2) FROM u WHERE w > 90)) SELECT k, at, n FROM w",
         ["trampoline_rounds"] = "WITH RECURSIVE w(b, n, g, v) USING TRAMPOLINE (b) AS ((SELECT 1 + k % 2, 3, g, v FROM t) " +
                                 "BRANCH 1: (SELECT 3, n, g, SUM(v) FROM w GROUP BY n, g) " +
                                 "BRANCH 2: (SELECT 3, n, g, v + RANK() OVER (PARTITION BY g ORDER BY v) FROM w) " +
@@ -344,8 +349,9 @@ public class PersistenceConformanceTests : IDisposable
         {
             foreach (var family in Families)
             {
-                var program = Compile(shape, family);
-                foreach (var op in program.Circuit.Operators)
+                // Those in a trampoline's own circuit too.
+                var outer = Compile(shape, family).Circuit.Operators;
+                foreach (var op in outer.Concat(outer.OfType<Core.Operators.Trampoline.TrampolineOp>().SelectMany(t => t.Circuit.Operators)))
                 {
                     if (op is ISnapshotable)
                     {

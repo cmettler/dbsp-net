@@ -259,7 +259,8 @@ has a driver of its own in `Core/Operators/Trampoline/`. `TrampolineOp` owns an
 inner `RootCircuit` of the ordinary operators and feeds its output back into its
 input until no row is in flight, so inside a trampoline spilling, block traces,
 exchanges and checkpoints are those of any circuit, and there is no second
-dimension. `TrampolineRunOp` runs a program that looks nothing up without a circuit,
+dimension. One operator is its own: `TrampolineLookupOp`, an outer join or a
+scalar subquery that knows the phases of a step. `TrampolineRunOp` runs a program that looks nothing up without a circuit,
 each row many rounds at a time. `docs/design-trampoline.md` has the reasons;
 `Sql/Flummi/` compiles imperative programs to trampolines (`docs/design-flummi.md`).
 

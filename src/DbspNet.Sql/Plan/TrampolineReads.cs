@@ -73,7 +73,7 @@ internal sealed class TrampolineReads(CteRef rows, CteRef? frontier = null)
     /// <summary>
     /// Whether <paramref name="plan"/>, which reads the rows, treats them one by one: it is a sum over them, each
     /// with what other relations hold for it. What it reads beside them it uses monotonically, or, the right side of
-    /// an anti-join, antitonically (<see cref="Antitone"/>).
+    /// an anti-join, antitonically (<see cref="Antitone"/>), or it looks it up (<see cref="LookedUp"/>).
     /// </summary>
     public bool IsLinear(LogicalPlan plan) => plan switch
     {
@@ -86,10 +86,24 @@ internal sealed class TrampolineReads(CteRef rows, CteRef? frontier = null)
         JoinPlan { JoinType: JoinType.Inner } j => Reads(j.Left)
             ? !Reads(j.Right) && IsLinear(j.Left)
             : IsLinear(j.Right),
+        JoinPlan { JoinType: JoinType.LeftOuter } j => !Reads(j.Right) && IsLinear(j.Left),
+        JoinPlan { JoinType: JoinType.RightOuter } j => !Reads(j.Left) && IsLinear(j.Right),
+        ScalarSubqueryJoinPlan s => !s.Subqueries.Any(Reads) && IsLinear(s.Input),
+        CorrelatedScalarSubqueryJoinPlan s => !Reads(s.Subquery) && IsLinear(s.Input),
         SemiJoinPlan sj => !Reads(sj.Subquery) && IsLinear(sj.Input),
         _ => false,
     };
 
     /// <summary>The subplans of <paramref name="plan"/>, a node of a linear plan, that it uses antitonically.</summary>
     public static LogicalPlan? Antitone(LogicalPlan plan) => plan is SemiJoinPlan { IsAnti: true } anti ? anti.Subquery : null;
+
+    /// <summary>The table in which <paramref name="plan"/>, a node of a linear plan, looks each row up and says also when it finds
+    /// nothing: more rows of it may make more or fewer of the plan's.</summary>
+    public static LogicalPlan? LookedUp(LogicalPlan plan) => plan switch
+    {
+        JoinPlan { JoinType: JoinType.LeftOuter } j => j.Right,
+        JoinPlan { JoinType: JoinType.RightOuter } j => j.Left,
+        CorrelatedScalarSubqueryJoinPlan s => s.Subquery,
+        _ => null,
+    };
 }

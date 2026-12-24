@@ -192,6 +192,29 @@ internal sealed class BlockedGroupView : IMultiset<StructuralRow, Z64>, ILazyGro
         return _decoded = builder.Build();
     }
 
+    /// <summary>The entries of every level, one after the other and not consolidated.</summary>
+    internal IEnumerable<KeyValuePair<StructuralRow, Z64>> Entries()
+    {
+        foreach (var group in _managed)
+        {
+            foreach (var entry in group)
+            {
+                yield return entry;
+            }
+        }
+
+        foreach (var (block, from, to) in _ranges)
+        {
+            for (var i = from; i < to; i++)
+            {
+                if (block.KeyEquals(i, _key))
+                {
+                    yield return new(block.Value(i), new Z64(block.Weight(i)));
+                }
+            }
+        }
+    }
+
     public IEnumerator<KeyValuePair<StructuralRow, Z64>> GetEnumerator() => Decoded().GetEnumerator();
 
     IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();

@@ -64,6 +64,9 @@ internal sealed class TrampolineScope
     /// <summary>The builder of the inner circuit.</summary>
     public CircuitBuilder Inner { get; }
 
+    /// <summary>Where the trampoline is in its step.</summary>
+    public TrampolinePhase Phase { get; } = new();
+
     /// <summary>The outer stream <paramref name="outer"/> in the inner circuit: its change is fed once a step.</summary>
     public Stream<ZSet<TRow, Z64>> Import<TRow>(
         Stream<ZSet<TRow, Z64>> outer, TrampolinePolarity polarity = TrampolinePolarity.Monotone)
@@ -114,7 +117,7 @@ internal sealed class TrampolineScope
         // A trampoline whose rows all stay where they are runs its ticks alone.
         var (driver, worker, _) = (exchanges > 0 ? builder.Shared((workers, abort) => new TrampolineDriver(workers, _options, abort)) : null)
             ?? (new TrampolineDriver(1, _options, CancellationToken.None), 0, default);
-        return new TrampolineOp(circuit, [.. _imports], [.. _variables], [.. _exports], _staged!.Value, driver, worker, exchanges);
+        return new TrampolineOp(circuit, [.. _imports], [.. _variables], [.. _exports], _staged!.Value, Phase, driver, worker, exchanges);
     }
 
     private InnerInput<TRow> Input<TRow>()

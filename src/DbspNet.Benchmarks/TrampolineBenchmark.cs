@@ -21,14 +21,14 @@ namespace DbspNet.Benchmarks;
 internal static class TrampolineBenchmark
 {
     private sealed record Program(string Name, string[] Tables, string Query, Func<int, IEnumerable<(string, object?[])>> Rows,
-        Func<int, Random, (string, object?[] Old, object?[] New)> Change);
+        Func<int, Random, HashSet<int>, (string Table, object?[]? Old, object?[] New)> Change);
 
     private const string Edges = "CREATE TABLE e (src INT NOT NULL, dst INT NOT NULL)";
 
     // A tree: the parent of a node is a smaller one, so a way to the root 0 is about 2 ln n long.
     private static int Parent(int node) => new Random(node).Next(node);
 
-    private static (string, object?[], object?[]) MoveNode(int n, Random random, HashSet<int> moved)
+    private static (string, object?[]?, object?[]) MoveNode(int n, Random random, HashSet<int> moved)
     {
         int node;
         do
@@ -37,6 +37,25 @@ internal static class TrampolineBenchmark
         }
         while (!moved.Add(node));
         return ("e", [node, Parent(node)], [node, random.Next(node)]);
+    }
+
+    private static IEnumerable<(string, object?[])> Tree(int n) =>
+        Enumerable.Range(1, n - 1).Select(i => ("e", new object?[] { i, Parent(i) }));
+
+    private static int Part(int whole, int which) => new Random((2 * whole) + which).Next(whole);
+
+    private static IEnumerable<(string, object?[])> Parts(int n) =>
+        from i in Enumerable.Range(n / 100, n - (n / 100)) from which in new[] { 0, 1 } select ("e", new object?[] { i, Part(i, which) });
+
+    private static (string, object?[]?, object?[]) MovePart(int n, Random random, HashSet<int> moved)
+    {
+        int whole;
+        do
+        {
+            whole = random.Next(n / 2, n);
+        }
+        while (!moved.Add(whole));
+        return ("e", [whole, Part(whole, 0)], [whole, random.Next(whole)]);
     }
 
     private static readonly Program[] Programs =
@@ -50,7 +69,7 @@ internal static class TrampolineBenchmark
             SELECT id, k FROM w
             """,
             n => Enumerable.Range(1, n).Select(i => ("t", new object?[] { i })),
-            (n, random) => ("t", [random.Next(1, n)], [n + random.Next(1, n)])),
+            MoveId),
 
         // One lookup a round: every node climbs to the root.
         new("climb", [Edges],
@@ -60,8 +79,64 @@ internal static class TrampolineBenchmark
               BRANCH 1: SELECT CASE WHEN e.dst = 0 THEN 0 ELSE 1 END, w.start, e.dst FROM w JOIN e ON w.at = e.src)
             SELECT start, at FROM w
             """,
-            n => Enumerable.Range(1, n - 1).Select(i => ("e", new object?[] { i, Parent(i) })),
-            null!),
+            Tree,
+            MoveNode),
+
+        // The same climb, its lookup written in the ways that also say what is so where there is nothing to find: an outer
+        // join, a scalar subquery,
+        new("c-left", [Edges],
+            """
+            WITH TRAMPOLINE w(b, start, at) BRANCH(b) AS (
+              SELECT 1, src, src FROM e
+              BRANCH 1: SELECT CASE WHEN e.dst IS NULL THEN 0 ELSE 1 END, w.start, COALESCE(e.dst, w.at) FROM w LEFT JOIN e ON w.at = e.src)
+            SELECT start, at FROM w
+            """,
+            Tree,
+            MoveNode),
+        new("c-scalar", [Edges],
+            """
+            WITH TRAMPOLINE w(b, start, at) BRANCH(b) AS (
+              SELECT 1, src, src FROM e
+              BRANCH 1: SELECT CASE WHEN p IS NULL THEN 0 ELSE 1 END, start, COALESCE(p, at)
+                        FROM (SELECT w.start, w.at, (SELECT MAX(e.dst) FROM e WHERE e.src = w.at) AS p FROM w) c)
+            SELECT start, at FROM w
+            """,
+            Tree,
+            MoveNode),
+
+        // one value for all rows, of which a few change what they do when it moves,
+        new("c-bound", [Edges, "CREATE TABLE s (id INT)"], Bounded, n => Tree(n).Append(("s", [10])), MoveNode),
+        new("c-bound-s", [Edges, "CREATE TABLE s (id INT)"], Bounded, n => Tree(n).Append(("s", [10])),
+            (_, _, moved) => ("s", [10 + moved.Count], [10 + (moved.Add(moved.Count) ? moved.Count : 0)])),
+
+        // and NOT IN over a column that may be NULL. What is new in the table keeps no row from anything.
+        new("c-notin", [Edges, "CREATE TABLE s (id INT)"], Without, n => Tree(n).Append(("s", [-1])), MoveNode),
+        new("c-notin-s", [Edges, "CREATE TABLE s (id INT)"], Without, n => Tree(n).Append(("s", [-1])),
+            (_, _, moved) => ("s", null, [-2 - (moved.Add(moved.Count) ? moved.Count : 0)])),
+
+        // What to buy to build one of every part: a part is made of two others, one that is made of none is bought. Many ways lead to
+        // the same part, over different numbers of parts between.
+        new("parts", [Edges],
+            """
+            WITH TRAMPOLINE w(b, at) BRANCH(b) AS (
+              SELECT DISTINCT 1, src FROM e
+              BRANCH 1: SELECT CASE WHEN e.dst IS NULL THEN 0 ELSE 1 END, COALESCE(e.dst, w.at) FROM w LEFT JOIN e ON w.at = e.src)
+            SELECT at FROM w
+            """,
+            Parts,
+            MovePart),
+
+        // The same with a branch of their own for every other part, so that the ways differ in the branches they take, too.
+        new("ways", [Edges],
+            """
+            WITH TRAMPOLINE w(b, at) BRANCH(b) AS (
+              SELECT DISTINCT 1 + src % 2, src FROM e
+              BRANCH 1: SELECT CASE WHEN e.dst IS NULL THEN 0 ELSE 1 + e.dst % 2 END, COALESCE(e.dst, w.at) FROM w LEFT JOIN e ON w.at = e.src
+              BRANCH 2: SELECT CASE WHEN e.dst IS NULL THEN 0 ELSE 1 + e.dst % 2 END, COALESCE(e.dst, w.at) FROM w LEFT JOIN e ON w.at = e.src)
+            SELECT at FROM w
+            """,
+            Parts,
+            MovePart),
 
         // A set: the nodes from which a tenth of the nodes can be reached, with cycles.
         new("reach", [Edges, "CREATE TABLE s (id INT NOT NULL)"],
@@ -73,7 +148,7 @@ internal static class TrampolineBenchmark
             """,
             n => Graph(n).Select(e => ("e", new object?[] { e.Src, e.Dst }))
                 .Concat(Enumerable.Range(0, 1 + (n / 1000)).Select(i => ("s", new object?[] { i }))),
-            null!),
+            MoveEdge),
 
         // A round is grouped: twelve rounds of label propagation.
         new("labels", [Edges],
@@ -85,7 +160,7 @@ internal static class TrampolineBenchmark
             SELECT v, l FROM w
             """,
             n => Graph(n).Select(e => ("e", new object?[] { e.Src, e.Dst })),
-            null!),
+            MoveEdge),
 
         // Programs in Flummi (docs/design-flummi.md), which the arm "mutual" runs as WITH MUTUALLY RECURSIVE.
         new("f-collatz", ["CREATE TABLE t (id INT NOT NULL)"],
@@ -98,7 +173,7 @@ internal static class TrampolineBenchmark
               EMIT id, k }
             """,
             n => Enumerable.Range(1, n).Select(i => ("t", new object?[] { i })),
-            (n, random) => ("t", [random.Next(1, n)], [n + random.Next(1, n)])),
+            MoveId),
         new("f-climb", [Edges],
             """
             { FORK node = §SELECT src FROM e§; LET at = node, k = §0§;
@@ -108,8 +183,21 @@ internal static class TrampolineBenchmark
                 LET k = §{k} + 1§ };
               EMIT node, k }
             """,
-            n => Enumerable.Range(1, n - 1).Select(i => ("e", new object?[] { i, Parent(i) })),
-            null!),
+            Tree,
+            MoveNode),
+
+        // As one writes it in PL/SQL: the lookup is an expression, NULL where there is nothing.
+        new("f-let", [Edges],
+            """
+            { FORK node = §SELECT src FROM e§; LET at = node, k = §0§;
+              LOOP {
+                LET at = §(SELECT MAX(dst) FROM e WHERE src = {at})§;
+                IF §{at} IS NULL§ THEN BREAK;
+                LET k = §{k} + 1§ };
+              EMIT node, k }
+            """,
+            Tree,
+            MoveNode),
 
         // Every node is told how many came through it, level by level.
         new("f-gather", [Edges],
@@ -121,9 +209,29 @@ internal static class TrampolineBenchmark
                 IF §{at} = 0§ THEN BREAK;
                 FORK at = §SELECT dst FROM e WHERE src = {at}§ } }
             """,
-            n => Enumerable.Range(1, n - 1).Select(i => ("e", new object?[] { i, Parent(i) })),
-            null!),
+            Tree,
+            MoveNode),
     ];
+
+    private const string Bounded =
+        """
+        WITH TRAMPOLINE w(b, start, at) BRANCH(b) AS (
+          SELECT 1, src, src FROM e
+          BRANCH 1: SELECT CASE WHEN e.dst <= (SELECT MAX(id) FROM s) THEN 0 ELSE 1 END, w.start, e.dst FROM w JOIN e ON w.at = e.src)
+        SELECT start, at FROM w
+        """;
+
+    private const string Without =
+        """
+        WITH TRAMPOLINE w(b, start, at) BRANCH(b) AS (
+          SELECT 1, src, src FROM e
+          BRANCH 1: SELECT CASE WHEN e.dst = 0 THEN 0 ELSE 1 END, w.start, e.dst FROM w JOIN e ON w.at = e.src
+                    WHERE e.dst NOT IN (SELECT id FROM s))
+        SELECT start, at FROM w
+        """;
+
+    private static (string, object?[]?, object?[]) MoveId(int n, Random random, HashSet<int> moved) =>
+        ("t", [random.Next(1, n)], [n + random.Next(1, n)]);
 
     private static IEnumerable<(int Src, int Dst)> Graph(int n)
     {
@@ -134,8 +242,8 @@ internal static class TrampolineBenchmark
         }
     }
 
-    // Enough of them that the median one runs compiled code.
     private const int SmallSteps = 400;
+    private const int WarmUpRows = 20_000;
 
     private static TrampolineTogether? _together = new();
 
@@ -208,6 +316,13 @@ internal static class TrampolineBenchmark
 
     private static void Measure(Program program, string arm, LogicalPlan plan, int workers, int rows, bool profile)
     {
+        // First some runs that do not count. Without them the first program of a process, and of a mode, takes twice as long
+        // for a small step as the same program does later.
+        for (var run = 0; run < 3; run++)
+        {
+            RunOnce(program, arm, plan, workers, Math.Min(rows, WarmUpRows), profile: false);
+        }
+
         var runs = new List<Numbers>();
         for (var run = 0; run < 3; run++)
         {
@@ -288,13 +403,8 @@ internal static class TrampolineBenchmark
         var moved = new HashSet<int>();
         for (var i = 0; i < SmallSteps; i++)
         {
-            var (table, old, now) = program.Name switch
-            {
-                "climb" or "f-climb" or "f-gather" => MoveNode(rows, random, moved),
-                "collatz" or "f-collatz" => program.Change(rows, random),
-                _ => MoveEdge(rows, random, moved),
-            };
-            Push(table, [(old, -1), (now, 1)]);
+            var (table, old, now) = program.Change(rows, random, moved);
+            Push(table, old is null ? [(now, 1)] : [(old, -1), (now, 1)]);
             small.Add(Step());
             ticks += ops.Sum(t => t.LastTicks) / (double)SmallSteps;
         }
@@ -309,7 +419,7 @@ internal static class TrampolineBenchmark
     }
 
     // An edge that is there: one of the first ones, not moved before.
-    private static (string, object?[], object?[]) MoveEdge(int n, Random random, HashSet<int> moved)
+    private static (string, object?[]?, object?[]) MoveEdge(int n, Random random, HashSet<int> moved)
     {
         int edge;
         do

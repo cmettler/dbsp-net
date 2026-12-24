@@ -11,6 +11,7 @@ using DbspNet.Core.Operators.Stateful;
 using DbspNet.Core.Operators.Stateful.Aggregators;
 using DbspNet.Core.Operators.Stateful.Blocks;
 using DbspNet.Core.Operators.Stateful.Spine;
+using DbspNet.Core.Operators.Trampoline;
 using DbspNet.Sql.Expressions;
 using DbspNet.Sql.Plan;
 using DbspNet.Sql.TypeSystem;
@@ -1717,6 +1718,10 @@ public static partial class PlanToCircuit
         /// </summary>
         public bool InTrampoline { get; init; }
 
+        /// <summary>Set in a trampoline without rounds: where it is in its step. Its outer joins and scalar subqueries are
+        /// lookups that go by it (<see cref="CompileLookup"/>).</summary>
+        public TrampolinePhase? Phase { get; init; }
+
         /// <summary>Record the partition state a compiled stream carries.</summary>
         public void SetPartition(Stream<ZSet<StructuralRow, Z64>> stream, PartitionInfo info) =>
             _partition[stream] = info;
@@ -3013,6 +3018,11 @@ public static partial class PlanToCircuit
         LogicalPlan plan,
         CompileContext ctx)
     {
+        if (ctx.Phase is { } phase && Lookup.Of(plan) is { } lookup)
+        {
+            return CompileLookup(builder, lookup, [], phase, ctx);
+        }
+
         switch (plan)
         {
             case ScanPlan or CteScanPlan when Unwrap(plan, ctx) is { } inlined:
@@ -3886,11 +3896,10 @@ public static partial class PlanToCircuit
         var (inputPlan, stages) = CollectLinearStages(plan, ctx);
         var hasMap = stages.Exists(st => st.Kind == LinearStageKind.Map);
         Stream<ZSet<StructuralRow, Z64>> input;
-        if (TryFoldJoinProjection(builder, plan, inputPlan, stages, ctx) is { } folded)
+        if (TryFoldIntoJoin(builder, plan, inputPlan, stages, ctx) is { } folded)
         {
             // The join built the first projection's rows; the rest of the chain runs as before.
             input = folded;
-            stages.RemoveAt(0);
             if (stages.Count == 0)
             {
                 return input;
@@ -4057,25 +4066,31 @@ public static partial class PlanToCircuit
     /// <summary>Runs <paramref name="chain"/> over one row: the rewritten row, or
     /// <see langword="null"/> when a filter drops it.</summary>
     private static StructuralRow? RunStages(
-        LinearStage[] chain, StructuralRow row, IRowCodec<StructuralRow> codec)
+        LinearStage[] chain, StructuralRow row, IRowCodec<StructuralRow> codec) =>
+        RunStages(chain, row, codec, out var result) ? (StructuralRow)result : null;
+
+    /// <summary>Runs <paramref name="chain"/> over the cells of a row: false when a filter drops it, else its
+    /// <paramref name="result"/>, <paramref name="row"/> itself without a projection.</summary>
+    private static bool RunStages(
+        LinearStage[] chain, IReadOnlyList<object?> row, IRowCodec<StructuralRow> codec, out IReadOnlyList<object?> result)
     {
-        IReadOnlyList<object?> current = row;
+        result = row;
         foreach (var stage in chain)
         {
             if (stage.Kind == LinearStageKind.Filter)
             {
-                if (!stage.Predicate!(current))
+                if (!stage.Predicate!(result))
                 {
-                    return null;
+                    return false;
                 }
             }
             else
             {
-                current = ApplyMap(stage, current, codec);
+                result = ApplyMap(stage, result, codec);
             }
         }
 
-        return (StructuralRow)current;
+        return true;
     }
 
     /// <summary>Whether an input exchanged and indexed at W&gt;1 runs its own Filter/Project chain (and
@@ -4181,10 +4196,9 @@ public static partial class PlanToCircuit
         {
             var (inputPlan, stages) = CollectLinearStages(plan, ctx);
             projects = stages.Exists(st => st.Kind == LinearStageKind.Map);
-            if (TryFoldJoinProjection(builder, plan, inputPlan, stages, ctx) is { } folded)
+            if (TryFoldIntoJoin(builder, plan, inputPlan, stages, ctx) is { } folded)
             {
                 input = folded;
-                stages.RemoveAt(0);
             }
             else
             {
@@ -4217,28 +4231,56 @@ public static partial class PlanToCircuit
     /// pruning) before the next. Folds only when <paramref name="stages"/> starts with that
     /// projection (no filter between) and no node from <paramref name="top"/> down to the join
     /// has another parent, so the join compiles exactly once. Null when it does not fold.
+    /// <para>A trampoline's lookup (<see cref="CompileLookup"/>) takes all of <paramref name="stages"/>. The stages taken are
+    /// removed.</para>
     /// </summary>
-    private static Stream<ZSet<StructuralRow, Z64>>? TryFoldJoinProjection(
+    private static Stream<ZSet<StructuralRow, Z64>>? TryFoldIntoJoin(
         CircuitBuilder builder, LogicalPlan top, LogicalPlan inputPlan, List<LinearStage> stages, CompileContext ctx)
     {
-        if (!JoinProjectionFoldMode.Enabled
-            || stages.Count == 0
-            || stages[0].Kind != LinearStageKind.Map
-            || inputPlan is not JoinPlan { JoinType: DbspNet.Sql.Parser.Ast.JoinType.LeftOuter } join
-            || ctx.SharedPlans is not { } shared
-            || ctx.PlanCache.ContainsKey(join)
-            || shared.Contains(join))
+        if (stages.Count == 0)
         {
             return null;
         }
 
-        // The walk CollectLinearStages took: every node on it must have only this parent.
+        if (ctx.Phase is { } phase)
+        {
+            if (Lookup.Of(inputPlan) is not { } lookup || !IsReadOnlyBy(top, inputPlan, ctx))
+            {
+                return null;
+            }
+
+            LinearStage[] after = [.. stages];
+            stages.Clear();
+            return CompileLookup(builder, lookup, after, phase, ctx);
+        }
+
+        if (!JoinProjectionFoldMode.Enabled
+            || stages[0].Kind != LinearStageKind.Map
+            || inputPlan is not JoinPlan { JoinType: DbspNet.Sql.Parser.Ast.JoinType.LeftOuter } join
+            || !IsReadOnlyBy(top, join, ctx))
+        {
+            return null;
+        }
+
+        var first = stages[0];
+        stages.RemoveAt(0);
+        return CompileLeftOuterJoin(builder, join, ctx, first);
+    }
+
+    // Whether no node from `top` down to `input`, on the walk CollectLinearStages took, has another parent.
+    private static bool IsReadOnlyBy(LogicalPlan top, LogicalPlan input, CompileContext ctx)
+    {
+        if (ctx.SharedPlans is not { } shared || ctx.PlanCache.ContainsKey(input) || shared.Contains(input))
+        {
+            return false;
+        }
+
         var node = top;
-        while (!ReferenceEquals(node, join))
+        while (!ReferenceEquals(node, input))
         {
             if (shared.Contains(node))
             {
-                return null;
+                return false;
             }
 
             node = Unwrap(node, ctx) ?? node switch
@@ -4249,7 +4291,7 @@ public static partial class PlanToCircuit
             };
         }
 
-        return CompileLeftOuterJoin(builder, join, ctx, stages[0]);
+        return true;
     }
 
     /// <summary>A joined row read in place: the left row's columns, then the right row's

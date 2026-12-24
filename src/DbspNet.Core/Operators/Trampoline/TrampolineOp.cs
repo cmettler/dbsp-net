@@ -24,6 +24,7 @@ internal sealed class TrampolineOp : IMeetingOperator, ISnapshotable, ISnapshotO
     private readonly ITrampolineVariable[] _variables;
     private readonly ITrampolineExport[] _exports;
     private readonly bool _staged;
+    private readonly TrampolinePhase _phase;
     private readonly TrampolineDriver _driver;
     private readonly int _worker;
     private readonly int _exchanges;
@@ -35,6 +36,7 @@ internal sealed class TrampolineOp : IMeetingOperator, ISnapshotable, ISnapshotO
     /// <param name="variables">What it is fed of its own.</param>
     /// <param name="exports">What it gives.</param>
     /// <param name="staged">Whether it runs by stages (the rounds mode).</param>
+    /// <param name="phase">Where its operators read which part of the change they were fed.</param>
     /// <param name="driver">Its control.</param>
     /// <param name="worker">Which of the driver's replicas this is.</param>
     /// <param name="exchanges">The coordinators that the inner circuit's operators share with their replicas; 0 when no row
@@ -45,6 +47,7 @@ internal sealed class TrampolineOp : IMeetingOperator, ISnapshotable, ISnapshotO
         ITrampolineVariable[] variables,
         ITrampolineExport[] exports,
         bool staged,
+        TrampolinePhase phase,
         TrampolineDriver driver,
         int worker,
         int exchanges)
@@ -54,6 +57,7 @@ internal sealed class TrampolineOp : IMeetingOperator, ISnapshotable, ISnapshotO
         _variables = variables;
         _exports = exports;
         _staged = staged;
+        _phase = phase;
         _driver = driver;
         _worker = worker;
         _exchanges = exchanges;
@@ -197,6 +201,7 @@ internal sealed class TrampolineOp : IMeetingOperator, ISnapshotable, ISnapshotO
     internal void Import(TrampolineFeed part)
     {
         _imported = 0;
+        _phase.Now = part;
         foreach (var import in _imports)
         {
             _imported += import.Feed(part);

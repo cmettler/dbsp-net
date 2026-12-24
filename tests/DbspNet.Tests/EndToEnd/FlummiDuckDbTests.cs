@@ -90,7 +90,7 @@ public class FlummiDuckDbTests
             """
         },
         {
-            "scalar-subqueries", "rounds",
+            "scalar-subqueries", "linear",
             """
             { FORK at = §SELECT id FROM t§; LET n = §0§;
               LOOP {

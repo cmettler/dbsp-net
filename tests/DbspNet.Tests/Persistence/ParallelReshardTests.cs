@@ -52,6 +52,11 @@ public class ParallelReshardTests
         "CREATE VIEW walk AS WITH TRAMPOLINE w(b, n, start, at) BRANCH(b) AS (SELECT 1, 3, a, a FROM t " +
         "BRANCH 1: SELECT CASE WHEN w.n > 1 THEN 1 ELSE 0 END, w.n - 1, w.start, u.c % 6 FROM w JOIN u ON w.at = u.a " +
         "WHERE NOT EXISTS (SELECT 1 FROM d WHERE d.a = u.c)) SELECT start, at FROM w",
+        // lookups by a key, which is the rows' or the table's own, and without one: in a table that every worker has
+        "CREATE VIEW found AS WITH TRAMPOLINE w(b, n, a, v) BRANCH(b) AS (SELECT 1, 3, a, b FROM t " +
+        "BRANCH 1: SELECT 2, w.n, w.a, COALESCE(u.c, w.v + 1) % 40 FROM w LEFT JOIN u ON w.v % 6 = u.a AND u.c > w.v " +
+        "BRANCH 2: SELECT CASE WHEN n = 0 THEN 0 WHEN v > (SELECT AVG(b) FROM t) THEN 3 ELSE 1 END, n - 1, a, v FROM w " +
+        "BRANCH 3: SELECT 1, w.n, w.a, w.v + CAST((SELECT COUNT(*) FROM u WHERE u.a = w.a) % 5 AS INT) FROM w) SELECT a, v FROM w",
         "CREATE VIEW rounds AS WITH RECURSIVE w(b, n, a, v) USING TRAMPOLINE (b) AS ((SELECT 1 + b % 2, 3, a, b FROM t) " +
         "BRANCH 1: (SELECT 3, n, a, CAST(SUM(v) AS INT) FROM w GROUP BY n, a) " +
         "BRANCH 2: (SELECT 3, w.n, w.a, u.c FROM w LEFT JOIN u ON w.v = u.c) " +
@@ -85,7 +90,7 @@ public class ParallelReshardTests
 
     private static readonly HashSet<string> Views =
         new(["by_c", "by_a", "nested", "dist", "lo", "ro", "fo", "lor", "semi", "anti", "total", "share", "top2", "ranked",
-             "running", "prev", "best", "grun", "exc", "scal", "corr", "vals", "walk", "rounds", "reach",
+             "running", "prev", "best", "grun", "exc", "scal", "corr", "vals", "walk", "found", "rounds", "reach",
              "within", "each", "full_each", "within_windows", "cross_grouped", "left_grouped", "scal_grouped", "scal_joined"],
             StringComparer.Ordinal);
 

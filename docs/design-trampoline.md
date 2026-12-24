@@ -160,8 +160,8 @@ that takes one hop more than before has all its later rows at another round, and
 
 ### Linear (every branch treats rows one by one)
 
-If every branch is linear in `T` (filters, projections, `UNNEST`, joins and semi-joins with relations outside the loop,
-`UNION ALL`), no branch can tell which rows are in flight together. The result is `X = q0 + A·X`, the sum over all
+If every branch is linear in `T` (filters, projections, `UNNEST`, joins, semi-joins and lookups (§ Lookups) with relations outside
+the loop, `UNION ALL`), no branch can tell which rows are in flight together. The result is `X = q0 + A·X`, the sum over all
 rounds, where `A` is one hop. The round is not needed, so the state is `X` without it: smaller, and a run that shifts by
 a hop changes nothing.
 
@@ -178,8 +178,47 @@ has the negative part of its change fed in the first phase, the positive part in
 (the right side of `NOT EXISTS`) positive first. Within a phase the order of feeding does not matter: the operators are
 bilinear, and any order gives the same sum.
 
-The price is that a changed lookup takes its runs back to the start of the change and derives them again, even if both
-ends agree.
+The price is that a changed join takes its runs back to the start of the change and derives them again, even if both ends
+agree.
+
+### Lookups
+
+An outer join that keeps the rows in flight, a scalar subquery, and the counts behind `NOT IN` over a column that may be NULL
+have one thing in common: a row looks something up under a key and is told also if there is nothing. While the table stands
+still that is linear in the rows, and during a step it does stand still. But it is linear in the table in neither direction:
+the first entry under a key takes back what the rows gave for having found nothing, so no part of the change makes only less.
+Feeding a part in each phase does not do.
+
+So a lookup gets the table's change whole, in the first phase, and is told the phase (`TrampolineLookupOp`). Let `old` and `new`
+be what a row gives over the table before and after. The operator gives
+
+- in the first phase, for the rows that are here, `-(old - min(old, new))`; a row that is taken back meanwhile gives `min(old, new)`;
+- in the second, `new - min(old, new)`; from then on the table is the new one.
+
+`min(old, new)` is at most `old` and at most `new`, which is all that the two phases need. Both parts are computed in one pass
+over the rows of the changed keys, in the first phase; the second part waits, and a row that is taken back takes its share of
+it along.
+
+**What does not change is not touched.** The filters and projections behind a lookup are part of it: `old` and `new` are what
+comes out behind them. If a bound moves, `x < (SELECT MAX(id) FROM s)`, only the rows that it now lets through or stops give
+something else, and only those go round. For the same reason a count that is only asked whether it is 0 is made 0 or 1
+where a branch reads it (`Resolver.AskedWhetherAny`): one more row in the table of a `NOT IN` is no change then.
+
+**Errors.** In the first phase a row meets new entries that it may never be there with, being about to be taken back. If they
+cannot be computed together (a division by zero), it is taken to give nothing for them, and the key is looked at again in
+the second phase: if the row is still there, the error is real.
+
+**What it holds**: the rows by the key and the table by the key, like a join. Scalar subqueries that do not depend on the row are
+one lookup without a key, in one row that has all their values. Without a key, or if the table is small, each worker has a
+copy of the table and the rows stay where they are. Otherwise rows with one key are one worker's, however many they are: a `LEFT
+JOIN` elsewhere spreads those that share a default value (docs/design-bounded-memory.md §5.49), a lookup does not.
+
+Not lookups, so still in rounds: a `FULL JOIN`, an outer join that keeps the table's rows (`T RIGHT JOIN e`: a row of `e` is
+padded if *no* row in flight finds it), and a subquery correlated by something other than an equality.
+
+**Why it matters here.** A program written as a loop reads tables like this, `LET x = (SELECT … WHERE k = x)`, and one such line
+used to put all of it into rounds. Outside a trampoline, an outer join has to be incremental in both inputs at any time and
+there is no order to make use of. Here the driver says when what comes in only makes less.
 
 ### Which mode
 
@@ -221,7 +260,7 @@ the ordinary compiler from a closed program: its tables are the loop's **imports
 `T`, compiled in the outer circuit) and `T`; its views are the loop's relations. The optimizer runs on that program like on
 any other, so predicates and projections reach the joins inside a branch.
 
-- `Import(stream, polarity)`: an outer stream, fed in the first tick (by sign in the linear mode).
+- `Import(stream, polarity)`: an outer stream, fed in the first tick (in the linear mode by sign, or whole into a lookup).
 - `Variable(stage)`: rows in flight; `stage` reads the round column, or is absent in the linear mode.
 - `Export(stream)`: an outer stream of what the inner stream summed to over the step's ticks.
 
@@ -300,7 +339,7 @@ What is held between steps:
 | state | rounds | linear | runs |
 |---|---|---|---|
 | rows in flight | none: a step ends when there are none | none | none |
-| a branch's rows, at a join with an import that can change | every row with its round | every row | – |
+| a branch's rows, at a join or a lookup with an import that can change | every row with its round | every row | – |
 | the import, by its key | once per join | once per join | – |
 | aggregates, windows on `T` | per round and group | – | – |
 | results | none (exported) | none | none |
@@ -348,6 +387,8 @@ all of it data in batches already, so it is possible. It is not built.
 - **Who runs a tick.** One thread hands over at every place there is, one run for each; every worker's checkpoint is the same
   to the byte whoever ran the ticks; the random programs once with every worker at its part and once handed over now and
   then; faults and hangs in each operator, both ways (`TrampolineTogetherTests`, `StepFaultInjectionTests`).
+- **A lookup on its own**, over random ticks: the first phase only takes away, the second only adds, a row that gives the same is in
+  neither (`TrampolineLookupOpTests`); and a pair that cannot be computed fails a step only if it is there after it.
 - **By hand.** The cycles that a one-phase linear mode gets wrong; exact limits; errors by name.
 
 ## Measurements
@@ -404,6 +445,29 @@ for a step of an empty circuit after a pause of 2 ms:
 
 Threads that still spin meet for next to nothing, parked ones do not, and with 12 of them on 10 cores some always are.
 
+Lookups: programs that ran in rounds before there was the operator, 20,000 rows, one worker, before and with it. The median of five
+processes, one for each program: what ran before it in the same process can double what a small step takes (the JIT
+compiler goes by the profile of what it has seen).
+
+| program | first step, ms | one changed row, µs | held, MB |
+|---|---|---|---|
+| `c-left`: `climb` with a `LEFT JOIN` | 284 → 240 | 68 → 65 | 40 → 35 |
+| `c-scalar`: with a scalar subquery | 309 → 250 | 74 → 82 | 51 → 45 |
+| `f-let`: with `LET` in Flummi | 435 → 358 | 103 → 86 | 57 → 51 |
+| `c-bound`: until a bound, `(SELECT MAX(id) FROM s)` | 273 → 251 | 71 → 82 | 53 → 43 |
+| `c-notin`: past a `NOT IN` over a nullable column | 511 → 441 | 185 → 147 | 120 → 86 |
+| `parts`: what every part is made of in the end, many ways to each | 279 → 194 | 574 → 332 | 30 → 21 |
+| `ways`: the same in two branches | 1,450 → 232 | 940 → 410 | 178 → 28 |
+
+What it gives depends on the data. In a tree no node is met in two rounds, so there is only the round column to save, and the two
+phases take almost twice the ticks (21 for 12): one changed row takes about as long as before. Where many ways lead to one node, the
+rows of all of them are one. In `ways` a branch with a `LEFT JOIN` counted as one that sees its wave, so before, every row
+carried the way it came too.
+
+On 8 workers it is the same picture: first step and one changed row take 97 ms and 478 µs for 119 and 513 in `c-left`, 101 and 505 for 144
+and 667 in `c-scalar`, 88 and 1,113 for 583 and 2,528 in `ways`. If the bound itself moves (`c-bound`, 5,000 rows), every row it
+was asked for is asked again: 6.2 ms for 8.8.
+
 Which numbers for the rule: `climb` over 40,000 rows on 8 workers, the median step in ms, by the rows it changes:
 
 | rows, µs | 1 | 8 | 32 | 128 | 512 | 2,048 |
@@ -441,7 +505,7 @@ and no code or program of it is here. The language has a compiler of our own (do
 ## Status and next steps
 
 Built: both syntaxes, DuckDB's semantics, both modes, runs, several workers, checkpoints and re-sharding, outer rows read from
-inside, loops inside branches, small ticks on one thread, and Flummi in front (docs/design-flummi.md).
+inside, loops inside branches, small ticks on one thread, lookups without rounds, and Flummi in front (docs/design-flummi.md).
 
 Of DuckDB's own tests 240 statements give DuckDB's result and none another; the rest use something else that is not here
 (`outcomes.txt` says what, statement by statement).
@@ -451,16 +515,16 @@ Next, in the order of what they give:
 1. **Small steps on one thread.** Of a step that changes one row, most of the time now goes into waking the workers for the
    circuit around the trampoline. The thread that starts the step could run it for all workers in the same way. That is
    about every parallel circuit, not only these.
-2. **A lookup operator.** `LEFT JOIN`, a scalar subquery and `NOT IN` over a nullable column are linear in the rows in
-   flight while the import stands still, but their incremental operators are not, so today they put a program into rounds.
-3. **One arrangement per import and key**, for all branches and the outer circuit.
-4. **A branch with several lookups as a delta query** (BiGJoin §3.3), without a trace of the intermediate join.
-5. **Straight-line branches joined**: dispatch only on a way back, before an exchange, or before a branch that sees waves.
+2. **One arrangement per import and key**, for all branches and the outer circuit.
+3. **A branch with several lookups as a delta query** (BiGJoin §3.3), without a trace of the intermediate join.
+4. **Straight-line branches joined**: dispatch only on a way back, before an exchange, or before a branch that sees waves.
    The hops saved still count as rounds where the round is seen.
-6. **Live columns per branch**, not only per join.
-7. **`BRANCH k DISTINCT` without a second table**: admission and the join's trace hold the same rows.
-8. **Outer rows through a linear trampoline themselves**, as they go through a join in `LATERAL`: no `DISTINCT` over them, no
+5. **Live columns per branch**, not only per join.
+6. **`BRANCH k DISTINCT` without a second table**: admission and the join's trace hold the same rows.
+7. **Outer rows through a linear trampoline themselves**, as they go through a join in `LATERAL`: no `DISTINCT` over them, no
    join back.
+8. **Joins as lookups.** An inner join is a lookup that gives nothing for nothing. A changed table would then send round only the
+   rows for which the join and what follows it give something else.
 
 ## References
 

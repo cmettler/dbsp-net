@@ -28,6 +28,8 @@ internal sealed class BlockedGroupTrace : IGroupTrace<StructuralRow, StructuralR
 
     public IMultiset<StructuralRow, Z64> GroupView(StructuralRow key) => Trace.GroupView(key);
 
+    public IEnumerable<KeyValuePair<StructuralRow, Z64>> EntriesFor(StructuralRow key) => Trace.GroupView(key).Entries();
+
     public void Integrate(IndexedZSet<StructuralRow, StructuralRow, Z64> delta) => Trace.Integrate(delta);
 
     public IReadOnlyList<StructuralRow>? DropKeysBelow(long threshold, Func<StructuralRow, long> monotoneKey)

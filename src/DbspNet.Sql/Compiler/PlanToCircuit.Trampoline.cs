@@ -79,6 +79,7 @@ public static partial class PlanToCircuit
                     SharedPlans = SharedPlanNodes(whole),
                     Reshard = inner,
                     InTrampoline = true,
+                    Phase = program.Staged ? null : scope.Phase,
                 };
 
                 // A row enters where it is outside, and leaves where the branch gave it.
@@ -371,6 +372,7 @@ public static partial class PlanToCircuit
                     CteScanPlan c when ReferenceEquals(c.Cte, _rows) => new ScanPlan(InFlight, c.Schema),
                     CteScanPlan c => c with { Cte = CloseCte(c.Cte) },
                     RecursivePlan r => r with { Loop = r.Loop.Over(_loops, NewRelation, body => Close(body, TrampolinePolarity.Monotone)) },
+                    ScalarSubqueryJoinPlan s when !Staged => CloseChildren(InOneRow(s)),
                     _ => CloseChildren(plan),
                 };
                 _closed[plan] = closed;
@@ -382,8 +384,27 @@ public static partial class PlanToCircuit
         private LogicalPlan CloseChildren(LogicalPlan plan)
         {
             var antitone = TrampolineReads.Antitone(plan);
+            var table = TrampolineReads.LookedUp(plan);
             return RankTopK.MapChildren(plan, child => Close(
-                child, ReferenceEquals(child, antitone) ? TrampolinePolarity.Antitone : TrampolinePolarity.Monotone));
+                child,
+                ReferenceEquals(child, antitone) ? TrampolinePolarity.Antitone
+                : ReferenceEquals(child, table) ? TrampolinePolarity.Whole
+                : TrampolinePolarity.Monotone));
+        }
+
+        // Scalar subqueries that are the same for all rows: one lookup without a key, in one row that has all their values.
+        private static JoinPlan InOneRow(ScalarSubqueryJoinPlan s)
+        {
+            while (s.Input is ScalarSubqueryJoinPlan before)
+            {
+                s = new ScalarSubqueryJoinPlan(before.Input, [.. before.Subqueries, .. s.Subqueries], s.Schema);
+            }
+
+            var values = s.Subqueries.Count == 1
+                ? s.Subqueries[0]
+                : new ScalarSubqueryJoinPlan(
+                    new ValuesPlan([[]], Schema.Empty), s.Subqueries, new Schema([.. s.Schema.Columns.Skip(s.Input.Schema.Count)]));
+            return new JoinPlan(s.Input, values, Parser.Ast.JoinType.LeftOuter, [], null, s.Schema);
         }
 
         private CteRef CloseCte(CteRef cte)

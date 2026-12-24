@@ -47,6 +47,90 @@ replace = 'if (_replicas.Length == 0)'
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineTests"
 expect  = "killed"
 
+# Lookups: what a row finds in a table, or that it finds nothing, without rounds.
+[[mutant]]
+id      = "lookup-adds-at-once"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineLookupOp.cs"
+find    = '(difference < 0 ? output : _later!)'
+replace = 'output'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.TrampolineLookupOpTests"
+expect  = "killed"
+
+# A row that goes while its table changes has already given back what it gave for the old table only.
+[[mutant]]
+id      = "lookup-takes-back-twice"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineLookupOp.cs"
+find    = 'Split(output, key, row, weight, entries, change);'
+replace = ''
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.TrampolineLookupOpTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "lookup-fails-for-a-pair-that-never-is"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineLookupOp.cs"
+find    = 'Compare(row, old, change, mayGo: true)'
+replace = 'Compare(row, old, change, mayGo: false)'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineLookupPbtTests.APair"
+expect  = "killed"
+
+[[mutant]]
+id      = "lookup-forgets-an-error"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineLookupOp.cs"
+find    = '_unsure.Add(key);'
+replace = ''
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineLookupPbtTests.APair"
+expect  = "killed"
+
+[[mutant]]
+id      = "lookup-table-fed-by-sign"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Trampoline.cs"
+find    = 'ReferenceEquals(child, table) ? TrampolinePolarity.Whole'
+replace = 'ReferenceEquals(child, table) ? TrampolinePolarity.Monotone'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineLookupPbtTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "lookup-null-finds-null"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Lookup.cs"
+find    = 'var dropsNull = '
+replace = 'var dropsNull = false && '
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineLookupPbtTests.Lookup_EveryStep"
+expect  = "killed"
+
+[[mutant]]
+id      = "lookup-values-in-the-wrong-order"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Trampoline.cs"
+find    = '[.. before.Subqueries, .. s.Subqueries]'
+replace = '[.. s.Subqueries, .. before.Subqueries]'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineLookupPbtTests.Lookup_EveryStep"
+expect  = "killed"
+
+# A row and what takes it back come out on two workers after a checkpoint for another number of them.
+[[mutant]]
+id      = "lookup-always-settled"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Lookup.cs"
+find    = 'place is null || LeftWhereItCame(projects ? default : ctx.GetPartition(rows), place).IsSettled'
+replace = 'true'
+tests   = "FullyQualifiedName~ParallelReshardTests.Reshard_RowsKeptAnywhereInATrampoline"
+expect  = "killed"
+
+# What a change of the table does not change for a row must not go round again.
+[[mutant]]
+id      = "lookup-filters-apart"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = 'if (Lookup.Of(inputPlan) is not { } lookup || !IsReadOnlyBy(top, inputPlan, ctx))'
+replace = 'if (Lookup.Of(inputPlan) is not { } lookup || ctx.InTrampoline)'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineLookupPbtTests.WhatStaysTheSame"
+expect  = "killed"
+
+[[mutant]]
+id      = "lookup-counts-every-row"
+file    = "src/DbspNet.Sql/Plan/Resolver.Trampoline.cs"
+find    = 'if (!_inTrampolineBranch)'
+replace = 'if (_inTrampolineBranch || !_inTrampolineBranch)'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineLookupPbtTests.WhatStaysTheSame"
+expect  = "killed"
+
 # Small ticks on one thread. (Not listed: what would leave workers waiting for each other for ever.)
 [[mutant]]
 id      = "together-however-many-rows"

@@ -25,6 +25,10 @@ internal interface IGroupTrace<TKey, TValue, TWeight>
     /// (lookups, sums, emptiness); a managed trace returns <see cref="GroupFor"/>.</summary>
     IMultiset<TValue, TWeight> GroupView(TKey key);
 
+    /// <summary>The key's entries as they lie, for a caller to whom a sum of weights is the same as each of them: a value may
+    /// come several times. A blocked trace decodes them one by one, so the group need not fit in memory.</summary>
+    IEnumerable<KeyValuePair<TValue, TWeight>> EntriesFor(TKey key);
+
     void Integrate(IndexedZSet<TKey, TValue, TWeight> delta);
 
     /// <summary>Drop keys below the frontier. Returns the keys dropped, or <see langword="null"/>
@@ -63,6 +67,8 @@ internal sealed class ManagedGroupTrace<TKey, TValue, TWeight> : IGroupTrace<TKe
     public ZSet<TValue, TWeight> GroupFor(TKey key) => _trace.Current.GroupFor(key);
 
     public IMultiset<TValue, TWeight> GroupView(TKey key) => _trace.Current.GroupFor(key);
+
+    public IEnumerable<KeyValuePair<TValue, TWeight>> EntriesFor(TKey key) => _trace.Current.GroupFor(key);
 
     public void Integrate(IndexedZSet<TKey, TValue, TWeight> delta) => _trace.Integrate(delta);
 

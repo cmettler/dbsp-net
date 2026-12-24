@@ -16,6 +16,10 @@ internal enum TrampolinePolarity
 
     /// <summary>More rows of the import make fewer rows of the body (the right side of an anti-join).</summary>
     Antitone,
+
+    /// <summary>They may do either. The operator that reads it has the whole change at once and keeps to the phases itself
+    /// (<see cref="TrampolinePhase"/>).</summary>
+    Whole,
 }
 
 /// <summary>What of an import's change a tick is fed.</summary>
@@ -29,6 +33,13 @@ internal enum TrampolineFeed
 
     /// <summary>What makes it larger (its second phase).</summary>
     Up,
+}
+
+/// <summary>Where a trampoline is in its step, for the operators of its inner circuit that ask.</summary>
+internal sealed class TrampolinePhase
+{
+    /// <summary>What the imports have been fed last.</summary>
+    public TrampolineFeed Now { get; internal set; }
 }
 
 /// <summary>An outer stream fed into the inner circuit.</summary>
@@ -86,7 +97,13 @@ internal sealed class TrampolineImport<TRow>(
             return 0;
         }
 
-        if (part != TrampolineFeed.All)
+        if (polarity == TrampolinePolarity.Whole && part == TrampolineFeed.Up)
+        {
+            // It is there already. But there is a tick to run for it.
+            return change.Count;
+        }
+
+        if (part != TrampolineFeed.All && polarity != TrampolinePolarity.Whole)
         {
             change = Signed(change, positive: part == TrampolineFeed.Up == (polarity == TrampolinePolarity.Monotone));
             if (change.IsEmpty)

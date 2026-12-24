@@ -29,6 +29,12 @@ public class TrampolineTogetherTests
             "BRANCH 1: SELECT CASE WHEN w.n > 0 THEN 1 ELSE 0 END, w.n - 1, e.dst, w.id FROM w JOIN e ON w.at = e.src " +
             "WHERE NOT EXISTS (SELECT 1 FROM t WHERE t.id = e.dst + 4)) SELECT * FROM w",
 
+        // Past lookups by a key and without one, which hold what a table's change gives from phase to phase.
+        ["lookups"] =
+            "WITH TRAMPOLINE w(b, n, at, id) BRANCH(b) AS (SELECT 1, 2, x, id FROM t " +
+            "BRANCH 1: SELECT CASE WHEN w.n > 0 THEN 1 ELSE 0 END, w.n - 1, COALESCE(e.dst, w.at + 1), w.id FROM w LEFT JOIN e ON w.at = e.src " +
+            "WHERE w.at < 3 + (SELECT MAX(src) FROM e)) SELECT * FROM w",
+
         // Round by round: waves that meet, an aggregate, DISTINCT.
         ["rounds"] =
             "WITH RECURSIVE w(b, n, at) USING TRAMPOLINE (b) AS ((SELECT 1 + id % 2, 2, x FROM t) " +

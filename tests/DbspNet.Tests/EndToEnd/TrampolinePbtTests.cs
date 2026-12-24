@@ -499,37 +499,6 @@ public class TrampolineRoundsPbtTests
             """
         },
         {
-            "scalar-of-a-table",
-            """
-            WITH TRAMPOLINE w(b, n, v) BRANCH(b) AS (
-              SELECT 1, 3, x FROM t
-              BRANCH 1: SELECT CASE WHEN n > 0 THEN 1 ELSE 0 END, n - 1, v + (SELECT COUNT(*) FROM f WHERE f.k = w.v) FROM w)
-            SELECT * FROM w
-            """
-        },
-        {
-            // Over a column that may be NULL, NOT IN asks whether the table holds a NULL at all.
-            "not-in",
-            """
-            WITH TRAMPOLINE w(b, n, at) BRANCH(b) AS (
-              SELECT 1, 3, src FROM e
-              BRANCH 1: SELECT CASE WHEN w.n > 0 THEN 1 ELSE 0 END, w.n - 1, e.dst FROM w JOIN e ON w.at = e.src
-                          WHERE e.dst NOT IN (SELECT k FROM f))
-            SELECT * FROM w
-            """
-        },
-        {
-            "until-not-padded",
-            """
-            WITH TRAMPOLINE w(b, at) BRANCH(b) AS (
-              SELECT 1, id FROM t
-              BRANCH 1: SELECT 0, at FROM w
-                        UNION ALL
-                        SELECT 1, (at + 1) % 5 FROM w LEFT JOIN f ON f.k = w.at AND f.v >= w.at WHERE f.k IS NULL)
-            SELECT * FROM w
-            """
-        },
-        {
             "outer-joins",
             """
             WITH TRAMPOLINE w(b, n, x, y) BRANCH(b) AS (

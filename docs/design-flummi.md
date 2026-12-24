@@ -119,22 +119,25 @@ As of Flummi 0.2.8:
 
 ## Measurements
 
-`DbspNet.Benchmarks trampoline 20000 f-collatz,f-climb,f-gather`, Release, net10.0, one worker; a program each as a
-trampoline and as mutual recursion on the nested circuit. First step over 20,000 rows, then one changed row:
+`DbspNet.Benchmarks trampoline 20000 f-climb linear` and so on, Release, net10.0, one worker; a program each as a
+trampoline and as mutual recursion on the nested circuit, the median of three processes. First step over 20,000 rows, then one changed
+row:
 
 | program | target | first step | one changed row | held |
 |---|---|---|---|---|
-| `f-collatz`: each number's steps to 1 | trampoline, runs | 71 ms | 13 µs | the results |
-| | mutual recursion | 3,548 ms | 358 µs | |
-| `f-climb`: each node to its root, a FORK over the parents | trampoline, linear | 383 ms | 128 µs | 39 MB |
-| | mutual recursion | 1,079 ms | 6,518 µs | 45 MB |
-| `f-gather`: siblings that meet at a node are added up | trampoline, rounds | 270 ms | 222 µs | 46 MB |
-| | mutual recursion | 288 ms | 247 µs | 55 MB |
+| `f-collatz`: each number's steps to 1 | trampoline, runs | 43 ms | 13 µs | the results |
+| | mutual recursion | 3,624 ms | 435 µs | |
+| `f-climb`: each node to its root, a FORK over the parents | trampoline, linear | 353 ms | 96 µs | 39 MB |
+| | mutual recursion | 574 ms | 3,156 µs | 45 MB |
+| `f-let`: the same climb, the parent by `LET at = (SELECT …)` | trampoline, linear | 358 ms | 86 µs | 51 MB |
+| | mutual recursion | 757 ms | 6,850 µs | 77 MB |
+| `f-gather`: siblings that meet at a node are added up | trampoline, rounds | 218 ms | 188 µs | 47 MB |
+| | mutual recursion | 330 ms | 328 µs | 56 MB |
 
 Much the same loops written as trampolines by hand (`collatz`, `climb`) take 45 ms and 250 ms. How much the mutual
 recursion loses depends on how many rows are in flight and for how many rounds; where siblings meet and become one in
-every round, as in the last program, it is nearly as good. It is not the round column that makes it so there: the other two
-with such a column added take as long as without.
+every round, as in the last program, it loses least. It is not the round column that makes it so there: `f-collatz` and
+`f-climb` with such a column added take as long as without.
 
 ## Testing
 
