@@ -67,33 +67,61 @@ internal sealed class PressureRelief
         Push();
     }
 
-    // Another thread steps this worker's circuits while it waits: only that one may freeze their traces then.
-    private bool _lent;
+    // While a worker waits, its circuits' traces are for whoever takes them first: the worker, to freeze them, or another
+    // thread, to step the circuits (Circuit.RootCircuit.StepTogether). 1: taken.
+    private int _taken;
 
-    /// <summary>Say, from another thread, that it steps this worker's circuits, or that it no longer does
-    /// (<see cref="Circuit.RootCircuit.StepTogether"/>). A freeze the waiting worker is in ends first.</summary>
-    internal void Lend(bool lent)
+    /// <summary>
+    /// Take a waiting worker's circuits, on another thread, until the loan is disposed. A freeze the worker is in ends
+    /// first. That may be a long one, or one that never ends (a spill that is stuck): the hang watch has to find that
+    /// worker then and not this one, so this one says that it moves, and throws when the step is aborted.
+    /// </summary>
+    internal Loan Borrow(CancellationToken abort)
     {
-        lock (_traces)
+        if (Interlocked.CompareExchange(ref _taken, 1, 0) != 0)
         {
-            _lent = lent;
+            var progress = Circuit.WorkerProgress.Current;
+            var spin = default(SpinWait);
+            do
+            {
+                abort.ThrowIfCancellationRequested();
+                progress?.Moved();
+                spin.SpinOnce();
+            }
+            while (Interlocked.CompareExchange(ref _taken, 1, 0) != 0);
         }
+
+        return new Loan(this);
     }
 
-    /// <summary><see cref="AtBoundary"/> of a worker that waits, unless another thread steps for it.</summary>
+    /// <summary>A waiting worker's circuits in another thread's hands. The default one is of nothing.</summary>
+    internal readonly ref struct Loan(PressureRelief? relief)
+    {
+        public void Dispose() => relief?.GiveBack();
+    }
+
+    private void GiveBack() => Volatile.Write(ref _taken, 0);
+
+    /// <summary><see cref="AtBoundary"/> of a worker that waits, unless another thread steps for it just now.</summary>
     internal void WhileWaiting()
     {
-        lock (_traces)
+        if (Interlocked.CompareExchange(ref _taken, 1, 0) != 0)
         {
-            if (!_lent)
-            {
-                AtBoundary();
-            }
+            return;
+        }
+
+        try
+        {
+            AtBoundary();
+        }
+        finally
+        {
+            GiveBack();
         }
     }
 
-    /// <summary>How often a worker waiting at a barrier looks at the pressure (ms).</summary>
-    internal const int WaitSliceMs = 100;
+    /// <summary>How often a worker waiting at a barrier looks at the pressure (ms). Tests lower it.</summary>
+    internal static volatile int WaitSliceMs = 100;
 
     /// <summary>
     /// <see cref="Barrier.SignalAndWait(CancellationToken)"/>, but a worker that waits longer than

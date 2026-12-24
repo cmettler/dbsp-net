@@ -42,7 +42,7 @@ give DuckDB 2.0.1's answer, the difference is listed under "Differences from Duc
   of one is NULL, as in DuckDB. A DECIMAL now casts to BOOLEAN (true where it is not
   zero), as DuckDB casts it.
 - `list_reduce` without an initial value starts from the first element, the next element's index 2; an empty list
-  is DuckDB's error, "Cannot perform list_reduce on an empty input list" (an `ArgumentException`). With an initial
+  is DuckDB's error, "Cannot perform list_reduce on an empty input list" (a `FormatException`). With an initial
   value it starts there, the first element's index 1, and an empty list gives the initial value.
 - A lambda with too many or too few parameters is refused with DuckDB's messages ("This lambda function only supports
   up to two lambda parameters!", "list_reduce expects a function with 2 or 3 arguments", and `invoke`'s count of its
@@ -181,9 +181,9 @@ raised. The same holds without lambdas (`k <> 2 AND 10 % (k - 2) = 0`).
   aggregate in a body whose argument has a lambda of its own is computed; DuckDB fails with an internal error.
 - Where DuckDB reads `list_reduce`'s accumulator with a type other than the one its body was bound with (step 4
   above), DbspNet's value is the one the settled types give.
-- The empty `list_reduce` raises an `ArgumentException`, as DuckDB's other Invalid Input errors do in DbspNet
-  (`docs/design-list-functions.md`); it is not among the recognized data errors (`ArithmeticException`,
-  `FormatException`; `docs/design-data-errors.md`), so a join residual does not defer it.
+- The empty `list_reduce` raises a `FormatException`, as DuckDB's other Invalid Input errors do in DbspNet
+  (`docs/design-list-functions.md`): a data error (`docs/design-data-errors.md`), so a join residual or a trampoline's
+  lookup does not fail for a pair that is never there.
 - A parameter named by a word DbspNet reserves must be quoted (DuckDB takes `lambda key: key`).
 - A parameter or an initial value that is an untyped NULL is refused by the functions that require a type
   (`list_reduce(['a', 'b'], lambda a, b: concat(a, b), NULL)` is "CONCAT requires a VARCHAR argument", where DuckDB

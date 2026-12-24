@@ -497,7 +497,7 @@ internal static class LambdaValues
 
         if (l.Count == 0)
         {
-            throw new ArgumentException("Cannot perform list_reduce on an empty input list");
+            throw new FormatException("Cannot perform list_reduce on an empty input list");
         }
 
         var accumulator = first is null ? l[0] : first(l[0]);

@@ -179,7 +179,8 @@ public static partial class PlanToCircuit
                 TrampolineBurstCompiler.TryCompile(run.GoesOn.Steps.Schema, run.Branches, run.GoesOn.Steps, parts.ConvertAll(p => p.Steps), ctx.Codec)),
             options,
             runs,
-            SpillSettings.StepSpillRows is null ? null : TraceBlockFormats.Create(run.GoesOn.Steps.Schema, Schema.Empty)));
+            SpillSettings.StepSpillRows is null ? null : TraceBlockFormats.Create(run.GoesOn.Steps.Schema, Schema.Empty),
+            builder.Abort));
         var results = new Stream<ZSet<StructuralRow, Z64>>?[1 + run.Results.Count];
         var next = 0;
         for (var i = 0; i < run.Results.Count; i++)
@@ -343,11 +344,15 @@ public static partial class PlanToCircuit
         private readonly Dictionary<(LogicalPlan Plan, TrampolinePolarity Polarity), ScanPlan> _scans = new(ByReference.Instance);
         private readonly Dictionary<LogicalPlan, LogicalPlan> _closed = new(ReferenceEqualityComparer.Instance);
 
+        // Whether the loop whose body is at hand, this one or one inside a branch, looks its scalar subqueries up.
+        private bool _looksUp;
+
         public TrampolineProgram(RecursiveLoop loop)
         {
             _rows = loop.Relations[0].Ref;
             _reads = new TrampolineReads(_rows);
             Staged = loop.Trampoline!.Staged;
+            _looksUp = !Staged;
             Bodies = [.. loop.Relations.Select(r => Close(r.Body, TrampolinePolarity.Monotone))];
         }
 
@@ -371,14 +376,28 @@ public static partial class PlanToCircuit
                 {
                     CteScanPlan c when ReferenceEquals(c.Cte, _rows) => new ScanPlan(InFlight, c.Schema),
                     CteScanPlan c => c with { Cte = CloseCte(c.Cte) },
-                    RecursivePlan r => r with { Loop = r.Loop.Over(_loops, NewRelation, body => Close(body, TrampolinePolarity.Monotone)) },
-                    ScalarSubqueryJoinPlan s when !Staged => CloseChildren(InOneRow(s)),
+                    RecursivePlan r => r with { Loop = CloseLoop(r.Loop) },
+                    ScalarSubqueryJoinPlan s when _looksUp => CloseChildren(InOneRow(s)),
                     _ => CloseChildren(plan),
                 };
                 _closed[plan] = closed;
             }
 
             return closed;
+        }
+
+        private RecursiveLoop CloseLoop(RecursiveLoop loop)
+        {
+            var around = _looksUp;
+            _looksUp = loop.Trampoline is { Staged: false };
+            try
+            {
+                return loop.Over(_loops, NewRelation, body => Close(body, TrampolinePolarity.Monotone));
+            }
+            finally
+            {
+                _looksUp = around;
+            }
         }
 
         private LogicalPlan CloseChildren(LogicalPlan plan)
@@ -393,6 +412,9 @@ public static partial class PlanToCircuit
         }
 
         // Scalar subqueries that are the same for all rows: one lookup without a key, in one row that has all their values.
+        // That row is a constant, so it has to become an import of the outermost trampoline: what a circuit gives in its first
+        // tick must not come again after a restore, and only the outermost circuit's ticks are in a checkpoint
+        // (CircuitBuilder.FirstTick). So it is made here for the loops in the branches, too, before their bodies are closed.
         private static JoinPlan InOneRow(ScalarSubqueryJoinPlan s)
         {
             while (s.Input is ScalarSubqueryJoinPlan before)

@@ -59,13 +59,15 @@ internal sealed record TrampolineRunOptions(int Burst = 64, int BurstsBeforeFast
 /// <param name="runs">How runs go.</param>
 /// <param name="inFlightFormat">How the rows in flight are written as blocks when there are too many of them; null where
 /// steps do not spill. They are not the rows of <paramref name="input"/>: those become rows in flight as they arrive.</param>
+/// <param name="abort">Says that another worker has failed.</param>
 internal sealed class TrampolineRunOp<TRow>(
     Stream<ZSet<TRow, Z64>> input,
     Stream<ZSet<TRow, Z64>>[] outputs,
     ITrampolineRun<TRow> run,
     TrampolineOptions options,
     TrampolineRunOptions runs,
-    ITraceBlockFormat? inFlightFormat) : IOperator, ITrampolineGives<TRow>
+    ITraceBlockFormat? inFlightFormat,
+    CancellationToken abort) : IOperator, ITrampolineGives<TRow>
     where TRow : class
 {
     private readonly ZSetBuilder<TRow, Z64>?[] _ended = new ZSetBuilder<TRow, Z64>?[outputs.Length];
@@ -155,8 +157,12 @@ internal sealed class TrampolineRunOp<TRow>(
 
         var rounds = Math.Min(runs.Burst - (done % runs.Burst), options.MaxRounds - done);
         _until = done + rounds;
+        var progress = WorkerProgress.Current;
         foreach (var (row, weight) in rows)
         {
+            // Nothing else in here says so, however many rounds it is.
+            abort.ThrowIfCancellationRequested();
+            progress?.Moved();
             _weight = weight;
             if (_burst(row, rounds, this) is { } on)
             {

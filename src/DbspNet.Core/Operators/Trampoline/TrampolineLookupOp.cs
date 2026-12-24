@@ -1,5 +1,6 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
+using System.Runtime.ExceptionServices;
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Circuit;
 using DbspNet.Core.Collections;
@@ -68,6 +69,9 @@ internal sealed class TrampolineLookupOp<TKey, TRow, TEntry, TOut> : IOperator, 
     // During the first phase of a step in which the table changes: the change, which is not yet in the table, what the rows that
     // are here will give more, and the keys at which an error may be one of a row that is about to go.
     private readonly HashSet<TKey> _unsure = [];
+
+    // The entry that last matched a row of the key at hand (AnyOtherMatches), if there is one.
+    private readonly List<TEntry> _matched = new(1);
     private IndexedZSet<TKey, TEntry, Z64> _change = IndexedZSet<TKey, TEntry, Z64>.Empty;
     private ZSetBuilder<TOut, Z64>? _later;
     private int _lastOutputSize;
@@ -159,10 +163,12 @@ internal sealed class TrampolineLookupOp<TKey, TRow, TEntry, TOut> : IOperator, 
         }
     }
 
-    // What the rows that are here give less and will give more, now that the entries of their key change.
+    // What the rows that are here give less and will give more, now that the entries of their key change. A row that went in an
+    // earlier step may still be there twice, once taken back; both give the same, also if that is an error.
     private void Revise(ZSetBuilder<TOut, Z64> output, TKey key, ZSet<TEntry, Z64> change)
     {
         ZSet<TEntry, Z64>? old = null;
+        _matched.Clear();
         foreach (var (row, weight) in _rows.EntriesFor(key))
         {
             old ??= _table.GroupFor(key);
@@ -172,7 +178,7 @@ internal sealed class TrampolineLookupOp<TKey, TRow, TEntry, TOut> : IOperator, 
 
     private void Split(ZSetBuilder<TOut, Z64> output, TKey key, TRow row, Z64 weight, ZSet<TEntry, Z64> old, ZSet<TEntry, Z64> change)
     {
-        if (!Compare(row, old, change, mayGo: true))
+        if (Compare(row, old, change) is not null)
         {
             _unsure.Add(key);
         }
@@ -192,9 +198,23 @@ internal sealed class TrampolineLookupOp<TKey, TRow, TEntry, TOut> : IOperator, 
         foreach (var key in _unsure)
         {
             var (old, change) = (_table.GroupFor(key), _change.GroupFor(key));
-            foreach (var (row, _) in _rows.EntriesFor(key))
+            _matched.Clear();
+            Dictionary<TRow, (Int128 Weight, Exception Error)>? errors = null;
+            foreach (var (row, weight) in _rows.EntriesFor(key))
             {
-                Compare(row, old, change, mayGo: false);
+                if (Compare(row, old, change) is { } error)
+                {
+                    errors ??= [];
+                    errors[row] = errors.TryGetValue(row, out var held) ? (held.Weight + weight.Value, held.Error) : (weight.Value, error);
+                }
+            }
+
+            foreach (var (weight, error) in errors?.Values ?? Enumerable.Empty<(Int128, Exception)>())
+            {
+                if (weight != 0)
+                {
+                    ExceptionDispatchInfo.Throw(error);
+                }
             }
         }
 
@@ -206,6 +226,7 @@ internal sealed class TrampolineLookupOp<TKey, TRow, TEntry, TOut> : IOperator, 
     {
         var entries = _table.GroupFor(key);
         var change = _change.IsEmpty ? ZSet<TEntry, Z64>.Empty : _change.GroupFor(key);
+        _matched.Clear();
         foreach (var (row, weight) in rows)
         {
             var isFound = false;
@@ -233,57 +254,74 @@ internal sealed class TrampolineLookupOp<TKey, TRow, TEntry, TOut> : IOperator, 
         }
     }
 
-    // _difference: what the row gives over `old` + `change` less what it gives over `old`. A row that may go, to be taken back in
-    // this phase, may never meet what is new: then an error they make together is none, the row is taken to give nothing for it,
-    // and the result is false.
-    private bool Compare(TRow row, ZSet<TEntry, Z64> old, ZSet<TEntry, Z64> change, bool mayGo)
+    // _difference: what the row gives over `old` + `change` less what it gives over `old`; and an error that the row makes with
+    // what is new. The row may be about to go and never meet it, so then it is taken to give as little as it can: nothing for that
+    // entry, and nothing for having found none.
+    private Exception? Compare(TRow row, ZSet<TEntry, Z64> old, ZSet<TEntry, Z64> change)
     {
-        var isSure = true;
+        Exception? error = null;
         _difference.Clear();
+
+        // Whether an entry that changes matches the row: before, and after.
+        var (was, isFound) = (false, false);
         foreach (var (entry, times) in change)
         {
             try
             {
-                if (_lookup.Matches(row, entry) && _lookup.Found(row, entry) is { } found)
+                if (_lookup.Matches(row, entry))
                 {
-                    _difference.Add(found, times.Value);
+                    var before = old.WeightOf(entry);
+                    was |= before.Value != 0;
+                    isFound |= (before + times).Value != 0;
+                    if (_lookup.Found(row, entry) is { } found)
+                    {
+                        _difference.Add(found, times.Value);
+                    }
                 }
             }
-            catch (Exception e) when (mayGo && _lookup.IsOfTheData(e))
+            catch (Exception e) when (_lookup.IsOfTheData(e))
             {
-                isSure = false;
+                error ??= e;
+                isFound = true;
             }
         }
 
-        var was = AnyMatches(row, old, except: null);
+        // Only if these say something else after than before do the others matter: with one that matches, a row has found something
+        // all the time.
+        if (was == isFound)
+        {
+            return error;
+        }
+
         try
         {
-            if ((AnyMatches(row, old, except: change) || AnyMatches(row, change, except: old)) is var isFound
-                && isFound != was
-                && _lookup.NotFound(row) is { } notFound)
+            if (!AnyOtherMatches(row, old, change) && _lookup.NotFound(row) is { } notFound)
             {
                 _difference.Add(notFound, isFound ? -1 : 1);
             }
         }
-        catch (Exception e) when (mayGo && _lookup.IsOfTheData(e))
+        catch (Exception e) when (_lookup.IsOfTheData(e))
         {
-            isSure = false;
-            if (!was && _lookup.NotFound(row) is { } notFound)
-            {
-                _difference.Add(notFound, -1);
-            }
+            error ??= e;
         }
 
-        return isSure;
+        return error;
     }
 
-    // Whether one of `entries` matches the row, not counting those that `except` takes away.
-    private bool AnyMatches(TRow row, ZSet<TEntry, Z64> entries, ZSet<TEntry, Z64>? except)
+    // Whether an entry of `old` that `change` leaves as it is matches the row. Often it is the one that matched the row before.
+    private bool AnyOtherMatches(TRow row, ZSet<TEntry, Z64> old, ZSet<TEntry, Z64> change)
     {
-        foreach (var (entry, times) in entries)
+        if (_matched.Count > 0 && _lookup.Matches(row, _matched[0]))
         {
-            if ((except is null || (times + except.WeightOf(entry)).Value != 0) && _lookup.Matches(row, entry))
+            return true;
+        }
+
+        foreach (var (entry, _) in old)
+        {
+            if (_lookup.Matches(row, entry) && change.WeightOf(entry).Value == 0)
             {
+                _matched.Clear();
+                _matched.Add(entry);
                 return true;
             }
         }

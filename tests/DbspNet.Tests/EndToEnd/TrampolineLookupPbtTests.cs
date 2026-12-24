@@ -4,8 +4,11 @@ using CsCheck;
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Collections;
 using DbspNet.Core.Operators.Trampoline;
+using DbspNet.Persistence;
+using DbspNet.Persistence.IO;
 using DbspNet.Sql.Compiler;
 using DbspNet.Sql.Plan;
+using DbspNet.Sql.TypeSystem;
 using DbspNet.Tests.Sql;
 
 namespace DbspNet.Tests.EndToEnd;
@@ -277,6 +280,115 @@ public class TrampolineLookupPbtTests
             },
             iter: OracleDepth.Iterations(400));
         Assert.True(taken > 100 && refused > 20, $"{taken} steps taken, {refused} not");
+    }
+
+    /// <summary>Nor does a row that went in an earlier step, which a trace may still hold: once there and once gone.</summary>
+    [Theory]
+    [InlineData("SELECT 0, w.x, 12 / (f.v - w.y) FROM w LEFT JOIN f ON w.x = f.k")]
+    [InlineData("SELECT 0, w.x, f.v FROM w LEFT JOIN f ON w.x = f.k AND 12 / (f.v - w.y) <> 3")]
+    public void ARowThatWentEarlier_MakesNoError(string branch)
+    {
+        using var q = new TrampolineRunning(
+            TrampolineHarness.Resolve($"WITH TRAMPOLINE w(b, x, y) BRANCH(b) AS (SELECT 1, x, y FROM t BRANCH 1: {branch}) SELECT x, y FROM w"),
+            new CompileOptions(),
+            1,
+            "one");
+        for (var i = 0; i < 10; i++)
+        {
+            q.Change("t", new StructuralRow(i, 1, 10 + i), true);
+        }
+
+        q.Change("t", new StructuralRow(100, 1, 5), true);
+        q.Step();
+        q.Change("t", new StructuralRow(100, 1, 5), false);
+        q.Step();
+        q.Change("f", new StructuralRow(1, 5), true);
+        q.Step();
+        q.Change("f", new StructuralRow(1, 6), true);
+        q.Step();
+        Assert.Equal(20, q.Sum.Sum(r => r.Value.Value));
+
+        // As one that is there does.
+        q.Change("f", new StructuralRow(1, 10), true);
+        Assert.ThrowsAny<ArithmeticException>(q.Step);
+    }
+
+    /// <summary>What a list function refuses is an error of the values as any other.</summary>
+    [Fact]
+    public void AListThatNeverIs_MakesNoError()
+    {
+        var p = SqlProgram.Compile(
+            [
+                .. TrampolineHarness.Tables,
+                "CREATE VIEW v AS WITH TRAMPOLINE w(b, x, y) BRANCH(b) AS (SELECT 1, x, y FROM t BRANCH 1: SELECT 0, w.x, " +
+                "list_reduce(CASE WHEN f.v = 5 THEN CAST([] AS INTEGER[]) ELSE [1, 2] END, lambda a, b: a + b + w.y) FROM w LEFT JOIN f ON w.x = f.k) SELECT x, y FROM w",
+            ],
+            new HashSet<string>(["v"]));
+        p.Table("t").Insert(1, 1, 5);
+        p.Step();
+        p.Table("t").Delete(1, 1, 5);
+        p.Table("f").Insert(1, 5);
+        p.Step();
+        Assert.Empty(p.Outputs["v"].CurrentView);
+        p.Table("t").Insert(1, 1, 5);
+        Assert.Throws<FormatException>(p.Step);
+    }
+
+    /// <summary>A NOT IN takes nothing away from how an average beside it is computed. With a count of the rows, the average of
+    /// what is never NULL is a sum by that count, which has other digits than DuckDB's own average.</summary>
+    [Fact]
+    public void AnAverageBesideANotIn_IsTheSameInABranch()
+    {
+        const string from = "JOIN d ON d.g = w.g WHERE d.y NOT IN (SELECT x + 1000 FROM d) GROUP BY d.g";
+        double Average(string sql)
+        {
+            var p = SqlProgram.Compile(
+                ["CREATE TABLE d (g INT NOT NULL, x DECIMAL(9,2) NOT NULL, y DECIMAL(9,2))", "CREATE VIEW v AS " + sql],
+                new HashSet<string>(["v"]),
+                dialect: SqlDialect.DuckDb);
+            foreach (var x in new[] { "817.74", "20.66", "693.55" })
+            {
+                p.Table("d").Insert(1, x, x);
+            }
+
+            p.Step();
+            return Assert.IsType<double>(Assert.Single(p.Outputs["v"].CurrentView).Key[1]);
+        }
+
+        Assert.Equal(
+            Average("SELECT d.g, AVG(d.x), COUNT(*) FROM (SELECT DISTINCT g FROM d) w " + from),
+            Average("WITH TRAMPOLINE w(b, g, a, n) BRANCH(b) AS (SELECT DISTINCT 1, g, CAST(0 AS DOUBLE), CAST(0 AS BIGINT) FROM d " +
+                "BRANCH 1: SELECT 0, d.g, AVG(d.x), COUNT(*) FROM w " + from + ") SELECT g, a, n FROM w"));
+    }
+
+    /// <summary>The one row of an aggregate over nothing is there once, also in a trampoline in a branch of another, and also
+    /// after a restore: it comes from where there is a first step, which a checkpoint knows of.</summary>
+    [Theory]
+    [InlineData("SELECT 0, w.x + (SELECT MAX(v) FROM f) + (SELECT MIN(v) FROM f) FROM w")]
+    [InlineData("SELECT 0, w.x FROM w WHERE w.x NOT IN (SELECT k FROM f)")]
+    public async Task Restored_TheOneRowIsThereOnce(string inner)
+    {
+        var sql = "WITH TRAMPOLINE o(b, x) BRANCH(b) AS (SELECT 1, x FROM t BRANCH 1: SELECT 0, z.x FROM (" +
+            $"WITH TRAMPOLINE w(b, x) BRANCH(b) AS (SELECT 1, x FROM o BRANCH 1: {inner}) SELECT x FROM w) z) SELECT x FROM o";
+        CompiledProgram Compile() => SqlProgram.Compile(
+            [.. TrampolineHarness.Tables, "CREATE VIEW v AS " + sql], new HashSet<string>(["v"]), ArrowSqlSnapshotCodecs.Instance);
+        var p = Compile();
+        p.Table("t").Insert(1, 1, 1);
+        p.Table("f").Insert(7, 10);
+        p.Step();
+        var files = new InMemoryTableFileSystem();
+        await Snapshot.WriteAsync(p.Circuit, files);
+        var q = Compile();
+        await Snapshot.ReadAsync(q.Circuit, files);
+        foreach (var x in new[] { p, q })
+        {
+            x.Table("t").Insert(2, 2, 1);
+            x.Table("f").Insert(8, 20);
+            x.Step();
+        }
+
+        Assert.Equal(2, p.Outputs["v"].CurrentView.Sum(r => r.Value.Value));
+        Assert.Equal(TrampolineHarness.Show(p.Outputs["v"].CurrentView), TrampolineHarness.Show(q.Outputs["v"].CurrentView));
     }
 
     /// <summary>One that is there after the step does fail it.</summary>

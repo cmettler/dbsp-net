@@ -83,7 +83,7 @@ public class LambdaTests
             {
                 results[engine] = (Text(Run(sql, plan, engine, t, u), plan.Schema), null);
             }
-            catch (Exception e) when (Unwrap(e) is ArithmeticException or FormatException or ArgumentException)
+            catch (Exception e) when (Unwrap(e) is ArithmeticException or FormatException)
             {
                 results[engine] = (null, Unwrap(e));
             }
@@ -434,7 +434,7 @@ public class LambdaTests
     [Fact]
     public void AnEmptyListReducedWithoutAnInitialValue_FailsTheStep_OnEveryEngine()
     {
-        var e = Assert.Throws<ArgumentException>(() => Rows("SELECT list_reduce(l, lambda a, b: a + b) FROM t"));
+        var e = Assert.Throws<FormatException>(() => Rows("SELECT list_reduce(l, lambda a, b: a + b) FROM t"));
         Assert.Equal("Cannot perform list_reduce on an empty input list", e.Message);
     }
 

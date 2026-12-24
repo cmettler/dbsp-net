@@ -49,7 +49,7 @@ internal static partial class ListValues
     }
 
     /// <summary>DuckDB's refusal of a NULL among list_select's indexes or list_where's mask.</summary>
-    private static ArgumentException NullSelector() =>
+    private static FormatException NullSelector() =>
         new("NULLs are not allowed as list elements in the second input parameter.");
 
     /// <summary>list_select: the element at each 1-based index, NULL for one outside the list (a negative one too).</summary>
@@ -339,7 +339,7 @@ internal static partial class ListValues
     }
 
     /// <summary>DuckDB's refusal of a list past 2^32 elements.</summary>
-    private static ArgumentException TooLarge() => new("Lists larger than 2^32 elements are not supported");
+    private static FormatException TooLarge() => new("Lists larger than 2^32 elements are not supported");
 
     /// <summary>range and generate_series over BIGINTs: from <paramref name="start"/> by <paramref name="step"/>
     /// toward <paramref name="stop"/>, which generate_series (<paramref name="inclusive"/>) reaches and range does not;
@@ -409,7 +409,7 @@ internal static partial class ListValues
 
         if (positive && negative)
         {
-            throw new ArgumentException("Interval with mix of negative/positive entries not supported");
+            throw new FormatException("Interval with mix of negative/positive entries not supported");
         }
 
         // A step of microseconds only adds the same amount each time: the length is counted from the bounds, as the

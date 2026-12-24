@@ -88,7 +88,7 @@ public class ListFunctionTests
             {
                 results[engine] = (Text(Run(sql, plan, engine, t, u), plan.Schema), null);
             }
-            catch (Exception e) when (Unwrap(e) is ArithmeticException or FormatException or ArgumentException)
+            catch (Exception e) when (Unwrap(e) is ArithmeticException or FormatException)
             {
                 results[engine] = (null, Unwrap(e));
             }
@@ -747,15 +747,15 @@ public class ListFunctionTests
     /// <summary>A NULL among the selector's elements, a negative size, a step of mixed signs, a sum past HUGEINT and a
     /// kurtosis past DOUBLE fail the step, on every engine, with DuckDB's message.</summary>
     [Theory]
-    [InlineData("list_where(l, b)", typeof(ArgumentException), "NULLs are not allowed as list elements in the second input parameter.")]
-    [InlineData("list_select(l, [1, NULL])", typeof(ArgumentException), "NULLs are not allowed as list elements in the second input parameter.")]
+    [InlineData("list_where(l, b)", typeof(FormatException), "NULLs are not allowed as list elements in the second input parameter.")]
+    [InlineData("list_select(l, [1, NULL])", typeof(FormatException), "NULLs are not allowed as list elements in the second input parameter.")]
     [InlineData("list_resize(l, x - 3)", typeof(OverflowException), "Type INT32 with value -1 can't be cast because the value is out of range for the destination type UINT64")]
     [InlineData("list_resize(l, -1::BIGINT)", typeof(OverflowException), "Type INT64 with value -1 can't be cast because the value is out of range for the destination type UINT64")]
     [InlineData("list_sum([170141183460469231731687303715884105727, 1])", typeof(OverflowException), "Overflow in HUGEINT addition: 170141183460469231731687303715884105727 + 1")]
     [InlineData("list_avg([170141183460469231731687303715884105727::HUGEINT, 3])", typeof(OverflowException), "Overflow in HUGEINT addition: 170141183460469231731687303715884105727 + 3")]
     [InlineData("list_kurtosis([1e300, -1e300, 1e300, -1e300, 1])", typeof(OverflowException), "Kurtosis is out of range!")]
-    [InlineData("generate_series(0, 9223372036854775807, 1)", typeof(ArgumentException), "Lists larger than 2^32 elements are not supported")]
-    [InlineData("generate_series(TIMESTAMP '2000-01-01 00:00:00', TIMESTAMP '2000-01-02 00:00:00', INTERVAL '0.000001' SECOND)", typeof(ArgumentException), "Lists larger than 2^32 elements are not supported")]
+    [InlineData("generate_series(0, 9223372036854775807, 1)", typeof(FormatException), "Lists larger than 2^32 elements are not supported")]
+    [InlineData("generate_series(TIMESTAMP '2000-01-01 00:00:00', TIMESTAMP '2000-01-02 00:00:00', INTERVAL '0.000001' SECOND)", typeof(FormatException), "Lists larger than 2^32 elements are not supported")]
     [InlineData("list_sum([170141183460469231731687303715884105727::HUGEINT, 1, -1])", typeof(OverflowException), "Overflow in HUGEINT addition: 170141183460469231731687303715884105727 + 1")]
     [InlineData("list_avg([170141183460469231731687303715884105727::HUGEINT, 1, -1])", typeof(OverflowException), "Overflow in HUGEINT addition: 170141183460469231731687303715884105727 + 1")]
     [InlineData("list_sum([-170141183460469231731687303715884105727::HUGEINT, -1, -1])", typeof(OverflowException), "Overflow in HUGEINT addition: -170141183460469231731687303715884105728 + -1")]

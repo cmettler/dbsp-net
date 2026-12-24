@@ -8105,12 +8105,17 @@ public sealed partial class Resolver
         }
 
         var plan = filter.Input;
-        while (plan is ScalarSubqueryJoinPlan { Subqueries: [AggregatePlan { Aggregates: [{ Kind: AggregateKind.CountStar }] }] } count)
+        while (plan is ScalarSubqueryJoinPlan { Subqueries: [var subquery] } count && IsCount(subquery))
         {
             plan = count.Input;
         }
 
         return plan;
+
+        // In a trampoline's branch it is made 0 or 1 (AskedWhetherAny).
+        static bool IsCount(LogicalPlan subquery) =>
+            (subquery is ProjectPlan { Input: AggregatePlan } asked ? asked.Input : subquery)
+                is AggregatePlan { Aggregates: [{ Kind: AggregateKind.CountStar }] };
     }
 
     /// <summary>

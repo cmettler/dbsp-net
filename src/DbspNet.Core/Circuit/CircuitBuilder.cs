@@ -216,10 +216,16 @@ public sealed class CircuitBuilder
     /// A source that is <paramref name="first"/> on the circuit's first tick and <paramref name="rest"/>
     /// on every later one. In a parallel build only worker 0 emits <paramref name="first"/>; every other
     /// replica always sees <paramref name="rest"/>. The first tick is <see cref="RootCircuit.TickCount"/>
-    /// 0, and a restore restores the tick count, so a restored circuit does not emit it again.
+    /// 0, and a restore restores the tick count, so a restored circuit does not emit it again. A circuit inside an
+    /// operator (<see cref="BuildInner"/>) has no such source: its ticks are in no checkpoint.
     /// </summary>
     public Stream<T> FirstTick<T>(T first, T rest)
     {
+        if (_root.IsInner)
+        {
+            throw new InvalidOperationException("internal: a constant inside a trampoline's circuit; it has to be an import");
+        }
+
         var output = new Stream<T>(rest);
         _root.AddOperator(new FirstTickOp<T>(_root, output, first, rest, _parallel is null || _parallel.WorkerId == 0));
         return output;
@@ -350,6 +356,9 @@ public sealed class CircuitBuilder
     {
         return Shared((workers, _) => new ExchangeCoordinator<T>(workers, label));
     }
+
+    /// <summary>Says that another worker has failed; never in a circuit that is built alone.</summary>
+    internal CancellationToken Abort => _parallel?.Abort ?? CancellationToken.None;
 
     /// <summary>
     /// A coordinator that all replicas share, for so many workers and with the circuit's abort signal, made by the first

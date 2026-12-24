@@ -54,7 +54,6 @@ internal sealed class TrampolineDriver : IExchangeCoordinator, IHoldsNoStream
 {
     private readonly TrampolineOp[] _replicas;
     private readonly RootCircuit[] _circuits;
-    private readonly PressureRelief[] _reliefs;
     private readonly TrampolineOptions _options;
     private readonly Barrier? _barrier;
     private readonly CancellationToken _abort;
@@ -71,7 +70,6 @@ internal sealed class TrampolineDriver : IExchangeCoordinator, IHoldsNoStream
     {
         _replicas = new TrampolineOp[workers];
         _circuits = new RootCircuit[workers];
-        _reliefs = new PressureRelief[workers];
         _hasTurn = new bool[workers];
         _options = options;
         _abort = abort;
@@ -93,7 +91,6 @@ internal sealed class TrampolineDriver : IExchangeCoordinator, IHoldsNoStream
     {
         _replicas[worker] = replica;
         _circuits[worker] = replica.Circuit;
-        _reliefs[worker] = replica.Circuit.Relief;
     }
 
     /// <summary>What worker <paramref name="worker"/> has to do next: the same for all.</summary>
@@ -114,18 +111,10 @@ internal sealed class TrampolineDriver : IExchangeCoordinator, IHoldsNoStream
         if (Interlocked.Increment(ref _arrived) == _replicas.Length)
         {
             _arrived = 0;
-            foreach (var relief in _reliefs)
-            {
-                relief.Lend(true);
-            }
-
             _turn = Decide();
-            foreach (var relief in _reliefs)
-            {
-                relief.Lend(false);
-            }
         }
 
+        var start = StepProfiler.Active ? Stopwatch.GetTimestamp() : 0;
         var progress = WorkerProgress.Current;
         progress?.EnterWait(WorkerState.AtExchange, _barrier);
         try
@@ -135,6 +124,11 @@ internal sealed class TrampolineDriver : IExchangeCoordinator, IHoldsNoStream
         finally
         {
             progress?.ExitWait();
+        }
+
+        if (start != 0)
+        {
+            StepProfiler.RecordWait(worker, Stopwatch.GetTimestamp() - start);
         }
 
         return _turn;
@@ -191,9 +185,10 @@ internal sealed class TrampolineDriver : IExchangeCoordinator, IHoldsNoStream
                 }
                 else
                 {
-                    foreach (var replica in _replicas)
+                    for (var worker = 0; worker < _replicas.Length; worker++)
                     {
-                        replica.Import(phase);
+                        using var _ = Borrow(worker);
+                        _replicas[worker].Import(phase);
                     }
                 }
 
@@ -289,9 +284,12 @@ internal sealed class TrampolineDriver : IExchangeCoordinator, IHoldsNoStream
     // Run a tick for all workers; false when every one has to go on with its part.
     private bool TickHere(long stage)
     {
-        foreach (var replica in _replicas)
+        // When nothing goes on between workers, nothing else says that another one has failed.
+        _abort.ThrowIfCancellationRequested();
+        for (var worker = 0; worker < _replicas.Length; worker++)
         {
-            replica.Feed(stage);
+            using var _ = Borrow(worker);
+            _replicas[worker].Feed(stage);
         }
 
         if (_replicas.Length == 1)
@@ -300,23 +298,26 @@ internal sealed class TrampolineDriver : IExchangeCoordinator, IHoldsNoStream
         }
         else
         {
-            _abort.ThrowIfCancellationRequested();
-            WorkerProgress.Current?.Moved();
             TicksTogether++;
             _until = Stopwatch.GetTimestamp() + (long)(_options.Together!.Microseconds * Stopwatch.Frequency / 1e6);
-            if (!RootCircuit.StepTogether(_circuits, _enough))
+            if (!RootCircuit.StepTogether(_circuits, _enough, _abort))
             {
                 return false;
             }
         }
 
-        foreach (var replica in _replicas)
+        for (var worker = 0; worker < _replicas.Length; worker++)
         {
-            replica.Collect(stage);
+            using var _ = Borrow(worker);
+            _replicas[worker].Collect(stage);
         }
 
         return true;
     }
+
+    // A worker's rows and traces, which are its own again as soon as this thread is done with them: it relieves the pressure
+    // while it waits. The one replica of a driver of its own is with whoever steps it.
+    private PressureRelief.Loan Borrow(int worker) => _replicas.Length == 1 ? default : _circuits[worker].Relief.Borrow(_abort);
 
     public void Dispose()
     {

@@ -281,6 +281,9 @@ public sealed class RootCircuit
     // The circuit whose operator owns and steps this one (BuildInner); null for a circuit of its own.
     private RootCircuit? _owner;
 
+    /// <summary>Whether an operator of another circuit owns and steps it.</summary>
+    internal bool IsInner => _owner is not null;
+
     /// <summary>
     /// Build a circuit that an operator of this one owns and steps, any number of times within a step of its
     /// own (a trampoline, docs/design-trampoline.md). It is one of the owner's workers' circuits: its
@@ -692,16 +695,20 @@ public sealed class RootCircuit
             _meetings = meetings.Sum(i => ((IMeetingOperator)_operators[i]).Coordinators) == coordinators ? meetings : [-1];
         }
 
-        return _meetings is not [-1] && !IsFirstTick && !ProfileOperators;
+        return _meetings is not [-1] && !IsFirstTick && !IsTimed;
     }
+
+    // Whether operators are timed, its own or the one it is in.
+    private bool IsTimed => ProfileOperators || _owner is { IsTimed: true };
 
     /// <summary>
     /// Advance all <paramref name="replicas"/> of an inner circuit by one tick on this thread, one after the other from
-    /// meeting to meeting, while their own threads wait. What a replica computes, and from what, is the same as on its own
-    /// thread. False when <paramref name="enough"/> said so on the way: then every replica has to
-    /// <see cref="GoOn"/> on its own thread from where it is.
+    /// meeting to meeting, while their own threads wait and may free memory in the others
+    /// (<see cref="PressureRelief.Borrow"/>). What a replica computes, and from what, is the same as on its own thread.
+    /// False when <paramref name="enough"/> said so on the way: then every replica has to <see cref="GoOn"/> on its own
+    /// thread from where it is.
     /// </summary>
-    internal static bool StepTogether(RootCircuit[] replicas, Func<bool> enough)
+    internal static bool StepTogether(RootCircuit[] replicas, Func<bool> enough, CancellationToken abort)
     {
         var outerRelief = PressureRelief.Current;
         var outerFirst = StreamRelease.CurrentFirstTick;
@@ -727,6 +734,7 @@ public sealed class RootCircuit
                         return false;
                     }
 
+                    using var _ = replicas[at]._relief.Borrow(abort);
                     replicas[at].Advance(until);
                 }
 

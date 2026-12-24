@@ -206,7 +206,16 @@ where a branch reads it (`Resolver.AskedWhetherAny`): one more row in the table 
 
 **Errors.** In the first phase a row meets new entries that it may never be there with, being about to be taken back. If they
 cannot be computed together (a division by zero), it is taken to give nothing for them, and the key is looked at again in
-the second phase: if the row is still there, the error is real.
+the second phase: if the row is still there, the error is real. Still there means with a weight: a trace holds a row that
+went in an earlier step until it is merged, once with +1 and once with −1, and to a sum that is nothing, but to an error it is two rows.
+What counts as an error of the data is what does everywhere (docs/design-data-errors.md): arithmetic and format, so a function
+must not refuse a value with an exception of any other kind.
+
+**What a changed entry costs.** Whether a row has found something changes only if, of the entries that change, one matched it
+before and none does after, or the other way round. Only then are the key's other entries asked, until one matches, beginning
+with the one that matched the row before this one. If the key is all there is to match by, that is the first, so a change costs the rows of its
+keys. With a condition besides the key, rows that match nothing are compared with every entry of their key, once a step in which one
+that changes matches them. Rounds mode has a count for each row instead, which is state of its own.
 
 **What it holds**: the rows by the key and the table by the key, like a join. Scalar subqueries that do not depend on the row are
 one lookup without a key, in one row that has all their values. Without a key, or if the table is small, each worker has a
@@ -328,9 +337,16 @@ circuit counts what its operators own up to against what the build has made, and
 workers. A trampoline in a branch says it too: the one thread runs its ticks as part of the outer one, and if it hands one
 of them over, the outer one goes with it.
 
-**What waiting workers do meanwhile.** Under memory pressure they freeze their own traces; while another thread steps their
-circuits they leave that to it (`PressureRelief.Lend`). For the hang watch the one that steps is the one that runs, and it
-gives a sign of life with every tick. If a tick fails, the circuits of all workers are poisoned, as when each runs its own.
+**What waiting workers do meanwhile.** Under memory pressure they freeze their own traces, as at any meeting. The one thread
+borrows a worker's circuit only while it is at that worker's part of a tick (`PressureRelief.Borrow`), so between two parts, and
+while it is at another's, there is time for that, however long it goes on. If the worker is at it when its turn comes, the thread
+waits.
+
+**Who hangs.** For the hang watch, the one that steps is the one that runs. Every operator it begins is a sign of life, in an
+inner circuit as in an outer one, and so is every row's burst of a run; a trampoline that goes round for an hour is long, not stuck.
+Waiting for a worker that frees memory is a sign of life, too, so if that one is stuck, on a disk say, it is the one that is
+found, and only its place is lost. The thread that goes on alone asks in every tick whether another worker has failed, as it
+otherwise would at the next meeting. If a tick fails, the circuits of all workers are poisoned, as when each runs its own.
 
 ## Memory
 
@@ -366,6 +382,10 @@ imports and variables: a trampoline whose program changed does not restore. A ch
 the inner operators re-shard like outer ones, each asked for the order and the store of its own files
 (`ISnapshotOwner.OwnerOf` finds it by the prefix). Runs have no state to save.
 
+How often an inner circuit has ticked is not in a checkpoint, and need not be: what a circuit does in its first tick only, giving its
+constants, is done outside. A constant in a branch is an import like any relation that does not read the rows in flight, of the outermost
+trampoline if they are nested; an inner circuit refuses to have one of its own (`CircuitBuilder.FirstTick`).
+
 A checkpoint inside a step would be the inner state, the rows in flight, what was exported so far and the step's input:
 all of it data in batches already, so it is possible. It is not built.
 
@@ -389,46 +409,58 @@ all of it data in batches already, so it is possible. It is not built.
   then; faults and hangs in each operator, both ways (`TrampolineTogetherTests`, `StepFaultInjectionTests`).
 - **A lookup on its own**, over random ticks: the first phase only takes away, the second only adds, a row that gives the same is in
   neither (`TrampolineLookupOpTests`); and a pair that cannot be computed fails a step only if it is there after it.
+- **Programs of any shape.** The tests above have a list of programs and random data. `TrampolineShapesPbtTests` makes up the
+  programs, too: how many branches, what each looks up and how, conditions, unions, loops inside branches, a query around it;
+  with values that make errors, on data that has cycles, restored in the middle.
+- **Waiting.** The pressure rises while one thread is in a long operator; a spill is stuck; a worker fails while another goes
+  round alone; more ticks than the hang watch has patience for (`TrampolineWaitingTests`).
 - **By hand.** The cycles that a one-phase linear mode gets wrong; exact limits; errors by name.
 
 ## Measurements
 
-`DbspNet.Benchmarks trampoline`, Release, net10.0, one machine with 20 cores. First step, then one changed row. `nested`
-is the same trampoline read as a recursion, on the nested circuit.
+`DbspNet.Benchmarks trampoline`, Release, net10.0, one machine with 10 cores (20 threads). First step, then one changed row, the
+median of 400. `nested` is the same trampoline read as a recursion, on the nested circuit. Every number is the median of three
+processes, one for each program, mode and number of workers: what ran before it in the same process can double what a small step
+takes (the JIT compiler goes by the profile of what it has seen).
 
 20,000 rows, one worker:
 
 | program | mode | first step | one changed row | held |
 |---|---|---|---|---|
-| `collatz`: each number's steps to 1 | runs | 45 ms | 9 µs | the results |
-| | nested | 1,935 ms | 211 µs | |
-| `climb`: each node to its root, joining the parents | linear | 250 ms | 84 µs | 32 MB |
-| | nested | 514 ms | 3,210 µs | 54 MB |
-| `reach`: nodes that can be reached, `BRANCH 1 DISTINCT` | rounds | 145 ms | 61 µs | 27 MB |
-| | nested | 283 ms | 99 µs | 50 MB |
-| `labels`: the least label of a component, `MERGE` | rounds | 1,240 ms | 491 µs | 229 MB |
-| | nested | 4,094 ms | 1,346 µs | 494 MB |
+| `collatz`: each number's steps to 1 | runs | 38 ms | 11 µs | the results |
+| | nested | 1,954 ms | 233 µs | |
+| `climb`: each node to its root, joining the parents | linear | 194 ms | 52 µs | 32 MB |
+| | nested | 425 ms | 2,524 µs | 54 MB |
+| `reach`: nodes that can be reached, `BRANCH 1 DISTINCT` | rounds | 86 ms | 28 µs | 28 MB |
+| | nested | 253 ms | 56 µs | 50 MB |
+| `labels`: the least label of a component, `MERGE` | rounds | 1,240 ms | 315 µs | 234 MB |
+| | nested | 3,693 ms | 980 µs | 501 MB |
 
-`reach` as a plain `WITH RECURSIVE … UNION` takes 57 ms, 25 µs and 22 MB on the nested circuit: a relation that only grows
+`reach` as a plain `WITH RECURSIVE … UNION` takes 64 ms, 22 µs and 22 MB on the nested circuit: a relation that only grows
 is what that circuit is for, and still the better way to write it.
 
 100,000 rows (`labels` 20,000), the first step in ms on 1, 2, 4 and 8 workers:
 
 | program | 1 | 2 | 4 | 8 |
 |---|---|---|---|---|
-| `collatz` | 246 | 105 | 81 | 60 |
-| `climb`, linear | 1,507 | 1,130 | 747 | 576 |
-| `climb`, rounds | 1,800 | 1,173 | 806 | 692 |
-| `reach` | 756 | 446 | 311 | 251 |
-| `labels` | 1,358 | 937 | 617 | 494 |
+| `collatz` | 178 | 110 | 85 | 61 |
+| `climb`, linear | 1,300 | 905 | 660 | 512 |
+| `climb`, rounds | 1,537 | 1,035 | 784 | 628 |
+| `reach` | 695 | 414 | 308 | 252 |
+| `labels` | 1,179 | 838 | 588 | 507 |
 
-One changed row, the median of 400 steps in µs, the same sizes; before, every worker ran its part of every tick:
+One changed row in µs, the same sizes, and what it takes if every worker runs its part of every tick:
 
-| program | ticks | 1 | 2 | 4 | 8 | before: 2 | 4 | 8 |
+| program | ticks | 1 | 2 | 4 | 8 | every worker: 2 | 4 | 8 |
 |---|---|---|---|---|---|---|---|---|
-| `climb`, linear | 23 | 95 | 205 | 278 | 554 | 230 | 338 | 4,620 |
-| `reach` | 4 | 52 | 146 | 207 | 378 | 215 | 243 | 1,123 |
-| `labels` | 10 | 555 | 652 | 721 | 1,060 | 710 | 1,175 | 3,453 |
+| `climb`, linear | 23 | 69 | 140 | 198 | 368 | 140 | 190 | 1,926 |
+| `reach` | 4 | 27 | 118 | 162 | 284 | 147 | 238 | 653 |
+| `labels` | 10 | 305 | 489 | 602 | 845 | 447 | 506 | 1,978 |
+
+With 8 workers one thread takes less than half the time, in `climb` a fifth. With 2 and 4 it is a draw, from a third faster to a
+fifth slower: so few threads all go on spinning between two ticks, a meeting costs next to nothing then (below), and what is left
+is that one does the work of all. The rule is the same for any number of workers nevertheless. What it costs here is 100 µs at
+most, and whether threads get to spin is not for the engine to say when other programs run on the machine.
 
 All these ticks are one thread's. What is left over one worker is mostly not theirs: of 396 µs of a step of `climb` on 8
 workers (over 5,000 rows), 181 were the trampoline's shared part, and most of the rest is waking the workers for the circuit around it.
@@ -445,9 +477,8 @@ for a step of an empty circuit after a pause of 2 ms:
 
 Threads that still spin meet for next to nothing, parked ones do not, and with 12 of them on 10 cores some always are.
 
-Lookups: programs that ran in rounds before there was the operator, 20,000 rows, one worker, before and with it. The median of five
-processes, one for each program: what ran before it in the same process can double what a small step takes (the JIT
-compiler goes by the profile of what it has seen).
+Lookups: programs that ran in rounds before there was the operator, 20,000 rows, one worker, before and with it, the median of five
+processes:
 
 | program | first step, ms | one changed row, µs | held, MB |
 |---|---|---|---|

@@ -104,7 +104,7 @@ of work. The exchanges are written in halves (send, meet, receive), which the ne
 and without a bound, is a trampoline in linear mode with one branch: `X = q0 + A·X`. The nested circuit keeps its history
 by iteration; the trampoline's driver needs `X` alone, spills, and runs on several workers. The condition is that the loop
 ends (on cyclic data a `UNION ALL` recursion does not, in either). A walk up a tree, a bill of materials and most
-hierarchies have that shape. The benchmark `climb` is one: 250 ms against 514 ms, 84 µs against 3,210 µs for a changed
+hierarchies have that shape. The benchmark `climb` is one: 194 ms against 425 ms, 52 µs against 2,524 µs for a changed
 row, 32 MB against 54 MB. This is a rewrite of plans, no new operator, and the first of the candidates that also brings
 scale-out.
 

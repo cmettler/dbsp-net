@@ -99,9 +99,9 @@ partial sums cannot leave the range.
 A NULL argument gives NULL unless the table says otherwise; an untyped NULL list (`list_select(NULL, [1])`,
 `array_pop_back(NULL)`, `list_resize(NULL, 2)`) gives an untyped NULL, as in DuckDB. The errors at run time are
 DuckDB's messages: a NULL among `list_select`'s indexes or `list_where`'s mask (`NULLs are not allowed as list elements
-in the second input parameter.`, an `ArgumentException`), a negative `list_resize` size (`Type INT32 with value -1
+in the second input parameter.`, a `FormatException`), a negative `list_resize` size (`Type INT32 with value -1
 can't be cast because the value is out of range for the destination type UINT64`, an `OverflowException`), a series
-past 2^32 elements (`Lists larger than 2^32 elements are not supported`, an `ArgumentException`). A list past .NET's
+past 2^32 elements (`Lists larger than 2^32 elements are not supported`, a `FormatException`). A list past .NET's
 largest array (about 2^31 elements) is an `OverflowException`. The series count their elements in 128 bits before
 they make one, as DuckDB counts them first, so a series ending at BIGINT's ends does not overflow and one past 2^32
 elements (a day by microseconds) is refused before any value is made, in constant memory; only a TIMESTAMP series by
@@ -226,8 +226,8 @@ which reads the list function's elements as rows. `LATERAL` before a subquery is
 - **Argument types DuckDB casts implicitly** are refused here where DbspNet does not cast them: a string literal as
   `generate_series`'s, `range`'s or `list_resize`'s number (`generate_series('3')`, `list_resize(l, '3')`). The
   TIMESTAMP WITH TIME ZONE forms of the series are not built (DbspNet has no such type).
-- **Errors.** DuckDB's Invalid Input errors raise an `ArgumentException`, its out-of-range errors an
-  `OverflowException` (a data error, `docs/design-data-errors.md`), with DuckDB's messages. A `list_resize` past .NET's
+- **Errors.** DuckDB's Invalid Input errors raise a `FormatException`, its out-of-range errors an
+  `OverflowException` (both data errors, `docs/design-data-errors.md`), with DuckDB's messages. A `list_resize` past .NET's
   largest array is an `OverflowException` naming the size (DuckDB: `Cannot resize vector to 512.0 GiB`).
 - **Division** in a lambda over a list, and so in the values a list function folds, is DuckDB's under
   `SqlDialect.DuckDb` since 2026-12-20 (`SqlDialect`'s remarks): `list_sum(list_transform(l, lambda x: x / 4))` sums

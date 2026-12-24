@@ -432,10 +432,12 @@ public class MemoryPressureTests
         }
 
         using var level = MemoryPressure.Use(PressureLevel.High);
-        relief.Lend(true);
-        relief.WhileWaiting();
-        Assert.Equal(1, trace.ManagedEntries);
-        relief.Lend(false);
+        using (relief.Borrow(CancellationToken.None))
+        {
+            relief.WhileWaiting();
+            Assert.Equal(1, trace.ManagedEntries);
+        }
+
         relief.WhileWaiting();
         Assert.Equal(0, trace.ManagedEntries);
     }

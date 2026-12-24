@@ -123,14 +123,19 @@ internal sealed class WorkerProgress
     /// <summary>The operator in flight now (-1: none), as the worker's own thread last wrote it.</summary>
     internal int OperatorIndex => _op;
 
-    /// <summary>Operator <paramref name="op"/> is about to step.</summary>
+    /// <summary>Operator <paramref name="op"/> is about to step. In a circuit that an operator of another one steps,
+    /// any number of times, that operator is further on then.</summary>
     internal void Operator(int op)
     {
         _op = op;
         Volatile.Write(ref _version, _version + 2);
+        if (_circuit.IsInner)
+        {
+            _current?.Moved();
+        }
     }
 
-    /// <summary>Further on in the operator in flight, which is a long one.</summary>
+    /// <summary>This worker, on whose thread this is, is further on in the operator in flight, which is a long one.</summary>
     internal void Moved() => Volatile.Write(ref _version, _version + 2);
 
     /// <summary>Between steps.</summary>

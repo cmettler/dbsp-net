@@ -222,7 +222,7 @@ public class ListFunctionsDuckDbTests
                     {
                         q.Step();
                     }
-                    catch (Exception e) when (expected is null && Unwrap(e) is ArgumentException { Message: NullSelector })
+                    catch (Exception e) when (expected is null && Unwrap(e) is FormatException { Message: NullSelector })
                     {
                         continue;
                     }

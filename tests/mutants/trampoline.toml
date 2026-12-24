@@ -68,9 +68,15 @@ expect  = "killed"
 [[mutant]]
 id      = "lookup-fails-for-a-pair-that-never-is"
 file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineLookupOp.cs"
-find    = 'Compare(row, old, change, mayGo: true)'
-replace = 'Compare(row, old, change, mayGo: false)'
-tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineLookupPbtTests.APair"
+find    = '''
+        if (Compare(row, old, change) is not null)
+        {
+            _unsure.Add(key);'''
+replace = '''
+        if (Compare(row, old, change) is { } error)
+        {
+            throw error;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineLookupPbtTests.APair|FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineLookupPbtTests.AListThatNeverIs"
 expect  = "killed"
 
 [[mutant]]
@@ -79,6 +85,65 @@ file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineLookupOp.cs"
 find    = '_unsure.Add(key);'
 replace = ''
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineLookupPbtTests.APair"
+expect  = "killed"
+
+# A trace may still hold a row that is gone, once there and once gone.
+[[mutant]]
+id      = "lookup-fails-for-a-row-that-is-gone"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineLookupOp.cs"
+find    = 'if (weight != 0)'
+replace = 'if (weight >= 0)'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineLookupPbtTests.ARow"
+expect  = "killed"
+
+[[mutant]]
+id      = "lookup-looks-at-every-pair"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineLookupOp.cs"
+find    = '''
+        if (was == isFound)
+        {'''
+replace = '''
+        if (was == isFound)
+        {
+            foreach (var (entry, _) in old)
+            {
+                _lookup.Matches(row, entry);
+            }
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.TrampolineLookupOpTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "lookup-forgets-what-matched"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineLookupOp.cs"
+find    = '_matched.Add(entry);'
+replace = ''
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.TrampolineLookupOpTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "lookup-refusal-of-a-list-is-the-engines"
+file    = "src/DbspNet.Sql/Expressions/LambdaFunctions.cs"
+find    = 'throw new FormatException("Cannot perform list_reduce'
+replace = 'throw new ArgumentException("Cannot perform list_reduce'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineLookupPbtTests.AList"
+expect  = "killed"
+
+[[mutant]]
+id      = "lookup-count-of-a-not-in-in-the-way"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '(subquery is ProjectPlan { Input: AggregatePlan } asked ? asked.Input : subquery)'
+replace = 'subquery'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineLookupPbtTests.AnAverage"
+expect  = "killed"
+
+# The constant row of a loop in a branch is made by the outermost trampoline, whose steps a checkpoint counts.
+[[mutant]]
+id      = "lookup-constant-in-an-inner-circuit"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Trampoline.cs"
+find    = '_looksUp = loop.Trampoline is { Staged: false };'
+replace = '_looksUp = around && loop.Trampoline is { Staged: false };'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineLookupPbtTests.Restored"
 expect  = "killed"
 
 [[mutant]]
@@ -141,18 +206,58 @@ tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineThreadsTests"
 expect  = "killed"
 
 [[mutant]]
-id      = "together-without-a-sign-of-life"
-file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineDriver.cs"
-find    = 'WorkerProgress.Current?.Moved();'
+id      = "inner-circuit-without-a-sign-of-life"
+file    = "src/DbspNet.Core/Circuit/StepProgress.cs"
+find    = 'if (_circuit.IsInner)'
+replace = 'if (_circuit.IsInner && op < 0)'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineThreadsTests|FullyQualifiedName~DbspNet.Tests.Connectors.TrampolineWaitingTests.ManyTicks"
+expect  = "killed"
+
+[[mutant]]
+id      = "runs-without-a-sign-of-life"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineRunOp.cs"
+find    = 'progress?.Moved();'
 replace = ''
-tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineThreadsTests"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.TrampolineWaitingTests.ManyTicks"
+expect  = "killed"
+
+[[mutant]]
+id      = "ticks-after-another-worker-has-failed"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineScope.cs"
+find    = 'new TrampolineDriver(1, _options, builder.Abort)'
+replace = 'new TrampolineDriver(1, _options, CancellationToken.None)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.TrampolineWaitingTests.AnotherWorker"
+expect  = "killed"
+
+[[mutant]]
+id      = "runs-after-another-worker-has-failed"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineRunOp.cs"
+find    = 'abort.ThrowIfCancellationRequested();'
+replace = '_ = abort.IsCancellationRequested;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.TrampolineWaitingTests.AnotherWorker"
+expect  = "killed"
+
+[[mutant]]
+id      = "together-while-operators-are-timed"
+file    = "src/DbspNet.Core/Circuit/RootCircuit.cs"
+find    = 'ProfileOperators || _owner is { IsTimed: true };'
+replace = 'ProfileOperators;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.TrampolineWaitingTests.Profiled"
+expect  = "killed"
+
+[[mutant]]
+id      = "trampoline-waiting-is-work"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineDriver.cs"
+find    = 'if (start != 0)'
+replace = 'if (start < 0)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.TrampolineWaitingTests.Profiled"
 expect  = "killed"
 
 [[mutant]]
 id      = "together-on-the-first-tick"
 file    = "src/DbspNet.Core/Circuit/RootCircuit.cs"
-find    = 'return _meetings is not [-1] && !IsFirstTick && !ProfileOperators;'
-replace = 'return _meetings is not [-1] && !ProfileOperators;'
+find    = 'return _meetings is not [-1] && !IsFirstTick && !IsTimed;'
+replace = 'return _meetings is not [-1] && !IsTimed;'
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineTogetherTests"
 expect  = "killed"
 
@@ -184,8 +289,31 @@ expect  = "killed"
 [[mutant]]
 id      = "relief-while-another-thread-steps"
 file    = "src/DbspNet.Core/Operators/Stateful/Blocks/PressureRelief.cs"
-find    = 'if (!_lent)'
-replace = 'if (!_lent || _pruneAt > 0)'
+find    = '''
+        if (Interlocked.CompareExchange(ref _taken, 1, 0) != 0)
+        {
+            return;'''
+replace = '''
+        if (Interlocked.CompareExchange(ref _taken, 1, 0) > 1)
+        {
+            return;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MemoryPressureTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "steps-while-the-worker-frees-memory"
+file    = "src/DbspNet.Core/Circuit/RootCircuit.cs"
+find    = 'using var _ = replicas[at]._relief.Borrow(abort);'
+replace = 'using var _ = default(PressureRelief.Loan);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.TrampolineWaitingTests.ThePressureComes"
+expect  = "killed"
+
+# Not even one worker is another's for longer than its step takes.
+[[mutant]]
+id      = "relief-lent-for-every-step"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/PressureRelief.cs"
+find    = 'public void Dispose() => relief?.GiveBack();'
+replace = 'public void Dispose() => _ = relief;'
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MemoryPressureTests"
 expect  = "killed"
 
@@ -223,8 +351,8 @@ expect  = "killed"
 [[mutant]]
 id      = "runs-in-flight-written-as-what-arrives"
 file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Trampoline.cs"
-find    = 'TraceBlockFormats.Create(run.GoesOn.Steps.Schema, Schema.Empty)));'
-replace = 'TraceBlockFormats.Create(run.Start.Schema, Schema.Empty)));'
+find    = 'TraceBlockFormats.Create(run.GoesOn.Steps.Schema, Schema.Empty),'
+replace = 'TraceBlockFormats.Create(run.Start.Schema, Schema.Empty),'
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineRunsPbtTests"
 expect  = "killed"
 

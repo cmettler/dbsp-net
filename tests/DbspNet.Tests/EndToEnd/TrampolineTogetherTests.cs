@@ -88,7 +88,7 @@ public class TrampolineTogetherTests
         }
     }
 
-    private static string View(ParallelCompiledProgram p) =>
+    internal static string View(ParallelCompiledProgram p) =>
         string.Join("; ", p.Outputs["v"].CurrentView.Select(kv => $"{kv.Key}×{kv.Value.Value}").Order(StringComparer.Ordinal));
 
     private static List<string> Run(string name, int workers, CompileOptions options, Action<ParallelCompiledProgram> before)

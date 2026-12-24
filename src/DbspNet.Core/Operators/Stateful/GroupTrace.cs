@@ -26,7 +26,8 @@ internal interface IGroupTrace<TKey, TValue, TWeight>
     IMultiset<TValue, TWeight> GroupView(TKey key);
 
     /// <summary>The key's entries as they lie, for a caller to whom a sum of weights is the same as each of them: a value may
-    /// come several times. A blocked trace decodes them one by one, so the group need not fit in memory.</summary>
+    /// come several times, and one that is gone too, with weights that sum to nothing. A blocked trace decodes them one by
+    /// one, so the group need not fit in memory.</summary>
     IEnumerable<KeyValuePair<TValue, TWeight>> EntriesFor(TKey key);
 
     void Integrate(IndexedZSet<TKey, TValue, TWeight> delta);

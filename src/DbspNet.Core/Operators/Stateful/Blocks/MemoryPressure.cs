@@ -61,7 +61,7 @@ internal static class MemoryPressure
     private static int _epoch = Pinned >= PressureLevel.High ? 1 : 0;
 
     // Tests pin a level in their async context (worker threads inherit it); until one does, a static read.
-    private static readonly AsyncLocal<PressureLevel?> Override = new();
+    private static readonly AsyncLocal<Pin?> Override = new();
     private static volatile bool _overridden;
 
     /// <summary>Level changes since start, and the most used bytes seen (diagnostics).</summary>
@@ -89,7 +89,7 @@ internal static class MemoryPressure
 
     /// <summary>The current level: one volatile load.</summary>
     public static PressureLevel Current =>
-        _overridden && Override.Value is { } o ? o : (PressureLevel)_level;
+        _overridden && Override.Value is { } o ? o.Level : (PressureLevel)_level;
 
     /// <summary>Bumped on each entry into High or Critical from below: a circuit that last pushed in an older
     /// epoch pushes its managed levels at its next operator boundary.</summary>
@@ -113,17 +113,40 @@ internal static class MemoryPressure
 
     /// <summary>Pin the level in the current async context until disposed (tests), bumping the epoch as a
     /// real entry into High would.</summary>
-    public static IDisposable Use(PressureLevel level)
+    public static IDisposable Use(PressureLevel level) => Use(new Pin(), level);
+
+    /// <summary>The same with a pin whose level can change: for every thread that was started under it.</summary>
+    internal static IDisposable Use(Pin pin, PressureLevel level)
     {
         var previous = Override.Value;
         _overridden = true;
-        Override.Value = level;
-        if (level >= PressureLevel.High && (previous ?? (PressureLevel)_level) < PressureLevel.High)
+        pin.Level = previous?.Level ?? (PressureLevel)_level;
+        Override.Value = pin;
+        pin.Move(level);
+        return new Restore(() => Override.Value = previous);
+    }
+
+    /// <summary>A level that is not measured (tests).</summary>
+    internal sealed class Pin
+    {
+        private volatile int _now;
+
+        internal PressureLevel Level
         {
-            Interlocked.Increment(ref _epoch);
+            get => (PressureLevel)_now;
+            set => _now = (int)value;
         }
 
-        return new Restore(() => Override.Value = previous);
+        /// <summary>To <paramref name="level"/>, as if it had been measured.</summary>
+        internal void Move(PressureLevel level)
+        {
+            if (level >= PressureLevel.High && Level < PressureLevel.High)
+            {
+                Interlocked.Increment(ref _epoch);
+            }
+
+            Level = level;
+        }
     }
 
     /// <summary>The raw level of <paramref name="used"/> bytes against <paramref name="limit"/>.</summary>

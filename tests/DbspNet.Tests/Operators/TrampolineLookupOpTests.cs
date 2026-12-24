@@ -16,7 +16,14 @@ public class TrampolineLookupOpTests
     // another did, and some of it a filter drops.
     private sealed class Lookup : ITrampolineLookup<int, (int Id, int Least), int, string>
     {
-        public bool Matches((int Id, int Least) row, int entry) => entry >= row.Least;
+        /// <summary>How often a pair was looked at.</summary>
+        public int Pairs { get; private set; }
+
+        public bool Matches((int Id, int Least) row, int entry)
+        {
+            Pairs++;
+            return entry >= row.Least;
+        }
 
         public string? Found((int Id, int Least) row, int entry) => entry % 5 == 4 ? null : $"{row.Id}:{entry % 12}";
 
@@ -33,8 +40,10 @@ public class TrampolineLookupOpTests
         private readonly TrampolinePhase _phase = new();
         private readonly TrampolineLookupOp<int, (int Id, int Least), int, string> _op;
 
+        public Lookup Lookup { get; } = new();
+
         public Running() => _op = new(
-            _rows, _table, _output, new Lookup(), _phase, new ManagedGroupTrace<int, (int Id, int Least), Z64>(), new ManagedGroupTrace<int, int, Z64>(), null, null);
+            _rows, _table, _output, Lookup, _phase, new ManagedGroupTrace<int, (int Id, int Least), Z64>(), new ManagedGroupTrace<int, int, Z64>(), null, null);
 
         public ZSet<string, Z64> Tick(TrampolineFeed phase, IndexedZSet<int, (int Id, int Least), Z64> rows, IndexedZSet<int, int, Z64> table)
         {
@@ -140,6 +149,32 @@ public class TrampolineLookupOpTests
     // Two rows with one id may give the same, one of them less and the other more of it.
     private static bool SharedIds(Dictionary<(int Key, int Id, int Least), long> rows) =>
         rows.Keys.Select(r => r.Id).Distinct().Count() < rows.Count;
+
+    /// <summary>An entry that comes or goes is looked at with every row of its key. The other entries only are where it says
+    /// something else of a row than before, and then up to the first that matches, often the one that did for the last row.</summary>
+    [Theory]
+    [InlineData(100, 2000, 1, 0, 1000)] // it matches nothing, as before
+    [InlineData(100, 2, 1, 5, 2000)] // it matches what others do
+    [InlineData(100, 2, -1, 5, 2000)]
+    [InlineData(100, 195, 1, 5, 2000)] // few of the others match
+    [InlineData(100, 195, -1, 5, 2000)]
+    public void AnEntry_IsLookedAtWithEveryRow_NotEveryPair(int entries, int least, int weight, int given, int most)
+    {
+        const int rows = 1000;
+        const int entry = 200;
+        var op = new Running();
+        op.Tick(
+            TrampolineFeed.Down,
+            IndexedZSet<int, (int, int), Z64>.Empty,
+            Indexed(Enumerable.Range(0, entries).Select(e => (0, 100 + e, 1L)).Concat(weight < 0 ? [(0, entry, 1L)] : [])));
+        op.Tick(TrampolineFeed.Up, Indexed(Enumerable.Range(0, rows).Select(i => (0, (4 * i, least), 1L))), IndexedZSet<int, int, Z64>.Empty);
+        var before = op.Lookup.Pairs;
+
+        var down = op.Tick(TrampolineFeed.Down, IndexedZSet<int, (int, int), Z64>.Empty, Indexed([(0, entry, (long)weight)]));
+        var up = op.Tick(TrampolineFeed.Up, IndexedZSet<int, (int, int), Z64>.Empty, IndexedZSet<int, int, Z64>.Empty);
+        Assert.Equal(given == 0 ? 0 : rows, down.Count + up.Count);
+        Assert.InRange(op.Lookup.Pairs - before, rows, most + entries);
+    }
 
     /// <summary>Its table does not change in the middle of a step.</summary>
     [Fact]
