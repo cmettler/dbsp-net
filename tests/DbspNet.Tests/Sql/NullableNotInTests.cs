@@ -78,6 +78,25 @@ public class NullableNotInTests
         Assert.DoesNotContain(schema.Columns, c => c.Name.StartsWith('$'));
     }
 
+    /// <summary>
+    /// The status leaves with the filter: what is joined after WHERE keeps the table's columns only. With the
+    /// status in its rows a join would hold it, and answer when only the status changes.
+    /// </summary>
+    [Theory]
+    [InlineData("SELECT x, (SELECT MAX(z) FROM s WHERE s.k = t.y) AS m FROM t WHERE x NOT IN (SELECT z FROM s)")]
+    [InlineData("SELECT x, (SELECT MAX(z) FROM s WHERE s.k = t.y) AS m FROM t WHERE x NOT IN (SELECT z FROM s WHERE s.k = t.y)")]
+    public void NotIn_StatusLeavesWithTheFilter(string query)
+    {
+        LogicalPlan? plan = Plan(StarTables, query);
+        while (plan is ProjectPlan project)
+        {
+            plan = project.Input;
+        }
+
+        var join = Assert.IsType<CorrelatedScalarSubqueryJoinPlan>(plan);
+        Assert.Equal(["x", "y"], join.Input.Schema.Columns.Select(c => c.Name));
+    }
+
     [Fact]
     public void SelectStar_NotIn_RowsHaveTheTablesColumns()
     {

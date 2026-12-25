@@ -2972,7 +2972,7 @@ replace = "if (level.Parent is null && level.Ungrouped is { } ungrouped"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecorrelationRefusalTests"
 expect  = "killed"
 
-# ...and NOT IN's null counts leave with the filter (SELECT * saw one).
+# ...and NOT IN's status leaves with the filter: a join above would hold it.
 [[mutant]]
 id      = "not-in-null-counts-left-in-the-row"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
