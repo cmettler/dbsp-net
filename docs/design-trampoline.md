@@ -202,7 +202,8 @@ it along.
 **What does not change is not touched.** The filters and projections behind a lookup are part of it: `old` and `new` are what
 comes out behind them. If a bound moves, `x < (SELECT MAX(id) FROM s)`, only the rows that it now lets through or stops give
 something else, and only those go round. For the same reason a count that is only asked whether it is 0 is joined as its
-sign (`Resolver.SignOfCount`): one more row in the table of a `NOT IN` is no change then.
+sign (`Resolver.SignOfCount`), and of the table of a `NOT IN` only whether it has rows and a NULL
+(`Resolver.LayerSubqueryStatus`): one more row there is no change then.
 
 **Errors.** In the first phase a row meets new entries that it may never be there with, being about to be taken back. If they
 cannot be computed together (a division by zero), it is taken to give nothing for them, and the key is looked at again in

@@ -141,8 +141,8 @@ expect  = "killed"
 [[mutant]]
 id      = "lookup-count-of-a-not-in-in-the-way"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = "subquery is ProjectPlan { Input: AggregatePlan { Aggregates: [{ Kind: AggregateKind.CountStar }] } };"
-replace = "subquery is AggregatePlan { Aggregates: [{ Kind: AggregateKind.CountStar }] };"
+find    = "filter && IsHiddenStatus(filter.Input.Schema[^1])"
+replace = "filter && !IsHiddenStatus(filter.Input.Schema[^1])"
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineLookupPbtTests.AnAverage"
 expect  = "killed"
 

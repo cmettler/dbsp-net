@@ -28,7 +28,7 @@ public sealed class DecimalAggregateSnapshotTests : IDisposable
     {
         if (Directory.Exists(_snapshotDir))
         {
-            Directory.Delete(_snapshotDir, recursive: true);
+            TestDirectory.Delete(_snapshotDir);
         }
     }
 

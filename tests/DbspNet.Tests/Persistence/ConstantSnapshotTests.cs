@@ -27,7 +27,7 @@ public sealed class ConstantSnapshotTests : IDisposable
         {
             if (Directory.Exists(_snapshotDir))
             {
-                Directory.Delete(_snapshotDir, recursive: true);
+                TestDirectory.Delete(_snapshotDir);
             }
         }
         catch (IOException)

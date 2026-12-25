@@ -138,7 +138,7 @@ public class NestedPayloadSnapshotTests
         {
             if (Directory.Exists(copy))
             {
-                Directory.Delete(copy, recursive: true);
+                TestDirectory.Delete(copy);
             }
         }
 

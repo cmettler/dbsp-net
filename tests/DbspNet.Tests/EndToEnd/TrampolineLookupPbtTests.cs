@@ -134,7 +134,7 @@ public class TrampolineLookupPbtTests
                                CASE WHEN x IN (SELECT k FROM f WHERE f.v = w.n) THEN x ELSE 2 END FROM w)
             SELECT * FROM w
             """,
-            6
+            5
         },
         {
             // Each looks up what the one before has found; a join and an anti-join between and behind them.
