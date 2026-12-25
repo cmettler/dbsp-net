@@ -12,21 +12,23 @@ namespace DbspNet.Tests.Operators;
 /// <summary>A lookup in a trampoline without rounds, phase by phase (docs/design-trampoline.md, Lookups).</summary>
 public class TrampolineLookupOpTests
 {
-    // A row matches the entries that are no less than it. What it gives says little of the entry, so that one often gives what
-    // another did, and some of it a filter drops. One reads it all, on way 0; one makes something of the rows whose number is 0
-    // or 1, on way 1 or 2, and nothing of the others.
+    // A row matches the entries that are no less than it, or, if its number is 1, no more. What it gives says little of the entry, so
+    // that one often gives what another did, and some of it a filter drops. One reads it all, on way 0; one makes something of the
+    // rows whose number is 0 or 1, on way 1 or 2, and nothing of the others.
     private sealed class Lookup : ITrampolineLookup<int, (int Id, int Least), int, string>
     {
+        private static readonly int[][] Ways = [[0, 1], [0, 2], [0]];
+
         /// <summary>How often a pair was looked at.</summary>
         public int Pairs { get; private set; }
 
         public bool Matches((int Id, int Least) row, int entry)
         {
             Pairs++;
-            return entry >= row.Least;
+            return row.Id % 3 == 1 ? entry <= row.Least : entry >= row.Least;
         }
 
-        public int[] WaysOf((int Id, int Least) row) => (row.Id % 3) switch { 0 => [0, 1], 1 => [0, 2], _ => [0] };
+        public int[] WaysOf((int Id, int Least) row) => Ways[row.Id % 3];
 
         public string? Found(int way, (int Id, int Least) row, int entry) => way switch
         {
@@ -198,6 +200,31 @@ public class TrampolineLookupOpTests
         var up = op.Tick(TrampolineFeed.Up, IndexedZSet<int, (int, int), Z64>.Empty, IndexedZSet<int, int, Z64>.Empty);
         Assert.Equal(given == 0 ? 0 : rows, down[0].Count + up[0].Count);
         Assert.InRange(op.Lookup.Pairs - before, rows, most + entries);
+    }
+
+    /// <summary>So it is also where the rows of two uses, which have to satisfy different conditions, come in turn: each use has an entry
+    /// that did for its last row.</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(-1)]
+    public void AnEntry_IsLookedAtWithEveryRow_NotEveryPair_ByEachUse(int weight)
+    {
+        const int rows = 1000;
+        var op = new Running();
+        op.Tick(
+            TrampolineFeed.Down,
+            IndexedZSet<int, (int, int), Z64>.Empty,
+            Indexed(Enumerable.Range(0, 102).Select(e => (0, 99 + e, 1L)).Where(e => weight < 0 || e.Item2 is > 99 and < 200)));
+        op.Tick(
+            TrampolineFeed.Up,
+            Indexed(Enumerable.Range(0, rows).Select(i => (0, i % 2 == 0 ? (6 * i, 150) : ((6 * i) + 1, 149), 1L))),
+            IndexedZSet<int, int, Z64>.Empty);
+        var before = op.Lookup.Pairs;
+
+        // One more, or less, that matches the rows of the one, and one that matches those of the other.
+        op.Tick(TrampolineFeed.Down, IndexedZSet<int, (int, int), Z64>.Empty, Indexed([(0, 99, (long)weight), (0, 200, (long)weight)]));
+        op.Tick(TrampolineFeed.Up, IndexedZSet<int, (int, int), Z64>.Empty, IndexedZSet<int, int, Z64>.Empty);
+        Assert.InRange(op.Lookup.Pairs - before, 2 * rows, (3 * rows) + 200);
     }
 
     /// <summary>Its table does not change in the middle of a step.</summary>

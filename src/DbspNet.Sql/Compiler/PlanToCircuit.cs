@@ -2445,15 +2445,16 @@ public static partial class PlanToCircuit
     /// <paramref name="inlineViews"/> also count that view's body, which compiles in place.
     /// Self-references of recursive CTEs are reported separately: never inlinable. What is
     /// under a node that several read counts for each of them, up to two: a count says whether
-    /// there is one reference or more, and the ways to a node can be exponentially many.
+    /// there is one reference or more, and the ways to a node can be exponentially many. Once if
+    /// <paramref name="eachNodeOnce"/>: where such a node is computed once, so is what is under it.
     /// </summary>
     internal static (Dictionary<string, int> Scans, Dictionary<CteRef, int> Ctes, HashSet<CteRef> Recursive)
-        CountReferences(LogicalPlan root, IReadOnlyDictionary<string, LogicalPlan>? inlineViews = null)
+        CountReferences(LogicalPlan root, IReadOnlyDictionary<string, LogicalPlan>? inlineViews = null, bool eachNodeOnce = false)
     {
         var scans = new Dictionary<string, int>(StringComparer.Ordinal);
         var ctes = new Dictionary<CteRef, int>();
         var recursive = new HashSet<CteRef>();
-        var visits = new Visits(2);
+        var visits = new Visits(eachNodeOnce ? 1 : 2);
         Walk(root);
         return (scans, ctes, recursive);
 
@@ -2651,14 +2652,14 @@ public static partial class PlanToCircuit
     /// <summary>The CTEs under <paramref name="root"/> that compile inline: referenced
     /// exactly once and not recursive. Empty when <see cref="InlineSingleUseMode"/> is off.</summary>
     private static IReadOnlySet<CteRef> SingleUseCtes(
-        LogicalPlan root, IReadOnlyDictionary<string, LogicalPlan>? inlineViews = null)
+        LogicalPlan root, IReadOnlyDictionary<string, LogicalPlan>? inlineViews = null, bool eachNodeOnce = false)
     {
         if (!InlineSingleUseMode.Enabled)
         {
             return new HashSet<CteRef>();
         }
 
-        var (_, ctes, recursive) = CountReferences(root, inlineViews);
+        var (_, ctes, recursive) = CountReferences(root, inlineViews, eachNodeOnce);
         return ctes.Where(kv => kv.Value == 1 && !recursive.Contains(kv.Key)).Select(kv => kv.Key).ToHashSet();
     }
 
@@ -4078,7 +4079,7 @@ public static partial class PlanToCircuit
         var node = plan;
         while (true)
         {
-            if (!ReferenceEquals(node, plan) && IsReadBySeveral(node, ctx))
+            if (!ReferenceEquals(node, plan) && IsComputedForSeveral(node, ctx))
             {
                 break;
             }
@@ -4099,7 +4100,7 @@ public static partial class PlanToCircuit
             {
                 // Compose with projections directly beneath (through inlined references),
                 // so the chain builds one row instead of one per projection.
-                while (!IsReadBySeveral(p.Input, ctx)
+                while (!IsComputedForSeveral(p.Input, ctx)
                        && (Unwrap(p.Input, ctx) ?? p.Input) is ProjectPlan inner
                        && TryComposeProjections(p, inner) is { } composed)
                 {

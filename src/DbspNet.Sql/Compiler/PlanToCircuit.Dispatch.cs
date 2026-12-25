@@ -111,9 +111,24 @@ public static partial class PlanToCircuit
         }
     }
 
-    // In a trampoline a plan that several read is computed once, also if it is only a step over another.
     private static bool IsReadBySeveral(LogicalPlan plan, CompileContext ctx) =>
         ctx.Readers is { } readers && readers.TryGetValue(plan, out var by) && by.Count > 1;
+
+    /// <summary>
+    /// Whether <paramref name="plan"/> is computed once for several who read it, which is so in a trampoline also if it is only a step
+    /// over another. Not if there are only such steps down to a lookup in one without rounds: what is found is compared for each
+    /// reader, with what became of the row before, and that has to be behind all that the reader does with it
+    /// (<see cref="CompiledLookup"/>). A change that another reader sees would else take this one's rows round.
+    /// </summary>
+    private static bool IsComputedForSeveral(LogicalPlan plan, CompileContext ctx) =>
+        IsReadBySeveral(plan, ctx) && !(ctx.Phase is not null && IsMadeOfWhatIsFound(plan));
+
+    private static bool IsMadeOfWhatIsFound(LogicalPlan plan) => plan switch
+    {
+        FilterPlan f => Lookup.Of(f.Input) is not null || IsMadeOfWhatIsFound(f.Input),
+        ProjectPlan p => Lookup.Of(p.Input) is not null || IsMadeOfWhatIsFound(p.Input),
+        _ => false,
+    };
 
     /// <summary>
     /// A union as chains whose results it is the sum of: branches that read the same plan and differ by the number they ask for in a
@@ -130,7 +145,7 @@ public static partial class PlanToCircuit
         var alike = new List<List<LinearChain>>();
         foreach (var branch in union.Branches)
         {
-            var chain = IsReadBySeveral(branch, ctx) ? new LinearChain(branch, [], null, 1) : CollectLinearStages(branch, ctx);
+            var chain = IsComputedForSeveral(branch, ctx) ? new LinearChain(branch, [], null, 1) : CollectLinearStages(branch, ctx);
             if (alike.Find(a => IsSameInput(a[0].Input, chain.Input)) is { } same)
             {
                 same.Add(chain);

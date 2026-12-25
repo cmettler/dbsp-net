@@ -77,6 +77,12 @@ internal sealed class TrampolineOp : IMeetingOperator, ISnapshotable, ISnapshotO
     /// <summary>Its control (tests, diagnostics).</summary>
     internal TrampolineDriver Driver => _driver;
 
+    /// <summary>What goes round.</summary>
+    internal IReadOnlyList<ITrampolineVariable> Variables => _variables;
+
+    /// <summary>Diagnostics only: called after each tick, when the variables have what it wrote.</summary>
+    internal Action? AfterTick { get; set; }
+
     /// <summary>The ticks of the last step.</summary>
     internal int LastTicks { get; private set; }
 
@@ -247,6 +253,8 @@ internal sealed class TrampolineOp : IMeetingOperator, ISnapshotable, ISnapshotO
         {
             export.Collect();
         }
+
+        AfterTick?.Invoke();
     }
 
     internal void DropEmpty()

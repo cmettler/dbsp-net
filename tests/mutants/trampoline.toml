@@ -115,9 +115,17 @@ tests   = "FullyQualifiedName~DbspNet.Tests.Operators.TrampolineLookupOpTests"
 expect  = "killed"
 
 [[mutant]]
+id      = "lookup-one-match-for-all-ways"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineLookupOp.cs"
+find    = '_matched = new(ReferenceEqualityComparer.Instance);'
+replace = '_matched = new(EqualityComparer<int[]>.Create((_, _) => true, _ => 0));'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.TrampolineLookupOpTests"
+expect  = "killed"
+
+[[mutant]]
 id      = "lookup-forgets-what-matched"
 file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineLookupOp.cs"
-find    = '_matched.Add(entry);'
+find    = '_matched[ways] = entry;'
 replace = ''
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.TrampolineLookupOpTests"
 expect  = "killed"
@@ -680,14 +688,8 @@ expect  = "killed"
 [[mutant]]
 id      = "shared-lookup-filter-dropped"
 file    = "src/DbspNet.Sql/Compiler/SharedLookups.cs"
-find    = '''
-if (filter is not null)
-            {
-                own ='''
-replace = '''
-if (filter is not null && i < 0)
-            {
-                own ='''
+find    = 'filter is null ? found : new FilterPlan(found,'
+replace = 'filter is null || columns.Count >= 0 ? found : new FilterPlan(found,'
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.EveryStep"
 expect  = "killed"
 
@@ -718,8 +720,8 @@ expect  = "killed"
 [[mutant]]
 id      = "shared-lookup-value-of-a-subquery-lost"
 file    = "src/DbspNet.Sql/Compiler/SharedLookups.cs"
-find    = 'c - u.Rows.Schema.Count).Concat(NamedBy(u))));'
-replace = 'c - u.Rows.Schema.Count)));'
+find    = '.Concat(NamedBy(this))'
+replace = ''
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.EveryStep&DisplayName~scalar"
 expect  = "killed"
 
@@ -751,8 +753,8 @@ expect  = "killed"
 [[mutant]]
 id      = "shared-rows-never-as-they-are"
 file    = "src/DbspNet.Sql/Compiler/SharedLookups.cs"
-find    = 'AsTheyAre(uses, gives) ?? Numbered(uses, gives)'
-replace = '(uses.Count == 0 ? AsTheyAre(uses, gives) : null) ?? Numbered(uses, gives)'
+find    = 'AsTheyAre(uses) ?? Numbered(uses)'
+replace = '(uses.Count == 0 ? AsTheyAre(uses) : null) ?? Numbered(uses)'
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.TheWholeRow"
 expect  = "killed"
 
@@ -784,9 +786,33 @@ expect  = "killed"
 [[mutant]]
 id      = "shared-lookup-table-imported-twice"
 file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Trampoline.cs"
-find    = 'SharesLookups ? PlanCse.Canonicalize(AsItIsRead(plan), _imported) : plan'
-replace = 'SharesLookups && plan is ScanPlan ? PlanCse.Canonicalize(AsItIsRead(plan), _imported) : plan'
+find    = 'SharesLookups ? TheOne(plan) : plan'
+replace = 'SharesLookups && plan is ScanPlan ? TheOne(plan) : plan'
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.EveryStep&DisplayName~in-a-query"
+expect  = "killed"
+
+[[mutant]]
+id      = "shared-lookup-of-other-columns"
+file    = "src/DbspNet.Sql/Compiler/SharedLookups.cs"
+find    = '&& Found.AsSpan().SequenceEqual(other.Found)'
+replace = '&& Found.Length + other.Found.Length > 0'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.ATable_IsLookedUpOnce"
+expect  = "killed"
+
+[[mutant]]
+id      = "shared-lookup-one-row-made-for-each"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Trampoline.cs"
+find    = 'if (known.Row is null)'
+replace = 'if (known.Row is null || _oneRows.Count > 0)'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.WhatACommonNotInCounts"
+expect  = "killed"
+
+[[mutant]]
+id      = "shared-lookup-same-plan-another-instance"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Trampoline.cs"
+find    = '_sameAs.TryGetValue(plan, out var one)'
+replace = '_sameAs.TryGetValue(plan, out var one) && one is ScanPlan'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.WhatACommonNotInCounts"
 expect  = "killed"
 
 [[mutant]]
@@ -798,6 +824,22 @@ tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtT
 expect  = "killed"
 
 # One pass for all who read it: each its rows, with all of its own steps,
+[[mutant]]
+id      = "dispatch-compared-before-the-reader"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Dispatch.cs"
+find    = 'IsReadBySeveral(plan, ctx) && !(ctx.Phase is not null && IsMadeOfWhatIsFound(plan));'
+replace = 'IsReadBySeveral(plan, ctx);'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.AChange_GoesRoundForTheOneOfTwoThatTellsIt_AlsoWithAThird"
+expect  = "killed"
+
+[[mutant]]
+id      = "dispatch-not-of-a-cte"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Trampoline.cs"
+find    = 'eachNodeOnce: program.SharesLookups'
+replace = 'eachNodeOnce: false'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.MoreBranches_AreNoMoreOperators"
+expect  = "killed"
+
 [[mutant]]
 id      = "dispatch-forgets-what-follows"
 file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Dispatch.cs"

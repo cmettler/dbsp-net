@@ -313,4 +313,27 @@ public class TrampolineTests
         q.Step();
         Assert.Equal("(7.00,7.0)*1", TrampolineHarness.Show(q.Current));
     }
+
+    /// <summary>In a branch each of many CTEs reads the one before twice. There are 2⁴⁰ ways through them, and neither the resolver nor
+    /// the compiler takes them all.</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public void CtesThatReadTheOneBeforeTwice_AreReadOnce(int workers)
+    {
+        const int depth = 40;
+        var ctes = string.Concat(Enumerable.Range(1, depth).Select(i =>
+            $", c{i} AS (SELECT a.x, e.dst AS y FROM c{i - 1} a JOIN e ON a.y = e.src WHERE a.x > 0 UNION ALL SELECT a.x, a.y FROM c{i - 1} a WHERE a.x = 0)"));
+        var plan = TrampolineHarness.Resolve(
+            $"WITH TRAMPOLINE w(b, x, y) BRANCH(b) AS (SELECT 1, id, x FROM t BRANCH 1: WITH c0 AS (SELECT x, y FROM w){ctes} SELECT 0, x, y FROM c{depth}) SELECT x, y FROM w");
+        Assert.False(Assert.Single(TrampolineHarness.Loops(plan)).Trampoline!.Staged);
+        Assert.True(PlanToCircuit.TryCompileParallel(plan, workers, out var q));
+        using (q)
+        {
+            q!.Table("t").Push([([0, 1, 0], 1), ([1, 1, 0], 1)]);
+            q.Table("e").Push([([1, 2], 1), ([2, 1], 1)]);
+            q.Step();
+            Assert.Equal("(0,1)*1 (1,1)*1", TrampolineHarness.Show(q.Current));
+        }
+    }
 }

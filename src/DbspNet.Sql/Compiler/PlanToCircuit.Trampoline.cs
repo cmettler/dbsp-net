@@ -80,7 +80,7 @@ public static partial class PlanToCircuit
                     ctx.Options.ShareArrangements && ctx.Workers == 1 ? CollectShareableArrangements(whole) : ImmutableHashSet<ArrangementKey>.Empty,
                     ctx.Workers)
                 {
-                    SingleUseCtes = SingleUseCtes(whole),
+                    SingleUseCtes = SingleUseCtes(whole, eachNodeOnce: program.SharesLookups),
                     SharedPlans = SharedPlanNodes(whole),
                     Readers = program.SharesLookups ? ReadersOf(whole) : null,
                     Reshard = inner,
@@ -349,8 +349,10 @@ public static partial class PlanToCircuit
         private readonly Dictionary<RecursiveLoop, RecursiveLoop> _loops = new(ReferenceEqualityComparer.Instance);
         private readonly Dictionary<(LogicalPlan Plan, TrampolinePolarity Polarity), ScanPlan> _scans = new(ByReference.Instance);
         private readonly Dictionary<LogicalPlan, LogicalPlan> _imported = PlanCse.NewInterner();
+        private readonly Dictionary<LogicalPlan, LogicalPlan> _sameAs = new(ReferenceEqualityComparer.Instance);
         private readonly Dictionary<CteRef, LogicalPlan> _cteScans = new(ReferenceEqualityComparer.Instance);
         private readonly Dictionary<LogicalPlan, LogicalPlan> _closed = new(ReferenceEqualityComparer.Instance);
+        private readonly List<(List<LogicalPlan> Of, LogicalPlan Row)> _oneRows = [];
 
         // Whether the loop whose body is at hand, this one or one inside a branch, looks its scalar subqueries up.
         private bool _looksUp;
@@ -437,18 +439,39 @@ public static partial class PlanToCircuit
         // That row is a constant, so it has to become an import of the outermost trampoline: what a circuit gives in its first
         // tick must not come again after a restore, and only the outermost circuit's ticks are in a checkpoint
         // (CircuitBuilder.FirstTick). So it is made here for the loops in the branches, too, before their bodies are closed.
-        private static JoinPlan InOneRow(ScalarSubqueryJoinPlan s)
+        private JoinPlan InOneRow(ScalarSubqueryJoinPlan s)
         {
             while (s.Input is ScalarSubqueryJoinPlan before)
             {
                 s = new ScalarSubqueryJoinPlan(before.Input, [.. before.Subqueries, .. s.Subqueries], s.Schema);
             }
 
-            var values = s.Subqueries.Count == 1
-                ? s.Subqueries[0]
-                : new ScalarSubqueryJoinPlan(
-                    new ValuesPlan([[]], Schema.Empty), s.Subqueries, new Schema([.. s.Schema.Columns.Skip(s.Input.Schema.Count)]));
-            return new JoinPlan(s.Input, values, Parser.Ast.JoinType.LeftOuter, [], null, s.Schema);
+            return new JoinPlan(
+                s.Input,
+                s.Subqueries.Count == 1 ? s.Subqueries[0] : RowOf(s.Subqueries, new Schema([.. s.Schema.Columns.Skip(s.Input.Schema.Count)])),
+                Parser.Ast.JoinType.LeftOuter,
+                [],
+                null,
+                s.Schema);
+        }
+
+        // The same one for the same subqueries, so that it is imported once.
+        private LogicalPlan RowOf(IReadOnlyList<LogicalPlan> subqueries, Schema schema)
+        {
+            LogicalPlan Row() => new ScalarSubqueryJoinPlan(new ValuesPlan([[]], Schema.Empty), subqueries, schema);
+            if (!SharesLookups)
+            {
+                return Row();
+            }
+
+            var of = subqueries.Select(TheOne).ToList();
+            var known = _oneRows.Find(r => r.Of.SequenceEqual<LogicalPlan>(of, ReferenceEqualityComparer.Instance));
+            if (known.Row is null)
+            {
+                _oneRows.Add(known = (of, Row()));
+            }
+
+            return known.Row;
         }
 
         private CteRef CloseCte(CteRef cte)
@@ -468,7 +491,7 @@ public static partial class PlanToCircuit
         // times. It is computed as it stands: the plan around the loop may have the same instance.
         private ScanPlan Import(LogicalPlan plan, TrampolinePolarity polarity)
         {
-            var key = (SharesLookups ? PlanCse.Canonicalize(AsItIsRead(plan), _imported) : plan, Staged ? TrampolinePolarity.Monotone : polarity);
+            var key = (SharesLookups ? TheOne(plan) : plan, Staged ? TrampolinePolarity.Monotone : polarity);
             if (!_scans.TryGetValue(key, out var scan))
             {
                 scan = new ScanPlan(string.Create(CultureInfo.InvariantCulture, $"$import{Imports.Count}"), plan.Schema);
@@ -478,6 +501,11 @@ public static partial class PlanToCircuit
 
             return scan;
         }
+
+        // One plan for all that are the same. Noted for each instance, since of some kinds PlanCse gives a new one every time.
+        private LogicalPlan TheOne(LogicalPlan plan) => _sameAs.TryGetValue(plan, out var one)
+            ? one
+            : _sameAs[plan] = PlanCse.Canonicalize(AsItIsRead(plan), _imported);
 
         // What are the same subplan, but not to PlanCse: two scans of a CTE, which it leaves as they are, and a plan with a
         // projection of all its columns as they stand.

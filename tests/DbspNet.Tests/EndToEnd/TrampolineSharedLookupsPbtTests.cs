@@ -3,6 +3,7 @@
 using CsCheck;
 using DbspNet.Core.Operators.Trampoline;
 using DbspNet.Persistence;
+using DbspNet.Persistence.IO;
 using DbspNet.Sql.Compiler;
 using DbspNet.Sql.Plan;
 using DbspNet.Tests.Sql;
@@ -659,6 +660,157 @@ public class TrampolineSharedLookupsPbtTests
             SELECT * FROM w
             """);
         Assert.Equal(once, TheJoin(plan).Left is not UnionAllPlan);
+    }
+
+    /// <summary>Uses that read different columns of a table look it up apart, whether for the same rows or not: together they would find
+    /// for a row each pair of a value of the one column and a value of the other.</summary>
+    [Theory]
+    [InlineData("q.id", "q.id + 1", "", 1)]
+    [InlineData("q.id", "q.y", "", 2)]
+    [InlineData("q.id", "7", "", 2)]
+    [InlineData("q.id", "7", "WHERE q.id > w.n", 1)]
+    [InlineData("q.x", "7", "", 1)]
+    [InlineData("q.id + q.y", "q.id", "WHERE q.y > w.n", 1)]
+    [InlineData("q.id + q.y", "q.id", "WHERE q.x > w.n", 2)]
+    public void ATable_IsLookedUpOnceByThoseWhoReadTheSameOfIt(string first, string second, string where, int shared)
+    {
+        foreach (var join in new[] { "JOIN", "LEFT JOIN" })
+        {
+            foreach (var rounds in new[] { false, true })
+            {
+                foreach (var next in new[] { "BRANCH 2:", "UNION ALL" })
+                {
+                    var plan = TrampolineHarness.Resolve($"""
+                        WITH TRAMPOLINE w(b, n, at, found) BRANCH(b) AS (
+                          SELECT 1 + src % 2, dst, src, 0 FROM e
+                          BRANCH 1: SELECT 0, w.n, w.at, {first} FROM w {join} t q ON w.at = q.x
+                          {next} SELECT 0, w.n, w.at, {second} FROM w {join} t q ON w.at = q.x {where})
+                        SELECT * FROM w
+                        """, rounds);
+                    Assert.Equal((2, shared), (Lookups(plan, false), Lookups(plan, true)));
+                }
+            }
+        }
+    }
+
+    /// <summary>Two uses of the same rows are one, and a third with rows of its own joins them: still each of the two sees only the change
+    /// that it tells. One does not here, and it goes round thirty times.</summary>
+    [Fact]
+    public void AChange_GoesRoundForTheOneOfTwoThatTellsIt_AlsoWithAThird()
+    {
+        var plan = TrampolineHarness.Resolve("""
+            WITH TRAMPOLINE w(b, n, x, y) BRANCH(b) AS (
+              SELECT 1, 28, x, y FROM t
+              BRANCH 1: SELECT 0, w.n, w.x, q.v FROM w LEFT JOIN f q ON q.k = w.y
+                        UNION ALL SELECT 0, w.n, w.x, w.y FROM w LEFT JOIN f q ON q.k = w.y AND q.v > w.x
+                        UNION ALL SELECT CASE WHEN w.n > 0 THEN 1 ELSE 0 END, w.n - 1, w.x, w.y FROM w LEFT JOIN f q ON q.k = w.y WHERE q.v IS NULL OR w.x > 0)
+            SELECT * FROM w
+            """);
+        Assert.Equal((3, 1), (Lookups(plan, false), Lookups(plan, true)));
+        foreach (var shares in new[] { false, true })
+        {
+            var q = PlanToCircuit.Compile(plan, options: new CompileOptions { TrampolineSharesLookups = shares });
+            q.Table("t").Insert(1, 2, 3);
+            q.Table("f").Insert(3, 1);
+            q.Step();
+            q.Table("f").Push([([3, 1], -1), ([3, 4], 1)]);
+            q.Step();
+            Assert.Equal((shares, 58), (shares, q.Current.Count));
+            Assert.Equal((shares, 0), (shares, q.Circuit.Operators.OfType<TrampolineOp>().Single().LastInFlight));
+        }
+    }
+
+    /// <summary>The counts by which a <c>NOT IN</c> over a column with NULLs is told are one subplan, however often it is written.</summary>
+    [Fact]
+    public void WhatACommonNotInCounts_IsLookedUpOnce()
+    {
+        var plan = TrampolineHarness.Resolve("""
+            WITH TRAMPOLINE w(b, n, x) BRANCH(b) AS (
+              SELECT x, 1, y FROM t
+              BRANCH 1: SELECT 0, w.n, w.x FROM w WHERE w.x NOT IN (SELECT k FROM f)
+              BRANCH 2: SELECT 0, w.n + 1, w.x FROM w WHERE w.x NOT IN (SELECT k FROM f))
+            SELECT n, x FROM w
+            """);
+        Assert.Equal((4, 2), (Lookups(plan, false), Lookups(plan, true)));
+        var q = PlanToCircuit.Compile(plan);
+        q.Table("t").Push([([1, 1, 3], 1), ([2, 2, 4], 1), ([3, 2, 5], 1)]);
+        q.Table("f").Insert(3, 1);
+        q.Step();
+        Assert.Equal("(2,4)*1 (2,5)*1", TrampolineHarness.Show(q.Current));
+        q.Table("f").Push([([3, 1], -1), ([4, 1], 1)]);
+        q.Step();
+        Assert.Equal("(1,3)*1 (2,4)*-1", TrampolineHarness.Show(q.Current));
+        q.Table("f").Insert(null, 1);
+        q.Step();
+        Assert.Equal("(1,3)*-1 (2,5)*-1", TrampolineHarness.Show(q.Current));
+    }
+
+    /// <summary>In front of a shared lookup the rows in flight are told apart in one pass, too, also where a branch reads them as a CTE:
+    /// more branches are not more operators.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void MoreBranches_AreNoMoreOperators(bool rounds)
+    {
+        int Operators(int branches)
+        {
+            var q = PlanToCircuit.Compile(TrampolineHarness.Resolve(
+                $"WITH TRAMPOLINE w(b, n, x) BRANCH(b) AS (SELECT 1 + id % {branches}, 3, x FROM t"
+                + string.Concat(Enumerable.Range(1, branches).Select(b =>
+                    $" BRANCH {b}: WITH c AS (SELECT n + {b} AS n, x FROM w WHERE n > 0) SELECT {(b % branches) + 1}, c.n - {b + 1}, e.dst FROM c JOIN e ON c.x = e.src"))
+                + ") SELECT * FROM w",
+                rounds));
+            return Assert.Single(q.Circuit.Operators.OfType<TrampolineOp>()).Circuit.Operators.Count;
+        }
+
+        Assert.Equal(Operators(2), Operators(12));
+    }
+
+    /// <summary>More uses than a word has bits, all of one table: the second look of a branch needs what the first one finds, that of
+    /// another branch does not.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ManyBranchesThatLookTwice_HaveTwoLookups(bool rounds)
+    {
+        const int branches = 50;
+        var plan = TrampolineHarness.Resolve(
+            "WITH TRAMPOLINE w(b, x) BRANCH(b) AS (SELECT id, x FROM t" + string.Concat(Enumerable.Range(1, branches).Select(b =>
+                $" BRANCH {b}: SELECT 0, q.dst + {100 * b} FROM w JOIN e p ON w.x = p.src JOIN e q ON p.dst = q.src")) + ") SELECT x FROM w",
+            rounds);
+        Assert.Equal((2 * branches, 2), (Lookups(plan, false), Lookups(plan, true)));
+        var q = PlanToCircuit.Compile(plan);
+        q.Table("t").Push([([1, 1, 0], 1), ([branches, 2, 0], 1)]);
+        q.Table("e").Push([([1, 2], 1), ([2, 3], 1), ([3, 4], 1)]);
+        q.Step();
+        Assert.Equal("(103)*1 (5004)*1", TrampolineHarness.Show(q.Current));
+    }
+
+    /// <summary>Two that read nothing of their rows: how many there are is all that is left of them, also after a restore.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RowsOfWhichNothingIsRead_AreCounted(bool rounds)
+    {
+        var plan = TrampolineHarness.Resolve("""
+            WITH TRAMPOLINE w(b, x) BRANCH(b) AS (
+              SELECT 1, x FROM t
+              BRANCH 1: SELECT 0, q.v FROM w, (SELECT MAX(v) AS v FROM f) q UNION ALL SELECT 0, q.v + 1 FROM w, (SELECT MAX(v) AS v FROM f) q
+                        UNION ALL SELECT 0, (SELECT MIN(k) FROM f) + (SELECT MIN(k) FROM f) FROM w)
+            SELECT x FROM w
+            """, rounds);
+        var store = new InMemoryTableFileSystem();
+        var before = PlanToCircuit.Compile(plan, ArrowSqlSnapshotCodecs.Instance);
+        before.Table("t").Push([([1, 1, 3], 1), ([2, 2, 4], 1), ([3, 2, 5], 1)]);
+        before.Table("f").Push([([10, 100], 1), ([20, 200], 1)]);
+        before.Step();
+        Assert.Equal("(20)*3 (200)*3 (201)*3", TrampolineHarness.Show(before.Current));
+        await Snapshot.WriteAsync(before.Circuit, store);
+        var after = PlanToCircuit.Compile(plan, ArrowSqlSnapshotCodecs.Instance);
+        await Snapshot.ReadAsync(after.Circuit, store);
+        after.Table("t").Delete(1, 1, 3);
+        after.Step();
+        Assert.Equal("(20)*-1 (200)*-1 (201)*-1", TrampolineHarness.Show(after.Current));
     }
 
     /// <summary>Rows in flight go into a shared lookup as they are if the branch's number tells the uses apart and each reads the rest of

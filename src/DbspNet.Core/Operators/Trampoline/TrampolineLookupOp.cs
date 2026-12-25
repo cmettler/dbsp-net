@@ -15,7 +15,7 @@ namespace DbspNet.Core.Operators.Trampoline;
 internal interface ITrampolineLookup<TKey, TRow, TEntry, TOut>
     where TOut : class
 {
-    /// <summary>The ways that what is found for <paramref name="row"/> goes.</summary>
+    /// <summary>The ways that what is found for <paramref name="row"/> goes: the same instance for all rows that go them.</summary>
     int[] WaysOf(TRow row);
 
     /// <summary>Whether <paramref name="entry"/>, which is under the row's key, matches it.</summary>
@@ -81,8 +81,9 @@ internal sealed class TrampolineLookupOp<TKey, TRow, TEntry, TOut> : IOperator, 
     // are here will give more, and the keys at which an error may be one of a row that is about to go.
     private readonly HashSet<TKey> _unsure = [];
 
-    // The entry that last matched a row of the key at hand (AnyOtherMatches), if there is one.
-    private readonly List<TEntry> _matched = new(1);
+    // The entry that last matched a row of the key at hand (AnyOtherMatches), by the ways the row goes: rows that go others may have
+    // to satisfy another condition.
+    private readonly Dictionary<int[], TEntry> _matched = new(ReferenceEqualityComparer.Instance);
 
     // What the row at hand meets (Meet).
     private readonly List<(TEntry Entry, long Times)> _met = [];
@@ -216,7 +217,7 @@ internal sealed class TrampolineLookupOp<TKey, TRow, TEntry, TOut> : IOperator, 
 
     private void Split(TKey key, TRow row, Z64 weight, int[] ways, ZSet<TEntry, Z64> old, ZSet<TEntry, Z64> change)
     {
-        var (none, error) = Meet(row, old, change);
+        var (none, error) = Meet(row, ways, old, change);
         foreach (var way in ways)
         {
             error = Compare(way, row, none) ?? error;
@@ -245,8 +246,9 @@ internal sealed class TrampolineLookupOp<TKey, TRow, TEntry, TOut> : IOperator, 
             Dictionary<TRow, (Int128 Weight, Exception Error)>? errors = null;
             foreach (var (row, weight) in _rows.EntriesFor(key))
             {
-                var (none, error) = Meet(row, old, change);
-                foreach (var way in _lookup.WaysOf(row))
+                var ways = _lookup.WaysOf(row);
+                var (none, error) = Meet(row, ways, old, change);
+                foreach (var way in ways)
                 {
                     error ??= Compare(way, row, none);
                 }
@@ -316,7 +318,7 @@ internal sealed class TrampolineLookupOp<TKey, TRow, TEntry, TOut> : IOperator, 
     // What a row meets on any way: _met, the entries that match it, of those that change; how much more often than over `old` it finds
     // none over `old` + `change`; and an error that it makes with what is new. The row may be about to go and never meet it, so then it
     // is taken to give as little as it can: nothing for that entry, and nothing for having found none.
-    private (int None, Exception? Error) Meet(TRow row, ZSet<TEntry, Z64> old, ZSet<TEntry, Z64> change)
+    private (int None, Exception? Error) Meet(TRow row, int[] ways, ZSet<TEntry, Z64> old, ZSet<TEntry, Z64> change)
     {
         Exception? error = null;
         _met.Clear();
@@ -349,7 +351,7 @@ internal sealed class TrampolineLookupOp<TKey, TRow, TEntry, TOut> : IOperator, 
 
         try
         {
-            return (AnyOtherMatches(row, old, change) ? 0 : isFound ? -1 : 1, error);
+            return (AnyOtherMatches(row, ways, old, change) ? 0 : isFound ? -1 : 1, error);
         }
         catch (Exception e) when (_lookup.IsOfTheData(e))
         {
@@ -383,9 +385,9 @@ internal sealed class TrampolineLookupOp<TKey, TRow, TEntry, TOut> : IOperator, 
     }
 
     // Whether an entry of `old` that `change` leaves as it is matches the row. Often it is the one that matched the row before.
-    private bool AnyOtherMatches(TRow row, ZSet<TEntry, Z64> old, ZSet<TEntry, Z64> change)
+    private bool AnyOtherMatches(TRow row, int[] ways, ZSet<TEntry, Z64> old, ZSet<TEntry, Z64> change)
     {
-        if (_matched.Count > 0 && _lookup.Matches(row, _matched[0]))
+        if (_matched.TryGetValue(ways, out var last) && _lookup.Matches(row, last))
         {
             return true;
         }
@@ -394,8 +396,7 @@ internal sealed class TrampolineLookupOp<TKey, TRow, TEntry, TOut> : IOperator, 
         {
             if (_lookup.Matches(row, entry) && change.WeightOf(entry).Value == 0)
             {
-                _matched.Clear();
-                _matched.Add(entry);
+                _matched[ways] = entry;
                 return true;
             }
         }

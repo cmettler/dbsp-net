@@ -83,8 +83,9 @@ public class TrampolineShapesPbtTests
         Assert.True(counts.Restores > counts.Programs / 2, $"{counts.Restores} restores of {counts.Programs}");
     }
 
-    /// <summary>That branches share a lookup sends no row round that would not go round if each had its own
-    /// (docs/design-trampoline.md, One lookup for all branches).</summary>
+    /// <summary>That branches share a lookup sends no row round that would not go round if each had its own, and none more often
+    /// (docs/design-trampoline.md, One lookup for all branches). In how many ticks they go, and how many are in flight between two, is
+    /// not said: with other operators a row may come a tick sooner or later, and meet other rows.</summary>
     [Fact]
     public void Shared_NoMoreRowsGoRound()
     {
@@ -104,10 +105,12 @@ public class TrampolineShapesPbtTests
 
                 Interlocked.Increment(ref programs);
                 Interlocked.Add(ref share, Of(apart).Circuit.Operators.Count == Of(shared).Circuit.Operators.Count ? 0 : 1);
+                var round = new[] { apart, shared }.ToDictionary(q => q, GoesRound);
                 foreach (var step in Steps(r))
                 {
                     foreach (var q in new[] { apart, shared })
                     {
+                        round[q].Clear();
                         foreach (var (table, row, weight) in step.Where(c => q.Inputs.ContainsKey(c.Table)))
                         {
                             q.Table(table).Push([(row, weight)]);
@@ -116,14 +119,30 @@ public class TrampolineShapesPbtTests
                         q.Step();
                     }
 
-                    var (a, b) = (Of(apart), Of(shared));
+                    var (a, b) = (round[apart], round[shared]);
                     Assert.True(
-                        b.LastTicks <= a.LastTicks && b.LastInFlight <= a.LastInFlight,
-                        $"{b.LastTicks} ticks instead of {a.LastTicks}, {b.LastInFlight} rows instead of {a.LastInFlight}, after {string.Join(" ", step)}\n{shape}");
+                        b.All(row => row.Value <= a.GetValueOrDefault(row.Key)),
+                        $"{b.Values.Sum()} rows instead of {a.Values.Sum()}, after {string.Join(" ", step)}\n{shape}");
                 }
 
                 CompiledQuery Compiled(bool shares) => PlanToCircuit.Compile(plan, options: new CompileOptions { TrampolineSharesLookups = shares });
                 static TrampolineOp Of(CompiledQuery q) => q.Circuit.Operators.OfType<TrampolineOp>().Single();
+
+                // How often each row is sent round in a step, whether it comes or goes.
+                static Dictionary<StructuralRow, long> GoesRound(CompiledQuery q)
+                {
+                    var rows = new Dictionary<StructuralRow, long>();
+                    var trampoline = Of(q);
+                    var variable = Assert.IsType<TrampolineVariable<StructuralRow>>(Assert.Single(trampoline.Variables));
+                    trampoline.AfterTick = () =>
+                    {
+                        foreach (var (row, weight) in variable.Written)
+                        {
+                            rows[row] = rows.GetValueOrDefault(row) + Math.Abs(weight.Value);
+                        }
+                    };
+                    return rows;
+                }
             },
             iter: OracleDepth.Iterations(1200));
         Assert.True(share * 3 > programs, $"{share} of {programs} programs share");

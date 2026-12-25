@@ -16,6 +16,7 @@ namespace DbspNet.Sql.Plan;
 internal sealed class TrampolineReads(CteRef rows, CteRef? frontier = null)
 {
     private readonly Dictionary<LogicalPlan, bool> _reads = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<LogicalPlan, bool> _linear = new(ReferenceEqualityComparer.Instance);
 
     /// <summary>Whether <paramref name="plan"/> reads the rows, also through other CTEs and loops.</summary>
     public bool Reads(LogicalPlan plan)
@@ -75,7 +76,18 @@ internal sealed class TrampolineReads(CteRef rows, CteRef? frontier = null)
     /// with what other relations hold for it. What it reads beside them it uses monotonically, or, the right side of
     /// an anti-join, antitonically (<see cref="Antitone"/>), or it looks it up (<see cref="LookedUp"/>).
     /// </summary>
-    public bool IsLinear(LogicalPlan plan) => plan switch
+    public bool IsLinear(LogicalPlan plan)
+    {
+        // Several may read a plan, each of which several may read again.
+        if (!_linear.TryGetValue(plan, out var known))
+        {
+            _linear[plan] = known = Judge(plan);
+        }
+
+        return known;
+    }
+
+    private bool Judge(LogicalPlan plan) => plan switch
     {
         CteScanPlan c => ReferenceEquals(c.Cte, rows)
             || (!ReferenceEquals(c.Cte, frontier) && Reads(c) && IsLinear(c.Cte.Plan)),

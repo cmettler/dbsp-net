@@ -175,6 +175,9 @@ internal sealed class TrampolineVariable<TRow> : ITrampolineVariable
 
     internal bool IsDefined => _output is not null;
 
+    /// <summary>What the last tick wrote to go round.</summary>
+    internal ZSet<TRow, Z64> Written => _output!.Current;
+
     public long Next => _pending.Next;
 
     public long Count => _pending.Count;

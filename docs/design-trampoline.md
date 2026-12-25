@@ -243,17 +243,21 @@ is found goes back by that number, like a call that returns.
     x = (SELECT 0 AS $use, at AS $key, … FROM w WHERE b = 1 UNION ALL SELECT 1, at, … FROM w WHERE b = 2) JOIN e ON $key = e.src
 
 - **What is one.** Joins, outer joins that keep the rows, `EXISTS`, `NOT EXISTS` and scalar subqueries, each with its own kind, that
-  look in the same table (the same subplan, however often it is written) under the same columns, and of which none needs what another
-  finds. Conditions on what is found stay each branch's own. What follows a shared lookup may be shared in its turn, so
-  branches that go from table to table together have one join for each table. It need not be branches: a branch that looks in a
-  table twice, by two columns, has two uses of one lookup.
+  look in the same table (the same subplan, however often it is written) under the same columns, read the same columns of it, and of
+  which none needs what another finds. Conditions on what is found stay each branch's own. What follows a shared lookup may be
+  shared in its turn, so branches that go from table to table together have one join for each table. It need not be branches: a branch
+  that looks in a table twice, by two columns, has two uses of one lookup.
+- **Uses that read other columns of the table stay apart.** The ones of a key are as many entries as differ in what is read. Say `m` rows
+  look under one key that has `m` entries, `(k, v)` all with the same `v`: who reads `v` finds one entry for a row, who reads another
+  column finds `m`. With both columns in one join the first would find `m`, too, `m²` in all to say what `m` said. That is
+  not a matter of how much is read: one column more is enough.
 - **A row has the columns that its use reads**, those of different uses in one where they are of one type. The others are NULL, so that
   rows which differ in nothing that is read are one, as they were.
 - **Rows that are read whole go in as they are.** If every branch reads all of a row in flight, the number of the branch, which the row
   has, is that of the use, and no row is made for it. (With a new row for each, one changed row took `ways` 12 to 21 % longer.)
 - **The very same rows are read once.** If one use reads all that another reads of them, there is nothing to tell apart: one node,
   two readers. In the linear mode, behind another lookup, only if they read the same: else a change that one of them does not see
-  would take its rows round.
+  would take its rows round. The counts that decide a `NOT IN` are the same row for all that ask the same table.
 - **A branch computes for its own rows only**, by what it does with them after the number is asked.
 
 **One pass, whoever reads it.** `∪ᵢ πᵢσ₍c₌ᵢ₎(X)`, compiled as it is written, looks at every row of `X` once for every branch. A number
@@ -263,21 +267,26 @@ is what a jump table is for, so the compiler makes one pass of it, in which the 
 - where the parts are summed again, as most branches are, it is one step in a chain of filters and projections;
 - where each goes its own way, a `GROUP BY` for each branch say, it is one operator with an output for each (`DispatchOp`);
 - in the linear mode it is the lookup's own work. What a row gives is compared before and after a change of the table (§ Lookups), and
-  that behind the filters and projections of each reader. So a bound that moves sends round the rows of those that see it.
+  that behind the filters and projections of each reader. So a bound that moves sends round the rows of those that see it. What
+  is computed of what is found is therefore computed for each reader, also where several read the same node.
 
-Each row that is found is put in one place, so the outputs of a tick hold together what one of them would. A row stays on its worker
-on the way, so a `GROUP BY` by the key it was looked up by needs no exchange.
+It is the same in front of a shared lookup: the rows in flight get their number in one pass, for however many branches, also where a
+branch reads them as a CTE. A row that is found goes to those that read it. That is one place if the number tells them apart, and one
+for each if two read the very same rows; so the outputs of a tick hold together what those of separate lookups would. A row stays on
+its worker on the way, so a `GROUP BY` by the key it was looked up by needs no exchange.
 
-*The law*: that lookups are shared sends no row round that would not go round if each branch had its own. The random programs are
-asked for it after every step (`Shared_NoMoreRowsGoRound`).
+*The law*: sharing makes no more work than each branch with a lookup of its own. No join finds more rows, and no row goes round that
+would not go round otherwise. It is about rows and not about ticks: a change that reaches a branch by two ways may meet in one tick in
+one form and in two in the other, and is then taken back in between. So the random programs are asked, after every step, how often each
+row was written in it (`Shared_NoMoreRowsGoRound`).
 
 The result is a plan like any other. Spilling, re-sharding and the one thread for small ticks know nothing of it. A program that
 names no table twice compiles to what it did. But it is more of a graph than plans were: with `b` branches that all go through `n`
-lookups there are `bⁿ` ways to the first one. So what walks a plan in the compiler counts its nodes and not the ways to them.
+lookups there are `bⁿ` ways to the first one. So what walks a plan in the compiler counts its nodes and not the ways to them. The same
+holds for the resolver, since CTEs of a branch that each read the one before twice are such a graph as they are written.
 
-What it costs: the one join keeps the columns of the table that any of its branches needs. Not shared are a table with a filter and
-the same table with another one or none; a table of which a branch asks only whether the key is there, and the table with its
-columns; an inner join and an outer one; and an entry of the circuit around the trampoline (Next, 2). With
+Not shared are a table with a filter and the same table with another one or none; two that read other columns of it; an inner join and
+an outer one; and an entry of the circuit around the trampoline (Next, 2). With
 `DBSPNET_SIGNED_INPUTS` nothing is shared: whether entries that sum to nothing are there depends on the columns that are read. And if
 rows of two branches have a frequent key each and not the same, only the first one's is spread over the workers.
 
@@ -563,18 +572,18 @@ One lookup for all branches: four branches that look in one table of 200,000 row
 
 | program | workers | first step, ms | one changed row, µs | held, MB | exchanges a tick |
 |---|---|---|---|---|---|
-| `hops` | 1 | 579 → 166 | 16 → 12 | 153 → 65 | – |
-| | 4 | 361 → 106 | 77 → 102 | 154 → 65 | 8 → 2 |
-| | 8 | 318 → 80 | 233 → 171 | 155 → 65 | 8 → 2 |
-| `hops-left` | 1 | 602 → 169 | 11 → 3 | 153 → 65 | – |
-| | 4 | 399 → 109 | 79 → 84 | 154 → 65 | 8 → 2 |
-| | 8 | 353 → 100 | 225 → 235 | 155 → 65 | 8 → 2 |
-| `ways` | 1 | 209 → 163 | 366 → 272 | 28 → 21 | – |
-| | 4 | 110 → 87 | 706 → 626 | 29 → 22 | 4 → 2 |
-| | 8 | 91 → 66 | 1,064 → 856 | 30 → 22 | 4 → 2 |
+| `hops` | 1 | 554 → 152 | 19 → 12 | 153 → 65 | – |
+| | 4 | 352 → 110 | 76 → 108 | 154 → 65 | 8 → 2 |
+| | 8 | 288 → 80 | 210 → 169 | 155 → 65 | 8 → 2 |
+| `hops-left` | 1 | 550 → 182 | 11 → 10 | 153 → 65 | – |
+| | 4 | 402 → 118 | 78 → 75 | 154 → 65 | 8 → 2 |
+| | 8 | 335 → 94 | 213 → 198 | 155 → 65 | 8 → 2 |
+| `ways` | 1 | 189 → 158 | 303 → 251 | 28 → 21 | – |
+| | 4 | 91 → 90 | 702 → 587 | 29 → 22 | 4 → 2 |
+| | 8 | 93 → 72 | 1,068 → 876 | 30 → 22 | 4 → 2 |
 
 Each copy of the table by its key took 30 MB, and now there is one. A changed row that meets a few rows of `hops` takes as long as
-before, within what one process differs from the next (57 to 116 µs on 4 workers).
+before, within what one process differs from the next (67 to 119 µs on 4 workers).
 
 Which numbers for the rule: `climb` over 40,000 rows on 8 workers, the median step in ms, by the nodes that move in it, the mean of
 two runs:
@@ -629,7 +638,8 @@ Next, in the order of what they give:
    about every parallel circuit, not only these.
 2. **The outer circuit's own arrangement.** If the circuit around the trampoline has a trace of the table by the same key, the one
    inside is a copy. A step would have to see that trace as it was before the change and as it is after it
-   (docs/design-nested-circuit-optimizations.md, N7).
+   (docs/design-nested-circuit-optimizations.md, N7). The same would do for uses that read other columns of a table
+   (§ One lookup for all branches): one trace of it with all the columns, and each use joins with what it reads of an entry.
 3. **A branch with several lookups as a delta query** (BiGJoin §3.3), without a trace of the intermediate join.
 4. **Straight-line branches joined**: dispatch only on a way back, before an exchange, or before a branch that sees waves.
    The hops saved still count as rounds where the round is seen.
