@@ -36,7 +36,8 @@ public abstract record ReshardPlacement
     public sealed record Replicated : ReshardPlacement;
 
     /// <summary>Any placement: the operator is linear and every consumer reads the sum over
-    /// workers, so where an entry sits does not change the result.</summary>
+    /// workers, so where an entry sits does not change the result. Not for an operator whose output
+    /// claims a partition: a consumer that elides its exchange on the claim reads one worker (#145).</summary>
     public sealed record Linear : ReshardPlacement;
 
     /// <summary>All of it to worker 0, from whichever workers hold it: an operator that places its own

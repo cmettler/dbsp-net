@@ -382,8 +382,10 @@ public sealed partial class Resolver
                     wherePreBound = BuildPreBoundFromBoolMaps(new Dictionary<ExistsExpression, BooleanSubqueryBinding>(), whereInMap);
                 }
 
+                var whereInput = plan;
                 plan = WrapWithScalarSubqueries(plan, scope, CollectSubqueries(remaining), outer, out var whereSubMap);
                 var pred = ResolveScalarExpression(remaining, plan.Schema, whereSubMap, outer, wherePreBound);
+                (plan, pred) = PushScalarPredicates(whereInput, plan, pred);
                 EnsureBooleanCoercible(pred, "WHERE");
                 plan = new FilterPlan(plan, pred);
 
@@ -447,10 +449,17 @@ public sealed partial class Resolver
                 }
             }
 
+            var selectInput = plan;
             plan = WrapWithScalarSubqueries(plan, scope, selectSubs, outer, out var selectSubMap);
+            var selectJoined = plan;
             var preBound = BuildPreBoundFromBoolMaps(existsMap, inMap);
             (plan, preBound) = WrapWithSelectUnnest(plan, stmt.Items, preBound, selectSubMap, outer);
             var projections = ResolveProjections(stmt.Items, plan.Schema, selectSubMap, preBound, outer: outer);
+            if (ReferenceEquals(plan, selectJoined))
+            {
+                // Not over an unnested list, which may read the scalars too.
+                (plan, projections) = PushScalarPredicates(selectInput, plan, projections);
+            }
             LogicalPlan projected = new ProjectPlan(plan, projections, BuildProjectSchema(projections));
             return stmt.Distinct ? new DistinctPlan(projected) : projected;
         }
@@ -472,13 +481,24 @@ public sealed partial class Resolver
         // read as the constant n it would put every row into one group.
         stmt = stmt with { GroupBy = GroupByPositions(stmt.GroupBy, stmt.Items) };
 
-        // Scalar subqueries in an aggregate's arguments or a GROUP BY key are evaluated for each row before the
-        // aggregation: hidden columns of the pre-aggregate plan. Those elsewhere in SELECT and HAVING are
-        // evaluated for each group, after it.
+        // Subqueries in a GROUP BY key (EXISTS and IN too) and scalar ones in an aggregate's arguments are evaluated
+        // for each row before the aggregation: hidden columns of the pre-aggregate plan. Those elsewhere in SELECT
+        // and HAVING are evaluated for each group, after it.
+        var keyExists = new List<ExistsExpression>();
+        var keyIns = new List<InSubqueryExpression>();
+        foreach (var gb in stmt.GroupBy)
+        {
+            CollectNonWhereBooleanSubqueries(gb, keyExists, keyIns);
+        }
+
+        var (planWithKeys, keyExistsMap, keyInMap) = WrapWithNonWhereBooleanSubqueries(plan, scope, keyExists, keyIns, outer);
+        plan = planWithKeys;
+        var keyPreBound = BuildPreBoundFromBoolMaps(keyExistsMap, keyInMap);
+
         var rowSubqueries = new List<SubqueryExpression>();
         foreach (var gb in stmt.GroupBy)
         {
-            CollectSubqueriesInto(gb, rowSubqueries);
+            CollectSubqueriesIntoExcludingBound(gb, rowSubqueries, keyExistsMap, keyInMap);
         }
 
         foreach (var item in stmt.Items.OfType<ExpressionSelectItem>())
@@ -493,6 +513,7 @@ public sealed partial class Resolver
 
         plan = WrapWithScalarSubqueries(plan, scope, rowSubqueries, outer, out var rowSubqueryMap);
         var rowSubquerySet = rowSubqueries.ToHashSet(ReferenceEqualityComparer.Instance);
+        rowSubquerySet.UnionWith(keyExists.Select(e => e.CountSubquery));
 
         var groupKeyExprs = new List<ResolvedExpression>();
         var groupKeyAstItems = new List<(Expression Ast, int OutputIndex)>();
@@ -517,7 +538,7 @@ public sealed partial class Resolver
             }
             else
             {
-                resolved = ResolveScalarExpression(gb, plan.Schema, rowSubqueryMap, outer);
+                resolved = ResolveScalarExpression(gb, plan.Schema, rowSubqueryMap, outer, keyPreBound);
                 var (name, _) = DeriveProjectionName(gb, null);
                 col = new SchemaColumn(name, resolved.Type);
             }
@@ -594,12 +615,14 @@ public sealed partial class Resolver
             var havingScalarSubs = new List<SubqueryExpression>();
             CollectSubqueriesIntoExcludingBound(stmt.Having, havingScalarSubs, havingExistsMap, havingInMap);
             havingScalarSubs.RemoveAll(rowSubquerySet.Contains);
+            var havingInput = withHaving;
             withHaving = WrapWithScalarSubqueries(withHaving, scope, havingScalarSubs, outer, out var havingSubMap, ungrouped: plan.Schema);
 
             var havingPreBound = BuildPreBoundFromBoolMaps(havingExistsMap, havingInMap);
             var havingPred = ResolvePostAggregateExpression(
                 stmt.Having, plan.Schema, groupKeyAstItems, aggregates, aggIndex, aggStart,
                 havingSubMap, withHaving.Schema, havingPreBound, outer, rowSubqueryMap);
+            (withHaving, havingPred) = PushScalarPredicates(havingInput, withHaving, havingPred);
             EnsureBooleanCoercible(havingPred, "HAVING");
             withHaving = new FilterPlan(withHaving, havingPred);
         }
@@ -616,6 +639,10 @@ public sealed partial class Resolver
             }
         }
 
+        // An item that is a key by its position reads the key's.
+        selectExistsAgg.RemoveAll(e => keyExists.Exists(k => ReferenceEquals(k, e)));
+        selectInsAgg.RemoveAll(e => keyIns.Exists(k => ReferenceEquals(k, e)));
+
         var (withHavingPlusBool, existsMapAgg, inMapAgg) =
             WrapWithNonWhereBooleanSubqueries(withHaving, scope, selectExistsAgg, selectInsAgg, outer, ungrouped: plan.Schema);
         withHaving = withHavingPlusBool;
@@ -631,6 +658,7 @@ public sealed partial class Resolver
 
         selectSubsAgg.RemoveAll(rowSubquerySet.Contains);
 
+        var selectAggInput = withHaving;
         withHaving = WrapWithScalarSubqueries(withHaving, scope, selectSubsAgg, outer, out var selectSubMapAgg, ungrouped: plan.Schema);
         var selectPreBoundAgg = BuildPreBoundFromBoolMaps(existsMapAgg, inMapAgg);
 
@@ -652,6 +680,7 @@ public sealed partial class Resolver
             projItems.Add(new ProjectionItem(e, n, q));
         }
 
+        (withHaving, projItems) = PushScalarPredicates(selectAggInput, withHaving, projItems);
         LogicalPlan aggProjected = new ProjectPlan(withHaving, projItems, BuildProjectSchema(projItems));
         return stmt.Distinct ? new DistinctPlan(aggProjected) : aggProjected;
     }
@@ -919,7 +948,14 @@ public sealed partial class Resolver
             var recResolved = new List<LogicalPlan>(recAst.Count);
             foreach (var b in recAst)
             {
-                recResolved.Add(ResolveQuery(b, extendedScope, outer));
+                var step = ResolveQuery(b, extendedScope, outer);
+                if (step.Schema.Count != unifiedSchema.Count)
+                {
+                    throw new ResolveException(
+                        $"recursive CTE '{cte.Name}' recursive step: branches must have the same column count as the base case (got {step.Schema.Count} vs {unifiedSchema.Count})");
+                }
+
+                recResolved.Add(step);
             }
 
             var widened = WithNullableFrom(unifiedSchema, recResolved);
@@ -936,15 +972,15 @@ public sealed partial class Resolver
 
     /// <summary>
     /// <paramref name="schema"/> with every column made nullable that one of
-    /// <paramref name="branches"/> gives as nullable; the same instance when there is none.
+    /// <paramref name="branches"/> (each as wide as <paramref name="schema"/>) gives as nullable; the same instance
+    /// when there is none.
     /// </summary>
     private static Schema WithNullableFrom(Schema schema, IReadOnlyList<LogicalPlan> branches)
     {
         List<SchemaColumn>? columns = null;
         for (var c = 0; c < schema.Count; c++)
         {
-            if (!schema[c].Type.Nullable
-                && branches.Any(b => b.Schema.Count == schema.Count && b.Schema[c].Type.Nullable))
+            if (!schema[c].Type.Nullable && branches.Any(b => b.Schema[c].Type.Nullable))
             {
                 columns ??= [.. schema.Columns];
                 columns[c] = columns[c] with { Type = columns[c].Type.WithNullable(true) };
@@ -1425,13 +1461,14 @@ public sealed partial class Resolver
     /// is present but used outside the supported pattern.
     /// </summary>
     /// <remarks>
-    /// The rank value is never materialised: the derived table exposes only its
-    /// non-window columns, the rank alias is consumed by the <c>&lt;= k</c>
-    /// filter, and the rest of the enclosing query is resolved normally over the
+    /// The derived table exposes the rank only where the enclosing query reads it
+    /// beside the filter, by name or through a star (#106): a <see cref="PartitionedRankPlan"/>
+    /// over the TOP-K's rows, or the constant 1 for <c>k = 1</c>. Otherwise it is never
+    /// materialised. The <c>&lt;= k</c> filter is consumed, and the rest of the enclosing query is resolved normally over the
     /// TOP-K result via a <see cref="PreResolvedRelation"/>. Standard SQL forbids
     /// referencing a window alias in the same query's WHERE, so the derived-table
-    /// spelling is the portable one; <c>QUALIFY</c> and selecting the rank value
-    /// are deferred (see <c>docs/skipped.md</c>).
+    /// spelling is the portable one; <c>QUALIFY</c> is deferred (see
+    /// <c>docs/skipped.md</c>).
     /// </remarks>
     private LogicalPlan? TryResolvePartitionedTopK(
         SelectStatement stmt,
@@ -1503,7 +1540,7 @@ public sealed partial class Resolver
         }
 
         // The enclosing query must filter the rank alias with `< k` / `<= k`
-        // (or the reversed `k >= rn` / `k > rn`) and use it nowhere else.
+        // (or the reversed `k >= rn` / `k > rn`).
         if (stmt.Where is null)
         {
             throw new ResolveException(
@@ -1532,21 +1569,27 @@ public sealed partial class Resolver
                 "the enclosing query; other comparisons on the rank are not the TOP-K pattern");
         }
 
-        if (residual.Any(c => ExprReferencesRank(c, rankAlias, dt.Alias))
-            || stmt.Items.Any(it => it is ExpressionSelectItem esi && ExprReferencesRank(esi.Expression, rankAlias, dt.Alias))
+        // Whether the enclosing query reads the rank beside the filter, by name or through a star (#106).
+        var readsRank =
+            residual.Any(c => ExprReferencesRank(c, rankAlias, dt.Alias))
+            || stmt.Items.Any(it => it switch
+            {
+                StarSelectItem star => star.TableQualifier is null || star.TableQualifier == dt.Alias,
+                ExpressionSelectItem esi => ExprReferencesRank(esi.Expression, rankAlias, dt.Alias),
+                _ => false,
+            })
             || stmt.GroupBy.Any(g => ExprReferencesRank(g, rankAlias, dt.Alias))
-            || (stmt.Having is not null && ExprReferencesRank(stmt.Having, rankAlias, dt.Alias)))
-        {
-            throw new ResolveException(
-                "the window rank column may only be used in the TOP-K filter; selecting or otherwise " +
-                "referencing it is not supported in v1");
-        }
+            || (stmt.Having is not null && ExprReferencesRank(stmt.Having, rankAlias, dt.Alias));
 
         // Resolve the rank-free inner query (the derived table's visible schema),
         // then re-resolve it with the PARTITION BY / ORDER BY expressions appended
         // as hidden trailing columns so they resolve against the inner FROM scope.
         var visiblePlan = ResolveQuery(innerNoWindow, scope, outer);
         var visibleSchema = visiblePlan.Schema;
+        if (readsRank && visibleSchema.Columns.Any(c => c.Name == rankAlias))
+        {
+            throw new ResolveException($"column '{rankAlias}' is ambiguous");
+        }
 
         var hiddenAsts = new List<Expression>(win.Over.PartitionBy.Count + win.Over.OrderBy.Count);
         hiddenAsts.AddRange(win.Over.PartitionBy);
@@ -1582,7 +1625,33 @@ public sealed partial class Resolver
             sortKeys.Add(new SortKey(new ResolvedColumn(idx, baseSchema[idx].Type), descending, nullsFirst));
         }
 
-        var topk = new PartitionedTopKPlan(basePlan, partitionKeys, sortKeys, func, limit.Value);
+        LogicalPlan topk = new PartitionedTopKPlan(basePlan, partitionKeys, sortKeys, func, limit.Value);
+
+        // The rank, where the enclosing query reads it: 1 under a limit of 1, otherwise a rank over the
+        // kept rows, which rank as they did among all rows (docs/design-bounded-memory.md §5.51.1).
+        ResolvedExpression? rank = null;
+        var rankAt = -1;
+        if (readsRank)
+        {
+            var rankType = new SqlBigintType(false);
+            if (limit.Value == 1)
+            {
+                rank = new ResolvedLiteral(LiteralKind.Integer, 1L, rankType);
+            }
+            else
+            {
+                rank = new ResolvedColumn(baseSchema.Count, rankType);
+                topk = new PartitionedRankPlan(
+                    topk, partitionKeys, sortKeys, func,
+                    new Schema([.. baseSchema.Columns, new SchemaColumn(rankAlias, rankType)]));
+            }
+
+            // Its place in the inner select list, past the columns of the items (stars included) before it.
+            var before = innerSel.Items.TakeWhile(it => !ReferenceEquals(it, windowItem)).ToList();
+            rankAt = before.Any(it => it is StarSelectItem)
+                ? ResolveQuery(innerSel with { Items = before }, scope, outer).Schema.Count
+                : before.Count;
+        }
 
         // Strip the hidden columns back to the derived table's visible schema,
         // re-qualified with the derived alias (mirrors ResolveDerivedTable).
@@ -1593,6 +1662,12 @@ public sealed partial class Resolver
             var col = visibleSchema[i];
             stripCols.Add(new SchemaColumn(col.Name, col.Type, dt.Alias));
             stripProj.Add(new ProjectionItem(new ResolvedColumn(i, col.Type), col.Name, dt.Alias));
+        }
+
+        if (rank is not null)
+        {
+            stripCols.Insert(rankAt, new SchemaColumn(rankAlias, rank.Type, dt.Alias));
+            stripProj.Insert(rankAt, new ProjectionItem(rank, rankAlias, dt.Alias));
         }
 
         var topkRelation = new ProjectPlan(topk, stripProj, new Schema(stripCols));
@@ -1741,10 +1816,9 @@ public sealed partial class Resolver
         _ => op,
     };
 
-    /// <summary>Conservative scan for a reference to the rank alias. A missed
-    /// node type simply falls through to ordinary resolution, which then fails
-    /// with "unknown column" (the rank column isn't in the visible schema) — so
-    /// this only needs to be complete enough for a friendlier error.</summary>
+    /// <summary>Whether <paramref name="e"/> reads the rank alias. Subqueries are not
+    /// searched: a correlated reference to the rank from inside one resolves only where the
+    /// query also reads the rank outside it, and is an unknown column otherwise.</summary>
     private static bool ExprReferencesRank(Expression e, string rankAlias, string dtAlias) => e switch
     {
         ColumnReference => IsRankRef(e, rankAlias, dtAlias),
@@ -1755,6 +1829,10 @@ public sealed partial class Resolver
         FunctionCallExpression fn => fn.Arguments.Any(a => ExprReferencesRank(a, rankAlias, dtAlias)),
         LambdaExpression l => ExprReferencesRank(l.Body, rankAlias, dtAlias),
         InListExpression il => ExprReferencesRank(il.Probe, rankAlias, dtAlias) || il.Values.Any(v => ExprReferencesRank(v, rankAlias, dtAlias)),
+        InSubqueryExpression isq => ExprReferencesRank(isq.Probe, rankAlias, dtAlias),
+        WindowFunctionExpression w => w.Arguments.Any(a => ExprReferencesRank(a, rankAlias, dtAlias))
+            || w.Over.PartitionBy.Any(p => ExprReferencesRank(p, rankAlias, dtAlias))
+            || w.Over.OrderBy.Any(o => ExprReferencesRank(o.Expression, rankAlias, dtAlias)),
         CaseExpression ce => ce.Whens.Any(w => ExprReferencesRank(w.Condition, rankAlias, dtAlias) || ExprReferencesRank(w.Result, rankAlias, dtAlias))
             || (ce.ElseResult is not null && ExprReferencesRank(ce.ElseResult, rankAlias, dtAlias)),
         _ => false,
@@ -4300,7 +4378,7 @@ public sealed partial class Resolver
     /// Build the COALESCE-desugar for <c>EXISTS (sq)</c>:
     /// <c>COALESCE(countSubquery, 0) &gt; 0</c>. The
     /// <paramref name="countSubquery"/> is the parser-cached
-    /// <c>(SELECT COUNT(*) FROM (sq) AS __exists_inner)</c> — reusing the
+    /// <c>(SELECT SIGN(COUNT(*)) FROM (sq) AS __exists_inner)</c> — reusing the
     /// same instance everywhere keeps reference-equality dedup in
     /// <see cref="WrapWithScalarSubqueries"/> working across the WHERE
     /// pre-pass's uncorrelated arm and the scalar-resolve path.
@@ -4493,7 +4571,30 @@ public sealed partial class Resolver
     }
 
     /// <summary>
-    /// Layer <c>COUNT(*)</c> of <paramref name="source"/> (per correlation group, or globally when
+    /// <paramref name="counts"/> with its last column, a hidden count, replaced by the count's sign. The
+    /// value is joined to outer rows and read only by comparing it with 0, so what matters is whether it
+    /// is zero. Joining the count itself retracted and re-inserted every outer row it is joined to on each
+    /// tick that moved it, and nearly all of that cancelled below the output. The sign, not 0 / 1: under
+    /// signed inputs a count can be negative, and the readers test both <c>= 0</c> and <c>&gt; 0</c>.
+    /// </summary>
+    private static ProjectPlan SignOfCount(AggregatePlan counts)
+    {
+        var last = counts.Schema.Count - 1;
+        var items = new List<ProjectionItem>(counts.Schema.Count);
+        for (var i = 0; i <= last; i++)
+        {
+            var c = counts.Schema[i];
+            var column = new ResolvedColumn(i, c.Type);
+            // Of the count's type also under DuckDB's dialect, whose SIGN gives an INTEGER.
+            items.Add(new ProjectionItem(
+                i == last ? MaybeCast(BuiltinScalarFunctions.ResolveSign([column]), c.Type) : column, c.Name, c.Qualifier));
+        }
+
+        return new ProjectPlan(counts, items, counts.Schema);
+    }
+
+    /// <summary>
+    /// Layer the sign of <c>COUNT(*)</c> of <paramref name="source"/> (per correlation group, or globally when
     /// <paramref name="correlationKeys"/> is empty) as a hidden nullable BIGINT column at the end of
     /// <paramref name="plan"/>'s schema; <paramref name="column"/> refers to it.
     /// </summary>
@@ -4515,9 +4616,8 @@ public sealed partial class Resolver
 
         var countType = new SqlBigintType(false);
         var aggSchemaCols = new List<SchemaColumn>(groupKeyCols) { new SchemaColumn("__count", countType) };
-        LogicalPlan countPlan = new AggregatePlan(
-            source, groupKeys, [new AggregateCall(AggregateKind.CountStar, Argument: null, countType)], new Schema(aggSchemaCols));
-        countPlan = AskedWhetherAny(countPlan);
+        var countPlan = SignOfCount(new AggregatePlan(
+            source, groupKeys, [new AggregateCall(AggregateKind.CountStar, Argument: null, countType)], new Schema(aggSchemaCols)));
 
         // The uncorrelated ScalarSubqueryJoinPlan takes a single-column subquery (no group keys); the
         // correlated one reads the last column of [__null_corr_0..N, __count].
@@ -4656,8 +4756,7 @@ public sealed partial class Resolver
             }
         }
 
-        LogicalPlan result = new ProjectPlan(filtered, projCols, new Schema(newSchemaCols));
-        return (result, keys);
+        return (new ProjectPlan(filtered, projCols, new Schema(newSchemaCols)), keys);
     }
 
     /// <summary>
@@ -4778,8 +4877,9 @@ public sealed partial class Resolver
     }
 
     // The integer digits a value of an exact numeric type can have. The common numeric type takes an
-    // integer as DECIMAL(38,0) and the larger precision and scale apart, so it alone calls BIGINT to
-    // DECIMAL(38,37) or DECIMAL(9,2) to DECIMAL(10,5) a widening: both overflow on a valid value.
+    // integer beside a DECIMAL(p,s) as DECIMAL(38,s), and stops two DECIMALs at 38 digits with the
+    // larger scale, so it alone calls BIGINT to DECIMAL(38,37) or DECIMAL(30,0) to DECIMAL(38,15) a
+    // widening: both overflow on a valid value.
     private static int? IntegerDigits(SqlType t) => t switch
     {
         SqlIntegerType => 10, // 2,147,483,647
@@ -4965,15 +5065,10 @@ public sealed partial class Resolver
     /// (COUNT 0, the rest NULL), and the scalar is <paramref name="scalar"/> over that row, returned
     /// as a closed expression (each aggregate column replaced by its empty value) so it is evaluated,
     /// and fails, only where a row is padded, as the projection does over a real group. With a GROUP
-    /// BY of its own it has no row: null, the scalar is NULL.
+    /// BY of its own it has no row, the scalar is NULL, and this is not asked.
     /// </summary>
-    private static ResolvedExpression? EmptyScalar(AggregatePlan aggregate, ResolvedExpression scalar)
+    private static ResolvedExpression EmptyScalar(AggregatePlan aggregate, ResolvedExpression scalar)
     {
-        if (aggregate.GroupKeys.Count > 0)
-        {
-            return null;
-        }
-
         var values = PlanToCircuit.EmptySetRow(aggregate);
         var literals = new List<ProjectionItem>(values.Length);
         for (var i = 0; i < values.Length; i++)
@@ -5035,24 +5130,35 @@ public sealed partial class Resolver
     /// Walk every <see cref="ResolvedExpression"/> contained in
     /// <paramref name="plan"/>'s tree (predicates, projections, equi-keys,
     /// aggregate args, etc.) and invoke <paramref name="action"/> on each. A relation read by name, a table, a CTE or a
-    /// relation of a loop, is handed to <paramref name="relation"/> instead.
+    /// relation of a loop, is handed to <paramref name="relation"/> instead. A node the plan reaches twice is walked once:
+    /// <see cref="SingleRowGuard"/> shares the subquery it guards, so nested scalar subqueries have exponentially many
+    /// paths to their innermost plan.
     /// </summary>
-    private static void WalkResolvedExpressions(LogicalPlan plan, Action<ResolvedExpression> action, Action<LogicalPlan> relation)
+    private static void WalkResolvedExpressions(LogicalPlan plan, Action<ResolvedExpression> action, Action<LogicalPlan> relation) =>
+        WalkResolvedExpressions(plan, action, relation, new HashSet<LogicalPlan>(ReferenceEqualityComparer.Instance));
+
+    private static void WalkResolvedExpressions(
+        LogicalPlan plan, Action<ResolvedExpression> action, Action<LogicalPlan> relation, HashSet<LogicalPlan> seen)
     {
+        if (!seen.Add(plan))
+        {
+            return;
+        }
+
         switch (plan)
         {
             case FilterPlan f:
                 action(f.Predicate);
-                WalkResolvedExpressions(f.Input, action, relation);
+                WalkResolvedExpressions(f.Input, action, relation, seen);
                 break;
             case ProjectPlan p:
                 foreach (var it in p.Projections) action(it.Expression);
-                WalkResolvedExpressions(p.Input, action, relation);
+                WalkResolvedExpressions(p.Input, action, relation, seen);
                 break;
             case JoinPlan j:
                 if (j.Residual is { } res) action(res);
-                WalkResolvedExpressions(j.Left, action, relation);
-                WalkResolvedExpressions(j.Right, action, relation);
+                WalkResolvedExpressions(j.Left, action, relation, seen);
+                WalkResolvedExpressions(j.Right, action, relation, seen);
                 break;
             case AggregatePlan a:
                 foreach (var k in a.GroupKeys) action(k);
@@ -5061,36 +5167,36 @@ public sealed partial class Resolver
                     foreach (var arg in c.Expressions()) action(arg);
                 }
 
-                WalkResolvedExpressions(a.Input, action, relation);
+                WalkResolvedExpressions(a.Input, action, relation, seen);
                 break;
             case DistinctPlan d:
-                WalkResolvedExpressions(d.Input, action, relation);
+                WalkResolvedExpressions(d.Input, action, relation, seen);
                 break;
             case UnionAllPlan u:
-                foreach (var b in u.Branches) WalkResolvedExpressions(b, action, relation);
+                foreach (var b in u.Branches) WalkResolvedExpressions(b, action, relation, seen);
                 break;
             case DifferencePlan diff:
-                WalkResolvedExpressions(diff.Left, action, relation);
-                WalkResolvedExpressions(diff.Right, action, relation);
+                WalkResolvedExpressions(diff.Left, action, relation, seen);
+                WalkResolvedExpressions(diff.Right, action, relation, seen);
                 break;
             case ScalarSubqueryJoinPlan ss:
-                WalkResolvedExpressions(ss.Input, action, relation);
-                foreach (var sq in ss.Subqueries) WalkResolvedExpressions(sq, action, relation);
+                WalkResolvedExpressions(ss.Input, action, relation, seen);
+                foreach (var sq in ss.Subqueries) WalkResolvedExpressions(sq, action, relation, seen);
                 break;
             case SemiJoinPlan sj:
                 foreach (var k in sj.EquiKeys) action(k.OuterKey);
-                WalkResolvedExpressions(sj.Input, action, relation);
-                WalkResolvedExpressions(sj.Subquery, action, relation);
+                WalkResolvedExpressions(sj.Input, action, relation, seen);
+                WalkResolvedExpressions(sj.Subquery, action, relation, seen);
                 break;
             case CorrelatedScalarSubqueryJoinPlan cs:
                 foreach (var k in cs.CorrelationKeys) action(k.OuterKey);
                 if (cs.EmptyValue is { } empty) action(empty);
-                WalkResolvedExpressions(cs.Input, action, relation);
-                WalkResolvedExpressions(cs.Subquery, action, relation);
+                WalkResolvedExpressions(cs.Input, action, relation, seen);
+                WalkResolvedExpressions(cs.Subquery, action, relation, seen);
                 break;
             case UnnestPlan u:
                 action(u.List);
-                WalkResolvedExpressions(u.Input, action, relation);
+                WalkResolvedExpressions(u.Input, action, relation, seen);
                 break;
             case ValuesPlan v:
                 foreach (var row in v.Rows)
@@ -5104,17 +5210,17 @@ public sealed partial class Resolver
                 break;
             case TopKPlan tk:
                 foreach (var k in tk.SortKeys) action(k.Expression);
-                WalkResolvedExpressions(tk.Input, action, relation);
+                WalkResolvedExpressions(tk.Input, action, relation, seen);
                 break;
             case PartitionedTopKPlan ptk:
                 foreach (var k in ptk.PartitionKeys) action(k);
                 foreach (var k in ptk.SortKeys) action(k.Expression);
-                WalkResolvedExpressions(ptk.Input, action, relation);
+                WalkResolvedExpressions(ptk.Input, action, relation, seen);
                 break;
             case PartitionedRankPlan pr:
                 foreach (var k in pr.PartitionKeys) action(k);
                 foreach (var k in pr.SortKeys) action(k.Expression);
-                WalkResolvedExpressions(pr.Input, action, relation);
+                WalkResolvedExpressions(pr.Input, action, relation, seen);
                 break;
             case WindowAggregatePlan wa:
                 foreach (var k in wa.PartitionKeys) action(k);
@@ -5124,17 +5230,17 @@ public sealed partial class Resolver
                     foreach (var arg in c.Expressions()) action(arg);
                 }
 
-                WalkResolvedExpressions(wa.Input, action, relation);
+                WalkResolvedExpressions(wa.Input, action, relation, seen);
                 break;
             case WindowOffsetPlan wo:
                 foreach (var k in wo.PartitionKeys) action(k);
                 foreach (var k in wo.OrderKeys) action(k.Expression);
                 foreach (var f in wo.Functions) action(f.Value);
-                WalkResolvedExpressions(wo.Input, action, relation);
+                WalkResolvedExpressions(wo.Input, action, relation, seen);
                 break;
             case TemporalFilterPlan tf:
                 action(tf.TimeKey);
-                WalkResolvedExpressions(tf.Input, action, relation);
+                WalkResolvedExpressions(tf.Input, action, relation, seen);
                 break;
             case ScanPlan or CteScanPlan or RecursivePlan:
                 relation(plan);
@@ -5399,7 +5505,7 @@ public sealed partial class Resolver
         var aggCols = new List<SchemaColumn>(groupKeyCols.Count + 1);
         aggCols.AddRange(groupKeyCols);
         aggCols.Add(new SchemaColumn("__b_count", countType));
-        var countPlan = AskedWhetherAny(new AggregatePlan(decorrelated, groupKeys, aggregates, new Schema(aggCols)));
+        var countPlan = SignOfCount(new AggregatePlan(decorrelated, groupKeys, aggregates, new Schema(aggCols)));
 
         // Layer as a hidden column on plan.
         var hiddenColType = countType.WithNullable(true);
@@ -5492,7 +5598,7 @@ public sealed partial class Resolver
         var aggCols = new List<SchemaColumn>(groupKeyCols.Count + 1);
         aggCols.AddRange(groupKeyCols);
         aggCols.Add(new SchemaColumn("__nin_null_count", countType));
-        var nullCountPlan = AskedWhetherAny(new AggregatePlan(
+        var nullCountPlan = SignOfCount(new AggregatePlan(
             nullsOnly, groupKeys, aggregates, new Schema(aggCols)));
 
         var hiddenColType = countType.WithNullable(true);
@@ -5749,7 +5855,8 @@ public sealed partial class Resolver
             // reference, so this only helps when the same SubqueryExpression
             // instance is referenced twice inside one expression tree.
             // Callers who need guaranteed sharing should use a CTE.
-            if (map.ContainsKey(sq))
+            // The uncorrelated ones enter the map only once all are known.
+            if (map.ContainsKey(sq) || uncorrelatedSubqueries.Contains(sq))
             {
                 continue;
             }
@@ -5809,6 +5916,23 @@ public sealed partial class Resolver
         }
 
         return plan;
+    }
+
+    /// <summary><see cref="ScalarPredicatePushdown"/> for a filter: <paramref name="joined"/> is
+    /// <paramref name="input"/> after <see cref="WrapWithScalarSubqueries"/>.</summary>
+    private static (LogicalPlan Joined, ResolvedExpression Predicate) PushScalarPredicates(
+        LogicalPlan input, LogicalPlan joined, ResolvedExpression predicate)
+    {
+        var (plan, readers) = ScalarPredicatePushdown.Apply(input, joined, [predicate]);
+        return (plan, readers[0]);
+    }
+
+    /// <summary>The same for a select list.</summary>
+    private static (LogicalPlan Joined, List<ProjectionItem> Items) PushScalarPredicates(
+        LogicalPlan input, LogicalPlan joined, List<ProjectionItem> items)
+    {
+        var (plan, readers) = ScalarPredicatePushdown.Apply(input, joined, items.Select(i => i.Expression).ToList());
+        return (plan, items.Select((item, i) => item with { Expression = readers[i] }).ToList());
     }
 
     // ---------- Aggregate collection (pre-walk) ----------
@@ -5948,7 +6072,7 @@ public sealed partial class Resolver
 
     /// <summary>
     /// Resolve <see cref="ExistsExpression"/> outside the WHERE-conjunct
-    /// fast path: synthesise the <c>COALESCE((SELECT COUNT(*) FROM (sq)), 0) &gt; 0</c>
+    /// fast path: synthesise the <c>COALESCE((SELECT SIGN(COUNT(*)) FROM (sq)), 0) &gt; 0</c>
     /// desugar and recursively resolve. <see cref="outer"/> is dropped
     /// on the recursive call — correlated EXISTS in SELECT / HAVING / nested
     /// boolean positions is deferred; any outer-column reference in the
@@ -7356,7 +7480,6 @@ public sealed partial class Resolver
                         arg = AsDuckDbBigint(arg);
                     }
 
-                    arg = MomentArgument(kind, arg);
                     return new AggregateCall(
                         kind, arg, ComputeAggregateResultType(kind, arg?.Type), fraction, discrete,
                         Filtered: call.Filtered, Dialect: SqlDialectMode.Dialect);
@@ -7430,7 +7553,9 @@ public sealed partial class Resolver
                 $"{call.FunctionName.ToUpperInvariant()} takes exactly 1 argument");
         }
 
-        return (ResolveScalarExpression(call.Arguments[0], schema, rowSubqueries, outer), null, false);
+        var value = ResolveScalarExpression(call.Arguments[0], schema, rowSubqueries, outer);
+
+        return (MomentArgument(kind, value), null, false);
     }
 
     /// <summary>
@@ -7531,8 +7656,8 @@ public sealed partial class Resolver
         List<AggregateCall> aggregates,
         Dictionary<AggregateKey, int> aggIndex,
         int aggStartColumn,
-        IReadOnlyDictionary<SubqueryExpression, SubqueryBinding>? subqueryMap = null,
-        Schema? postSchema = null,
+        IReadOnlyDictionary<SubqueryExpression, SubqueryBinding>? subqueryMap,
+        Schema postSchema,
         IReadOnlyDictionary<Expression, ResolvedExpression>? preBound = null,
         OuterScope? outer = null,
         IReadOnlyDictionary<SubqueryExpression, SubqueryBinding>? rowSubqueries = null)
@@ -7546,15 +7671,13 @@ public sealed partial class Resolver
 
         // Match against GROUP BY keys first — a whole SELECT/HAVING sub-tree that
         // equals a group key (a bare column or an expression like CAST(ts AS DATE))
-        // reads straight from that key's output column. Its type is the resolved
-        // key's type; since `expr` is syntactically the key, resolving it against
-        // the pre-aggregate schema yields exactly that.
+        // reads straight from that key's output column, which the wraps above the
+        // aggregate leave where it is.
         for (var i = 0; i < groupKeys.Count; i++)
         {
             if (AstEqual(expr, groupKeys[i].Ast) || SameColumn(expr, groupKeys[i].Ast, preSchema))
             {
-                var keyType = ResolveScalarExpression(expr, preSchema, rowSubqueries, outer).Type;
-                return new ResolvedColumn(groupKeys[i].OutputIndex, keyType);
+                return new ResolvedColumn(groupKeys[i].OutputIndex, postSchema[groupKeys[i].OutputIndex].Type);
             }
         }
 
@@ -7614,7 +7737,7 @@ public sealed partial class Resolver
         IReadOnlyList<(Expression, int)> gk, List<AggregateCall> aggs,
         Dictionary<AggregateKey, int> idx, int start,
         IReadOnlyDictionary<SubqueryExpression, SubqueryBinding>? subMap,
-        Schema? postSchema,
+        Schema postSchema,
         IReadOnlyDictionary<Expression, ResolvedExpression>? preBound = null,
         OuterScope? outer = null,
         IReadOnlyDictionary<SubqueryExpression, SubqueryBinding>? rowSubqueries = null)
@@ -7644,7 +7767,7 @@ public sealed partial class Resolver
         IReadOnlyList<(Expression, int)> gk, List<AggregateCall> aggs,
         Dictionary<AggregateKey, int> idx, int start,
         IReadOnlyDictionary<SubqueryExpression, SubqueryBinding>? subMap,
-        Schema? postSchema,
+        Schema postSchema,
         IReadOnlyDictionary<Expression, ResolvedExpression>? preBound = null,
         OuterScope? outer = null,
         IReadOnlyDictionary<SubqueryExpression, SubqueryBinding>? rowSubqueries = null)
@@ -7689,7 +7812,7 @@ public sealed partial class Resolver
         IReadOnlyList<(Expression, int)> gk, List<AggregateCall> aggs,
         Dictionary<AggregateKey, int> idx, int start,
         IReadOnlyDictionary<SubqueryExpression, SubqueryBinding>? subMap,
-        Schema? postSchema,
+        Schema postSchema,
         IReadOnlyDictionary<Expression, ResolvedExpression>? preBound = null,
         OuterScope? outer = null,
         IReadOnlyDictionary<SubqueryExpression, SubqueryBinding>? rowSubqueries = null)
@@ -7703,7 +7826,7 @@ public sealed partial class Resolver
         IReadOnlyList<(Expression, int)> gk, List<AggregateCall> aggs,
         Dictionary<AggregateKey, int> idx, int start,
         IReadOnlyDictionary<SubqueryExpression, SubqueryBinding>? subMap,
-        Schema? postSchema,
+        Schema postSchema,
         IReadOnlyDictionary<Expression, ResolvedExpression>? preBound = null,
         OuterScope? outer = null,
         IReadOnlyDictionary<SubqueryExpression, SubqueryBinding>? rowSubqueries = null)
@@ -7717,7 +7840,7 @@ public sealed partial class Resolver
         IReadOnlyList<(Expression, int)> gk, List<AggregateCall> aggs,
         Dictionary<AggregateKey, int> idx, int start,
         IReadOnlyDictionary<SubqueryExpression, SubqueryBinding>? subMap,
-        Schema? postSchema,
+        Schema postSchema,
         IReadOnlyDictionary<Expression, ResolvedExpression>? preBound = null,
         OuterScope? outer = null,
         IReadOnlyDictionary<SubqueryExpression, SubqueryBinding>? rowSubqueries = null)
@@ -7788,12 +7911,11 @@ public sealed partial class Resolver
         };
     }
 
-    /// <summary>A variance's or standard deviation's DECIMAL argument as a DOUBLE, as DuckDB casts it: the moments read
-    /// DOUBLEs, which a DECIMAL's mantissa is not without its scale.</summary>
-    private static ResolvedExpression? MomentArgument(AggregateKind kind, ResolvedExpression? arg) =>
+    /// <summary>A variance or standard deviation sums DOUBLEs (<c>SqlStddevAggregator</c>): a DECIMAL argument is cast to
+    /// one, as POWER's and LN's are, and as DuckDB casts it.</summary>
+    private static ResolvedExpression MomentArgument(AggregateKind kind, ResolvedExpression arg) =>
         kind is AggregateKind.VarSamp or AggregateKind.VarPop or AggregateKind.StddevSamp or AggregateKind.StddevPop
-            && arg?.Type is SqlDecimalType
-            ? new ResolvedCast(arg, new SqlDoubleType(arg.Type.Nullable))
+            ? BuiltinScalarFunctions.DecimalAsDouble(arg)
             : arg;
 
     /// <summary>The type of an aggregate of <paramref name="kind"/> over values of <paramref name="argType"/>; the
@@ -8112,10 +8234,9 @@ public sealed partial class Resolver
 
         return plan;
 
-        // In a trampoline's branch it is made 0 or 1 (AskedWhetherAny).
+        // Its sign is joined (SignOfCount).
         static bool IsCount(LogicalPlan subquery) =>
-            (subquery is ProjectPlan { Input: AggregatePlan } asked ? asked.Input : subquery)
-                is AggregatePlan { Aggregates: [{ Kind: AggregateKind.CountStar }] };
+            subquery is ProjectPlan { Input: AggregatePlan { Aggregates: [{ Kind: AggregateKind.CountStar }] } };
     }
 
     /// <summary>
@@ -8945,8 +9066,9 @@ public sealed partial class Resolver
         static long? Position(Expression key) => key switch
         {
             LiteralExpression { Kind: LiteralKind.Integer, Value: long n } => n,
-            // A negative number is a position too, out of range (as in DuckDB), not a constant key.
-            UnaryExpression { Operator: UnaryOperator.Negate, Operand: LiteralExpression { Kind: LiteralKind.Integer, Value: long n } } => -n,
+            // For DuckDB a negative number is a position too, out of range, not a constant key.
+            UnaryExpression { Operator: UnaryOperator.Negate, Operand: LiteralExpression { Kind: LiteralKind.Integer, Value: long n } }
+                when SqlDialectMode.IsDuckDb => -n,
             _ => null,
         };
 

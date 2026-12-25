@@ -210,6 +210,7 @@ public static partial class PlanToCircuit
 
                 late.AddRange(replicaLate);
             });
+            circuit.PlanFingerprint = PlanFingerprint.OfQuery(plan);
         }
         finally
         {
@@ -342,7 +343,9 @@ public static partial class PlanToCircuit
         // Walk the plan to find every scanned table; each becomes a circuit input.
         var (tables, temporalFrontierSpecs) = CollectScans(plan);
         var hasLateness = tables.Values.Any(t => t.Lateness is { Count: > 0 });
-        var hasTemporalFilter = temporalFrontierSpecs.Count > 0;
+        // An appear-only filter's frontier is read only with a LATENESS column under it, which
+        // keeps the query off the typed path already; alone it must not change the path taken.
+        var hasTemporalFilter = temporalFrontierSpecs.Any(s => !s.AppearOnly);
         var monotonicity = MonotonicityAnalyzer.Analyze(plan);
 
         RootCircuit? circuit = null;
@@ -352,7 +355,7 @@ public static partial class PlanToCircuit
 
         // The query's error_view rows (docs/design-data-errors.md): its ingest errors through an input
         // of their own, read back through an output port, and its LATENESS columns' dropped rows. Ports
-        // only, no operator: a snapshot's plan fingerprint is what it was.
+        // only, no operator: a snapshot's operator fingerprint is what it was.
         var errors = new IngestErrorSink(options.ResolvedIngestErrors);
         var late = new List<LateSource>();
         InputHandle<ZSet<StructuralRow, Z64>>? errorInput = null;
@@ -466,6 +469,7 @@ public static partial class PlanToCircuit
 
             output = builder.Output(queryStream);
         });
+        circuit.PlanFingerprint = PlanFingerprint.OfQuery(plan);
         }
         finally
         {
@@ -607,6 +611,9 @@ public static partial class PlanToCircuit
         var emptyShareable = (IReadOnlySet<ArrangementKey>)
             System.Collections.Immutable.ImmutableHashSet<ArrangementKey>.Empty;
 
+        // What the snapshot's plan fingerprint covers: each compiled view's optimized plan, an inlined
+        // one's too, as the parallel compile's `prepared`.
+        var prepared = new List<(ProgramView View, LogicalPlan Optimized)>();
         var captured = StateAttribution.Capturing ? new List<StateAttribution.CapturedView>() : null;
         var prevStagingCapacity = SpineStagingConfig.Capacity;
         SpineStagingConfig.Capacity = options.TraceFamily == TraceFamily.Spine ? options.SpineStagingCapacity : 0;
@@ -686,6 +693,7 @@ public static partial class PlanToCircuit
                     }
 
                     var optimizedQuery = DbspNet.Sql.Optimizer.PlanOptimizer.Optimize(viewQuery);
+                    prepared.Add((v, optimizedQuery));
 
                     // This view's temporal filters' clock frontiers, into the program-wide set
                     // (docs/design-program-temporal.md §2 Q2) — an inlined view's too, since its
@@ -760,6 +768,7 @@ public static partial class PlanToCircuit
                     }
                 }
             });
+            circuit.PlanFingerprint = PlanFingerprint.OfProgram(tables, prepared, errorViewOutput);
         }
         finally
         {
@@ -781,6 +790,7 @@ public static partial class PlanToCircuit
         {
             ErrorInput = errorInput,
             ErrorSink = errors,
+            Plans = prepared,
         };
     }
 
@@ -1086,6 +1096,7 @@ public static partial class PlanToCircuit
                     }
                 }
             });
+            circuit.PlanFingerprint = PlanFingerprint.OfProgram(tables, prepared, errorViewOutput);
         }
         finally
         {
@@ -1279,7 +1290,7 @@ public static partial class PlanToCircuit
     }
 
     // With blockers == null this short-circuits on the first blocker (CanCompileParallel);
-    // with a list it records each blocker and keeps walking. `seen` holds the verdict of each node, each CTE
+    // with a list it records each blocker and keeps walking. `seen` holds the verdict of each node
     // and each recursive loop already walked: a CTE read twice is walked once, and a scan in a loop's
     // body that leads back into the loop stops there (2026-12-20; the walk used to go round the loop
     // until the stack overflowed).
@@ -1295,7 +1306,7 @@ public static partial class PlanToCircuit
         bool Walk(LogicalPlan child) =>
             seen.TryGetValue(child, out var verdict) ? verdict : seen[child] = CollectParallelBlockers(child, options, blockers, seen);
 
-        // The verdict of a CTE or loop walked before; one in progress (a cycle back into it) adds nothing.
+        // The verdict of a loop walked before; one in progress (a cycle back into it) adds nothing.
         bool Once(object key, Func<bool> walk)
         {
             if (seen.TryGetValue(key, out var verdict))
@@ -1355,7 +1366,7 @@ public static partial class PlanToCircuit
                 return Walk(u.Input);
 
             case CteScanPlan c:
-                return Once(c.Cte, () => Walk(c.Cte.Plan));
+                return Walk(c.Cte.Plan);
 
             case FilterPlan f:
                 return Walk(f.Input);
@@ -1439,6 +1450,27 @@ public static partial class PlanToCircuit
                 return Then(ok, sj.Input, sj.Subquery);
             }
 
+            // An uncorrelated scalar subquery: its row goes to every worker and the outer rows stay
+            // where they are, so there is no key to hash.
+            case ScalarSubqueryJoinPlan ss:
+                return Then(true, [ss.Input, .. ss.Subqueries]);
+
+            // A correlated one is a LEFT JOIN: both sides shard on the correlation key tuple.
+            case CorrelatedScalarSubqueryJoinPlan cs:
+            {
+                var ok = true;
+                foreach (var key in cs.CorrelationKeys)
+                {
+                    if (!IsHashableType(key.Type))
+                    {
+                        ok = Block("correlated scalar subquery on a non-hashable key type " + key.Type);
+                        break;
+                    }
+                }
+
+                return Then(ok, cs.Input, cs.Subquery);
+            }
+
             case AggregatePlan a:
             {
                 var ok = true;
@@ -1478,16 +1510,6 @@ public static partial class PlanToCircuit
                 return Then(
                     diff.Schema.Columns.All(c => IsHashableType(c.Type)) || Block("EXCEPT over a non-hashable column type"),
                     diff.Left, diff.Right);
-
-            // The one row of each subquery goes to every worker.
-            case ScalarSubqueryJoinPlan s:
-                return Then(true, [s.Input, .. s.Subqueries]);
-
-            // Both sides shard on the correlation key.
-            case CorrelatedScalarSubqueryJoinPlan cs:
-                return Then(
-                    cs.CorrelationKeys.All(k => IsHashableType(k.Type)) || Block("correlated scalar subquery on a non-hashable key type"),
-                    cs.Input, cs.Subquery);
 
             case PartitionedTopKPlan pt:
                 return Then(Partitioned("TOP-K (ROW_NUMBER/RANK filter)", pt.PartitionKeys), pt.Input);
@@ -1739,9 +1761,10 @@ public static partial class PlanToCircuit
         public IReadOnlyDictionary<string, Stream<ZSet<StructuralRow, Z64>>> Scans { get; }
 
         /// <summary>
-        /// Schema per declared base table — used when constructing per-table
-        /// snapshot codecs at compile time (e.g. a recursive CTE's imported
-        /// base tables in <see cref="CompileRecursiveCteFixpoint"/>).
+        /// Schema per name a scan can read: every table and, in a program, every view
+        /// compiled before this one, inlined or not. Used when constructing snapshot
+        /// codecs at compile time (e.g. for what a recursive CTE imports, in
+        /// <see cref="CompileRecursiveCteFixpoint"/>).
         /// </summary>
         public IReadOnlyDictionary<string, Schema> TableSchemas { get; }
 
@@ -2343,8 +2366,8 @@ public static partial class PlanToCircuit
     /// for a join to safely GC (no future delta arrives below the frontier on
     /// either input) — returns the min frontier over its sources and an
     /// extractor for the monotone value from the join-key row (which stores the
-    /// equi-key columns in EquiKeys order). Stricter than the analyzer's output
-    /// marking, which for outer joins flags only the preserved side.
+    /// equi-key columns in EquiKeys order). The analyzer's output marking asks
+    /// the same of a key, and for outer joins flags only the preserved side's.
     /// </summary>
     private static (IFrontier? Frontier, Func<StructuralRow, long>? MonotoneKey) ResolveJoinKeyFrontier(
         JoinPlan plan, CompileContext ctx)
@@ -2399,14 +2422,16 @@ public static partial class PlanToCircuit
     /// <summary>
     /// A clock-driven frontier a temporal filter advertises on the input column its time key
     /// reduces to: its window <see cref="LatenessSource"/>
-    /// (<see cref="MonotonicityAnalyzer.TemporalSourceOf"/>), the disappear offset, the clock value
+    /// (<see cref="MonotonicityAnalyzer.TemporalSourceOf"/>, or for a filter with only an appear bound
+    /// <see cref="MonotonicityAnalyzer.AppearSourceOf"/>, then <see cref="AppearOnly"/>), the disappear
+    /// offset (the appear offset for an appear-only filter), the clock value
     /// space (<see cref="Clock"/>), and whether the key was <c>CAST(ts AS DATE)</c> (so the column is
     /// the µs timestamp while the filter ran in day units). The GC frontier is
     /// <c>transform(clock) − Offset</c> mapped into the column's space (see
     /// <see cref="ClockOffsetTransform"/>).
     /// </summary>
     private readonly record struct TemporalFrontierSpec(
-        LatenessSource Source, long Offset, TemporalClock Clock, bool CastTimestampToDate);
+        LatenessSource Source, long Offset, TemporalClock Clock, bool CastTimestampToDate, bool AppearOnly = false);
 
     /// <summary>
     /// The body to compile in place of a single-use CTE reference or an inlined program
@@ -2437,16 +2462,15 @@ public static partial class PlanToCircuit
 
     /// <summary>A CTE's body as it compiles.</summary>
     internal static LogicalPlan OptimizedBody(CteRef cte) =>
-        cte.IsOptimized ? cte.Plan : DbspNet.Sql.Optimizer.PlanOptimizer.OptimizeCteBody(cte.Plan);
+        DbspNet.Sql.Optimizer.PlanOptimizer.OptimizeCteBody(cte);
 
     /// <summary>
     /// Counts references under <paramref name="root"/>: each scanned name, and each CTE
     /// (a CTE's body is walked once, at its first reference). Scans of a view in
     /// <paramref name="inlineViews"/> also count that view's body, which compiles in place.
-    /// Self-references of recursive CTEs are reported separately: never inlinable. What is
-    /// under a node that several read counts for each of them, up to two: a count says whether
-    /// there is one reference or more, and the ways to a node can be exponentially many. Once if
-    /// <paramref name="eachNodeOnce"/>: where such a node is computed once, so is what is under it.
+    /// Self-references of recursive CTEs are reported separately: never inlinable. A count under a
+    /// shared node is only told apart as 1 or more (<see cref="SharedNodeVisits"/>); with
+    /// <paramref name="eachNodeOnce"/> it counts once: where such a node is computed once, so is what is under it.
     /// </summary>
     internal static (Dictionary<string, int> Scans, Dictionary<CteRef, int> Ctes, HashSet<CteRef> Recursive)
         CountReferences(LogicalPlan root, IReadOnlyDictionary<string, LogicalPlan>? inlineViews = null, bool eachNodeOnce = false)
@@ -2454,13 +2478,13 @@ public static partial class PlanToCircuit
         var scans = new Dictionary<string, int>(StringComparer.Ordinal);
         var ctes = new Dictionary<CteRef, int>();
         var recursive = new HashSet<CteRef>();
-        var visits = new Visits(eachNodeOnce ? 1 : 2);
+        var visits = new SharedNodeVisits(eachNodeOnce ? 1 : 2);
         Walk(root);
         return (scans, ctes, recursive);
 
         void Walk(LogicalPlan p)
         {
-            if (visits.AreEnough(p))
+            if (!visits.Enter(p))
             {
                 return;
             }
@@ -2496,20 +2520,6 @@ public static partial class PlanToCircuit
                     ForEachChild(p, Walk);
                     break;
             }
-        }
-    }
-
-    /// <summary>How often a walk has come to each node of a plan, for one that need not take every way to a node.</summary>
-    private sealed class Visits(int most)
-    {
-        private readonly Dictionary<LogicalPlan, int> _of = new(ReferenceEqualityComparer.Instance);
-
-        /// <summary>One more visit of <paramref name="plan"/>: whether there have been as many as it takes before.</summary>
-        public bool AreEnough(LogicalPlan plan)
-        {
-            var before = _of.GetValueOrDefault(plan);
-            _of[plan] = before + 1;
-            return before >= most;
         }
     }
 
@@ -2669,13 +2679,14 @@ public static partial class PlanToCircuit
         var result = new Dictionary<string, ScanInfo>(StringComparer.Ordinal);
         var temporal = new List<TemporalFrontierSpec>();
         var visitedCtes = new HashSet<CteRef>();
-        var visits = new Visits(1);
+        var seen = new HashSet<LogicalPlan>(ReferenceEqualityComparer.Instance);
         Walk(plan);
         return (result, temporal);
 
         void Walk(LogicalPlan p)
         {
-            if (visits.AreEnough(p))
+            // A shared node registers the same scans and frontiers each time.
+            if (!seen.Add(p))
             {
                 return;
             }
@@ -2720,6 +2731,15 @@ public static partial class PlanToCircuit
                     {
                         temporal.Add(new TemporalFrontierSpec(
                             source, tf.DisappearOffset!.Value, tf.Clock, src.CastTimestampToDate));
+                    }
+                    else if (MonotonicityAnalyzer.AppearSourceOf(tf) is { } appear
+                             && MonotonicityAnalyzer.TemporalKeySource(tf.TimeKey) is { } appearKey)
+                    {
+                        // An appear-only filter's clock frontier (#140). It bounds the key only
+                        // together with the input's LATENESS frontiers, so where the analyzer finds
+                        // none it is registered but unread.
+                        temporal.Add(new TemporalFrontierSpec(
+                            appear, tf.AppearOffset!.Value, tf.Clock, appearKey.CastTimestampToDate, AppearOnly: true));
                     }
 
                     Walk(tf.Input);
@@ -2837,7 +2857,7 @@ public static partial class PlanToCircuit
     {
         var counts = new Dictionary<ArrangementKey, int>();
         var visitedCtes = new HashSet<CteRef>();
-        var visits = new Visits(2);
+        var visits = new SharedNodeVisits();
         Walk(plan);
 
         var shareable = new HashSet<ArrangementKey>();
@@ -2870,7 +2890,7 @@ public static partial class PlanToCircuit
 
         void Walk(LogicalPlan p)
         {
-            if (visits.AreEnough(p))
+            if (!visits.Enter(p))
             {
                 return;
             }
@@ -6536,7 +6556,7 @@ public static partial class PlanToCircuit
         var scalarColumnIndex = plan.ScalarColumnIndex;
         var empty = EmptyScalar(plan);
 
-        StructuralRow ProbeKeyOf(StructuralRow row)
+        StructuralRow OuterKeyOf(StructuralRow row)
         {
             var vs = new object?[probeFns.Length];
             for (var i = 0; i < probeFns.Length; i++)
@@ -6558,10 +6578,11 @@ public static partial class PlanToCircuit
             return codec.AdoptRow(keySchema, vs);
         }
 
-        // Parallel: both sides shard on the key tuple, the outer rows with a NULL in it too (it hashes to a
-        // fixed value), so that every output row sits where its key does. Identity at W<=1.
+        // Parallel: both sides shard on the key tuple, cast to the keys' common types. The WHOLE outer
+        // side is shuffled, before the NULL-key split, so a NULL-key row lands by key too and the output
+        // can claim that partition (as CompileLeftOuterJoin does). Identity at W<=1.
         var keyPart = StablePartitionHash.WholeRow(keySchema);
-        outer = builder.Exchange(outer, row => keyPart(ProbeKeyOf(row)));
+        outer = builder.Exchange(outer, row => keyPart(OuterKeyOf(row)));
 
         // Outer rows with a NULL component in the correlation key tuple
         // can never match (NULL = anything is NULL); route them to the
@@ -6575,12 +6596,14 @@ public static partial class PlanToCircuit
         var validInner = builder.Filter(subqueryStream, row => HasNoNullKey(row, innerIndices, nullSafe));
 
         var outerIndexed = builder.GroupProject<StructuralRow, StructuralRow, StructuralRow, Z64>(
-            validKeyOuter, ProbeKeyOf, static row => row);
-        var innerIndexed = builder.GroupProject<StructuralRow, StructuralRow, StructuralRow, Z64>(
-            builder.Exchange(validInner, row => keyPart(InnerKeyOf(row))), InnerKeyOf, static row => row);
+            validKeyOuter, OuterKeyOf, row => row);
+        var innerIndexed = builder.ExchangeIndex<StructuralRow, StructuralRow, Z64>(
+            validInner, row => keyPart(InnerKeyOf(row)), InnerKeyOf);
 
         var leftCodec = ctx.SnapshotCodecs?.CreateIndexedZSetTraceCodec(keySchema, outerSchema);
         var rightCodec = ctx.SnapshotCodecs?.CreateIndexedZSetTraceCodec(keySchema, plan.Subquery.Schema);
+
+        var keyPlace = ctx.Workers > 1 ? ReshardPlacement.WholeRow(keySchema) : null;
 
         var matched = EmitLeftJoin(
             builder, ctx,
@@ -6591,8 +6614,7 @@ public static partial class PlanToCircuit
             nullPadCombine: (_, outerRow) =>
                 AppendColumn(codec, joinedSchema, outerRow, empty()),
             leftCodec, rightCodec,
-            leftReshard: ctx.Workers > 1 ? ReshardPlacement.WholeRow(keySchema) : null,
-            rightReshard: ctx.Workers > 1 ? ReshardPlacement.WholeRow(keySchema) : null,
+            leftReshard: keyPlace, rightReshard: keyPlace,
             leftShape: (keySchema, outerSchema), rightShape: (keySchema, plan.Subquery.Schema));
 
         // NULL-key outer rows bypass the join: no inner row matches them, so they are padded too.
@@ -6600,7 +6622,15 @@ public static partial class PlanToCircuit
             nullKeyOuter,
             row => AppendColumn(codec, joinedSchema, row, empty()));
 
-        return MarkSettled(ctx, builder.Union(matched, nullPadded));
+        // Every output row sits on the worker its key tuple hashed to, NULL-key rows included, so what takes one back
+        // comes out there too. When every key is a bare outer column, that is a partition on those columns.
+        var result = builder.Union(matched, nullPadded);
+        if (ctx.Workers > 1 && BareProbeIndices(plan.CorrelationKeys) is { } keyIndices)
+        {
+            ctx.SetPartition(result, new PartitionInfo(ShardDisjoint: false, PartitionKey: keyIndices, KeySchema: keySchema));
+        }
+
+        return MarkSettled(ctx, result);
     }
 
     /// <summary>

@@ -230,8 +230,9 @@ about finding those failures before users do.
         A function that tells equal values apart breaks it (item 5). Arithmetic still produces
         -0.0, which is harmless while it only meets functions that treat it as 0.0.
       - A view with an INTERVAL column has no Arrow sink, so the runner oracle skips it and counts it.
-      - The resolver refuses a RANGE window ordered by anything but an integer or temporal key, and
-        the rank column beside a `rn <= k` filter. The generator follows both restrictions.
+      - The resolver refuses a RANGE window ordered by anything but an integer or temporal key.
+        The generator follows the restriction. (It also refused the rank column beside a `rn <= k`
+        filter, until [#106](https://github.com/clast-project/dbsp-net/issues/106).)
       - Errors that every engine raises: CAST overflow into a DECIMAL, and INTEGER overflow (since
         the reference oracle's fix 3). `SIGN(NaN)` was one until
         [#24](https://github.com/clast-project/dbsp-net/issues/24) was decided (2026-12-10): SIGN
@@ -932,7 +933,8 @@ about finding those failures before users do.
     ["Format compatibility"](persistence.md#format-compatibility).
     - *Keyed by generation, not release.* There are no tagged releases yet, so an entry is keyed by
       the six format versions it was written at (`m7-p4-r6-b3-j2-w3`).
-    - *Policy (decided with Curt).* Until the first tagged release a build reads each format only at
+    - *Policy (decided with Curt; replaced 2026-12-21 by issue #105: a release stamp, a fingerprint of
+      the whole plan, and an explicit `migrate`, one release at a time; see persistence.md).* Until the first tagged release a build reads each format only at
       the version it writes; each break is a version bump plus a new generation, and the older
       generations' entries that use the bumped format become refusal tests (the rest keep
       restoring). From the first tagged release, release N reads N−1's generation too and migrates

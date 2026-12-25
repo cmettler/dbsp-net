@@ -23,11 +23,14 @@ public class DecorrelationTests
     private static CompiledProgram Program(string view) => SqlProgram.Compile(
         [TableA, TableB, "CREATE VIEW v AS " + view], new HashSet<string>(["v"], StringComparer.Ordinal));
 
-    private static LogicalPlan Plan(string query)
+    private static LogicalPlan Plan(string query, params string[] tables)
     {
         var resolver = new Resolver(new Catalog());
-        resolver.Resolve(Parser.ParseStatement(TableA));
-        resolver.Resolve(Parser.ParseStatement(TableB));
+        foreach (var table in (string[])[TableA, TableB, .. tables])
+        {
+            resolver.Resolve(Parser.ParseStatement(table));
+        }
+
         return ((SelectPlan)resolver.Resolve(Parser.ParseStatement(query))).Query;
     }
 
@@ -121,16 +124,45 @@ public class DecorrelationTests
         Assert.Throws<InputContractException>(q.Step);
     }
 
-    private static IEnumerable<JoinPlan> Joins(LogicalPlan plan)
+    /// <summary>A later subquery's domain is over the query's rows, not over the plan with the earlier subqueries joined
+    /// in: that plan inside every later one is what doubled with each subquery before the optimizer took a node that
+    /// several read once, and hides from a count of operators now.</summary>
+    [Fact]
+    public void ALaterSubquerysDomain_IsOverThePlanBeforeTheEarlierOnes()
+    {
+        var scalars = Nodes(Plan("SELECT (SELECT COUNT(*) FROM b WHERE b.y < a.x), (SELECT COUNT(*) FROM b WHERE b.y > a.k) FROM a"))
+            .OfType<CorrelatedScalarSubqueryJoinPlan>().ToList();
+        Assert.Equal(2, scalars.Count);
+        Assert.All(scalars, j => Assert.Empty(Nodes(j.Subquery).OfType<CorrelatedScalarSubqueryJoinPlan>()));
+
+        var exists = Nodes(Plan("SELECT a.k FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.y < a.x) AND NOT EXISTS (SELECT 1 FROM b WHERE b.y > a.k)"))
+            .OfType<SemiJoinPlan>().ToList();
+        Assert.Equal(2, exists.Count);
+        Assert.All(exists, j => Assert.Empty(Nodes(j.Subquery).OfType<SemiJoinPlan>()));
+    }
+
+    /// <summary>A TIMESTAMP cast to a DATE cannot raise, so an equality of it with an outer value is a key by itself:
+    /// the subquery's rows are only its own table's. The domain of the outer values gives the same rows, and keeps the
+    /// outer table a second time.</summary>
+    [Fact]
+    public void AnEqualityUnderATruncatingCast_NeedsNoDomain()
+    {
+        var plan = Plan(
+            "SELECT o.k FROM o WHERE EXISTS (SELECT 1 FROM e WHERE CAST(e.ts AS DATE) = o.d)",
+            "CREATE TABLE o (k INT, d DATE)", "CREATE TABLE e (ts TIMESTAMP)");
+        var exists = Assert.Single(Nodes(plan).OfType<SemiJoinPlan>());
+        Assert.Equal("e", Assert.Single(Nodes(exists.Subquery).OfType<ScanPlan>()).TableName);
+    }
+
+    private static IEnumerable<JoinPlan> Joins(LogicalPlan plan) => Nodes(plan).OfType<JoinPlan>();
+
+    private static IEnumerable<LogicalPlan> Nodes(LogicalPlan plan)
     {
         var stack = new Stack<LogicalPlan>([plan]);
         while (stack.Count > 0)
         {
             var p = stack.Pop();
-            if (p is JoinPlan j)
-            {
-                yield return j;
-            }
+            yield return p;
 
             IEnumerable<LogicalPlan> children = p switch
             {

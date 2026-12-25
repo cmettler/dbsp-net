@@ -666,7 +666,7 @@ public enum AggregateKind
     /// <summary>
     /// Exact <c>COUNT(DISTINCT x)</c> — the number of distinct non-NULL values
     /// of the argument in the group. Appended after the approximate kinds so the
-    /// existing ordinals (and thus persisted plan fingerprints) are unchanged.
+    /// existing ordinals (and thus persisted fingerprints) are unchanged.
     /// </summary>
     CountDistinct,
 
@@ -729,6 +729,7 @@ public enum AggregateKind
 /// <c>SUM</c>'s overflow error. <see cref="SumOverCount"/>: an <c>AVG</c> of a DECIMAL under
 /// <see cref="SqlDialect.DuckDb"/> that DuckDB's optimizer rewrites to <c>SUM(x) / COUNT(x)</c>, whose DOUBLE has other
 /// digits than DuckDB's <c>avg</c> function gives (the remarks of <see cref="SqlDialect"/>).
+/// A rewriter that rebuilds a call must use <c>with</c> to keep the fields it does not change.
 /// </summary>
 public sealed record AggregateCall(
     AggregateKind Kind, ResolvedExpression? Argument, SqlType ResultType,

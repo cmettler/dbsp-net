@@ -259,6 +259,12 @@ namespace DbspNet.Sql.TypeSystem;
 /// bit</c>, <c>… must be less than 54 bits</c>); they were parse errors. <c>FLOAT4(p)</c>, <c>FLOAT8(p)</c> and
 /// <c>DOUBLE(p)</c>, which DuckDB refuses, stay parse errors.</description></item>
 /// </list></description></item>
+/// <item><description><b><c>CAST(DECIMAL AS DOUBLE / REAL)</c>:</b> how the value is rounded.
+/// <see cref="Default"/> gives the DOUBLE or REAL nearest the decimal's value, rounded once, as
+/// PostgreSQL and DuckDB do. <see cref="Feldera"/> divides the mantissa, as a DOUBLE, by
+/// 10^scale, and rounds that quotient again for a REAL, as Feldera's <c>fxp</c> does. They can
+/// differ in the last bit: for a mantissa past 2^53, and for a REAL. The resolver stamps it on the cast
+/// (<c>ResolvedCast.DecimalToFloatByDivision</c>).</description></item>
 /// </list>
 /// <para>The first two were found by the TPC-DI re-validation against Feldera (issue #6), AVG by
 /// the sqllogictest gate, which runs under <see cref="Feldera"/>, and REGEXP_REPLACE beside the
@@ -270,11 +276,13 @@ namespace DbspNet.Sql.TypeSystem;
 public enum SqlDialect
 {
     /// <summary>DbspNet's long-standing behaviour: microsecond epoch casts, half-even decimal division,
-    /// AVG of an integer as a DOUBLE, REGEXP_REPLACE of the first match.</summary>
+    /// AVG of an integer as a DOUBLE, REGEXP_REPLACE of the first match, a DECIMAL cast to DOUBLE or
+    /// REAL rounded once.</summary>
     Default,
 
     /// <summary>Feldera's (Calcite/sqllib) behaviour: millisecond epoch casts, toward-zero decimal division,
-    /// AVG of an integer in the integer's type, REGEXP_REPLACE of every match.</summary>
+    /// AVG of an integer in the integer's type, REGEXP_REPLACE of every match, a DECIMAL cast to DOUBLE
+    /// or REAL by dividing its mantissa.</summary>
     Feldera,
 
     /// <summary>DuckDB 2.0.1's behaviour, for programs whose results must be DuckDB's (Logicanet's): as
@@ -294,7 +302,7 @@ public enum SqlDialect
 /// <summary>
 /// The <see cref="SqlDialect"/> in force while a program is resolved. The resolver
 /// stamps it onto the nodes it affects (<c>ResolvedCast.NumericEpochMillis</c>,
-/// <c>ResolvedCast.StrictIntegerText</c>,
+/// <c>ResolvedCast.StrictIntegerText</c>, <c>ResolvedCast.DecimalToFloatByDivision</c>,
 /// <c>ResolvedBinary.DecimalDivisionTowardZero</c>, <c>ResolvedBinary.DuckDbDivision</c>, <c>ResolvedFunctionCall.Dialect</c>,
 /// <c>AggregateCall.Dialect</c>),
 /// so both expression compilers and the aggregates read it from the plan and never from this thread-static.

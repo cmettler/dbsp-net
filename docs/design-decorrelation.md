@@ -121,7 +121,7 @@ Before: WHERE, the select list, HAVING. Now also: an aggregate's arguments and a
 row before the aggregation, as hidden columns of the pre-aggregate plan, which the aggregate reads; those elsewhere in
 the select list and HAVING are evaluated for each group, after it), the list of an `UNNEST` in FROM or in a select
 list (hidden columns of the FROM items before it, dropped after the unnest). `GROUP BY 1` over a subquery item makes
-the item the key, evaluated for each row. Not recognized: a select item that repeats, spelled out, a `GROUP BY` key
+the item the key, evaluated for each row, an `EXISTS` or `IN` in it too. Not recognized: a select item that repeats, spelled out, a `GROUP BY` key
 holding a subquery (`SELECT (SELECT …) … GROUP BY (SELECT …)`, which DuckDB reads as the key; here the item is
 evaluated per group, where the row's columns are gone: "unknown column").
 

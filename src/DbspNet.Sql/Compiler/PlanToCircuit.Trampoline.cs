@@ -42,11 +42,6 @@ public static partial class PlanToCircuit
         }
 
         var bodies = program.Optimized();
-        if (ctx.SnapshotCodecs is not null)
-        {
-            options = options with { Program = PlanDigest.Of([.. bodies, .. program.Imports.SelectMany(i => new object[] { i.Plan, i.Polarity })]) };
-        }
-
         var imports = program.Imports.Select(i => Settle(builder, CompilePlan(builder, i.Plan, ctx), i.Plan.Schema, ctx)).ToList();
         var inner = ctx.Reshard is null ? null : new ReshardRecorder { Active = ctx.Reshard.Active };
         var mark = ReshardRecorder.Mark(builder);

@@ -110,8 +110,7 @@ internal static class TypedBuiltinScalarFunctions
     {
         var a = fn.Arguments[0];
         var b = fn.Arguments[1];
-        if (a.Type is SqlNullType || b.Type is SqlNullType
-            || BuiltinScalarFunctions.NullIfComparisonType(a.Type, b.Type) is SqlStructType or SqlListType)
+        if (a.Type is SqlNullType or SqlStructType or SqlListType || b.Type is SqlNullType or SqlStructType or SqlListType)
         {
             return null; // the structural compiler handles untyped NULLs, LISTs and STRUCTs
         }
@@ -120,16 +119,16 @@ internal static class TypedBuiltinScalarFunctions
         // (a BIGINT beside a DOUBLE is compared as DOUBLE but returned exactly).
         var xLocal = Expression.Variable(x.Type, "x");
         var yLocal = Expression.Variable(y.Type, "y");
-        var common = BuiltinScalarFunctions.NullIfComparisonType(a.Type, b.Type);
-        var xC = Lift(TypedExpressionCompiler.StrictCast(new ResolvedCast(a, common), xLocal));
-        var yC = Lift(TypedExpressionCompiler.StrictCast(new ResolvedCast(b, common), yLocal));
-        var equal = Expression.AndAlso(
-            Expression.AndAlso(
-                Expression.Property(xC, nameof(Nullable<int>.HasValue)),
-                Expression.Property(yC, nameof(Nullable<int>.HasValue))),
-            Expression.Equal(
-                Expression.Property(xC, nameof(Nullable<int>.Value)),
-                Expression.Property(yC, nameof(Nullable<int>.Value))));
+        var (xCast, yCast) = BuiltinScalarFunctions.NullIfComparison(fn);
+        var xC = Lift(TypedExpressionCompiler.StrictCast(xCast, xLocal));
+        var yC = Lift(TypedExpressionCompiler.StrictCast(yCast, yLocal));
+        var equal = TypedExpressionCompiler.ReadOnce(xC, a => Expression.AndAlso(
+            Expression.Property(a, nameof(Nullable<int>.HasValue)),
+            TypedExpressionCompiler.ReadOnce(yC, b => Expression.AndAlso(
+                Expression.Property(b, nameof(Nullable<int>.HasValue)),
+                Expression.Equal(
+                    Expression.Property(a, nameof(Nullable<int>.Value)),
+                    Expression.Property(b, nameof(Nullable<int>.Value)))))));
 
         var result = Lift(xLocal);
         return Expression.Block(
@@ -440,7 +439,7 @@ internal static class TypedBuiltinScalarFunctions
             // Two-arg: NULL on either propagates.
             return TypedExpressionCompiler.PropagateBinary(args[0], args[1], (xv, dv) =>
             {
-                var digits = dv.Type == typeof(int) ? dv : Expression.Convert(dv, typeof(int));
+                var digits = RoundDigitsAsInt(dv);
                 return Expression.Call(typeof(DecimalRuntime).GetMethod(nameof(DecimalRuntime.CheckPrecision))!, Expression.Call(method, xv, scale, digits), Expression.Constant(decType.Precision));
             });
         }
@@ -457,11 +456,15 @@ internal static class TypedBuiltinScalarFunctions
         }
 
         return TypedExpressionCompiler.PropagateBinary(args[0], args[1], (xv, dv) =>
-        {
-            var digits = dv.Type == typeof(int) ? dv : Expression.Convert(dv, typeof(int));
-            return Expression.Call(runtimeMethod, xv, digits);
-        });
+            Expression.Call(runtimeMethod, xv, RoundDigitsAsInt(dv)));
     }
+
+    /// <summary>ROUND's number of digits, an INTEGER or a BIGINT, as an <see cref="int"/>
+    /// (<see cref="SqlBuiltinRuntime.RoundDigits"/>).</summary>
+    private static Expression RoundDigitsAsInt(Expression digits) =>
+        digits.Type == typeof(int)
+            ? digits
+            : Expression.Call(typeof(SqlBuiltinRuntime).GetMethod(nameof(SqlBuiltinRuntime.RoundDigits))!, digits);
 
     internal static Expression BuildPower(Expression x, Expression y)
     {

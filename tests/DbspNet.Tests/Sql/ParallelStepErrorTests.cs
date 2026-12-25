@@ -1,5 +1,6 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
+using DbspNet.Core.Circuit;
 using DbspNet.Sql.Compiler;
 using DbspNet.Sql.TypeSystem;
 
@@ -17,9 +18,10 @@ public class ParallelStepErrorTests
 
     public static TheoryData<string, SqlDialect> Cases => new()
     {
-        // An overflow, a division by zero (each dialect's message), a bad cast, a SUM past BIGINT.
+        // An overflow, a division by zero (in three dialects), a bad cast, a SUM past BIGINT.
         { "SELECT k, x * 4 AS y FROM t", SqlDialect.Default },
         { "SELECT k, 10 / (x - 7) AS y FROM t", SqlDialect.Default },
+        { "SELECT k, 10 / (x - 7) AS y FROM t", SqlDialect.Feldera },
         { "SELECT k, 10 // (x - 7) AS y FROM t", SqlDialect.DuckDb },
         { "SELECT k, CAST(s AS INT) AS y FROM t", SqlDialect.Default },
         { "SELECT k, SUM(x) AS y FROM t GROUP BY k", SqlDialect.Default },
@@ -105,6 +107,47 @@ public class ParallelStepErrorTests
                 }
             }
         }
+    }
+
+    /// <summary>
+    /// An <see cref="AggregateException"/> an operator raises itself (a failed background read it waited
+    /// on) is the step's failure as it stands, as the serial step raises it: at W = 1, where the circuit
+    /// steps inline and adds no aggregate, it is not unwrapped into its first inner exception; at W = 2 it
+    /// is the first worker's failure.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void AnOperatorsOwnAggregate_KeepsItsShape(int workers)
+    {
+        static AggregateException Failure() => new("a background read failed", new IOException("block 1"), new IOException("block 2"));
+
+        static void Configure(CircuitBuilder b)
+        {
+            var (_, s) = b.Input<int>(0, (x, y) => x + y, name: "in");
+            b.Output(b.Apply(s, v => v == 0 ? v : throw Failure()), name: "out");
+        }
+
+        InputHandle<int>? input = null;
+        var serial = RootCircuit.Build(b =>
+        {
+            var (h, s) = b.Input<int>(0, (x, y) => x + y, name: "in");
+            input = h;
+            b.Output(b.Apply(s, v => v == 0 ? v : throw Failure()), name: "out");
+        });
+        input!.Push(1);
+        var expected = Assert.Throws<AggregateException>(serial.Step);
+
+        using var parallel = ParallelCircuit.Build(workers, Configure);
+        for (var w = 0; w < workers; w++)
+        {
+            parallel.WorkerInput<int>("in", w).Push(1);
+        }
+
+        var actual = Assert.Throws<AggregateException>(() => ParallelStepErrors.Step(parallel));
+        Assert.Equal(expected.Message, actual.Message);
+        Assert.Equal(expected.InnerExceptions.Select(e => e.Message), actual.InnerExceptions.Select(e => e.Message));
+        Assert.All(actual.InnerExceptions, e => Assert.IsType<IOException>(e));
     }
 
     // The rows for a case: the overflow and the SUM need a huge x, the divisions x = 7, the cast the text.

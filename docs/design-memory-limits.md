@@ -9,7 +9,9 @@ Status: **decided, except D9** ("Decision", below: D1, D3, D7 on 2026-12-17; D2'
 accepted and D4, D5, D8 confirmed on 2026-12-18). **PR 1 built (2026-12-18): D1, D3, D4** (§6). **PR 2
 built (2026-12-18): D2, D5 and the output-write budget error** (§6.4). **PR 3 built (2026-12-19): D8's tests**
 (§6.5): a real out-of-memory in a step, a checkpoint and a restore under a heap limit, the Linux cgroup gate and
-the deliberate-kill recovery test in PR CI, and the mutants. Survey taken 2026-12-17 on `main` @ `1610d4a`; Feldera read at
+the deliberate-kill recovery test in PR CI, and the mutants. **D2's window, issue #71 (§7):** decided 2026-12-21;
+engineered-wood 0.5.0 (PR #111, merged 2026-12-22) and a view's first write from its blocks streamed one batch at
+a time, managed, with `NativeFor` and its knobs deleted after the A/B (PR 2, 2026-12-22, §7.4). Survey taken 2026-12-17 on `main` @ `1610d4a`; Feldera read at
 `origin/main` @ `78afc9077`. §1 describes the code before the build, with corrections the build made
 marked as such.
 
@@ -53,7 +55,7 @@ mini**. None of it is advice for another machine.
 | In-step deltas | partly. `STEP_SPILL_ROWS` freezes `SpillingRows`/`SpillingGroups` chunks; rank (D5) and TOP-K slice | Not every operator's output is block-backed: xt82 died in ApplyOps emitting ~2M-row managed outputs over and over. Giant-group block loads are up to 16 MiB each (§5.38). |
 | Exchanges | partly. §5.41 split runs spill | Gather and shard builders are managed and exact-sized; each worker holds its tick's share in flight. |
 | Ingest | not by memory | A source version is one tick. Its Arrow batches are decoded before the push. |
-| Output | nothing: **whole-view-sized** on a view's first write, and on every truncate write | The 1M-row batch size does not bound it. `ViewArrow.TryBuild` builds every batch of the view, plus its entry list, before `ProgramRunner` hands them to the sink (`ApplyViewAsync`). Truncate mode builds the whole view each batch (`ToArrowView`). Later incremental writes are deltas. Under an **explicit** heap hard limit the buffers are native (§3i), so they are outside the GC limit but inside a container's: a whole view's worth of native memory. *(Since PR 2, inside a cgroup each build is native only if the view fits the free room with a margin, D2; §6.4.)* |
+| Output | nothing: **whole-view-sized** on a view's first write, and on every truncate write *(since #71's PR 2 a first write from blocks holds one batch, §7; the row path's first write and truncate writes still hold the whole view)* | The 1M-row batch size does not bound it. `ViewArrow.TryBuild` builds every batch of the view, plus its entry list, before `ProgramRunner` hands them to the sink (`ApplyViewAsync`). Truncate mode builds the whole view each batch (`ToArrowView`). Later incremental writes are deltas. Under an **explicit** heap hard limit the buffers are native (§3i), so they are outside the GC limit but inside a container's: a whole view's worth of native memory. *(Since PR 2, inside a cgroup each build is native only if the view fits the free room with a margin, D2; §6.4.)* |
 | Checkpoint | not by pressure | SF3 batch 1's checkpoint churns 8.3 GB (§3f). `ParallelSnapshot.WriteAsync` writes all W workers at once (one `Task.Run` each). `RunStreamWriter` compresses on a task. §5.30 fixed a save that held every spilled body until commit (~67 GB at tick 17). |
 | Restore | `DBSPNET_RESTORE_PARALLEL` (clamp(cores/2, 1, 8) operators at once) | Not by pressure. A restore then replays the journal, re-running ticks. |
 | WAL / journal | one batch | `_pendingTicks` holds the batch's `JournalTick`s until the append at its commit. |
@@ -591,7 +593,9 @@ names, where the markers live, and that a W>1 output decode's out-of-memory pois
   `memoryLimitWarning` (null when there is none). An embedding host reads `CgroupMemory.StartupWarning`.
 
 **D2, the write-time decision** (`ViewArrow.NativeFor`, called by `ProgramRunner.WriteIncrementalAsync`
-before each `ViewArrow.TryBuild`).
+before each `ViewArrow.TryBuild`). *(Deleted by issue #71's PR 2, 2026-12-22, with its two knobs: a full write
+from blocks streams one batch at a time into managed buffers, so there is no whole-view native build left to
+size. §7.4.)*
 
 - In order: a test override, then `DBSPNET_OUTPUT_NATIVE=on|off` (an explicit choice is not
   second-guessed), then managed without a heap hard limit (as before), then, inside a cgroup with a
@@ -613,7 +617,10 @@ before each `ViewArrow.TryBuild`).
   truncate write from blocks under a heap limit in a cgroup. Unreadable files mean no decision (native, as
   before).
 - Only the write from blocks is native, so it is the only one decided. The managed paths
-  (`ToArrowChanges`, `ToArrowView`) are unchanged.
+  (`ToArrowChanges`, `ToArrowView`) are unchanged. *(Corrected 2026-12-19, §7: those paths are not managed.
+  Apache.Arrow's builders copy their buffers into `MemoryAllocator.Default`, a native allocator, at `Build()`, so
+  the row path's first write and every truncate write are whole-view native with or without a heap limit, and no
+  cgroup check sees them.)*
 
 **The output-write budget error** (§6.3; `ProgramRunner.WriteOutputsAsync`).
 
@@ -634,7 +641,7 @@ before each `ViewArrow.TryBuild`).
   retries the write in place, no commit or checkpoint runs until a write succeeds, a retry under the same
   limit will likely fail again (whole-view-sized writes), raise the limit, streaming output (#71) removes
   the whole-view build. It never names `/recover`. The fallback message carries the same advice.
-- `_outputWriteFailed` stays set, as for any failed write: commits and checkpoints are refused until a
+- `_outputsBehind` stays set, as for any failed write: commits and checkpoints are refused until a
   write succeeds.
 - **Callers that assumed "budget error ⇒ poisoned":** `CheckpointAsync`'s catch sees only checkpoint
   errors; `FindOutOfMemory` never searches a budget error of any phase; the server's 409 keys on
@@ -685,7 +692,7 @@ reason above.
 **Review round 1 (Copilot on #84).** Nine findings, all real; each fix below has a test that fails when the
 fix is mutated, except where noted.
 
-- *The guard came after the changelog setup.* `_outputWriteFailed` is now set before the changelog resume,
+- *The guard came after the changelog setup.* `_outputsBehind` is now set before the changelog resume,
   the journal append and the queueing of pending changes, so a failure there blocks commits too
   (`FailStopTests.ChangelogSetup_Fails_BlocksTheCommit_UntilAWriteSucceeds`). An out-of-memory in that
   setup (no view named yet) propagates as itself, not as the budget error, and does not poison.
@@ -888,3 +895,587 @@ that runs on every OS (`CgroupHarnessOracleTests`), mutated by hand: loosening t
 cases.
 
 **Not done here:** D9 (validation in Linux containers and at SF100) stays open.
+
+## 7. D2's window: streaming output (issue #71)
+
+D2 accepted a residual kernel-kill window (§4, 2026-12-18): a view's first write built the whole view as native
+Arrow before calling the sink, and the write-time margin only narrowed the chance that it would not fit. This
+section records how issue #71 closes it for the write from blocks.
+
+### 7.1 What held a whole view (read from the code, 2026-12-19, main `134a4ed`)
+
+A first write from blocks (`ViewArrow.TryBuild` → `IBlockOutputConnector.ApplyViewAsync` →
+`DeltaOutputConnector`) held four things the size of the view, not one:
+- **the Arrow batches**, all built before the sink was called (native under an explicit heap limit: D2's window);
+- **the entry list** (`ViewEntries`, a block reference and an index per output row, weight-expanded, 12 B a row),
+  built in a first pass that also computed D2's expansion. It referenced every block of the view, so a spilled
+  view's blocks all came back during the write, whatever the block cache's budget;
+- **the row index's input**: `OutputRowIndex.Blocked.AddEntries` kept `(entries, addresses)` until `Commit`, which
+  copied the keys after every file was written, so the entry list stayed reachable through the index too;
+- **engineered-wood's single write call** (0.4.0): a row group spanning two batches was concatenated (#667).
+
+Two more whole-view paths D2 does not decide: the **row path's first write** (when blocks cannot be read:
+`ToArrowChanges`) and **truncate writes** (`ToArrowView`). Their Arrow is native too (§6.4, corrected). And a
+failed first write **leaked its files**: `StageDataFiles` hands the transaction files it did not write, which its
+abort leaves, and nothing called `DiscardDataFilesAsync`.
+
+### 7.2 Decisions (Curt, 2026-12-21)
+
+1. **engineered-wood 0.5.0 as its own PR first** (PR #111, merged 2026-12-22; its A/B is in
+   [design-bounded-memory.md](design-bounded-memory.md) §3h). 0.5.0 encodes each batch as it arrives (#938/#939),
+   so batch size no longer prices the Parquet write, and it adds `DeltaTransaction.OpenDataFileWriter`
+   (engineered-wood #1232/#1234), a streamed append the transaction owns.
+2. **Stream through `DeltaDataFileWriter`, with a push session** (Begin, Add per batch, Complete). Push, not a
+   sequence the connector pulls, so the runner always knows whether the sink has been called (#84's Handed), and an
+   out-of-memory is raised on the runner's frame, inside the output write's budget mapping.
+3. **Managed output if it works**: one set of managed batch buffers reused for the whole write, no native buffers,
+   and `NativeFor` and its knobs deleted once an A/B under a heap limit agrees (GC pause especially).
+4. **arrow-dotnet #504** (managed and caller-owned allocators) is not released: nothing depends on it.
+5. **The output row index spills at commit**, as before, not per batch; revisit only if its measured peak is a
+   large share.
+
+Scope (2026-12-22): **the write from blocks only.** The row path's first write and truncate writes need a chunked
+row-to-Arrow source, which is separate work (a later PR; they can stream through the same writer, and don't need
+#504 to). `PipelineRunner` is out.
+
+### 7.3 Built (PR 2)
+
+- **`ViewStream`** merges the workers' `StreamEntries` in hash order and builds one batch at a time: at most
+  `ViewArrow.BatchRows` (1M) rows or `ViewArrow.BatchBytes` (64 MiB) of Arrow bytes, whichever comes first; only a
+  row larger than the byte limit makes a larger batch, of that one row. An entry of count n is n rows, which may span
+  batches. Hash order is for the row index (below): read worker by worker, each
+  batch's keys spanned the whole hash range, so every batch was a run of its own and the trace merged them as they
+  came, the binary-counter way (log2 of the batches in extra copies of every key). The first A/B (§7.4) showed it:
+  the two SF=3 views of more than one batch took 2.6× and 3.4× main's index time. Whether a worker can stream (a managed level, a GC floor) is decided for every worker
+  before any batch is built. A negative count, or a block of another layout, can only be found part way: the
+  stream reports it as refused.
+- **Buffers** (`ViewArrow.OutputBuffers`): managed arrays reused batch after batch, best fit by size whatever the
+  view's shape. No request takes an array more than twice its size, and arrays a batch did not use are let go when
+  the next starts, so what is held is bounded by bytes: what the last batch used (within twice what it asked for)
+  and the current batch's own. A write allocates about one batch, once. The entries (a block and an index per row) are kept with
+  them, grown to the largest batch, not allocated at the row limit per view. One set serves every full write of one
+  `WriteOutputsAsync` and is let go after it, so delta writes hold none. `DBSPNET_OUTPUT_NATIVE=on` takes native
+  buffers per batch instead, freed when the next batch starts.
+- **The session** (`IBlockOutputConnector.BeginViewAsync` → `IViewWriteSession`). In `DeltaOutputConnector`:
+  Begin refreshes the table, starts a transaction, stages the truncate, and opens the transaction's
+  `DeltaDataFileWriter`; Add writes the batch and turns its placements (file, first position, rows) into the
+  rows' addresses for the index; Complete stages the files, commits the index, and commits truncate and files as
+  one version, as before (exactly-once, #39). Disposed without Complete, or after any call failed, the writer
+  and the transaction delete the files written (the leak is gone), and the connector forgets its writes, so the
+  next write is a first one.
+- **The row index** gathers each batch's keys at once (`IntegrateGathered` copies them out of the view's blocks).
+  Each batch is a run; where two runs' hashes do not overlap (the newer above the older, as hash order makes them)
+  the trace's compaction concatenates them instead of merging, at the same levels as a merge (the newer at least a
+  quarter of the older), so nothing is merged and each block reference is copied a few times (about 6.5 times at 64
+  batches), not once per later batch. Copies of one entry across a batch boundary make the rare exception, a run
+  merged as before. A gathered run is not handed to the mid-batch spiller (with spilling on it was spilled after every batch, so the next
+  batch had a spilled run to merge with and read back; the forced suites found it): the index spills at `Commit`. Nothing then references a batch's blocks after it is written, so a spilled view's blocks
+  can leave memory again during the write. The runs stay in memory until `Commit`, which spills them as before
+  (decision 5).
+- **A refusal part way** abandons the session (nothing committed, its files deleted) and writes the view by rows,
+  as a first write. A refusal at the first batch calls no sink.
+- **#84's Handed and Unsent are unchanged.** Handed is set before Begin. A first write's failure leaves Written
+  false either way, so the retry is a first write again, onto a sink whose commit never happened; Unsent does not
+  apply to a first write.
+- **The output-write budget error** names the batch in flight (its number, rows and Arrow bytes) when a streamed
+  write fails part way, and its advice says what a write now holds: one batch and the row index it builds for a
+  write from blocks; still the whole view for a write by rows and for truncate writes. It still poisons nothing.
+- **Tests** (`OutputFromBlocksTests`, `GatheredRunTests`): a stream over three workers comes out in hash order
+  with every copy, each batch within the byte limit, no entry past a shorter batch naming a block; batches in hash
+  order are concatenated into one run, an overlapping one merges, and 64 batches copy each block reference at most
+  10 times; buffers come back best fit, zeroed and bounded by bytes. A failure after the commit but before the
+  write counts as done (an out-of-memory error writing the output trace) leaves it to redo. The oracle is still the row path, now with batch limits of 1 and 7 rows (an
+  entry's copies cut across batches, batches ending mid-run) and of 1 byte (every row its own batch by bytes),
+  managed and native, W=1 and W=3, through incremental batches after the full write; buffers reused (a 3-row
+  stream holds a small fraction of a one-batch write); a refusal at the second batch (the row path's table, no
+  uncommitted file left); an out-of-memory at the third batch (the budget error names it, no poison, no file left,
+  the retry writes the view); an empty view (a write of no batches commits the truncate alone). Mutants in
+  `tests/mutants/memory.toml` (`stream-*`).
+
+**Not built here:** the row path's first write and truncate writes (whole-view native still, §7.1).
+
+### 7.4 The A/B (2026-12-22)
+
+TPC-DI SF=3 W=12 in a Linux container on the M4 (ivm-bench's harness limits: 12 CPUs, 26 GB, DATAS off; server GC,
+`gcConcurrent=0`) with an explicit `GCHeapHardLimit` of 10 GiB, three batches, five rounds of three arms
+interleaved (`~/tpcdi-ab/stream71-ab.sh`). main is `97d75fe3` (whole-view build, native under the limit); managed
+and native are this branch, native with `DBSPNET_OUTPUT_NATIVE=on`. Peak RSS is the test host's, sampled every
+~150 ms by a loop in the container, cut to batch 1's output write by the harness's `PHASES` timestamps. Every run
+of every arm wrote 28 files and the same digests.
+
+**First run: streaming cost 26% of output time,** in both branch arms (b1 output 1493 ms on main against 1884
+managed and 1899 native), so it was the stream, not the buffers. The output trace put it in the row index of the
+two views written in more than one batch (dim_trade 2 batches, 122 → 436 ms; fact_holdings 4, 128 → 439 ms;
+every one-batch view unchanged): workers read in turn gave every batch the whole hash range, so each batch was a
+run of its own and the index compacted them as they came. Also, each stream allocated its entry arrays at the 1M-row
+limit, 12 MiB a view (Arrow-side allocation 356 → 592 MiB). Fixed in `f89a4511`: the stream merges the workers in
+hash order and each batch's keys extend one run (§7.3); the entries and buffers are shared across views.
+
+**Second run** (median of 5):
+
+| batch 1 | main | managed | native |
+|---|---|---|---|
+| output | 1282 ms | 1344 ms | 1374 ms |
+| output's row index | 348 ms / 668 MiB | 289 ms / 660 MiB | 290 ms / 660 MiB |
+| Arrow + entries allocated | 356 MiB | 410 MiB | 269 MiB managed |
+| GC pause (whole batch) | 1927 ms | 1836 ms | 1794 ms |
+| peak RSS in the output write | 10.78 GB | **10.60 GB** | 10.65 GB |
+| peak RSS, the whole run | 11.00 GB | 10.68 GB | 10.65 GB |
+| drain | 8.37 s | 8.29 s | 8.12 s |
+
+- Output time is within noise of main (main 1239–1378 ms, managed 1159–1363 ms), and managed is a little faster
+  than native.
+- Peak RSS is set by the heap limit in every arm. Streaming takes ~180 MiB off the output write's peak, and managed
+  is lower than native.
+- At SF=3 only two views exceed one batch, so the whole-view memory streaming removes is small here; it grows with
+  the largest view.
+
+**Decision 3 applied:** output is managed. `ViewArrow.NativeFor`, `CgroupMemory.NativeFits`,
+`DBSPNET_OUTPUT_NATIVE_FACTOR` and `DBSPNET_OUTPUT_NATIVE_HEADROOM_MIB` are deleted (docs/removed-settings.md);
+`DBSPNET_OUTPUT_NATIVE=on` stays, for native batches.
+
+### 7.5 Review fixes (#135, 2026-12-22)
+
+Copilot's review of #135 found six defects; all six were real and are fixed, each with a test and a mutant:
+
+- **The session counted as done before its trace line was written.** An out-of-memory error there left the
+  connector started while the runner saw a failure, so every retry's `BeginViewAsync` refused. The flags are now set
+  last, as `ApplyChangesAsync` already did.
+- **Extending one run per batch copied every earlier block reference at every batch** (quadratic in batches,
+  `Run` rebuilding its hash arrays each time), and **the run it extended stayed referenced after a spill or a merge
+  retired it**. Both are gone with the extension itself: compaction concatenates disjoint runs (§7.3).
+- **Entries past a shorter batch** kept an earlier batch's blocks alive, across views too (the entries are shared).
+  They are cleared.
+- **The byte limit was rounded up** (seven copies of a 10 MiB row made a 70 MiB batch under 64 MiB). It is now a
+  limit, except for one row larger than it.
+- **Buffers were bounded by count, not bytes:** a large string array could serve a small offsets request, and the
+  next string column take a second large array. Fits are now at most twice the request, and unused arrays go.
+
+### 7.6 Second review (#135, 2026-12-23, after merging main)
+
+Copilot's second review, of `0d128088`, found seven more. All seven were real; each fix has a test and a mutant.
+
+- **A runner failure after the sink committed left the sink ahead of it.** The runner's bookkeeping after a
+  successful `CompleteAsync` or `ApplyChangesAsync` (a trace line, say) can run out of memory. The runner then marks
+  the view unwritten and sends the whole view next, but the sink counted the write done: the streamed path's
+  `BeginViewAsync` refused every retry, and the row path, which predates this PR, would have appended the whole view
+  to what the table held. **Decision:** the runner, which knows the sink's call returned, resets the sink
+  (`ResetAsync`) before rethrowing, so the retry is a first write. An Incremental connector that cannot reset poisons
+  the runner instead, as `RecoverAsync` already fails loudly for one. `BeginViewAsync` is now defined as a first write
+  whatever came before (it truncates), so the Delta sink no longer refuses one on a started connector.
+- **engineered-wood's streamed append refuses some tables** (partitioned, IcebergCompat, identity columns), so the
+  first write to such an existing table failed. **Decision:** `BeginViewAsync` may return null, with nothing staged,
+  and the runner writes the view by rows (`ViewBlockDeclines`). Copilot suggested opening the writer lazily so an
+  empty view could still commit; declining covers every view, empty or not.
+- **Partitioned Incremental tables were already wrong.** The decline's test found that the row path corrupts a
+  partitioned table, and has since before this PR: `WriteDataFilesAsync` splits rows by partition, so the positions
+  the connector records (row i at file position i − rows in earlier files) name other rows, and deletes remove them.
+  **Decision (Curt, 2026-12-23):** an existing partitioned table is refused at bind in Incremental mode, as one
+  without deletion vectors is ("remove it, or use Truncate mode"). Real support needs each row's file and position
+  after the split (#146; engineered-wood#1275 asks `DeltaDataFileWriter` for partitioned tables with bounded memory).
+- **The budget error named the wrong batch** when building batch N+1 ran out of memory: it reported batch N, already
+  written, with its sizes. The runner now records the batch it is building, sizes unknown, and the report says it was
+  being built.
+- **A row whose copies span two gathered batches** put its hash in both runs, in address order, so their merge fell
+  back to decoding the whole group (`TryMergeGiant` needs a key's entries in value-hash order). `IntegrateGathered`
+  now puts each hash's entries in canonical order: a key's entries together (told apart by source entry, and by key
+  where two source entries share a hash), sorted by value hash (`StructuralRowHash.OneInt64`, held to the row's own
+  hash by a test). Gathered runs are canonical now.
+- **That overlapping merge could stream its output to a file** (`RunBuilder(stream: true)`), and a persisted run
+  cannot be concatenated, so every later batch merged with it and read it back. A merge in a gathered batch's
+  compaction (`Compact(spill: false)`) now keeps its output in memory; the index spills at `Commit` as before.
+- **The call that finds a view's end rotated the buffers**, so the next view's first batch freed them and allocated
+  its own. A rotation that used nothing now keeps the free arrays. Also fixed: the tests' parallel runners were never
+  disposed, which left their worker threads running for the rest of the test process.
+
+A third review, of `2d35290d`, found two gaps in the first fix. Both were real:
+
+- **The reset came after the catch's cleanup allocated** a new pending builder: an out-of-memory there skipped the
+  reset and left the runner unpoisoned. The reset now comes first.
+- **A reset that failed poisoned the runner, but the output write's budget error still said nothing was poisoned**,
+  and suggested a retry in place that would be refused. A poisoned write is no longer mapped to that error: the
+  original propagates, and `Poisoned` is true (test `AFailureAfterTheCommit_WithASinkThatCannotReset_PoisonsTheRunner`).
+
+A fourth review, of `ed640433`, left no comments, but its summary named two concerns: skipped transaction cleanup
+and understated Arrow buffer sizes. Both were real:
+
+- **The session's disposal could skip the transaction's abort.** It disposed the writer, then the transaction, in
+  one `try`. The writer's own disposal can throw (closing its open file), which skipped the abort. It runs in the
+  runner's `finally`, so the throw also replaced the error being unwound (an out-of-memory error, say, which would
+  then not become the budget error). The session now disposes only the transaction: engineered-wood's abort disposes
+  its open writer first, deletes the files, and never throws.
+- **A batch's size left out its validity bitmaps.** The cut used a per-row estimate without them, so a batch could
+  exceed `BatchBytes` (by at most a bit per column per row), and the budget error reported that estimate as the
+  batch's Arrow bytes. The estimate now bounds the buffers from above (a validity bit per column per row, rounded up
+  to whole bytes, plus 5 bytes per column per batch for a bitmap's last byte and a string column's last offset). The
+  batch's reported size is now the bytes its buffers hold. `ABatchsByteCut_CountsItsValidityBitmaps` checks both, eight nullable columns with nulls in every batch
+  (mutants `stream-batch-bytes-estimated`, `stream-batch-cut-ignores-validity`). The arrays held for reuse can be
+  larger than a batch asks for (at most twice, plus the last batch's): the runner records them in `LastOutputBufferBytes`.
+
+A fifth review, of `ffdd6b6d`, raised two findings. Neither was a bug; each now has a test that shows it:
+
+- **"A failure after the write returns (the runner's trace line) skips the reset."** The reset is needed only when
+  the runner counts a view unwritten while the sink holds its write. Once the write returns, the runner counts it
+  written (`Written`, with the change consumed), as the sink does: the retry sends only the changes since, which is
+  right. Test `AFailureAfterAViewsWriteReturned_LeavesThatViewWritten`: a later view's out-of-memory (the same state),
+  then a retry with no reset and no duplicates.
+- **"The stream's cursors keep every spilled body alive."** A cursor holds its run, as the trace itself does for
+  the view's life, but a spilled run holds file blocks (handles) whose bodies the cache evicts, and a cursor holds
+  only its current block's body. Test `AStreamOverSpilledRuns_LetsThePassedBodiesGo`: with every body evicted at
+  once, at most 4 of the 100 bodies a stream has passed are still alive after a GC (all 100, when a cursor keeps
+  the bodies it loads).
+
+### 7.7 PR 3: streaming the row path's first write and truncate writes (design, 2026-12-23, main `9f661f62`)
+
+§7.2 scoped two whole-view writes out of PR 2. This is their design, with the decisions at its end.
+
+**When each path runs.** Read from the code:
+
+- **The row path's first write** (`WriteIncrementalAsync` → `output.EnumerateView()` → `ToArrowChanges` →
+  `ApplyChangesAsync`) runs for an Incremental output whenever the write from blocks does not: a sink that is not an
+  `IBlockOutputConnector` (every connector outside this repo, and the tests' sinks), `ProgramRunner.ViewBlocks` off (tests; the setting was removed), a view
+  not held as blocks (`DBSPNET_TRACE_BLOCKS` without `view`), a worker's view trace with a GC floor (a view under
+  LATENESS: `StreamEntries` refuses it), a negative count on a worker (found part way, the session abandoned), and a
+  table the streamed append refuses (identity columns, IcebergCompat: `BeginViewAsync` declines). With the server's
+  defaults it is a fallback; for a third-party sink it is the only path.
+- **Truncate writes** (`ToArrowView(output.CurrentView)` → `WriteViewAsync` → engineered-wood
+  `DeltaTable.WriteAsync(Overwrite)`) run for every Truncate output at every batch: `DBSPNET_OUTPUT_MODE=truncate` in
+  the server, and `PipelineRunner` (out of scope, §7.2).
+
+**What each holds today.** Measured by a throwaway probe (a 400k-row view of 7 columns, BIGINT, BIGINT, VARCHAR(~22),
+DOUBLE, BOOLEAN, DECIMAL, DATE; views as blocks; live managed bytes after a forced compacting GC, against the live
+heap before the write; Arrow bytes summed from the batch's buffers; Release, the M4):
+
+| | W=1 | W=4 |
+|---|---|---|
+| Arrow, the whole view (native: Apache.Arrow's builders copy into `MemoryAllocator.Default` at `Build`) | 66 B/row | 66 B/row |
+| **row path:** live while the sink is called (`InsertKeys`: every row, decoded) | +521 B/row | +590 B/row |
+| row path: managed allocation building the change | 455 B/row | 540 B/row |
+| **truncate:** the formed view (`CurrentView`), live while the Arrow is built | +675 B/row | +661 B/row |
+| truncate: managed allocation of `ToArrowView` (expanded row list, builders' growth buffers) | 128 B/row | 128 B/row |
+| truncate: still live after the write | 0 (W=1 caches the formed view through a weak reference) | **+661 B/row** (cached until the next step) |
+
+So both paths hold the view decoded, about 8 to 10 times its Arrow bytes, plus the Arrow itself, native and outside a
+heap hard limit; and at W>1 a truncate write leaves the formed view cached past the write
+(`ParallelProgramOutput._cached`, dropped only at the next step). Then the sink adds its own:
+
+- **Row path, `DeltaOutputConnector`:** a blocked `OutputRowIndex` stages every `(row, address)` in lists until
+  `Commit` (`Blocked.Add`), so the decoded rows stay reachable through the index until the commit, whatever the Arrow
+  side does. A managed index keys a dictionary on the row objects for the view's life, by design (it exists only
+  beside a managed view, which holds those rows anyway).
+- **Truncate, `DeltaOutputConnector`:** one `WriteAsync` with the whole batch. engineered-wood 0.5.0 encodes it a row
+  group at a time (§7.2), so its own working set is the open row group's pages; the input batch is the whole view.
+
+And where the rows come from:
+- **W=1:** `EnumerateWhole` streams a blocked view's runs (`StreamRows`, decoding as it goes, in hash order) unless a
+  managed level waits, when it materializes the whole view (`Current`). Truncate always materializes (`CurrentView`).
+- **W>1:** `FormView` decodes every shard (into lists, since a blocked shard's enumeration decodes) and sums them
+  into one Z-set, both paths. A row can sit on several workers, with counts that sum.
+
+**Options: the row source.**
+- **R1, truncate from blocks.** A Truncate output whose view is held as blocks streams through `ViewStream`, as
+  PR 2's first write does, ignoring the entries (a truncate sink keeps no index). No row is decoded, the buffers are
+  PR 2's managed ones, and a refusal (GC floor up front, a negative count part way) falls to R2. This covers the server's
+  truncate mode with its defaults. **Recommended.**
+- **R2, a chunked row-to-Arrow source** for everything else. It enumerates the view and cuts it into batches by
+  `ViewArrow.BatchRows` rows or `BatchBytes` bytes (a row's bytes estimated from its cells, validity included, as
+  §7.6 made the block cut), building each batch's columns from that batch's rows only. It holds one batch's rows and
+  Arrow. Two ways to build the columns:
+  - *R2a:* Apache.Arrow's builders per batch, as `ArrowColumns.Build` does now (managed growth buffers, then a native
+    copy, freed when the next batch starts). Least code.
+  - *R2b:* write the cells straight into PR 2's managed `OutputBuffers`, one writer per column kind. Decision 3's
+    "managed if it works" for this path too, no native copy, a second column writer to keep in step with the first.
+  **Recommended: R2b**, since every output then honours `DBSPNET_OUTPUT_NATIVE` the same way and nothing view-sized
+  leaves the GC's limit, but R2a is the smaller PR.
+- **Where R2's rows come from.**
+  - *W=1:* `EnumerateWhole`, with `StreamRows` extended to merge a waiting managed level (as `StreamEntries` does
+    with a scratch run), so it no longer materializes. Truncate uses it too, not `CurrentView`.
+  - *W>1:* the shards' enumerations **concatenated**, not summed. With no negative count, each shard's rows written
+    as they are make the same multiset (the argument §3h made for blocks), and an Incremental index takes each
+    copy's address whichever shard wrote it. A negative count found part way refuses the stream (as PR 2's do): the
+    session is abandoned and the write forms the view and writes it whole, as now. In hash order (a merge across the
+    shards, as `ViewStream` does) when every shard enumerates in hash order, so the blocked index can concatenate
+    runs (below); otherwise in shard order.
+  - Truncate stops using `CurrentView` at W>1, so the formed view is no longer cached past the write.
+
+**Options: the sink side.**
+- **S1, reuse `IViewWriteSession`.** Its `AddAsync` takes the batch with its keys as either the view's entries (PR 2)
+  or the batch's rows (R2), and `BeginViewAsync` serves both modes: for Incremental it is a first write, as now; for
+  Truncate it is a replacement, staged as the table's truncate and the batches in one transaction. One begin, add,
+  complete protocol for all four combinations (blocks or rows, Incremental or Truncate), and the runner's `Handed`,
+  `Committed`, budget error and reset code is shared. Internal, like PR 2's. **Recommended.**
+- **S2, a separate internal truncate session.** Same shape, no shared code; nothing gained over S1.
+- **S3, a public streaming contract on `IOutputConnector`**, with default methods that gather the batches and call
+  today's whole-view methods, so a connector outside this repo can opt in. The default would still hold the whole
+  view, so it removes nothing until a third-party sink implements it, and it adds public surface. **Not now
+  (recommended):** a sink outside this repo keeps the whole-view calls, so its write still builds the view in one
+  batch. See the decision asked below.
+
+**The Delta sink in Truncate mode.** Begin refreshes, starts a transaction and stages `DeleteAsync(True)` (every
+active file removed, as `Overwrite` does; the Incremental first write already relies on it). Then either:
+- *T1, the streamed append* (`OpenDataFileWriter`, files rolled at the target size across batches), on an
+  unpartitioned table without IcebergCompat or identity columns; or
+- *T2, `DeltaTransaction.WriteAsync` once per batch* on the same transaction, which engineered-wood allows for any
+  table: partitioned and IcebergCompat tables included, and identity columns, whose high-water marks it chains across
+  the calls (`ChainIdentityMarks`). Each call cuts its own files, so a large view writes more, smaller files than one
+  call would (at most one more file per partition per batch).
+- **Recommended:** T1 where it is accepted, T2 where it is refused, so **every Truncate table streams**; no Truncate
+  write falls back to the whole view. The alternative is to fall back to today's whole `WriteViewAsync` where T1 is
+  refused.
+
+**The Delta sink in Incremental mode, rows (R2).** The session as PR 2's, with the rows as keys: each batch goes to
+the streamed append, and its placements give the rows' addresses. The blocked index must not stage the rows until
+`Commit` (that would keep the whole view decoded): each batch's rows are integrated at once as a run of their own,
+not handed to the mid-batch spiller, as PR 2's gathered runs are (`AddRows`, the rows' counterpart of
+`AddEntries`). In hash order, consecutive runs are disjoint and concatenate; out of order (managed views never get
+here with a blocked index) they merge as ordinary runs. Tables the streamed append refuses (identity columns,
+IcebergCompat) decline, as in PR 2, and are written whole by `ApplyChangesAsync`, as now: T2's per-call files give
+no positions for an index, and a partitioned table is refused at bind (#146).
+
+**How the guarantees carry over.**
+- **Truncate's commit.** One transaction, one commit: the truncate and every batch's files, as `Overwrite` is now. A
+  session abandoned (a failure, a refusal part way) aborts the transaction, which deletes the files written; nothing
+  becomes visible. A kill mid-write leaves files no commit names, as a kill inside `WriteAsync` does now.
+- **Exactly-once (#39).** A truncate write replaces the table whole and commits once, so it stays idempotent: the crash
+  loops' truncate sinks need no change. The Incremental row write is PR 2's protocol with other keys, so its
+  exactly-once argument is PR 2's.
+- **The budget error (§6.4).** An out-of-memory in a streamed write, either mode, is the output-write budget error
+  naming the batch in flight (`_writingBatch`, as PR 2), and poisons nothing; the session is abandoned. Its advice
+  changes: no write holds the whole view any more, except the fallbacks below.
+- **The post-commit reset (§7.6).** Incremental, rows: as PR 2's (`Committed` set after `CompleteAsync`, the reset
+  before the cleanup). Truncate: nothing to reset, since a Truncate sink keeps nothing between writes and every
+  write replaces the table; a failure after its commit only fails the batch, whose retry rewrites the view.
+
+**What still holds a whole view after this PR.**
+- At W>1, a view with a negative count on some worker: formed and written whole (rare; the same row's counts must
+  disagree in sign across workers).
+- Incremental tables the streamed append refuses (identity columns, IcebergCompat), written whole by
+  `ApplyChangesAsync`. With S1, the rows are still enumerated in batches up to the sink call; only the sink call is
+  whole.
+- Sinks outside this repo (unless S3): their rows are built in one batch for their single call.
+- `PipelineRunner` (§7.2).
+- Changelog writes and later Incremental writes are delta-sized and unchanged.
+
+**Decisions (Curt, 2026-12-23).**
+1. **R2b:** the row source writes each batch's cells into PR 2's managed `OutputBuffers`, one writer per column kind.
+2. **T2:** a Truncate table the streamed append refuses streams through one `DeltaTransaction.WriteAsync` per batch,
+   so every Truncate table streams.
+3. **S3, a public contract, in this PR.** `IOutputConnector.BeginViewWriteAsync` starts a streamed full write (a
+   Truncate replacement, or an Incremental first write) and returns a public `IViewWriteSession` (`AddAsync(batch,
+   keys)`, `CompleteAsync`). Its default returns null, meaning "not supported": the runner then makes the whole-view
+   call, as now. Null rather than a default that gathers the batches and calls the old method: both hold the whole
+   view, but gathering would also copy every batch into one. PR 2's internal session becomes the block-entries
+   extension of the public one (`IBlockViewWriteSession.AddEntriesAsync`). With it, R1 (truncate from blocks) serves
+   any connector that implements the contract, not only Delta.
+4. **#71 closes with this PR;** the remaining whole-view cases above get follow-up issues.
+
+**Decided while building (obvious, recorded):**
+- **The row stream cuts batches smaller than the block stream:** at most 128K rows (and the same 64 MiB of Arrow).
+  A row stream's batch also holds its decoded rows (the keys, and the cells the columns are written from), about 8
+  to 10 times its Arrow bytes by the probe above: at the block stream's 1M rows that would be ~0.5 GiB a batch.
+- **At W>1 the row stream merges the shards in row-hash order** (the order the blocked index and a blocked view's
+  `StreamRows` both use), so each batch's run concatenates with the last, as PR 2's do.
+- **At W=1 a negative count is dropped**, as `ToArrowView` and the first write's ignored deletes did; at W>1 it
+  refuses the stream (another worker's count for the same row may cancel it).
+
+**Built (PR 3, 2026-12-23).**
+- **The contract.** `IOutputConnector.BeginViewWriteAsync(tick)` → `IViewWriteSession` (public: `AddAsync(batch, keys)`,
+  `CompleteAsync`; keys are the rows in Incremental mode, null in Truncate mode; the batch's buffers and the key list are
+  reused once `AddAsync` returns). PR 2's internal session is now `IBlockViewWriteSession.AddEntriesAsync`. The runner
+  tells a connector that does not implement the method from its interface map (once per type) and builds no batch for
+  it: it gets the whole-view call.
+- **The runner** (`WriteFullStreamedAsync`, one core for both sources and both modes, `StreamFullAsync`): blocks first
+  (Truncate: any streaming connector; Incremental: an `IBlockOutputConnector`), then rows, then the whole-view call. A
+  source refused before its first batch touches no sink; one refused part way is abandoned (`ViewBlockFallbacks`,
+  `ViewRowFallbacks`) and the next source starts a new session. `Handed`, `Committed`, `_writingBatch` and the reset
+  after a commit (§7.6) are PR 2's, shared. The whole truncate write enumerates the view (`EnumerateView`) instead of
+  `CurrentView`, so a parallel view is no longer left formed until the next step.
+- **The row source** (`RowStream`, `RowArrow`): the managed column writers (§7.7 decision 1) for every kind the row
+  builders take; a batch cut by an upper bound on its buffers, validity included, as PR 2's; the last batch's rows let
+  go at the next; sources merged in row-hash order. Rows come from `RunnerOutput.EnumerateShards` (a parallel view's
+  `ShardViews`: each worker's integral, enumerated). `BlockedIndexedTrace.StreamRows` now encodes a waiting managed
+  level into a scratch run (as `StreamEntries` does) instead of returning null, which materialized the view.
+- **The index** (`OutputRowIndex.AddRows`): a blocked index integrates each batch at once (`IntegrateEntries(...,
+  batchRun: true)`: compacted as a gathered run, concatenated where disjoint, not spilled mid-write); a managed one adds
+  each row.
+- **Delta** (`DeltaOutputConnector.BeginViewWriteAsync`): Truncate, a `TruncateSession` (T1, or T2 where the streamed
+  append refuses: decision 2); Incremental, PR 2's session with rows as keys, declined where the streamed append refuses.
+- **Tests** (`OutputByRowsTests`, 34): the oracle is a wrapper sink that hides the contract (the whole-view calls).
+  Incremental and Truncate, W=1 and W=3, views as blocks and managed, batch limits of 1 and 7 rows and 1 byte, four
+  batches; truncate from blocks too. T2 on a refusing table and on a partitioned one. A refusal part way (written
+  whole), an out-of-memory part way (the budget error names the batch, no poison, no file left, the retry writes the
+  view), a failure after a truncate commit, both modes. A third-party sink through the contract (batches within the
+  limit, keys only in Incremental mode, the same rows as its whole call) and one without it (one whole call, no batch
+  built). A parallel truncate write leaves no formed view cached. The row stream: every column kind as Arrow's builders
+  make it; hash order, counts and the byte cut over three sources; a negative count dropped alone and refused merged.
+  The index's row batches; `StreamRows` over an unfrozen level. `OutputFromBlocksTests`' refusal test now sees the
+  refusal reach the row stream too (blocks, rows, whole). Mutants `rows-*` in `tests/mutants/memory.toml`.
+- **The first mutant run** (19 `rows-*` mutants, `--only` in a separate worktree): 17 killed. Two survived, and each now
+  has a test. `rows-cut-ignores-validity`: no test cut tightly enough with nulls in every column
+  (`ARowStreamsByteCut_CountsItsValidityBitmaps`, eight nullable BIGINT columns, a limit one row's validity apart).
+  `rows-contract-not-detected`: a runner that took every sink for a streaming one still wrote the whole view (the
+  default declines), only after building a batch for nothing; `ViewRowDeclines` now counts it, and a sink without the
+  contract must show none.
+- **Copilot's review** (at `2f599ec6`) found two real issues:
+  - *A pending-run overflow.* The rows not yet frozen were summed on their own (`WithPendingRun`), which overflowed
+    when their subtotal passed a long but the total over the frozen runs fit. `ZSetBuilder` requires only the total
+    to fit, and `MaterializeRows` sums everything at once. This came into `StreamRows` with this PR, and was already
+    in PR 2's `StreamEntries`. Both now decline (null) on that overflow, and their callers read the trace whole,
+    exactly. Test: `StreamRows_WhenTheUnfrozenRowsAloneOverflow_Declines`; mutant: `rows-pending-overflow-thrown`.
+  - *A test read a batch after the next `Next()`,* which frees native buffers under `DBSPNET_OUTPUT_NATIVE=on`. It now
+    checks the batch first.
+- **Linux A/B** (TPC-DI SF=3 W=12, harness limits, DATAS off, 10 GiB heap hard limit, 5 interleaved rounds, medians;
+  main `9f661f62` vs branch `2f599ec6`; `~/tpcdi-ab/stream71r-ab.sh`). Truncate mode: output 1367 → 1061 ms (−22%),
+  output GC 357 → 191 ms, output peak RSS 10883 → 10613 MiB (−270 MiB, every branch round below every main round),
+  run peak 11284 → 10700 MiB, now level with Incremental mode's. Incremental mode unchanged within noise (output
+  1408 vs 1385 ms, output peak 10615 vs 10602 MiB). Drain flat in both modes.
+- **CI's mutant run** (the whole of `memory.toml`) found two of PR 2's mutants this PR had blinded.
+  `stream-session-done-before-trace` survived, and `stream-sink-not-reset-after-commit` was killed only outside its
+  filter. Their tests retried a failed write "by rows", which meant the whole-view call before this PR. That call
+  truncates only if the connector forgot the failed write. Now every first write after a failure goes to
+  `BeginViewWriteAsync` first. There a Delta connector either streams, and the begin truncates whatever the table holds,
+  or declines, and disposing the unbegun session forgets its writes. So a Delta connector that counts a failed write
+  done, or that the runner leaves unreset, is reset before it matters. `stream-session-done-before-trace` is therefore
+  equivalent and retired. `CompleteAsync` still marks the write done last, as a second guard.
+  `stream-sink-not-reset-after-commit` now also runs `FailStopTests`' sink that cannot reset, which neither streams
+  nor forgets. Both tests also gained an arm whose retry is whole (`RefuseStreamedAppend`, now settable after the
+  failure), so the decline path is covered.
+- **`rows-last-batch-kept`** was killed in CI only by its 600 s timeout. With `_rows` never cleared, a full list makes
+  every later `Next()` return the same batch, and the runner tests write it without end. Its filter is now the row
+  stream's own tests. Their loops are bounded by the rows streamed, so a repeated batch fails in seconds.
+
+### 7.8 Issue #148: `PipelineRunner`'s truncate writes (design, 2026-12-24, main `1f46b530`)
+
+§7.2 left `PipelineRunner` out of #71. This is its design, with the questions at its end.
+
+**Who uses it.** Nothing in `src/` but its own file. Its users are tests: `PipelineRunnerTests`, `MiniPipelineE2ETests`,
+`FailStopTests`, `QuarantineRunnerTests`, `IngestRejectionRunnerTests`, `DeltaConnectorTests`,
+`ProgramRunnerCheckpointTests`, `NestedDeltaDeletionVectorTests`, and seven mutants in `failstop.toml`, `exactlyonce.toml`
+and `dataerrors.toml`. The server (`DbspNetEngine`, and so ivm-bench) runs `ProgramRunner`; the demo and benchmarks run neither.
+No sibling repository under `~/src` uses it either. README and ARCHITECTURE mention it as the single-query runner. It is
+public API, but no package is published.
+
+**What it holds today** (read from the code; the per-row sizes are §7.7's W=1 probe, which measured the same calls). It
+runs one `CompiledQuery`, serial only, and accepts Truncate outputs only. Both write sites call `_query.ToArrowView()`,
+which is `BuildArrow(CurrentView, expandByWeight: true)`, once per output:
+- **`WriteOutputsAsync`** (`DrainAsync`, and the catch-up before a drain or checkpoint): for each output, the formed view
+  (`CurrentView`: for a view held as blocks, every row decoded, about 675 B/row; IntegrateOp caches it through a weak
+  reference, so the outputs share it), then the whole view as Arrow (66 B/row, native: Apache.Arrow's builders copy into
+  `MemoryAllocator.Default` at `Build`) plus 128 B/row of managed growth buffers. Each output's batch is dropped after
+  its write, but nothing disposes it, so its native buffers stay until the batch is finalized. Under a heap hard limit
+  they are outside the limit. N outputs can leave N whole-view batches waiting for finalization.
+- **`MaterialiseOutputs`** (`DrainPipelinedAsync`): builds all N batches at once on the engine thread, then waits for
+  the previous tick's write and starts this tick's on a background task. So while tick t+1 is materialized, tick t's N
+  batches are still being written: **up to 2N whole-view Arrow batches** live at once, plus the formed view. It has to
+  build them on the engine thread because `CurrentView` is live and the next `Step` changes it.
+- **No budget error.** An out-of-memory in either site propagates as itself (§6.4's last bullet). The write does not
+  poison the runner, which is right: `_outputsBehind` stays set, and the next drain or checkpoint writes the view first.
+  But the error does not name the view or say a retry is safe.
+
+**Streaming and the overlap conflict.** A streamed write builds each batch from the view as the batch goes to the sink,
+so the view must stay unchanged until the write ends. The pipelined drain's write-behind runs the write while the next
+step changes the view. Options:
+- **O1, drop write-behind.** `DrainPipelinedAsync` writes each tick's outputs on the engine thread after its step, as
+  `DrainAsync` does. Read-ahead (source read and decode on a background task) stays. The sink's I/O is no longer hidden
+  behind the next step. Simplest, and the write holds one batch. **Recommended**, because nothing outside the tests uses
+  this path, so nothing measured loses the overlap.
+- **O2, a captured snapshot.** On the engine thread, open the stream before the next step: `ViewStream.Open` /
+  `StreamRows` capture the runs (each spilled file leased, §5.20; leases are locked) and encode the unfrozen level into
+  a scratch run. Then drain the stream on the background task while the step runs. Costs:
+  - It works only for a view held as blocks with no GC floor (no LATENESS). A managed view, or one with a floor, has no
+    snapshot short of copying it whole, so those still need O1's synchronous write.
+  - The captured runs stay alive until the write ends. If the next step merges or spills them, two versions of the
+    view's runs are held at once, up to twice the view's state at the worst moment.
+  - A second thread reads the block cache and loads spilled bodies while the step runs. This concurrency is new for a
+    view trace: today only W>1 workers read the cache concurrently, and those are separate traces.
+  - `IntegrateOp.EnumerateView` is lazy (`EnumerateWhole`), so the rows path would have to capture on the engine thread
+    explicitly. An out-of-memory on the background task would be mapped there.
+  More code than the rest of this PR, for a path with no measured user.
+- **O3, one stream feeding every output.** Build each batch once and hand it to every output's session. This saves
+  N−1 builds of CPU but no memory: with streaming, N outputs written one after another hold one batch at a time. N
+  sessions would be open at once, and a failure or decline in one output leaves the others part way. **Not now**: every
+  `PipelineRunner` test has one output, and a query has one view, so N sinks get the same rows.
+
+**Shared core, a route through `ProgramRunner`, or deprecation.**
+- **Share the streamed core (recommended).** Move `WriteFullStreamedAsync`, `StreamFullAsync`, `IOutputBatches` /
+  `BlockBatches` / `RowBatches`, `StreamsFullWrites`, the batch buffers and `_writingBatch` out of `ProgramRunner` into
+  an internal class (`FullViewWriter`) that both runners hold. `ProgramRunner` keeps its counters and test hooks by
+  forwarding them. `PipelineRunner` wraps its query as a `RunnerOutput` (`QueryOutput`, `SerialOutput`'s shape over
+  the query's `IntegratedViewHandle`: `EnumerateView`, `ViewTraces`, `ViewBytes`; `CompiledQuery` gains an internal
+  `View`). It then gets truncate from blocks (R1), the row stream (R2b) and the public contract (S3) unchanged. The 13
+  memory mutants on `ProgramRunner.cs` that sit in the moved code change their `file`.
+- **Route `PipelineRunner` through `ProgramRunner`.** Not a small change. `ProgramRunner` drives a `CompiledProgram`
+  with journaled batch commits (`CommitBatchAsync`). `PipelineRunner` drives a `CompiledQuery`, checkpoints by tick
+  count, and has the pipelined drain. Making one a wrapper of the other changes the semantics of one of them.
+- **Deprecate it** (`[Obsolete]`, pointing to `ProgramRunner` with a one-view program). Nothing outside the tests would
+  notice. But it is also the tests' small fixture for fail-stop, quarantine and rejection, and deprecation does not
+  remove the whole-view write until it is deleted. Separate from streaming either way.
+
+**How the guarantees carry over.**
+- **Truncate's one commit (exactly-once, #39).** Unchanged. A streamed write is one session: one transaction, one
+  commit of the truncate and every batch's files (Delta: `TruncateSession`, T1 or T2). An abandoned session (a failure
+  part way) aborts and deletes its files. A checkpoint still waits for the write (O1 makes that trivial), so no
+  checkpoint records cursors past what the sinks hold. A truncate replaces the table whole, so a retry is idempotent.
+- **The budget error (§6.4).** New for this runner. An out-of-memory in the output write becomes
+  `DbspMemoryBudgetException` (`OutputWrite`, the view, its estimate, the batch in flight) through
+  `Circuit.OutputBudgetExceeded`, as `ProgramRunner.WriteOutputsAsync` does. It poisons nothing; `_outputsBehind`
+  stays set, and the next drain or checkpoint retries the write. If the circuit itself faulted during the write
+  (`Circuit.Fault`; at W=1 nothing in the stream runs as a circuit job, so this is symmetry, not a known path), the
+  runner is poisoned, as `ProgramRunner` does. The advice text is `ProgramRunner`'s (`OutputWriteAdvice`), which names
+  no `/recover`.
+- **Fail-stop poison.** Unchanged: only a push or step, or a restore, poisons. A failed write never poisons.
+- **The post-commit reset (§7.6).** Not needed. A Truncate sink keeps nothing between writes (§7.7), so a failure after
+  its commit only fails the batch.
+
+**What stays whole after this.**
+- A connector that does not implement `BeginViewWriteAsync` (the tests' `FakeOutputConnector`, any third-party sink)
+  gets the whole-view `WriteViewAsync`, as in `ProgramRunner`. It is built from `EnumerateView` (not `CurrentView`) one
+  output at a time, inside the loop. It is not disposed after the call: `WriteViewAsync`'s contract lets a sink keep the
+  batch (the tests' fake does), so, as in `ProgramRunner`, its native buffers go when it is finalized. With O1 there is
+  no longer a second tick's set of batches in flight.
+- At W=1 the row stream drops a negative count (§7.7), so it never refuses part way. The block stream refuses (a GC
+  floor) before its first batch, and the row stream takes over. So only a connector without the contract writes whole.
+- With O2 instead of O1: a managed view, or one with a GC floor, in the pipelined drain.
+
+**Questions (Curt).**
+1. The overlap: **O1** (drop write-behind; recommended) or O2 (a captured snapshot, blocked views only)?
+2. Share the streamed core (**recommended**), and do not route through `ProgramRunner`?
+3. Deprecate `PipelineRunner`: **no, not in this PR** (recommended; a separate issue if wanted), or mark it `[Obsolete]`
+   now?
+
+**Decisions (Curt, 2026-12-24).**
+1. **O1:** the pipelined drain drops write-behind; read-ahead stays.
+2. **Share the streamed core;** `PipelineRunner` is not routed through `ProgramRunner`.
+3. **No deprecation** in this PR.
+
+**Built (2026-12-24).**
+- **`FullViewWriter`** (Connectors.Abstractions) is `ProgramRunner`'s streamed full write, moved unchanged:
+  `WriteFullStreamedAsync`, `StreamFullAsync`, the block and row batch sources, the contract check, the batch buffers
+  (`BeginOutputWrite`, `EndOutputWrite`), the batch in flight (`WritingBatch`), the counters and test hooks. An Incremental
+  output's state reaches it through `IStreamedFirstWrite` (`Handed`, `Committed`, `MarkWritten`), and the profile through
+  a callback. `ProgramRunner` forwards its counters and hooks, so its tests are unchanged. Its four moved mutants
+  (`stream-refusal-commits-part-of-the-view`, `stream-building-batch-unnamed`, `rows-refused-counted-written`,
+  `rows-contract-not-detected`) now name `FullViewWriter.cs`.
+- **`PipelineRunner`** wraps its query's stored view as a `RunnerOutput` (`QueryOutput`, over `CompiledQuery.View`, now
+  internal) and writes each output through the writer: from blocks, else by rows, else one whole-view call built from
+  `EnumerateView`. The pipelined drain writes on the engine thread after each step; `MaterialiseOutputs` and the
+  background write are gone. The output-write budget error is mapped as in `ProgramRunner`, through
+  `RootCircuit.OutputBudgetExceeded`. It does not check for a circuit fault, since the circuit is serial and nothing in
+  the write runs on it. `OutputWriteAdvice` now also names `PipelineRunner`'s retry (its next drain or checkpoint).
+- **Tests** (`PipelineRunnerStreamingTests`, 12): the oracle is the same Delta sink wrapped so it does not stream. A bag
+  view and an aggregate, both drains, views as blocks and managed, batch limits of 1 to 7 rows, two outputs: the same
+  tables, one streamed write per output per tick from the expected source, more batches than writes, no buffers held
+  afterwards. A streaming sink that yields between batches sees the engine at the write's tick for every batch and
+  commit (it would see later ticks with write-behind). An out-of-memory at the third batch, both drains, retried by a
+  drain with no new input or by a checkpoint: the budget error names the view, its size and the batch, and names
+  `PipelineRunner`'s retry and not `/recover`. The runner is not poisoned, no buffers or files are left, the table is
+  unchanged, and the retry and the rest of the input reach the oracle. Mutants `pipeline-*` in `tests/mutants/memory.toml`.
+- **No A/B.** No measured path changed. ivm-bench and the server run `ProgramRunner`, whose output write is the same
+  code behind one more object (a forwarded property, an interface call to `MarkWritten`, a profile delegate). No
+  benchmark runs `PipelineRunner`.
+- **Verified.** Default suite and forced suite (6405 passed each); `run_mutants.py --check`. The mutant run in a
+  separate worktree took the seven `pipeline-*` mutants, every `stream-*`, `rows-*` and `memory-output-*` mutant (the moved
+  core and `ProgramRunner`'s output write), and every mutant on `PipelineRunner.cs` or `ProgramRunner`'s write
+  bookkeeping in `failstop.toml`, `dataerrors.toml` and `exactlyonce.toml`: 68 mutants, 67 killed. The other,
+  `pipeline-output-oom-not-mapped`, did not build as first written (the nullable analysis rejected its
+  `writing is null`). Rewritten to drop the out-of-memory test instead, it is killed.

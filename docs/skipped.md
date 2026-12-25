@@ -92,6 +92,12 @@ reflect that shape, not a backlog.
       rows it should keep, the decorrelation "COUNT bug"; the batch
       oracle did the same, and `RecursionAgainstIteratedDuckDbTests`
       found it).
+      The value is a joined column, so it is computed for every outer
+      row, matched or not, even when a `CASE` around the subquery never
+      reads it. `CASE WHEN a.k = 1 THEN (SELECT 100 / COUNT(*) FROM b
+      WHERE b.k = a.k) END` therefore fails the step on an unmatched row
+      the `CASE` excludes; guard inside the subquery instead:
+      `100 / NULLIF(COUNT(*), 0)`.
   All shapes share the same `OuterScope` plumbing,
   `ResolvedCorrelationRef` expression node, and
   `TryMatchEquiCorrelation` / `FindAllCorrelations` helpers. `NOT IN`
@@ -157,6 +163,20 @@ reflect that shape, not a backlog.
   (`docs/design-nested-circuit.md` § Cost). Correctness is held by a random
   insert/delete incremental≡batch PBT (`RecursiveCtePbtTests`, flat and spine)
   against `BatchPlanEvaluator`, which iterates the body from scratch.
+  A limit on multiset inputs: a row of an input that is there more than once is
+  read as often as it is there, and the set the recursion makes of its rows is
+  of those with a positive weight, so a change of a weight that stays positive
+  changes nothing. With `DBSPNET_SIGNED_INPUTS` on, a weight may be negative
+  between changes; the body then computes with it as any query does (two
+  negative weights joined give a positive one), where the semi-naive operator
+  took a row of an input as present while its summed weight was positive.
+  <br/>
+  The base branches give the columns' types; a column is nullable when any
+  branch can give it NULL, so when a step gives NULL where the base does not (a
+  NULL literal, a nullable column of a table), the column becomes nullable and
+  the steps are resolved again (what they give may depend on it) until no
+  column changes. Before 2026-12-21 the base alone decided, and the typed path
+  failed on the first NULL in a column it held NOT NULL.
   <br/>
   The body may read the self-reference more than once (non-linear, `tc ⋈ tc`)
   and a table more than once (`e1 ⋈ e2`, `edges a JOIN edges b`).
@@ -322,7 +342,14 @@ reflect that shape, not a backlog.
     (carried as hidden columns, reusing the ORDER BY machinery). Deferred:
       - Selecting the rank value into the output (`SELECT …, rn …`) — now
         **implemented** as the general rank-in-output form; see the windowed-column
-        form under Window functions below.
+        form under Window functions below. Beside a `rn <= k` filter too (#106): an
+        outer query that reads `rn`, by name or through `*`, gets the constant 1 for
+        `k = 1`, and for a larger `k` a rank over the TOP-K's rows (which has no
+        typed path). `ROW_NUMBER` breaks ties by the subquery's own columns, as the
+        TOP-K picks its rows; over a CTE it breaks them by the whole source row, so
+        tied rows may be numbered differently there. Still refused: a subquery rank
+        with no `<= k` filter, and a correlated reference to the rank from inside a
+        subquery, unless the query also reads the rank outside it.
       - **[P2]** `QUALIFY` (Snowflake/BigQuery/DuckDB sugar for the same pattern
         without a derived table).
       - **[P2]** A window function over a grouped/aggregated/`DISTINCT` inner
@@ -537,7 +564,8 @@ reflect that shape, not a backlog.
   moment form is the only one that inverts under arbitrary signed retraction
   (Welford's online update can't remove an arbitrary element), at the cost of
   floating-point cancellation, guarded by clamping negative variance to zero.
-  Result is nullable DOUBLE; empty/all-NULL → NULL, and the sample forms are
+  Result is nullable DOUBLE, a DECIMAL argument read as its DOUBLE (the resolver
+  casts it); empty/all-NULL → NULL, and the sample forms are
   also NULL for a single row (`n < 2`). Bare `STDDEV`/`VARIANCE` are the SAMPLE
   forms, matching PostgreSQL/Spark/DuckDB (the ivm-bench participants).
   Structural + spine + batch-oracle; the typed fast path falls back to
@@ -780,8 +808,9 @@ reflect that shape, not a backlog.
   `NestedCircuitOperator` (recursive CTEs, its traces with their iterations) —
   implements `ISnapshotable` and round-trips its trace(s) as Arrow IPC
   via the `ArrowSqlSnapshotCodecs` registry. Snapshot manifests carry
-  both a plan fingerprint (operator-type sequence with generic args)
-  and a schema fingerprint (per-op column names + `SqlType.Display`)
+  a release stamp, a fingerprint of the whole optimized plan, an operator
+  fingerprint (operator-type sequence with generic args) and a schema
+  fingerprint (per-op column names + `SqlType.Display`)
   so VARCHAR-length / DECIMAL-precision / NULLability drift is
   detected on `Load`. See `docs/persistence.md` for the full design.
 - DECIMAL is stored as `Decimal128` (Arrow-aligned `Int128` mantissa with
@@ -789,11 +818,17 @@ reflect that shape, not a backlog.
   Native arithmetic (`AddKernel` / `MultiplyKernel` / `DivideKernel`)
   with banker's rounding for division, scale-aware comparison, mixed-
   type promotion (INT + DECIMAL), CAST round-trips through string and
-  numeric, plus `ABS` / `FLOOR` / `CEIL` / `ROUND` (banker's rounding)
+  numeric, plus `ABS` / `FLOOR` / `CEIL` / `ROUND` (half away from zero)
   on the column scale. Per-operator result-type promotion follows
   SQL Server / Substrait rules via `DecimalTypeRules` (precision grows
   by 1 on add/sub for carry, scales add on multiply, scale extends on
-  divide; clamped to 38 with scale-borrowing). SUM / AVG accumulators
+  divide; clamped to 38 with scale-borrowing). The common type of two
+  DECIMALs (a comparison, `CASE`, `COALESCE`, `UNION`, `IN`, a join key) has
+  the larger scale and room for the larger integer part, so it holds both
+  (`DECIMAL(5,2)` and `DECIMAL(4,3)` make `DECIMAL(6,3)`, as in Calcite); past
+  38 digits it is `DECIMAL(38, s)` with the larger scale, and a value whose
+  integer part doesn't fit fails the step. An integer beside a `DECIMAL(p,s)`
+  makes a `DECIMAL(38,s)`. SUM / AVG accumulators
   are widened to `Int256` so per-row mantissa × weight cannot silently
   wrap; output is narrowed to `Decimal128` with an explicit overflow
   check. The remaining hard upper bound is ~10^38 at the result column
@@ -901,16 +936,22 @@ reflect that shape, not a backlog.
   column declared `LATENESS d` in `CREATE TABLE` is lifted to
   `ScanPlan.ColumnLateness`; `MonotonicityAnalyzer`
   (`DbspNet.Sql/Plan/MonotonicityAnalyzer.cs`) propagates monotonicity through
-  filters / projections / equi-joins / group keys / set ops — including monotone
-  scalar functions (`date_trunc`, `dateadd`) and forward-shift arithmetic
-  (`ts + interval`), carrying a frontier transform so a `date_trunc` group key is
-  GC'd against the truncated bound; a per-column
+  filters / projections / equi-joins (a join key, an outer join's preserved
+  key included, is bounded by both sides' frontiers, as is the match key of a
+  semi-join, anti-join or correlated scalar subquery) / the partition key and
+  some order keys of a window / group keys / set ops —
+  including monotone scalar functions (`date_trunc`, `dateadd`) and
+  forward-shift arithmetic (`ts + interval`), carrying a frontier transform so a
+  `date_trunc` group key is GC'd against the truncated bound; a per-column
   `LatenessOperator` drops late rows at the input and advertises a
   `max_seen − d` frontier; and the keyed stateful operators
   (`IncrementalAggregateOp`, inner / `LEFT` / `RIGHT` join, `DistinctOp`, and
   their spine siblings) garbage-collect sub-frontier trace state. GC reduces
   state, never output. The frontier source is persisted across snapshot. See
   ARCHITECTURE.md *LATENESS / bounded-history trace GC* and `README.md`.
+  Not bounded: a `GROUP BY` on a `LATENESS` column above a `LEAD`, an
+  uncorrelated scalar subquery, or a temporal filter with no disappear bound on
+  that column. Rows of an old key still change there.
   Deferred follow-ons: duration-literal sugar (`'1' HOUR`) and a first-class
   `INTERVAL` type (the bound is written today as a plain integer in native
   units); GC on the typed-row fast path (`LATENESS` forces the structural
@@ -984,7 +1025,17 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
   structural `AstEqual`), and `PlanToCircuit` / `BatchPlanEvaluator` rekey by
   running compiled key delegates. A monotone key (e.g. `CAST(ts AS DATE)`) picks
   up a temporal filter's day-space GC frontier directly — no derived-table
-  workaround.
+  workaround. An integer literal is a position in the select list, counted after
+  a star is expanded (`SELECT k, COUNT(*) FROM t GROUP BY 1` groups by `k`), as
+  in PostgreSQL and Calcite; one past the list, or naming an aggregate, is
+  refused. As in `ORDER BY`, any other expression (`-1`, `1 + 0`) is a key;
+  under `SqlDialect.DuckDb`, `-1` is a position out of range.
+  A position naming a select item with a subquery (scalar, `EXISTS`, `IN`) groups
+  by the item's value, evaluated for each row before the grouping, whatever
+  columns it reads: `GROUP BY 1` under
+  `SELECT k + (SELECT MAX(k) FROM t), COUNT(*) FROM t`. A select item that
+  repeats, spelled out, a key with a subquery is not recognized as the key
+  (design-decorrelation.md, "Where a scalar subquery may stand").
 - ~~Outer joins require an equi-key~~ — **lifted.** `LEFT` / `RIGHT` / `FULL`
   joins accept a non-equi residual and need no equi-key at all (see the
   `[DONE]` outer-join entry under SQL surface → Query constructs).
@@ -1001,10 +1052,17 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
   `MD5` (32-char lowercase hex over the UTF-8 bytes, PG/Spark-compatible) and
   `CONCAT_WS(sep, …)` (separator-join skipping NULL values; NULL sep → NULL)
   are structural-only.
-  `LN`/`LOG`/`EXP` cast the operand to DOUBLE in the resolver; the
+  `LN`/`LOG`/`EXP` cast the operand to DOUBLE in the resolver, and so do
+  `POWER` and `SQRT` a DECIMAL operand; the
   multi-arg string functions and the temporal functions fall back from the
   typed-row fast path to the structural compile (matching temporal
   arithmetic / comparison behaviour).
+  `ROUND(x, n)` rounds half away from zero to any number of digits `n`, negative
+  ones too (`ROUND(1234.5, -2)` is 1200); a DOUBLE or REAL with no digit that far
+  is its own value, and a DECIMAL rounded past 38 digits is 0. A BIGINT `n` past
+  INTEGER fails the step, as Feldera's cast of it does, and a NULL `n` gives NULL.
+  An integer `x` is returned as it is, whatever `n` is, as in Feldera
+  (PostgreSQL and DuckDB round `ROUND(15, -1)` to 20).
   `SIGN` takes its argument's type, as Calcite (`ReturnTypes.ARG0`) and Feldera
   do: -1, 0 or 1 as an INTEGER, BIGINT, REAL, DOUBLE or the argument's
   DECIMAL(p, s), and NaN for NaN (both zeros give 0.0). **Result-type change
@@ -1237,7 +1295,8 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
   TPC-DI temporal-validity `BETWEEN` joins. **Numeric ↔ string** comparison
   coercion (`BIGINT = VARCHAR`) is available as an **opt-in seam**
   (`NumericStringCoercionMode`, default OFF = PostgreSQL-faithful): when enabled,
-  the string operand coerces to the numeric type. Off by default because PG
+  the string operand coerces to the numeric type, in a comparison and in `NULLIF`
+  (which compares as `=` does and returns its first argument as written). Off by default because PG
   *rejects* the pair for a column comparison, but SQL Server / Oracle / MySQL /
   DuckDB / Spark / Calcite (Feldera) all coerce — all three ivm-bench engines do,
   so the benchmark harness turns it on (`dim_account`'s `USING (broker_id)`).

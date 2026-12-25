@@ -27,6 +27,19 @@ public class TrampolineProgramSnapshotTests
         SELECT * FROM w
         """;
 
+    /// <summary>A program that looks nothing up: its rows run through (<c>TrampolineRunOp</c>).</summary>
+    private const string Runs = """
+        WITH TRAMPOLINE w(b, x) BRANCH(b) AS (SELECT 1, x FROM t BRANCH 1: SELECT 0, x + 1 FROM w)
+        SELECT x, COUNT(*) AS n FROM w GROUP BY x
+        """;
+
+    private const string Limited = """
+        WITH TRAMPOLINE (RETURN AT RECURSION LIMIT 2) w(b, n, x) BRANCH(b) AS (
+          SELECT 1, id, x FROM t
+          BRANCH 1: SELECT 0, w.n, f.v FROM w JOIN f ON w.x = f.k UNION ALL SELECT 1, w.n, f.v FROM w JOIN f ON w.x = f.k)
+        SELECT * FROM w
+        """;
+
     /// <summary>A program, what is replaced in it, and by what; each pair of the latter one after the other.</summary>
     public static TheoryData<string, string[]> Changes => new()
     {
@@ -37,6 +50,9 @@ public class TrampolineProgramSnapshotTests
         { TwoBranches, ["BRANCH 2:", "BRANCH 3:"] },
         { TwoBranches, ["FROM t", "FROM t WHERE x <> 5"] },
         { TwoBranches, ["FROM t", "FROM t WHERE CAST(x AS VARCHAR) <> '5'", "'5'", "'6'"] },
+        { Runs, ["x + 1", "x + 2"] },
+        { Limited, ["LIMIT 2", "LIMIT 3"] },
+        { Limited, ["RETURN AT", "ERROR AT", "LIMIT 2", "LIMIT 20"] },
     };
 
     [Theory]
@@ -58,6 +74,23 @@ public class TrampolineProgramSnapshotTests
         }
     }
 
+    /// <summary>What stands in front of the trampoline is of the program too: a view it reads, and one beside it.</summary>
+    [Theory]
+    [InlineData("x + 0 AS x", "x + 1 AS x")]
+    [InlineData("WHERE y > 0", "WHERE y > 1")]
+    [InlineData("CREATE VIEW o AS SELECT k FROM f", "CREATE VIEW o AS SELECT v AS k FROM f")]
+    public async Task OfAnotherView_IsRefused(string before, string after)
+    {
+        string[] views = ["CREATE VIEW u AS SELECT id, x + 0 AS x, y FROM t WHERE y > 0", "CREATE VIEW o AS SELECT k FROM f", TwoBranches.Replace("FROM t", "FROM u", StringComparison.Ordinal)];
+        string[] changed = [.. views.Select(v => v.Replace(before, after, StringComparison.Ordinal))];
+        Assert.NotEqual(views, changed);
+        var files = await SavedAsync(views[2], shares: true, views[..2]);
+        await Snapshot.ReadAsync(Compile(views[2], shares: true, views[..2]).Circuit, files);
+        var refused = await Assert.ThrowsAsync<InvalidDataException>(
+            () => Snapshot.ReadAsync(Compile(changed[2], shares: true, changed[..2]).Circuit, files).AsTask());
+        Assert.Contains("fingerprint", refused.Message, StringComparison.Ordinal);
+    }
+
     /// <summary>The same program is the same if its tables have other names in it, and goes on from what it held.</summary>
     [Fact]
     public async Task ByOtherNames_IsTaken()
@@ -76,16 +109,20 @@ public class TrampolineProgramSnapshotTests
         }
     }
 
-    private static CompiledProgram Compile(string query, bool shares) => SqlProgram.Compile(
-        [.. TrampolineHarness.Tables, "CREATE VIEW v AS " + query],
-        new HashSet<string>(["v"]),
+    private static CompiledProgram Compile(string query, bool shares, params string[] views) => SqlProgram.Compile(
+        [.. TrampolineHarness.Tables, .. views, "CREATE VIEW v AS " + query],
+        new HashSet<string>(views.Length == 0 ? ["v"] : ["v", "o"]),
         ArrowSqlSnapshotCodecs.Instance,
         new CompileOptions { TrampolineSharesLookups = shares });
 
-    private static async Task<InMemoryTableFileSystem> SavedAsync(string query, bool shares)
+    private static async Task<InMemoryTableFileSystem> SavedAsync(string query, bool shares, params string[] views)
     {
-        var program = Compile(query, shares);
-        program.Table("f").Insert([1, 10]);
+        var program = Compile(query, shares, views);
+        if (program.Inputs.ContainsKey("f"))
+        {
+            program.Table("f").Insert([1, 10]);
+        }
+
         foreach (var id in Enumerable.Range(0, 3))
         {
             program.Table("t").Insert([id, 1, 2]);

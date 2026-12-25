@@ -242,6 +242,9 @@ public class DuckDbDivisionTests
     [InlineData("e + NULL", "NULL")]
     [InlineData("NULL * d", "NULL")]
     [InlineData("NULL - 2.5", "NULL")]
+
+    // A product keeps the sum of the scales past 38 digits, also where an operand's width is DbspNet's.
+    [InlineData("ABS(1.5) * CAST(d AS DECIMAL(38,10))", "DECIMAL(38,11)")]
     public void Types_AreDuckDbs(string expression, string type) => Assert.Equal(type, TypeOf(expression));
 
     // ---- values ----
@@ -459,6 +462,21 @@ public class DuckDbDivisionTests
             [Ddl, "CREATE VIEW v AS SELECT x FROM (VALUES (0.5), (CAST(NULL AS DECIMAL(38,0)))) AS r(x)"],
             new HashSet<string>(["v"]), dialect: SqlDialect.DuckDb).Views.Single(v => v.ViewName == "v").Query;
         Assert.Equal("DECIMAL(38,0)", values.Schema[0].Type.Name);
+    }
+
+    /// <summary>A DECIMAL and an integer compare in DuckDB's common type, an INTEGER of 10 digits, a BIGINT of 19 and a
+    /// HUGEINT of 38 (<c>DecimalSizeCheck</c>), the DECIMAL's own where it has the digits.</summary>
+    [Theory]
+    [InlineData("e = i", "DECIMAL(12,2)")]
+    [InlineData("i < e", "DECIMAL(12,2)")]
+    [InlineData("d = i", "DECIMAL(18,3)")]
+    [InlineData("e = b", "DECIMAL(21,2)")]
+    [InlineData("e = h", "DECIMAL(38,2)")]
+    public void AComparisonOfADecimalAndAnInteger_IsInDuckDbsType(string expression, string type)
+    {
+        var project = Assert.IsType<ProjectPlan>(Plan($"SELECT {expression} AS x FROM t"));
+        var comparison = Assert.IsType<ResolvedBinary>(project.Projections[0].Expression);
+        Assert.Equal([type, type], new[] { comparison.Left.Type.Name, comparison.Right.Type.Name });
     }
 
     /// <summary>The other dialects keep the larger scale (SQL Server's rule): <c>COALESCE</c> of a <c>DECIMAL(38,0)</c> and

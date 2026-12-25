@@ -228,6 +228,85 @@ a small change, but it falls back to serial for batch-1 today because (a) whole-
 `ProgramRunner`, LEFT/semi-join coverage, and a story for the 5 global-rank views (gather-on-one-worker /
 mixed regions) or accept they cap the single-circuit approach.
 
+### 9.6 Scalar subqueries and EXCEPT (2026-12-24, #115 step 1)
+
+A scalar subquery used to keep its whole program serial, and with it every construct that lowers to
+one: IN and EXISTS outside a top-level AND, NOT IN over nullable operands, an uncorrelated EXISTS.
+
+| node | at W > 1 | output partition | re-shard |
+|---|---|---|---|
+| `ScalarSubqueryJoinPlan` | the subquery's row is broadcast, the outer rows stay | the outer side's | left: as the outer side claims (`BroadcastLeftPlacement`, #145); right: replicated |
+| `CorrelatedScalarSubqueryJoinPlan` | a keyed LEFT JOIN: the whole outer side, NULL keys included, and the subquery both go by the key tuple | the key columns, when each key is a bare outer column | both traces by the key |
+| `DifferencePlan` (EXCEPT) | nothing exchanged: the difference is linear | none | stateless |
+
+The subquery side of the correlated join is exchanged even though its aggregate groups by the same
+keys. The aggregate skips its own exchange when its input is already partitioned on some of them, and
+then its groups are not where the key tuple hashes to (`c_elided` in the tests). Only a recursive CTE,
+a non-hashable key and the join types with no parallel form still force the serial program.
+A checkpoint written by the serial fallback records one worker and keeps running serially.
+Tests: `ParallelOuterSemiJoinTests`, `ReshardBroadcastJoinTests`, `InputContractTests`.
+
+#### Measured (2026-12-24, M4 Pro 10P+4E, native macOS, Server GC, DATAS off)
+
+`dotnet run --project src/DbspNet.Benchmarks -c Release -- scalarpar scale`, with
+`DOTNET_GCDynamicAdaptationMode=0 DOTNET_TC_CallCountingDelayMs=0`. Speedup of the step over the serial
+program each shape used to fall back to; 1M rows per table (100k outer rows for "one row per group"); a tick's
+size is the rows it changes over both tables. Bulk is the median of 5 runs, a tick the median over runs of the
+mean tick (3 runs for the two shapes with no 10-row column). Every arm's final view was identical, and W=1
+matched serial to within a few percent, bar one noisy EXCEPT bulk (0.91×).
+
+| program | serial bulk | bulk W=4 / 8 / 12 | 10-row tick W=4 / 12 | 1k-row tick W=4 / 12 | 10k-row tick W=4 / 12 |
+|---|--:|--:|--:|--:|--:|
+| correlated, 5 rows per group | 1878 ms | 3.1 / 5.3 / 6.2× | 1.2 / 0.23× | 2.0 / 1.7× | 3.0 / 2.9× |
+| correlated, one row per group | 1618 ms | 2.4 / 4.2 / 4.7× | 0.96 / 0.13× | 2.0 / 2.0× | 2.7 / 3.3× |
+| uncorrelated, value never moves | 340 ms | 3.1 / 5.3 / 4.6× | 0.49 / 0.04× | 1.4 / 1.1× | 2.2 / 2.4× |
+| uncorrelated, value moves each tick | 386 ms | 2.3 / 2.9 / 2.6× | – | – | 3.4 / 5.3× |
+| NOT IN, nullable | 1182 ms | 2.6 / 4.9 / 5.4× | – | – | 2.8 / 4.0× |
+| EXCEPT | 1394 ms | 2.4 / 3.5 / 3.9× | 0.78 / 0.10× | 1.9 / 1.5× | 2.2 / 2.4× |
+
+- **Tiny ticks lose at high W.** A 10-row tick costs 280–370 µs at W=12 whatever the query (10–83 µs serial):
+  that is coordination, not rows. W=4 is best or close to it up to 1,000 rows a tick.
+- **Some small ticks rewrite the whole outer side.** A 100-row tick that moves an uncorrelated scalar takes
+  0.94 s serial and 0.18 s at W=12; NOT IN over nullable operands takes 1.8 s and 0.47 s, more than its bulk
+  load, and its profile points to the hidden counts, which move on most ticks. Both come from the lowering, not
+  from the parallel compile.
+  *Fixed for NOT IN (2026-12-24).* The subquery's row count was joined to every outer row, so a tick that moved
+  it by one re-emitted about 2M rows to change 40–49 view rows. The hidden counts of `IN`, `NOT IN` and `EXISTS`
+  are now joined as their sign (`Resolver.SignOfCount`): only a count reaching or leaving zero rewrites the outer
+  side. The mean 100-row tick went from 1.8 s to 0.18 ms serial and from 0.47 s to 0.7 ms at W=12; a 10k-row
+  tick is 9.7 ms and 3.9 ms. Bulk is unchanged. The table above is from before the fix, and the moving scalar
+  still rewrites the outer side.
+  *Fixed for a scalar compared with no outer column (2026-12-24, #165 option 3).* The predicate of
+  `WHERE (SELECT SUM(i.qty) FROM i) > 0` now runs in the subquery, and its boolean is joined
+  (`ScalarPredicatePushdown`, which lists what may move). `scalarpar scale uncorr_cmp,corr_cmp`, two sessions of 3
+  runs per build, mean tick before → after:
+
+  | program | 100 rows, serial | 100 rows, W=12 | 10k rows, serial | 10k rows, W=12 |
+  |---|--:|--:|--:|--:|
+  | `WHERE (SELECT SUM(…)) > 0` | 311 → 0.14 ms | 40 → 0.45 ms | 321 → 4.3 ms | 46 → 2.2 ms |
+  | correlated `(SELECT SUM(…)) > 1000` in SELECT | 0.37 → 0.23 ms | 0.43 → 0.40 ms | 31 → 16.6 ms | 5.9 → 4.4 ms |
+
+  Serial bulk is unchanged. At W=12 the first program's bulk step read 143 → 179 ms, because one 32 ms collection
+  falls inside it that did not before; it allocates 4% less. A scalar compared with an outer column
+  (`amt > (SELECT …)`) or selected still rewrites the outer side.
+- Bulk is the step alone. The benchmark pushes rows on the driver, which costs ~110 ms more at W>1 for 1M rows
+  a table; the column push that connectors use is not measured. GC-sensitive numbers are not confirmed on Linux.
+
+**The correlated join's subquery-side exchange is not worth skipping.** When the subquery's aggregate exchanged
+on exactly the join's key tuple, every group is already where the join wants it. `scalarpar skip` checks that,
+and replaces the exchange in the built circuit with one that indexes the rows in place:
+
+| step time saved, W=4 / 8 / 12 | bulk | 10-row tick | 100-row tick | 1k-row tick | 10k-row tick |
+|---|--:|--:|--:|--:|--:|
+| correlated, 5 rows per group | 1 / 2 / 3% | 5 / 10 / 13% | 1 / 5 / 9% | 0 / 1 / 2% | 0 / 1 / 1% |
+| correlated, one row per group | 4 / 2 / 3% | 6 / 8 / 17% | 2 / 8 / 14% | 1 / 3 / 5% | 1 / −2 / 3% |
+| EXCEPT, both inputs of its matching join | 7 / 6 / 6% | 6 / 6 / 18% | 7 / 14 / 21% | 3 / 7 / 9% | 2 / 2 / 1% |
+
+The exchange's own work is 2.4% of the bulk step's with 5 rows per group and 15–16% with one, but most of it is
+the index the join needs anyway. The larger savings are on tiny ticks at high W, where fewer workers wins by
+more. Not built. A skip would need the subquery stream's `PartitionInfo` to name the correlation columns in key
+order with the same types; `c_elided` would not match and would keep its exchange.
+
 ## 10. Per-batch state persistence (2026-07-21)
 
 §9.5 left the program path **stateless across batches**: `DeployAsync` compiled with
@@ -595,12 +674,13 @@ a GROUP BY, join key, DISTINCT or partition over one was a blocker.
   A checkpoint of it restores and continues equal, and a program without nested columns keeps the fingerprint.
   `StablePartitionHashTests` pins the nested hash and checks its consistency with equality.
   `NestedPayloadSnapshotTests` (2026-12-21) pins the fingerprint of seven programs whose LIST and STRUCT values are
-  no key, checks that five with a nested key record the nested one, and restores a snapshot written by a6c4eb4 (the
+  no key, and checks that five with a nested key record the nested one. A snapshot written by a6c4eb4 (the
   build before nested values could be hashed; `tests/parallel-fixtures/nested-payload-a6c4eb4`, bytes, never
-  edited) of a program with lists and structs as aggregates, projections, a view's struct and a join's payload, at
-  its two workers and re-sharded to three, continuing as an uninterrupted serial run. The same program's snapshot
+  edited) of a program with lists and structs as aggregates, projections, a view's struct and a join's payload
+  restored at its two workers and re-sharded to three, and so did the same program's snapshot
   written by 55fc1c3 (`tests/parallel-fixtures/nested-payload-55fc1c3`, recorded -130195167, the nested
-  fingerprint) restores and re-shards the same way under the compatibility rule.
+  fingerprint) under the compatibility rule. Since manifest 9 (docs/persistence.md) both are refused, as every
+  snapshot of an older build is, and the test holds that.
 
 ### 11.3 A failed step raises the serial error
 

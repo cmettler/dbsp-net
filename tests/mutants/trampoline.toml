@@ -141,8 +141,8 @@ expect  = "killed"
 [[mutant]]
 id      = "lookup-count-of-a-not-in-in-the-way"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = '(subquery is ProjectPlan { Input: AggregatePlan } asked ? asked.Input : subquery)'
-replace = 'subquery'
+find    = "subquery is ProjectPlan { Input: AggregatePlan { Aggregates: [{ Kind: AggregateKind.CountStar }] } };"
+replace = "subquery is AggregatePlan { Aggregates: [{ Kind: AggregateKind.CountStar }] };"
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineLookupPbtTests.AnAverage"
 expect  = "killed"
 
@@ -195,14 +195,6 @@ file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Dispatch.cs"
 find    = 'if (ctx.Phase is not null && LookupOf('
 replace = 'if (ctx.Phase is not null && chain.Stages.Count == 0 && LookupOf('
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.AChange_GoesRoundForThoseWhoSeeIt"
-expect  = "killed"
-
-[[mutant]]
-id      = "lookup-counts-every-row"
-file    = "src/DbspNet.Sql/Plan/Resolver.Trampoline.cs"
-find    = 'if (!_inTrampolineBranch)'
-replace = 'if (_inTrampolineBranch || !_inTrampolineBranch)'
-tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineLookupPbtTests.WhatStaysTheSame"
 expect  = "killed"
 
 # Small ticks on one thread. (Not listed: what would leave workers waiting for each other for ever.)
@@ -608,7 +600,7 @@ find    = '''
 replace = '''
         var nullKeyRight = plan.AllowNullKeys ? null : builder.Filter(right, row => !HasNoNullKey(row, rightIndices));
         var validKeyLeft = leftIndices.Length == 0 ? left :'''
-tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.CorrelatedCtesDuckDbTests"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarSubqueryTests.ARightJoin"
 expect  = "killed"
 
 [[mutant]]
@@ -817,10 +809,11 @@ expect  = "killed"
 
 [[mutant]]
 id      = "shared-lookup-cte-optimized-twice"
-file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
-find    = 'cte.IsOptimized ? cte.Plan :'
-replace = 'cte.IsOptimized && cte.Plan is ScanPlan ? cte.Plan :'
-tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "return cte.IsOptimized ? cte.Plan : OptimizeCteBody(cte.Plan);"
+replace = "return cte.IsOptimized && cte.Plan is ScanPlan ? cte.Plan : OptimizeCteBody(cte.Plan);"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.ManyLookupsInARow"
+timeout = 120 # it takes twice as long with every lookup
 expect  = "killed"
 
 # One pass for all who read it: each its rows, with all of its own steps,
@@ -927,39 +920,6 @@ file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.HotKey.cs"
 find    = 'if (ctx.Readers is not null && left is UnionAllPlan union)'
 replace = 'if (ctx.Readers is not null && left is UnionAllPlan { Branches.Count: 0 } union)'
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.AKeyThatMostRowsHave"
-expect  = "killed"
-
-# A checkpoint is of one program (docs/design-trampoline.md, Checkpoints).
-[[mutant]]
-id      = "program-unsaid-in-its-checkpoint"
-file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Trampoline.cs"
-find    = 'options = options with { Program = PlanDigest.Of([.. bodies,'
-replace = 'options = options with { Program = PlanDigest.Of([.. bodies.Take(0),'
-tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.TrampolineProgramSnapshotTests"
-expect  = "killed"
-
-[[mutant]]
-id      = "digest-of-texts-run-together"
-file    = "src/DbspNet.Sql/Compiler/PlanDigest.cs"
-find    = '''$"'{s.Length}:{s}"'''
-replace = '''$"'{s}"'''
-tests   = "FullyQualifiedName~DbspNet.Tests.Sql.PlanDigestTests"
-expect  = "killed"
-
-[[mutant]]
-id      = "digest-of-a-value-without-its-type"
-file    = "src/DbspNet.Sql/Compiler/PlanDigest.cs"
-find    = '''_text.Append(value.GetType().Name).Append(' ').Append(f.ToString('''
-replace = '''_text.Append(' ').Append(f.ToString('''
-tests   = "FullyQualifiedName~DbspNet.Tests.Sql.PlanDigestTests"
-expect  = "killed"
-
-[[mutant]]
-id      = "digest-of-a-time-to-the-second"
-file    = "src/DbspNet.Sql/Compiler/PlanDigest.cs"
-find    = '{value.GetType().Name} {value:O}'
-replace = '{value.GetType().Name} {value}'
-tests   = "FullyQualifiedName~DbspNet.Tests.Sql.PlanDigestTests"
 expect  = "killed"
 
 # Flummi (docs/design-flummi.md).

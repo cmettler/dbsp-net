@@ -23,9 +23,6 @@ public sealed partial class Resolver
 
     private const string FromName = "$from";
 
-    // Set while a trampoline's branch is resolved.
-    private bool _inTrampolineBranch;
-
     /// <summary>The name in scope of the rows in flight around a branch of the trampoline <paramref name="name"/>.</summary>
     private static string FrontierOf(string name) => "frontier." + name;
 
@@ -128,41 +125,7 @@ public sealed partial class Resolver
             [name] = working,
             [FrontierOf(name)] = frontier,
         };
-        var isInner = _inTrampolineBranch;
-        _inTrampolineBranch = true;
-        try
-        {
-            return new ResolvedBranch(branch.Label, branch.Arrival, branch.Tee, working, frontier, ResolveQuery(branch.Query, scope, outer));
-        }
-        finally
-        {
-            _inTrampolineBranch = isInner;
-        }
-    }
-
-    /// <summary><paramref name="counts"/>, of which only is asked whether the last column, a count, is 0. In a trampoline's
-    /// branch it becomes 0 or 1: there a row that gives something else goes round again, and one more row counted is no such
-    /// change.</summary>
-    private LogicalPlan AskedWhetherAny(LogicalPlan counts)
-    {
-        if (!_inTrampolineBranch)
-        {
-            return counts;
-        }
-
-        var last = counts.Schema.Count - 1;
-        var type = counts.Schema[last].Type;
-        return new ProjectPlan(
-            counts,
-            [.. counts.Schema.Columns.Select((c, i) => new ProjectionItem(
-                i < last
-                    ? new ResolvedColumn(i, c.Type)
-                    : new ResolvedCaseWhen(
-                        [new ResolvedCaseClause(Compare(BinaryOperator.Greater, new ResolvedColumn(i, type), 0), Integer(1, type))],
-                        Integer(0, type),
-                        type),
-                c.Name))],
-            counts.Schema);
+        return new ResolvedBranch(branch.Label, branch.Arrival, branch.Tee, working, frontier, ResolveQuery(branch.Query, scope, outer));
     }
 
     /// <summary>Builds the loop of a trampoline whose queries are resolved.</summary>

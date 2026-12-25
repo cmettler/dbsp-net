@@ -3,6 +3,7 @@
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Collections;
 using DbspNet.Sql.Compiler;
+using DbspNet.Sql.Optimizer;
 using DbspNet.Sql.Parser;
 using DbspNet.Sql.Plan;
 
@@ -357,6 +358,170 @@ public class CorrelatedScalarSubqueryTests
         Assert.Equal(-1, WeightOf(q.Current, 0, 4));
         Assert.Equal(1, WeightOf(q.Current, 4, 5));
         Assert.Equal(2, q.Current.Count);
+    }
+
+    /// <summary>
+    /// The subquery's value is a column joined to every outer row, so it is computed whether or not the
+    /// CASE around it reads it, as documented in docs/skipped.md: a division by a count of zero fails the
+    /// step even for a row the guard excludes, and NULLIF avoids it.
+    /// </summary>
+    [Fact]
+    public void AGuardAroundTheSubquery_DoesNotGuardItsValue_ButNullIfDoes()
+    {
+        static string Sql(string divisor) =>
+            "SELECT e.dst, CASE WHEN e.src = 4 THEN " +
+            $"(SELECT 100 / {divisor} FROM starts s WHERE s.x = e.src) END AS c FROM edges e";
+
+        foreach (var optimize in new[] { false, true })
+        {
+            CompiledQuery Fill(string sql)
+            {
+                var plan = Plan(EdgesAndStarts, sql);
+                var q = PlanToCircuit.Compile(optimize ? PlanOptimizer.Optimize(plan) : plan);
+                q.Table("starts").Insert(4);
+                q.Table("edges").Insert(4, 5);
+                q.Table("edges").Insert(0, 6);   // no start: the guard is false and the count is 0
+                return q;
+            }
+
+            var unguarded = Fill(Sql("COUNT(*)"));
+            Assert.Throws<DivideByZeroException>(() => unguarded.Step());
+
+            var guarded = Fill(Sql("NULLIF(COUNT(*), 0)"));
+            guarded.Step();
+            Assert.Equal(1, WeightOf(guarded.Current, 5, 100L));
+            Assert.Equal(1, WeightOf(guarded.Current, 6, null));
+            Assert.Equal(2, guarded.Current.Count);
+        }
+
+        // The batch oracle agrees.
+        Assert.Throws<DivideByZeroException>(() => Batch(Sql("COUNT(*)"), [4], [(4, 5), (0, 6)]));
+        Assert.Equal(2, Batch(Sql("NULLIF(COUNT(*), 0)"), [4], [(4, 5), (0, 6)]).Count);
+    }
+
+    /// <summary>A bound over the correlation bounds each outer row's matches, in every form a subquery takes
+    /// (docs/design-decorrelation.md: a top-k per value of the domain).</summary>
+    [Theory]
+    [InlineData("SELECT e.dst, (SELECT s.x FROM starts s WHERE s.x = e.src LIMIT 1) AS c FROM edges e", "4|4, 5|4, 6|NULL")]
+    [InlineData("SELECT e.dst, (SELECT s.x FROM starts s WHERE s.x = e.src ORDER BY s.x LIMIT 1) AS c FROM edges e", "4|4, 5|4, 6|NULL")]
+    [InlineData("SELECT e.dst, (SELECT s.x FROM starts s WHERE s.x = e.src ORDER BY s.x + 1 LIMIT 1) AS c FROM edges e", "4|4, 5|4, 6|NULL")]
+    [InlineData("SELECT e.dst, (SELECT COUNT(*) FROM starts s WHERE s.x = e.src LIMIT 1) AS c FROM edges e", "4|2, 5|2, 6|0")]
+    [InlineData("SELECT e.dst, (SELECT s.x FROM starts s WHERE s.x = e.src OFFSET 1) AS c FROM edges e", "4|4, 5|4, 6|NULL")]
+    [InlineData("SELECT e.dst FROM edges e WHERE e.dst > (SELECT s.x FROM starts s WHERE s.x = e.src LIMIT 1)", "5")]
+    [InlineData("SELECT e.dst FROM edges e WHERE e.dst IN (SELECT s.x FROM starts s WHERE s.x = e.src LIMIT 1)", "4")]
+    [InlineData("SELECT e.dst FROM edges e WHERE e.dst NOT IN (SELECT s.x FROM starts s WHERE s.x = e.src LIMIT 1)", "5, 6")]
+    [InlineData("SELECT e.dst FROM edges e WHERE EXISTS (SELECT s.x FROM starts s WHERE s.x = e.src LIMIT 1)", "4, 5")]
+    [InlineData("SELECT e.dst FROM edges e WHERE NOT EXISTS (SELECT s.x FROM starts s WHERE s.x = e.src LIMIT 1)", "6")]
+    [InlineData("SELECT e.dst, EXISTS (SELECT s.x FROM starts s WHERE s.x = e.src LIMIT 1) AS c FROM edges e", "4|True, 5|True, 6|False")]
+    [InlineData("SELECT e.dst, e.dst IN (SELECT s.x FROM starts s WHERE s.x = e.src LIMIT 1) AS c FROM edges e", "4|True, 5|False, 6|False")]
+    [InlineData("SELECT e.dst, (SELECT COUNT(*) FROM (SELECT x FROM starts WHERE x = e.src LIMIT 1) s WHERE s.x = e.src) AS c FROM edges e", "4|1, 5|1, 6|0")]
+    [InlineData("SELECT e.dst, (SELECT COUNT(*) FROM (SELECT x FROM starts WHERE x = e.src LIMIT 1) s) AS c FROM edges e", "4|1, 5|1, 6|0")]
+    [InlineData("SELECT e.dst FROM edges e WHERE e.dst IN (SELECT s.x FROM (SELECT x FROM starts WHERE x = e.src LIMIT 1) s WHERE s.x = e.src)", "4")]
+    [InlineData("SELECT e.dst FROM edges e WHERE EXISTS (SELECT s.x FROM (SELECT x FROM starts WHERE x = e.src LIMIT 1) s WHERE s.x = e.src)", "4, 5")]
+    public void ALimitOverTheCorrelation_IsOfEachOuterRow(string sql, string rows) => AssertRows(sql, [4, 4, 5], rows);
+
+    [Theory]
+    [InlineData("SELECT e.dst, (SELECT COUNT(*) FROM (SELECT x FROM starts ORDER BY x LIMIT 1) s WHERE s.x = e.src) AS c FROM edges e")]
+    [InlineData("SELECT e.dst, (SELECT x FROM starts ORDER BY x LIMIT 1) AS c FROM edges e")]
+    [InlineData("SELECT e.dst, (SELECT MAX(s.x) FROM starts s WHERE s.x = e.src ORDER BY 1) AS c FROM edges e")]
+    public void ALimitThatDoesNotDependOnTheOuterRow_StillWorks(string sql)
+    {
+        var q = Compile(EdgesAndStarts, sql);
+        q.Table("starts").Insert(4);
+        q.Table("starts").Insert(5);
+        q.Table("edges").Insert(4, 5);
+        q.Step();
+        Assert.True(SameRows(q.Current, Batch(sql, [4, 5], [(4, 5)])));
+        Assert.Equal(1, q.Current.Count);
+    }
+
+    /// <summary>The single-row guard shares the subquery it guards, so each nesting level doubles the paths
+    /// to the innermost plan: walked path by path, 30 levels take minutes to resolve.</summary>
+    [Theory]
+    [InlineData("")]
+    [InlineData(" LIMIT 1")]
+    public async Task NestedScalarSubqueries_ResolveInTimeLinearInTheirPlan(string limit)
+    {
+        var sql = "SELECT x FROM starts" + limit;
+        for (var depth = 0; depth < 30; depth++)
+        {
+            sql = $"SELECT ({sql}) + 1 AS x FROM starts{limit}";
+        }
+
+        await Task.Run(() => Plan(EdgesAndStarts, sql)).WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    /// <summary>A derived table reads the outer row too, beside a correlation in the subquery's own WHERE.</summary>
+    [Theory]
+    [InlineData("SELECT e.dst, (SELECT COUNT(*) FROM (SELECT x FROM starts WHERE x = e.src) s WHERE s.x = e.src) AS c FROM edges e", "4|2, 5|2, 6|0")]
+    [InlineData("SELECT e.dst FROM edges e WHERE e.dst IN (SELECT s.x FROM (SELECT x FROM starts WHERE x = e.src) s WHERE s.x = e.src)", "4")]
+    [InlineData("SELECT e.dst FROM edges e WHERE EXISTS (SELECT s.x FROM (SELECT x FROM starts WHERE x = e.src) s WHERE s.x = e.src)", "4, 5")]
+    public void ACorrelationInADerivedTable_ReadsTheOuterRow(string sql, string rows) => AssertRows(sql, [4, 4, 5], rows);
+
+    /// <summary>A window over the correlation is over each outer row's matches.</summary>
+    [Theory]
+    [InlineData("SELECT e.dst, (SELECT MAX(r.x) FROM (SELECT s.x, ROW_NUMBER() OVER (ORDER BY s.x) AS n FROM starts s WHERE s.x = e.src) r WHERE r.n <= 1) AS c FROM edges e", "4|4, 5|4, 6|NULL")]
+    [InlineData("SELECT e.dst, (SELECT SUM(s.x) OVER (PARTITION BY s.x) FROM starts s WHERE s.x = e.src) AS c FROM edges e", "4|4, 5|4, 6|NULL")]
+    [InlineData("SELECT e.dst, (SELECT LAG(s.x) OVER (PARTITION BY s.x ORDER BY s.x) FROM starts s WHERE s.x = e.src) AS c FROM edges e", "4|NULL, 5|NULL, 6|NULL")]
+    [InlineData("SELECT e.dst, (SELECT ROW_NUMBER() OVER (PARTITION BY s.x ORDER BY s.x) FROM starts s WHERE s.x = e.src) AS c FROM edges e", "4|1, 5|1, 6|NULL")]
+    public void ACorrelationUnderAWindow_IsOfEachOuterRow(string sql, string rows) => AssertRows(sql, [4, 5], rows);
+
+    /// <summary>A side of a RIGHT JOIN that reads the outer value is joined by it too, and NULL is a value of it like any
+    /// other: the outer NULL finds the rows that its own side of the join has.</summary>
+    [Fact]
+    public void ARightJoin_WhoseLeftSideReadsTheOuterValue_JoinsNullToNull()
+    {
+        const string Query = "SELECT e.src, (SELECT COUNT(q.s) * 100 + COUNT(*) FROM (SELECT starts.x AS s FROM starts WHERE starts.x < e.src OR e.src IS NULL) AS q "
+            + "RIGHT JOIN starts ON starts.x = q.s) AS n FROM edges e";
+        var q = Compile(EdgesAndStarts, Query);
+        q.Table("starts").Insert(4);
+        q.Table("starts").Insert(5);
+        q.Table("edges").Insert(null, 1);
+        q.Table("edges").Insert(5, 1);
+        q.Step();
+        Assert.Equal(1, WeightOf(q.Current, null, 202L));
+        Assert.Equal(1, WeightOf(q.Current, 5, 102L));
+        Assert.Equal(2, q.Current.Count);
+    }
+
+    /// <summary>The rows of <paramref name="sql"/> over <paramref name="starts"/> and the edges 4 → 4, 4 → 5 and 0 → 6; and
+    /// as starts and edges come and go, those the batch oracle gives.</summary>
+    private static void AssertRows(string sql, int[] starts, string rows)
+    {
+        var q = Compile(EdgesAndStarts, sql);
+        var view = new Dictionary<StructuralRow, long>();
+        void Step()
+        {
+            q.Step();
+            foreach (var (row, weight) in q.Current)
+            {
+                view[row] = view.GetValueOrDefault(row) + weight.Value;
+            }
+        }
+
+        foreach (var s in starts)
+        {
+            q.Table("starts").Insert(s);
+        }
+
+        q.Table("edges").Insert(4, 4);
+        q.Table("edges").Insert(4, 5);
+        q.Table("edges").Insert(0, 6);
+        Step();
+        Assert.All(view.Values, w => Assert.InRange(w, 0, 1));
+        Assert.Equal(rows, string.Join(", ", view.Where(r => r.Value > 0)
+            .Select(r => string.Join("|", r.Key.ToArray().Select(v => v is null ? "NULL" : FormattableString.Invariant($"{v}"))))
+            .Order(StringComparer.Ordinal)));
+
+        // 6's edge gets a start, one start of 4 goes, an edge without a start comes.
+        q.Table("starts").Insert(0);
+        q.Table("starts").Delete(4);
+        q.Table("edges").Insert(7, 0);
+        q.Table("edges").Delete(4, 5);
+        Step();
+        int[] left = [.. starts.Skip(1), 0];
+        var expected = Batch(sql, left, [(4, 4), (0, 6), (7, 0)]);
+        Assert.Equal(expected.ToDictionary(r => r.Key, r => r.Value.Value), view.Where(r => r.Value != 0).ToDictionary());
     }
 
     private static bool SameRows(ZSet<StructuralRow, Z64> a, ZSet<StructuralRow, Z64> b) =>

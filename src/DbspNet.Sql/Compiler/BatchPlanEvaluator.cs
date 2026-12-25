@@ -1425,8 +1425,6 @@ internal static class BatchPlanEvaluator
         return result;
     }
 
-    /// <summary>Collapse a Z-set to set semantics — weight 1 per distinct
-    /// positive-weight row; non-positive-weight rows drop.</summary>
     /// <summary>
     /// A recursive loop by naive iteration from scratch: every relation starts empty; each
     /// iteration evaluates the bodies in order, a body seeing the new values of the relations before
@@ -1482,6 +1480,8 @@ internal static class BatchPlanEvaluator
         return values[plan.Index];
     }
 
+    /// <summary>Collapse a Z-set to set semantics — weight 1 per distinct
+    /// positive-weight row; non-positive-weight rows drop.</summary>
     private static ZSet<StructuralRow, Z64> ToSet(ZSet<StructuralRow, Z64> z)
     {
         if (z.IsEmpty)
@@ -1574,20 +1574,26 @@ internal sealed class BatchEvalContext
 {
     private readonly IReadOnlyDictionary<string, ZSet<StructuralRow, Z64>> _tables;
     private readonly Dictionary<CteRef, ZSet<StructuralRow, Z64>> _ctes;
+    private readonly bool _optimizeCtes;
 
     /// <summary>
     /// Construct a context. The <paramref name="ctes"/> dict is stored by
     /// reference — lazy CTE evaluation in this context memoizes into it, and a
     /// caller may pre-bind entries (e.g. a self-reference) before evaluating.
+    /// With <paramref name="optimizeCtes"/>, each CTE's body is optimized before it is
+    /// evaluated, as the circuit compiler optimizes it: <c>PlanOptimizer.Optimize</c>
+    /// leaves the bodies alone.
     /// </summary>
     public BatchEvalContext(
         IReadOnlyDictionary<string, ZSet<StructuralRow, Z64>> tables,
         Dictionary<CteRef, ZSet<StructuralRow, Z64>> ctes,
         IRowCodec<StructuralRow>? codec = null,
-        long now = long.MinValue)
+        long now = long.MinValue,
+        bool optimizeCtes = false)
     {
         _tables = tables;
         _ctes = ctes;
+        _optimizeCtes = optimizeCtes;
         Codec = codec ?? StructuralRowCodec.Instance;
         Now = now;
     }
@@ -1664,7 +1670,7 @@ internal sealed class BatchEvalContext
     /// are memoized apart: one iteration of a recursive loop.
     /// </summary>
     public BatchEvalContext Child() =>
-        new(_tables, new Dictionary<CteRef, ZSet<StructuralRow, Z64>>(_ctes), Codec, Now) { _loopAggregates = _loopAggregates };
+        new(_tables, new Dictionary<CteRef, ZSet<StructuralRow, Z64>>(_ctes), Codec, Now, _optimizeCtes) { _loopAggregates = _loopAggregates };
 
     public ZSet<StructuralRow, Z64> GetCte(CteRef cte)
     {
@@ -1674,7 +1680,8 @@ internal sealed class BatchEvalContext
         }
 
         // Lazily evaluate this CTE's body (a recursive one as its fixpoint).
-        var result = BatchPlanEvaluator.Evaluate(cte.Plan, this);
+        var body = _optimizeCtes ? DbspNet.Sql.Optimizer.PlanOptimizer.OptimizeCteBody(cte) : cte.Plan;
+        var result = BatchPlanEvaluator.Evaluate(body, this);
         _ctes[cte] = result;
         return result;
     }

@@ -10,14 +10,15 @@ namespace DbspNet.Tests.Persistence;
 
 /// <summary>
 /// A parallel program whose LIST and STRUCT values are no partition key keeps the partition fingerprint every program
-/// had before nested values could be hashed (2026-12-21, docs/design-structural-parallel.md §11.2): its snapshots,
-/// written by older builds, still restore. 964d651 recorded the nested fingerprint for any program with a LIST or STRUCT
-/// column anywhere, so such snapshots were refused. <c>tests/parallel-fixtures/nested-payload-a6c4eb4</c> is a snapshot
+/// had before nested values could be hashed (2026-12-21, docs/design-structural-parallel.md §11.2). 964d651 recorded the
+/// nested fingerprint for any program with a LIST or STRUCT
+/// column anywhere. Two snapshots of older builds restored until manifest 9, which records the build that wrote a
+/// snapshot (docs/persistence.md, "Format compatibility"); they are refused since, whatever their fingerprint.
+/// <c>tests/parallel-fixtures/nested-payload-a6c4eb4</c> is a snapshot
 /// of <see cref="Sql"/> at <see cref="Workers"/> workers after <see cref="Before"/> ticks, written by a6c4eb4 (the
 /// commit before 964d651) from this recipe: NEVER CHANGE THE RECIPE, the bytes were written from it.
 /// <c>tests/parallel-fixtures/nested-payload-55fc1c3</c> is the same snapshot written by 55fc1c3, which recorded the
-/// nested fingerprint for it (<see cref="OlderNestedFingerprint"/>); it restores by the compatibility rule
-/// (<see cref="ParallelSnapshotManifest.PlacedAlike"/>, docs/design-structural-parallel.md §11.2).
+/// nested fingerprint for it (<see cref="OlderNestedFingerprint"/>).
 /// </summary>
 public class NestedPayloadSnapshotTests
 {
@@ -103,54 +104,35 @@ public class NestedPayloadSnapshotTests
         return p!;
     }
 
-    /// <summary>The snapshot a6c4eb4 wrote (the flat fingerprint) and the one 55fc1c3 wrote (the nested one, for a
-    /// program whose rows those builds placed by flat keys) restore, at their worker count and re-sharded to three, and
-    /// the program continues as an uninterrupted serial run.</summary>
+    /// <summary>The snapshot a6c4eb4 wrote (the flat fingerprint) and the one 55fc1c3 wrote (the nested one) are refused,
+    /// at their worker count and re-sharded to three, and nothing in the directory changes.</summary>
     [Theory]
     [InlineData("a6c4eb4", FlatFingerprint, Workers)]
     [InlineData("a6c4eb4", FlatFingerprint, 3)]
     [InlineData("55fc1c3", OlderNestedFingerprint, Workers)]
     [InlineData("55fc1c3", OlderNestedFingerprint, 3)]
-    public async Task ASnapshotOfAnOlderBuild_WithNestedPayloads_RestoresAndContinues(string build, int recorded, int workers)
+    public async Task ASnapshotOfAnOlderBuild_IsRefused(string build, int recorded, int workers)
     {
         var copy = Path.Combine(Path.GetTempPath(), "dbspnet-nested-payload-" + Guid.NewGuid().ToString("N"));
         try
         {
             CopyDirectory(Fixture(build), copy);
+            var before = Contents(copy);
             var fs = new LocalTableFileSystem(copy);
             Assert.Equal(recorded, (await ParallelSnapshotManifest.ReadAsync(fs, "snap-3/" + ParallelSnapshot.ParallelManifestFile)).PartitionHash);
-            var serial = SqlProgram.Compile(Sql, Outputs, dialect: SqlDialect.DuckDb);
-            for (var t = 0; t < Before; t++)
-            {
-                serial.Table("t").Push(Tick(t));
-                serial.Step();
-            }
-
             using var restored = CompileParallel(Sql, Outputs, workers);
             Assert.Equal(FlatFingerprint, restored.Circuit.PartitionFingerprint);
-            if (workers != Workers)
+            var e = await Assert.ThrowsAsync<InvalidDataException>(async () =>
             {
-                Assert.Equal(Workers, await ParallelReshard.RewriteAsync(fs, restored));
-            }
-
-            await ParallelSnapshot.ReadAsync(restored.Circuit, fs);
-            for (var tick = Before - 1; tick < Total; tick++)
-            {
-                if (tick >= Before)
+                if (workers != Workers)
                 {
-                    serial.Table("t").Push(Tick(tick));
-                    restored.Table("t").Push(Tick(tick));
-                    serial.Step();
-                    restored.Step();
+                    await ParallelReshard.RewriteAsync(fs, restored);
                 }
 
-                foreach (var view in Views)
-                {
-                    Assert.True(
-                        serial.Outputs[view].CurrentView.Equals(restored.Outputs[view].CurrentView),
-                        $"{view} after tick {tick}: serial {serial.Outputs[view].CurrentView.Count} rows, restored {restored.Outputs[view].CurrentView.Count}");
-                }
-            }
+                await ParallelSnapshot.ReadAsync(restored.Circuit, fs);
+            });
+            Assert.Contains("snapshot schema version 8 not supported (this build expects 9)", e.Message, StringComparison.Ordinal);
+            Assert.Equal(before, Contents(copy));
         }
         finally
         {
@@ -159,6 +141,12 @@ public class NestedPayloadSnapshotTests
                 Directory.Delete(copy, recursive: true);
             }
         }
+
+        static string[] Contents(string root) =>
+        [
+            .. Directory.GetFiles(root, "*", SearchOption.AllDirectories).Order(StringComparer.Ordinal)
+                .Select(f => Path.GetRelativePath(root, f) + " " + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(f)))),
+        ];
     }
 
     /// <summary>LIST and STRUCT values that no partition hash reads: the fingerprint of every program before.</summary>

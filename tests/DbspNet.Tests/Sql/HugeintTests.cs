@@ -423,6 +423,14 @@ public class HugeintTests
         Assert.Equal(message, e.Message);
     }
 
+    /// <summary>In arithmetic with a DECIMAL a HUGEINT has 38 digits, in the dialects that take SQL Server's widths too
+    /// (DuckDB's own type is the same <c>DECIMAL(38,2)</c>).</summary>
+    [Theory]
+    [InlineData(SqlDialect.DuckDb)]
+    [InlineData(SqlDialect.Default)]
+    public void WithADecimal_ItHas38Digits(SqlDialect dialect) =>
+        Assert.Equal("DECIMAL(38,2)", TypeOf("CAST(1 AS HUGEINT) + CAST(1 AS DECIMAL(4,2))", dialect));
+
     [Theory]
     [InlineData("CAST(CAST(1234 AS HUGEINT) AS DECIMAL(5,2))")]
     [InlineData("CAST(CAST(40000 AS HUGEINT) AS SMALLINT)")]

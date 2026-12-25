@@ -16,10 +16,10 @@ namespace DbspNet.Tests.EndToEnd;
 /// A WHERE over an outer join, against DuckDB 2.0.1 (2026-12-20; docs/skipped.md, the logical-plan optimizer): after
 /// every step of random multiset inserts and deletes into two tables, every compile path (the plan as written,
 /// typed, structural and spine; the optimized plan; a serial and a parallel program, which optimize) and the
-/// batch oracle equal DuckDB's rows. A conjunct on a NULL-padded side must stay above the join: below it, it
-/// keeps the side's rows from matching, and the join pads them instead of dropping them. The values are few and
-/// often NULL, so rows match, miss and pad. The same, under DuckDB's dialect, for <c>JOIN … USING</c>'s columns and
-/// their order (2026-12-21).
+/// batch oracle equal DuckDB's rows. A conjunct on a side the join fills with NULLs must stay above it: below
+/// it, it removes that side's rows, and the OTHER side's rows that matched them are padded and returned
+/// instead of dropped. The values are few and often NULL, so rows match, miss and pad. The same, under DuckDB's
+/// dialect, for <c>JOIN … USING</c>'s columns and their order (2026-12-21).
 /// </summary>
 [Trait("Category", OracleDepth.Category)]
 public class OuterJoinFiltersDuckDbTests

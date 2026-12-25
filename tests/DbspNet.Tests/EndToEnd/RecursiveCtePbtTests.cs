@@ -106,6 +106,78 @@ public class RecursiveCtePbtTests
         }, iter: 2000);
     }
 
+    /// <summary>
+    /// Inputs that hold a row more than once: a step may raise or lower a row's count without changing whether it is
+    /// there, and by two as well as by one. The recursion is over the rows that are there.
+    /// </summary>
+    [Theory]
+    [InlineData(TraceFamily.Flat, false)]
+    [InlineData(TraceFamily.Spine, true)]
+    public void TransitiveClosure_OverMultisets_RandomWeightChanges_EqualsBatchEachTick(TraceFamily traceFamily, bool optimized)
+    {
+        const string Query =
+            "WITH RECURSIVE r AS (SELECT src, dst FROM edges UNION ALL SELECT r.src, h.dst FROM r JOIN hops h ON r.dst = h.src) SELECT src, dst FROM r";
+        string[] tables = ["edges", "hops"];
+        var genOp = Gen.Select(Gen.Int[0, 1], Gen.Int[0, 3], Gen.Int[0, 3], Gen.OneOfConst(-2, -1, 1, 2));
+        genOp.Array[0, 8].Array[1, 8].Sample(plan =>
+        {
+            var resolver = new Resolver(new Catalog());
+            foreach (var table in tables)
+            {
+                resolver.Resolve(Parser.ParseStatement($"CREATE TABLE {table} (src INT NOT NULL, dst INT NOT NULL)"));
+            }
+
+            var resolved = ((SelectPlan)resolver.Resolve(Parser.ParseStatement(Query))).Query;
+            var q = PlanToCircuit.Compile(
+                optimized ? PlanOptimizer.Optimize(resolved) : resolved, snapshotCodecs: null, new CompileOptions { TraceFamily = traceFamily });
+            var counts = new[] { new Dictionary<(int Src, int Dst), int>(), new Dictionary<(int Src, int Dst), int>() };
+            var accumulated = new Dictionary<(int, int), long>();
+            foreach (var tick in plan)
+            {
+                foreach (var (input, src, dst, change) in tick)
+                {
+                    var held = counts[input].GetValueOrDefault((src, dst));
+                    var next = Math.Clamp(held + change, 0, 3);
+                    counts[input][(src, dst)] = next;
+                    for (var i = held; i != next; i += Math.Sign(next - held))
+                    {
+                        if (next > held)
+                        {
+                            q.Table(tables[input]).Insert(src, dst);
+                        }
+                        else
+                        {
+                            q.Table(tables[input]).Delete(src, dst);
+                        }
+                    }
+                }
+
+                q.Step();
+                foreach (var (row, w) in q.Current)
+                {
+                    var key = ((int)row[0]!, (int)row[1]!);
+                    accumulated[key] = accumulated.GetValueOrDefault(key) + w.Value;
+                }
+
+                var there = counts.Select(c => c.Where(e => e.Value > 0).Select(e => e.Key).ToHashSet()).ToArray();
+                var reached = new HashSet<(int Src, int Dst)>(there[0]);
+                for (var before = -1; before != reached.Count;)
+                {
+                    before = reached.Count;
+                    reached.UnionWith((from r in reached from h in there[1] where r.Dst == h.Src select (r.Src, h.Dst)).ToArray());
+                }
+
+                if (!accumulated.Values.All(v => v is 0 or 1)
+                    || !accumulated.Where(e => e.Value == 1).Select(e => e.Key).ToHashSet().SetEquals(reached))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }, iter: 1000);
+    }
+
     // Recursions whose body reads an occurrence more than once, each with the
     // tables its ticks change. Every one of them is maintained wrongly by a
     // driver that binds all occurrences of a source to the same value: the

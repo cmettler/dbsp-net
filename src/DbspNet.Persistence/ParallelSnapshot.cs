@@ -337,6 +337,8 @@ public static class ParallelSnapshot
             workerManifests[w] = m;
         }
 
+        EngineStamp.LogIfAccepted(workerManifests[0].Stamp, current);
+
         // The replicas are already W-way concurrent, so each one restores its own operators with a
         // SHARE of Snapshot.DefaultRestoreParallelism rather than all of it: the product is what
         // decides how many operator files decode at once, and that is what bounds peak memory
@@ -556,6 +558,7 @@ public sealed record ParallelSnapshotManifest(
             throw;
         }
 
+        json = Migration.MigrationRead.Upgrade(Migration.ManifestFormat.Parallel, CurrentSchemaVersion, json);
         var manifest = JsonSerializer.Deserialize<ParallelSnapshotManifest>(json.Span, JsonOptions)
             ?? throw new InvalidDataException($"parallel snapshot manifest at '{key}' is empty");
 

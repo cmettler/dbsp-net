@@ -116,7 +116,48 @@ public class ParallelOuterSemiJoinTests
         ("values_cross", "SELECT a.k1, a.v, f.n FROM a, (VALUES (1), (2)) f(n)"),
         ("values_union", "SELECT 1 AS k1, 7 AS ts UNION ALL SELECT k1, ts FROM a"),
         ("values_agg", "SELECT f.k, COUNT(a.v) AS n FROM (VALUES (1), (2), (9)) f(k) LEFT JOIN a ON a.k1 = f.k GROUP BY f.k"),
+
+        // Uncorrelated scalar subqueries: the one row is broadcast. MAX is NULL and COUNT 0 over no rows.
+        ("s_max", "SELECT a.k1, a.v, (SELECT MAX(w) FROM b) AS m FROM a"),
+        ("s_where", "SELECT a.k1, a.v FROM a WHERE a.v > (SELECT MIN(w) FROM b)"),
+        ("s_two", "SELECT a.k1, (SELECT COUNT(*) FROM b WHERE b.w > 3) AS n, (SELECT SUM(y) FROM d) AS s FROM a"),
+        ("s_nested", "SELECT a.k1, (SELECT COUNT(*) FROM b WHERE b.w > (SELECT MIN(y) FROM d)) AS n FROM a"),
+        ("s_ex", "SELECT a.k1, a.v FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.w = 3) OR a.v = 5"),
+        // The outer side is grouped, so partitioned, on k1, and the scalar join's output claims that to
+        // the aggregate above, which skips its exchange.
+        ("s_direct", "SELECT x.k1, SUM(x.n) AS n, SUM(x.m) AS m FROM (SELECT g.k1, g.n, (SELECT MAX(w) FROM b) AS m "
+            + "FROM (SELECT k1, COUNT(*) AS n FROM a GROUP BY k1) AS g) AS x GROUP BY x.k1"),
+
+        // Correlated: a keyed LEFT JOIN. An unmatched or NULL key reads the subquery over no rows.
+        ("c_count", "SELECT a.k1, a.v, (SELECT COUNT(*) FROM b WHERE b.k1 = a.k1) AS n FROM a"),
+        ("c_sum2", "SELECT a.k1, a.k2, (SELECT SUM(w) FROM b WHERE b.k1 = a.k1 AND b.k2 = a.k2) AS s FROM a"),
+        ("c_mixed", "SELECT c.x, (SELECT MAX(d.g) FROM d WHERE d.y = c.x) AS m FROM c"),
+        ("c_date", "SELECT e.dt, (SELECT SUM(f.n) FROM f WHERE f.ts = e.dt) AS s FROM e"),
+        ("c_layered", "SELECT a.v, (SELECT COUNT(*) FROM b WHERE b.k1 = a.k1) AS n, (SELECT MAX(w) FROM b WHERE b.k2 = a.k2) AS m FROM a"),
+        // The aggregate above reads the claimed partition; the NULL k1 group would split if it were false.
+        ("c_direct", "SELECT x.k1, COUNT(*) AS c, SUM(x.v) AS v, MIN(x.k2) AS k2, SUM(x.ts) AS ts, SUM(x.n) AS n FROM "
+            + "(SELECT a.k1, a.k2, a.v, a.ts, (SELECT COUNT(*) FROM b WHERE b.k1 = a.k1) AS n FROM a) AS x GROUP BY x.k1"),
+        // The subquery's input is already partitioned on k1, so its GROUP BY (k1, k2) skips its exchange and
+        // leaves the groups placed by k1, not by the join's key tuple: the join has to move them.
+        ("c_elided", "SELECT a.k1, a.k2, (SELECT SUM(t.w) FROM (SELECT k1, MIN(k2) AS k2, SUM(w) AS w FROM b GROUP BY k1) AS t "
+            + "WHERE t.k1 = a.k1 AND t.k2 = a.k2) AS s FROM a"),
+
+        // Hidden counts: IN and EXISTS outside a top-level AND, and NOT IN over nullable operands.
+        ("h_in_or", "SELECT a.k1, a.v FROM a WHERE a.k1 IN (SELECT k1 FROM b) OR a.v > 4"),
+        ("h_exists", "SELECT a.k1, EXISTS (SELECT 1 FROM b WHERE b.k1 = a.k1) AS e FROM a"),
+        ("h_notin", "SELECT a.k1, a.v FROM a WHERE a.k1 NOT IN (SELECT k1 FROM b WHERE b.w = 6 AND b.en = 3 AND b.eff = 1)"),
+        ("h_notin_corr", "SELECT a.k1, a.v FROM a WHERE a.k1 NOT IN (SELECT k1 FROM b WHERE b.k2 = a.k2)"),
+
+        // EXCEPT, and what reads it.
+        ("exc", "SELECT k1, k2 FROM a EXCEPT SELECT k1, k2 FROM b"),
+        ("exc3", "SELECT k1, v FROM a EXCEPT SELECT k1, w FROM b EXCEPT SELECT eff, w FROM b"),
+        ("exc_agg", "SELECT t.k1, COUNT(*) AS n FROM (SELECT k1, k2 FROM a EXCEPT SELECT k1, k2 FROM b) AS t GROUP BY t.k1"),
+        ("exc_dist", "SELECT DISTINCT t.k2 FROM (SELECT k1, k2 FROM a EXCEPT SELECT k1, k2 FROM b) AS t"),
+        ("exc_lj", "SELECT t.k1, t.k2, b.w FROM (SELECT k1, k2 FROM a EXCEPT SELECT k1, k2 FROM b) AS t LEFT JOIN b ON t.k1 = b.k1"),
     ];
+
+    // Constructs whose rows never go negative: an EXCEPT's sides are DISTINCT.
+    private static readonly HashSet<string> NeverNegative = ["exc", "exc3", "exc_dist"];
 
     private static string[] Program(params (string Name, string Sql)[] views) =>
         [.. Tables, .. views.Select(v => $"CREATE VIEW {v.Name} AS {v.Sql}")];
@@ -258,7 +299,7 @@ public class ParallelOuterSemiJoinTests
         // An aggregate emits each group at weight +1 (its COUNT/SUM carry the sign), a set
         // operation its rows, so only the other views must surface a negative row weight.
         var signed = outputs.Where(o => !o.EndsWith("_agg", StringComparison.Ordinal) && !o.EndsWith("_direct", StringComparison.Ordinal)
-            && !o.EndsWith("_set", StringComparison.Ordinal) && o != "top").ToArray();
+            && !o.EndsWith("_set", StringComparison.Ordinal) && o != "top" && !NeverNegative.Contains(o)).ToArray();
         Assert.True(
             sawNegative.IsSupersetOf(signed),
             "some view never held a negative weight: " + string.Join(", ", signed.Except(sawNegative)));

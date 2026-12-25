@@ -934,11 +934,8 @@ public static class ExpressionCompiler
             0 => value,
             64 => Expression.Call(typeof(SqlCasts).GetMethod(nameof(SqlCasts.CheckUbigintBoxed))!,
                 value, Expression.Constant(SqlCasts.UbigintSource(cast.Operand.Type))),
-            _ => cast.DuckDbText
-                ? Expression.Call(typeof(SqlCasts).GetMethod(nameof(SqlCasts.CheckNarrowDuckDbBoxed))!,
-                    value, Expression.Constant(cast.NarrowIntegerBits), Expression.Constant(SqlCasts.UbigintSource(cast.Operand.Type)))
-                : Expression.Call(typeof(SqlCasts).GetMethod(nameof(SqlCasts.CheckNarrowBoxed))!,
-                    value, Expression.Constant(cast.NarrowIntegerBits)),
+            _ => Expression.Call(typeof(SqlCasts).GetMethod(nameof(SqlCasts.CheckNarrowBoxed))!,
+                value, Expression.Constant(cast.NarrowIntegerBits)),
         };
     }
 
@@ -981,7 +978,7 @@ public static class ExpressionCompiler
 
         if (cast.Operand.Type is SqlDecimalType sourceDec)
         {
-            return BuildCastFromDecimal(operand, sourceDec, cast.Type, dstClr);
+            return BuildCastFromDecimal(operand, sourceDec, cast.Type, dstClr, cast.DecimalToFloatByDivision);
         }
 
         if (cast.Type is SqlHugeintType || cast.Operand.Type is SqlHugeintType)
@@ -1272,7 +1269,7 @@ public static class ExpressionCompiler
     /// half away from zero, while floating-point targets preserve the fraction.
     /// </summary>
     private static Expression BuildCastFromDecimal(
-        Expression operand, SqlDecimalType src, SqlType dstType, Type dstClr)
+        Expression operand, SqlDecimalType src, SqlType dstType, Type dstClr, bool byDivision)
     {
         var isNull = Expression.Equal(operand, NullObject);
         var sourceType = Clast.DatabaseDecimal.DecimalType.Numeric(src.Precision, src.Scale);
@@ -1289,14 +1286,12 @@ public static class ExpressionCompiler
         }
         else if (dstClr == typeof(float) || dstClr == typeof(double))
         {
-            // Float targets keep the fractional part: the value nearest the decimal's, rounded once
-            // (DecimalRuntime.ToDouble, ToSingle). Rescaling to scale 0 here would drop the fraction and
-            // make CAST(60.78 AS DOUBLE) = 61; a REAL made through a DOUBLE would round twice.
-            var cast = Expression.Call(
-                typeof(DecimalRuntime).GetMethod(dstClr == typeof(float) ? nameof(DecimalRuntime.ToSingle) : nameof(DecimalRuntime.ToDouble))!,
-                unboxed,
-                Expression.Constant(src.Scale));
-            converted = Expression.Convert(cast, typeof(object));
+            // Float targets keep the fractional part: the value nearest the decimal's
+            // (DecimalRuntime.ToDouble, ToSingle), or under Feldera the mantissa divided by
+            // 10^scale (ToDoubleByDivision). Rescaling to scale 0 here would drop the
+            // fraction and make CAST(60.78 AS DOUBLE) = 61.
+            converted = Expression.Convert(
+                DecimalToFloat(unboxed, src.Scale, dstClr, byDivision), typeof(object));
         }
         else if (dstType is SqlHugeintType)
         {
@@ -1330,6 +1325,25 @@ public static class ExpressionCompiler
         }
 
         return Expression.Condition(isNull, NullObject, converted);
+    }
+
+    /// <summary>A <see cref="Clast.DatabaseDecimal.Values.Decimal128"/> at <paramref name="scale"/> as a DOUBLE
+    /// or REAL (<paramref name="dstClr"/>); both expression compilers build the cast with this.</summary>
+    internal static Expression DecimalToFloat(Expression unboxed, int scale, Type dstClr, bool byDivision)
+    {
+        if (byDivision)
+        {
+            var quotient = Expression.Call(
+                typeof(DecimalRuntime).GetMethod(nameof(DecimalRuntime.ToDoubleByDivision))!,
+                unboxed,
+                Expression.Constant(scale));
+            return dstClr == typeof(float) ? Expression.Convert(quotient, typeof(float)) : quotient;
+        }
+
+        return Expression.Call(
+            typeof(DecimalRuntime).GetMethod(dstClr == typeof(float) ? nameof(DecimalRuntime.ToSingle) : nameof(DecimalRuntime.ToDouble))!,
+            unboxed,
+            Expression.Constant(scale));
     }
 
     // ---- Type helpers ----
@@ -1480,19 +1494,6 @@ internal static class SqlCasts
     public static object? CheckNarrowBoxed(object? value, int bits) =>
         value is int i ? CheckNarrow(i, bits) : value;
 
-    /// <summary><see cref="CheckNarrow"/> with DuckDB's message (<see cref="ResolvedCast.DuckDbText"/>), naming the
-    /// cast's source type as <see cref="CheckUbigint"/> does: <c>Type INT32 with value 300 can't be cast because the
-    /// value is out of range for the destination type INT8</c>.</summary>
-    public static int CheckNarrowDuckDb(int value, int bits, string source) =>
-        bits switch
-        {
-            16 when value is < short.MinValue or > short.MaxValue => throw new OverflowException(
-                $"Type {source} with value {value} can't be cast because the value is out of range for the destination type INT16"),
-            8 when value is < sbyte.MinValue or > sbyte.MaxValue => throw new OverflowException(
-                $"Type {source} with value {value} can't be cast because the value is out of range for the destination type INT8"),
-            _ => value,
-        };
-
     /// <summary>
     /// The width of the integer whose failed cast raises DuckDB's error (<see cref="DuckDbIntegerCastFailure"/>): 8, 16,
     /// 32 or 64 for a strict cast under <see cref="SqlDialect.DuckDb"/> (<see cref="ResolvedCast.DuckDbText"/>) to a
@@ -1579,10 +1580,6 @@ internal static class SqlCasts
         Span<byte> buffer = stackalloc byte[64];
         return System.Text.Encoding.ASCII.GetString(buffer[..FloatText.FormatDuckDb(v, buffer)]);
     }
-
-    /// <summary><see cref="CheckNarrowDuckDb"/> over a boxed value; NULL passes.</summary>
-    public static object? CheckNarrowDuckDbBoxed(object? value, int bits, string source) =>
-        value is int i ? CheckNarrowDuckDb(i, bits, source) : value;
 
     /// <summary>The range check of a CAST to UBIGINT, which is stored as HUGEINT
     /// (<see cref="ResolvedCast.NarrowIntegerBits"/> 64): 0 to 2^64 - 1, else DuckDB's error for a value of
@@ -1724,10 +1721,13 @@ internal static class SqlCasts
         return negative ? -value : value;
     }
 
-    public static float ParseSingle(string s) => float.Parse(s, CultureInfo.InvariantCulture);
+    // A REAL or DOUBLE is read in plain or exponent notation, with no group separators: '1,5' is a
+    // FormatException, as in PostgreSQL, DuckDB and Feldera, not 15 (NumberStyles.Float, where
+    // float.Parse and double.Parse default to Float | AllowThousands).
+    public static float ParseSingle(string s) => float.Parse(s, NumberStyles.Float, CultureInfo.InvariantCulture);
 
     // VARCHAR casts parse the UTF-8 bytes directly with the same NumberStyles the string parsers
-    // default to, and fall back to the string path whenever the fast parse fails, so every value it
+    // use, and fall back to the string path whenever the fast parse fails, so every value it
     // accepts and every error it raises (rounded integers, exponents, overflow, FormatException) stays
     // the string path's. Invalid UTF-8 fails both ways: the string path sees U+FFFD, this one a byte
     // at or above 0x80, neither of which is a digit, sign or separator.
@@ -1740,11 +1740,11 @@ internal static class SqlCasts
             ? value : ParseInt64(s.ToStringDecoded());
 
     public static float ParseSingleUtf8(Utf8String s) =>
-        float.TryParse(s.Span, NumberStyles.Float | NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out var value)
+        float.TryParse(s.Span, NumberStyles.Float, CultureInfo.InvariantCulture, out var value)
             ? value : ParseSingle(s.ToStringDecoded());
 
     public static double ParseDoubleUtf8(Utf8String s) =>
-        double.TryParse(s.Span, NumberStyles.Float | NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out var value)
+        double.TryParse(s.Span, NumberStyles.Float, CultureInfo.InvariantCulture, out var value)
             ? value : ParseDouble(s.ToStringDecoded());
 
     /// <summary>A DOUBLE's text as DuckDB reads it (<see cref="SqlDialect.DuckDb"/>, 2026-12-21): also <c>inf</c>,
@@ -2015,7 +2015,7 @@ internal static class SqlCasts
         }
     }
 
-    public static double ParseDouble(string s) => double.Parse(s, CultureInfo.InvariantCulture);
+    public static double ParseDouble(string s) => double.Parse(s, NumberStyles.Float, CultureInfo.InvariantCulture);
 
     public static decimal ParseDecimal(string s) => decimal.Parse(s, CultureInfo.InvariantCulture);
 

@@ -355,8 +355,10 @@ public class TrampolineLookupPbtTests
             return Assert.IsType<double>(Assert.Single(p.Outputs["v"].CurrentView).Key[1]);
         }
 
+        const double duckDb = 510.65000000000003; // DuckDB 2.0.1's answer to the first query.
+        Assert.Equal(duckDb, Average("SELECT d.g, AVG(d.x), COUNT(*) FROM (SELECT DISTINCT g FROM d) w " + from));
         Assert.Equal(
-            Average("SELECT d.g, AVG(d.x), COUNT(*) FROM (SELECT DISTINCT g FROM d) w " + from),
+            duckDb,
             Average("WITH TRAMPOLINE w(b, g, a, n) BRANCH(b) AS (SELECT DISTINCT 1, g, CAST(0 AS DOUBLE), CAST(0 AS BIGINT) FROM d " +
                 "BRANCH 1: SELECT 0, d.g, AVG(d.x), COUNT(*) FROM w " + from + ") SELECT g, a, n FROM w"));
     }

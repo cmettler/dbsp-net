@@ -183,7 +183,7 @@ public static class TypedExpressionCompiler
             var cond = Build(ce.Whens[i].Condition, row, rowType);
             if (UnderlyingType(cond.Type) != typeof(bool)) throw Unsupported();
             var taken = IsNullable(cond.Type)
-                ? (Expression)Expression.Call(cond, getValueOrDefault)
+                ? ReadOnce(cond, c => Expression.Call(c, getValueOrDefault))
                 : cond;
             var branch = Coerce(Build(ce.Whens[i].Result, row, rowType));
             result = Expression.Condition(taken, branch, result);
@@ -245,6 +245,20 @@ public static class TypedExpressionCompiler
                 Expression.Property(local, nameof(Nullable<int>.HasValue)),
                 lifted,
                 nullConst));
+    }
+
+    /// <summary><paramref name="read"/> of a local that holds <paramref name="value"/>: a member of a nullable value is read
+    /// this way and not of the expression, which may hold a LINQ try node (a cast with DuckDB's error). The LINQ compiler
+    /// refuses one under a member access on a value type where other values are on the stack.</summary>
+    internal static Expression ReadOnce(Expression value, Func<Expression, Expression> read)
+    {
+        if (value is ParameterExpression)
+        {
+            return read(value);
+        }
+
+        var local = Expression.Variable(value.Type, "once");
+        return Expression.Block([local], Expression.Assign(local, value), read(local));
     }
 
     /// <summary>
@@ -345,8 +359,7 @@ public static class TypedExpressionCompiler
         Expression isNullExpr;
         if (IsNullable(operand.Type))
         {
-            var hasValue = Expression.Property(operand, nameof(Nullable<int>.HasValue));
-            isNullExpr = Expression.Not(hasValue);
+            isNullExpr = Expression.Not(ReadOnce(operand, x => Expression.Property(x, nameof(Nullable<int>.HasValue))));
         }
         else if (!operand.Type.IsValueType)
         {
@@ -354,8 +367,12 @@ public static class TypedExpressionCompiler
         }
         else
         {
-            // Definite value — IS NULL is constant false.
-            return Expression.Constant(isn.Negated);
+            // Definite value — IS NULL is constant false. An operand that may raise ((i / z) IS NULL) is
+            // evaluated first, so it raises as on the structural path.
+            var constant = Expression.Constant(isn.Negated);
+            return Optimizer.PlanOptimizer.MayRaise(isn.Operand)
+                ? Expression.Block(operand, constant)
+                : constant;
         }
 
         return isn.Negated ? (Expression)Expression.Not(isNullExpr) : isNullExpr;
@@ -843,13 +860,9 @@ public static class TypedExpressionCompiler
             0 => value,
             // UBIGINT is a HUGEINT, which the typed path does not have (Build refuses it first).
             64 => throw Unsupported(),
-            _ => cast.DuckDbText
-                ? PropagateUnary(value, v => Expression.Call(
-                    typeof(SqlCasts).GetMethod(nameof(SqlCasts.CheckNarrowDuckDb))!, v,
-                    Expression.Constant(cast.NarrowIntegerBits), Expression.Constant(SqlCasts.UbigintSource(cast.Operand.Type))))
-                : PropagateUnary(value, v => Expression.Call(
-                    typeof(SqlCasts).GetMethod(nameof(SqlCasts.CheckNarrow))!, v,
-                    Expression.Constant(cast.NarrowIntegerBits))),
+            _ => PropagateUnary(value, v => Expression.Call(
+                typeof(SqlCasts).GetMethod(nameof(SqlCasts.CheckNarrow))!, v,
+                Expression.Constant(cast.NarrowIntegerBits))),
         };
     }
 
@@ -868,7 +881,7 @@ public static class TypedExpressionCompiler
 
         if (srcType is SqlDecimalType sourceDec)
         {
-            return PropagateUnary(operand, op => BuildCastFromDecimal(op, sourceDec, dstType));
+            return PropagateUnary(operand, op => BuildCastFromDecimal(op, sourceDec, dstType, cast.DecimalToFloatByDivision));
         }
 
         var srcClr = UnderlyingType(operand.Type);
@@ -1065,7 +1078,7 @@ public static class TypedExpressionCompiler
     }
 
     private static Expression BuildCastFromDecimal(
-        Expression operand, SqlDecimalType src, SqlType dstType)
+        Expression operand, SqlDecimalType src, SqlType dstType, bool byDivision)
     {
         var dstClr = dstType.ClrType;
         if (dstType is SqlVarcharType)
@@ -1081,12 +1094,9 @@ public static class TypedExpressionCompiler
 
         if (dstClr == typeof(float) || dstClr == typeof(double))
         {
-            // Float targets keep the fractional part, rounded once; rescaling to scale 0 would drop it.
-            // See DecimalRuntime.ToDouble and ToSingle.
-            return Expression.Call(
-                typeof(DecimalRuntime).GetMethod(dstClr == typeof(float) ? nameof(DecimalRuntime.ToSingle) : nameof(DecimalRuntime.ToDouble))!,
-                operand,
-                Expression.Constant(src.Scale));
+            // Float targets keep the fractional part; rescaling to scale 0 would drop it.
+            // See DecimalRuntime.ToDouble.
+            return ExpressionCompiler.DecimalToFloat(operand, src.Scale, dstClr, byDivision);
         }
 
         return Expression.Call(

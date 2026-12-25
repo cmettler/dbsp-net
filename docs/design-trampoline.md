@@ -201,8 +201,8 @@ it along.
 
 **What does not change is not touched.** The filters and projections behind a lookup are part of it: `old` and `new` are what
 comes out behind them. If a bound moves, `x < (SELECT MAX(id) FROM s)`, only the rows that it now lets through or stops give
-something else, and only those go round. For the same reason a count that is only asked whether it is 0 is made 0 or 1
-where a branch reads it (`Resolver.AskedWhetherAny`): one more row in the table of a `NOT IN` is no change then.
+something else, and only those go round. For the same reason a count that is only asked whether it is 0 is joined as its
+sign (`Resolver.SignOfCount`): one more row in the table of a `NOT IN` is no change then.
 
 **Errors.** In the first phase a row meets new entries that it may never be there with, being about to be taken back. If they
 cannot be computed together (a division by zero), it is taken to give nothing for them, and the key is looked at again in
@@ -438,10 +438,10 @@ Principles, each a decision the plan can carry:
 
 A checkpoint is taken between outer steps, when nothing is in flight. So the state of a trampoline is the state of its
 inner operators and nothing else: `TrampolineOp` saves each inner operator under a name of its own (`inner{i}.`), through
-the same codecs and run chains; unchanged runs are not written again. The fingerprint covers the inner operators, the mode,
-imports and variables, and a digest of the whole program (`PlanDigest`): a trampoline whose program changed, be it by a constant, does
-not restore, for what its operators hold is of rows that the new one would never have sent. Only the names of tables and CTEs do
-not count. A checkpoint of `n` workers restores on `m`:
+the same codecs and run chains; unchanged runs are not written again. The fingerprint of its operators covers the inner ones, the mode,
+imports and variables. That of the plan (`PlanFingerprint`, docs/persistence.md) covers the whole program, a trampoline's branches,
+loops and limits included: one that changed, be it by a constant, does not restore, for what its operators hold is of rows that the
+new one would never have sent. Only the aliases of tables and the names of CTEs do not count. A checkpoint of `n` workers restores on `m`:
 the inner operators re-shard like outer ones, each asked for the order and the store of its own files
 (`ISnapshotOwner.OwnerOf` finds it by the prefix). Runs have no state to save.
 

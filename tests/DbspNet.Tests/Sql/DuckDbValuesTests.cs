@@ -675,8 +675,15 @@ public class DuckDbValuesTests
     [InlineData("SELECT CAST(max(k) AS INTEGER[]) FROM t", SqlDialect.DuckDb, "cannot cast INTEGER to INTEGER[]")]
     [InlineData("SELECT CAST(max(k) AS STRUCT(a INTEGER)) FROM t", SqlDialect.DuckDb, "cannot cast INTEGER to STRUCT(a INTEGER)")]
     [InlineData("SELECT k, CAST(max(d) AS BOOLEAN) FROM t GROUP BY k", SqlDialect.DuckDb, "Unimplemented type for cast (DATE -> BOOLEAN)")]
+    [InlineData("SELECT k, CAST(max(d) AS BOOLEAN) FROM t GROUP BY k", SqlDialect.Default, "Unimplemented type for cast (DATE -> BOOLEAN)")]
     public void ACastOfAnAggregate_IsChecked(string sql, SqlDialect dialect, string message) =>
         Assert.StartsWith(message, Refusal(sql, dialect), StringComparison.Ordinal);
+
+    /// <summary>...and under TRY_CAST a value that casts to no BOOLEAN is a NULL, in every dialect.</summary>
+    [Theory]
+    [InlineData(SqlDialect.DuckDb)]
+    [InlineData(SqlDialect.Default)]
+    public void ATryCastOfADateToBoolean_IsNull(SqlDialect dialect) => Assert.Equal("NULL", One("TRY_CAST(d AS BOOLEAN)", dialect));
 
     [Fact]
     public void ACastOfAnAggregate_UnderDuckDb_IsItsText() =>

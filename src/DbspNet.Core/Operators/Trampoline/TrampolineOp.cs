@@ -29,7 +29,6 @@ internal sealed class TrampolineOp : IMeetingOperator, ISnapshotable, ISnapshotO
     private readonly int _worker;
     private readonly int _exchanges;
     private long _imported;
-    private readonly string? _program;
     private string? _fingerprint;
 
     /// <param name="circuit">The inner circuit.</param>
@@ -42,7 +41,6 @@ internal sealed class TrampolineOp : IMeetingOperator, ISnapshotable, ISnapshotO
     /// <param name="worker">Which of the driver's replicas this is.</param>
     /// <param name="exchanges">The coordinators that the inner circuit's operators share with their replicas; 0 when no row
     /// moves between workers.</param>
-    /// <param name="program"><see cref="TrampolineOptions.Program"/>.</param>
     internal TrampolineOp(
         RootCircuit circuit,
         ITrampolineImport[] imports,
@@ -52,11 +50,9 @@ internal sealed class TrampolineOp : IMeetingOperator, ISnapshotable, ISnapshotO
         TrampolinePhase phase,
         TrampolineDriver driver,
         int worker,
-        int exchanges,
-        string? program)
+        int exchanges)
     {
         _circuit = circuit;
-        _program = program;
         _imports = imports;
         _variables = variables;
         _exports = exports;
@@ -320,7 +316,7 @@ internal sealed class TrampolineOp : IMeetingOperator, ISnapshotable, ISnapshotO
     private string Fingerprint()
     {
         var sb = new StringBuilder("trampoline(").Append(_staged ? "rounds" : "linear");
-        sb.Append(CultureInfo.InvariantCulture, $",{_imports.Length},{_variables.Length},{_exports.Length},{_program})");
+        sb.Append(CultureInfo.InvariantCulture, $",{_imports.Length},{_variables.Length},{_exports.Length})");
         for (var i = 0; i < _circuit.Operators.Count; i++)
         {
             var op = _circuit.Operators[i];

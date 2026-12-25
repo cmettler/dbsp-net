@@ -44,7 +44,7 @@ public class DuckDbSemanticsTests
         _ => Convert.ToString(v, CultureInfo.InvariantCulture)!,
     };
 
-    private static Exception Fails(string sql) => Record.Exception(() => Rows(sql))
+    private static Exception Fails(string sql, SqlDialect dialect = SqlDialect.Default) => Record.Exception(() => Rows(sql, dialect))
         ?? throw new Xunit.Sdk.XunitException($"no error for {sql}");
 
     // ---- GROUP BY of a position ----
@@ -62,8 +62,11 @@ public class DuckDbSemanticsTests
         Assert.Contains("GROUP BY position 3 is out of range (1..2)", Fails("SELECT x, COUNT(*) FROM (VALUES (1)) AS t(x) GROUP BY 3").Message);
 
     [Fact]
-    public void GroupByPosition_Negative_IsOutOfRange_NotAConstant() =>
-        Assert.Contains("GROUP BY position -1 is out of range (1..2)", Fails("SELECT x, COUNT(*) FROM (VALUES (1)) AS t(x) GROUP BY -1").Message);
+    public void GroupByPosition_Negative_IsOutOfRange_NotAConstant_ForDuckDb()
+    {
+        Assert.Contains("GROUP BY position -1 is out of range (1..2)", Fails("SELECT x, COUNT(*) FROM (VALUES (1)) AS t(x) GROUP BY -1", SqlDialect.DuckDb).Message);
+        Assert.Equal(["2"], Rows("SELECT COUNT(*) FROM (VALUES (1), (3)) AS t(x) GROUP BY -1"));
+    }
 
     [Fact]
     public void GroupByPosition_OfAnAggregate_IsAnError() =>

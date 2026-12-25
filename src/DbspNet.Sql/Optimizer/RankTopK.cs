@@ -192,9 +192,22 @@ internal static class RankTopK
 
         var (_, counts, recursive) = PlanToCircuit.CountReferences(root);
         var bodies = new Dictionary<CteRef, CteRef>(ReferenceEqualityComparer.Instance);
+        var walked = new Dictionary<LogicalPlan, LogicalPlan>(ReferenceEqualityComparer.Instance);
         return Walk(root);
 
+        // Each node once, by reference, so a shared node stays shared.
         LogicalPlan Walk(LogicalPlan p)
+        {
+            if (!walked.TryGetValue(p, out var result))
+            {
+                result = WalkOnce(p);
+                walked[p] = result;
+            }
+
+            return result;
+        }
+
+        LogicalPlan WalkOnce(LogicalPlan p)
         {
             switch (p)
             {
@@ -212,8 +225,8 @@ internal static class RankTopK
                     if (!bodies.TryGetValue(c.Cte, out var mapped))
                     {
                         var optimized = optimizeBody(c.Cte.Plan);
-                        var walked = Walk(optimized);
-                        mapped = ReferenceEquals(walked, optimized) ? c.Cte : new CteRef(c.Cte.Name, walked);
+                        var newBody = Walk(optimized);
+                        mapped = ReferenceEquals(newBody, optimized) ? c.Cte : new CteRef(c.Cte.Name, newBody);
                         bodies[c.Cte] = mapped;
                     }
 
