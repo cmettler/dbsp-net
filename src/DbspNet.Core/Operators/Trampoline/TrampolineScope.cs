@@ -79,7 +79,8 @@ internal sealed class TrampolineScope
         return inner.Stream;
     }
 
-    /// <summary>Rows that go round, by <paramref name="stageOf"/> or, null, in any order.</summary>
+    /// <summary>Rows that go round, by <paramref name="stageOf"/> or, null, in any order. With stages what is built from here on
+    /// holds its errors until the step's end (<see cref="HeldErrors"/>).</summary>
     public TrampolineVariable<TRow> Variable<TRow>(Func<TRow, long>? stageOf)
         where TRow : notnull
     {
@@ -89,6 +90,11 @@ internal sealed class TrampolineScope
         }
 
         _staged = stageOf is not null;
+        if (stageOf is not null)
+        {
+            Inner.Held ??= new HeldErrors();
+        }
+
         var variable = new TrampolineVariable<TRow>(Input<TRow>(), stageOf, _options.TickRows);
         _variables.Add(variable);
         return variable;
@@ -117,7 +123,7 @@ internal sealed class TrampolineScope
         // A trampoline whose rows all stay where they are runs its ticks alone.
         var (driver, worker, _) = (exchanges > 0 ? builder.Shared((workers, abort) => new TrampolineDriver(workers, _options, abort)) : null)
             ?? (new TrampolineDriver(1, _options, builder.Abort), 0, default);
-        return new TrampolineOp(circuit, [.. _imports], [.. _variables], [.. _exports], _staged!.Value, Phase, driver, worker, exchanges);
+        return new TrampolineOp(circuit, [.. _imports], [.. _variables], [.. _exports], _staged!.Value, Phase, driver, worker, exchanges) { Held = Inner.Held };
     }
 
     private InnerInput<TRow> Input<TRow>()

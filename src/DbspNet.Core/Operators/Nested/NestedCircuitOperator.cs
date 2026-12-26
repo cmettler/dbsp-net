@@ -237,7 +237,7 @@ internal sealed class NestedCircuitOperator : IOperator, ISnapshotable, IIntrosp
         Append(sb, 'e', _exports);
         for (var i = 0; i < _operators.Length; i++)
         {
-            sb.Append(";o").Append(i).Append(':').Append(_operators[i].GetType().FullName)
+            sb.Append(";o").Append(i).Append(':').Append(StableTypeName.Of(_operators[i].GetType()))
                 .Append('{').Append(_operators[i].CodecFingerprint).Append('}');
         }
 
@@ -249,7 +249,7 @@ internal sealed class NestedCircuitOperator : IOperator, ISnapshotable, IIntrosp
     {
         for (var i = 0; i < items.Length; i++)
         {
-            sb.Append(';').Append(kind).Append(i).Append(':').Append(items[i].GetType().FullName);
+            sb.Append(';').Append(kind).Append(i).Append(':').Append(StableTypeName.Of(items[i].GetType()));
         }
     }
 

@@ -168,6 +168,13 @@ public static partial class PlanToCircuit
             paths.RemoveRange(0, Math.Min(runs + 1, paths.Count));
         }
 
+        // Its errors would be the tick's.
+        if (builder.Held is not null
+            && keyExprs.SelectMany(e => e).Concat(residuals).Concat(topJoined.Select(i => i.Expression)).Any(e => e is not null && !ScalarPredicatePushdown.CannotRaise(e)))
+        {
+            return null;
+        }
+
         var codec = ctx.Codec;
         var workers = ctx.Workers;
 

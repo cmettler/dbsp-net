@@ -597,6 +597,11 @@ inner exceptions. `ParallelStepErrorTests` holds it for an overflow, a division 
 cast and a SUM past BIGINT, with one bad row and with bad rows on every worker, on programs of two and four
 workers and on the structural and typed parallel queries, and for an operator's own aggregate at W = 1 and 2.
 
+### Trampolines (2026-12-26)
+
+A step of a trampoline with rounds computes rows on its way that are not there when it ends. An expression that raises for one of
+them does not fail the step; it does if the row is still there at the step's end (docs/design-trampoline.md, Rounds, Errors).
+
 ### Errors in rows DuckDB never evaluates (2026-12-20)
 
 DbspNet evaluates an expression for every row that reaches it in its plan; DuckDB, after its optimizer, only for the

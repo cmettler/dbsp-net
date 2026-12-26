@@ -181,7 +181,7 @@ public static class PlanColumnLiveness
                 var input = Prune(pr.Input, liveIn, refCount);
                 return !changed && ReferenceEquals(input, pr.Input)
                     ? pr
-                    : new ProjectPlan(input, items, pr.Schema);
+                    : pr with { Input = input, Projections = items };
             }
 
             case FilterPlan f:

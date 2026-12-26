@@ -642,20 +642,11 @@ internal static class ViewArrow
     // string column's offset past its last row.
     internal static long BatchOverhead(int columns) => 5L * columns;
 
-    // The bytes of a batch's Arrow buffers, as built (flat columns: no children).
-    internal static long BufferBytes(IArrowArray[] arrays)
-    {
-        long bytes = 0;
-        foreach (var array in arrays)
-        {
-            foreach (var buffer in array.Data.Buffers)
-            {
-                bytes += buffer.Length;
-            }
-        }
+    // The bytes of a batch's Arrow buffers, as built, those of a list's elements and a struct's fields included.
+    internal static long BufferBytes(IArrowArray[] arrays) => arrays.Sum(array => BufferBytes(array.Data));
 
-        return bytes;
-    }
+    private static long BufferBytes(ArrayData data) =>
+        data.Buffers.Sum(b => (long)b.Length) + (data.Children?.Sum(BufferBytes) ?? 0);
 
     // A string column's int32 offset i (i = Count: its heap length).
     private static int Offset(TraceBlock block, int column, int i) =>

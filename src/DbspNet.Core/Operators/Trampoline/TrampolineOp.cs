@@ -70,6 +70,9 @@ internal sealed class TrampolineOp : IMeetingOperator, ISnapshotable, ISnapshotO
     /// <summary>Whether it runs by stages (the rounds mode).</summary>
     internal bool Staged => _staged;
 
+    /// <summary>The errors of this step so far, with rounds.</summary>
+    internal HeldErrors? Held { get; init; }
+
     /// <summary>Its control (tests, diagnostics).</summary>
     internal TrampolineDriver Driver => _driver;
 
@@ -268,6 +271,8 @@ internal sealed class TrampolineOp : IMeetingOperator, ISnapshotable, ISnapshotO
         {
             variable.Clear();
         }
+
+        Held?.Clear();
     }
 
     // ---- Checkpoints: between steps nothing is in flight, so the state is the inner operators'. ----
@@ -321,7 +326,7 @@ internal sealed class TrampolineOp : IMeetingOperator, ISnapshotable, ISnapshotO
         {
             var op = _circuit.Operators[i];
             var type = op is IFingerprintIdentity identity ? identity.FingerprintType : op.GetType();
-            sb.Append(CultureInfo.InvariantCulture, $";{i}:").Append(type.FullName);
+            sb.Append(CultureInfo.InvariantCulture, $";{i}:").Append(StableTypeName.Of(type));
             if (op is ISnapshotable inner)
             {
                 sb.Append('{').Append(inner.SchemaFingerprint).Append('}');

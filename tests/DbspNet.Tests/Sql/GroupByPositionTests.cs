@@ -1,9 +1,11 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using System.Globalization;
+using DbspNet.Core.Circuit;
 using DbspNet.Sql.Compiler;
 using DbspNet.Sql.Parser;
 using DbspNet.Sql.Plan;
+using DbspNet.Sql.TypeSystem;
 
 namespace DbspNet.Tests.Sql;
 
@@ -104,6 +106,10 @@ public class GroupByPositionTests
             "SELECT k, (SELECT MAX(u.v) FROM t AS u WHERE u.k = t.k) AS m, COUNT(*) AS c FROM t GROUP BY k, 'x'"),
         ("SELECT k, k IN (SELECT u.k FROM t AS u WHERE u.v > 21) AS i, COUNT(*) AS c FROM t GROUP BY 1, 2",
             "SELECT k, k IN (SELECT u.k FROM t AS u WHERE u.v > 21) AS i, COUNT(*) AS c FROM t GROUP BY k, 'x'"),
+        ("SELECT k % 2 AS m, k % 2 + (SELECT MAX(k) FROM t) AS n, SUM(v) AS sv FROM t GROUP BY 1, 2",
+            "SELECT k % 2 AS m, k % 2 + (SELECT MAX(k) FROM t) AS n, SUM(v) AS sv FROM t GROUP BY k % 2, 'x'"),
+        ("SELECT CASE WHEN EXISTS (SELECT 1 FROM t WHERE v > 25) THEN k ELSE -k END AS n, k, COUNT(*) AS c FROM t GROUP BY 2, 1",
+            "SELECT CASE WHEN EXISTS (SELECT 1 FROM t WHERE v > 25) THEN k ELSE -k END AS n, k, COUNT(*) AS c FROM t GROUP BY k, 'x'"),
     ];
 
     public static TheoryData<StepPath, int> SubqueryCases()
@@ -166,6 +172,88 @@ public class GroupByPositionTests
         }
 
         Assert.Empty(actual.View);
+    }
+
+    /// <summary>The value of a subquery that every row has alike is computed for a group: a new value costs a row for each group,
+    /// not one for each row of the table.</summary>
+    [Theory]
+    [InlineData("SELECT (SELECT COUNT(*) FROM f) AS n, SUM(v) AS s FROM t GROUP BY 1")]
+    [InlineData("SELECT k, (SELECT COUNT(*) FROM f) AS n, SUM(v) AS s FROM t GROUP BY 1, 2")]
+    [InlineData("SELECT k % 3 AS m, k % 3 + (SELECT COUNT(*) FROM f) AS n, SUM(v) AS s FROM t GROUP BY 1, 2")]
+    [InlineData("SELECT k, EXISTS (SELECT 1 FROM f WHERE f.x > 7) AS n, SUM(v) AS s FROM t GROUP BY 1, 2")]
+    public void ASubquerysNewValue_CostsARowForEachGroup(string query)
+    {
+        var p = SqlProgram.Compile(
+            [.. Ddl, "CREATE TABLE f (x INT)", "CREATE VIEW v AS " + query], new HashSet<string>(StringComparer.Ordinal) { "v" });
+        p.Table("t").Push(Enumerable.Range(0, 2000).Select(i => (new object?[] { i % 4, i, null }, 1L)));
+        p.Step();
+        p.Table("f").Push([([8], 1L)]);
+        p.Step();
+        var rows = p.Circuit.Operators.OfType<IIntrospectable>().Sum(o => o.LastOutputRows);
+        Assert.InRange(rows, 1, 200);
+    }
+
+    /// <summary>Which of its two DOUBLEs DuckDB gives for a DECIMAL's average hangs on the plan around a correlated subquery, which is
+    /// another one for a group: there the subquery stays a key.</summary>
+    [Theory]
+    [InlineData("AVG(CAST(u.v AS DECIMAL(9, 2)))", "u.k = t.k", SqlDialect.DuckDb, true)]
+    [InlineData("AVG(CAST(u.v AS DECIMAL(9, 2)))", "u.k = 1", SqlDialect.DuckDb, false)]
+    [InlineData("AVG(CAST(u.v AS DOUBLE))", "u.k = t.k", SqlDialect.DuckDb, false)]
+    [InlineData("AVG(CAST(u.v AS DECIMAL(9, 2)))", "u.k = t.k", SqlDialect.Default, false)]
+    public void ADecimalsAverage_StaysAKey(string average, string where, SqlDialect dialect, bool isKey)
+    {
+        var query = $"SELECT k, (SELECT {average} FROM t AS u WHERE {where}) AS a, SUM(v) AS s FROM t GROUP BY 1, 2";
+        var plan = SqlProgram.Resolve(
+            [.. Ddl, "CREATE VIEW v AS " + query], new HashSet<string>(StringComparer.Ordinal) { "v" }, dialect: dialect).Views[0].Query;
+        var isBelow = false;
+        void Walk(LogicalPlan p, bool below)
+        {
+            isBelow |= below && p is (CorrelatedScalarSubqueryJoinPlan or ScalarSubqueryJoinPlan);
+            PlanToCircuit.ForEachChild(p, child => Walk(child, below || p is AggregatePlan { Aggregates: [{ Kind: AggregateKind.Sum }, ..] }));
+        }
+
+        Walk(plan, false);
+        Assert.Equal(isKey, isBelow);
+    }
+
+    /// <summary>An average beside such an item is DuckDB's by the plan DuckDB has, which computes the item for each row.</summary>
+    [Theory]
+    [InlineData("k, EXISTS (SELECT 1 FROM t AS u WHERE u.v > t.k)")]
+    [InlineData("k, EXISTS (SELECT 1 FROM t AS u WHERE u.k = t.k)")]
+    [InlineData("k, NOT EXISTS (SELECT 1 FROM t AS u WHERE u.k = t.k)")]
+    [InlineData("k, k IN (SELECT u.k FROM t AS u WHERE u.v > 21)")]
+    [InlineData("k, k NOT IN (SELECT u.k FROM t AS u WHERE u.v > t.k)")]
+    [InlineData("k, (SELECT MAX(u.v) FROM t AS u WHERE u.k = t.k)")]
+    [InlineData("k, (SELECT MAX(u.v) FROM t AS u WHERE u.v < t.k)")]
+    [InlineData("k, (SELECT COUNT(*) FROM t AS u)")]
+    public void AnAverageBesideASubquery_IsMarkedAsBelowIt(string items)
+    {
+        const string Rest = "AVG(d) AS a, COUNT(*) AS c";
+        List<bool> Marks(string query)
+        {
+            var plan = SqlProgram.Resolve(
+                ["CREATE TABLE t (k INT NOT NULL, v INT NOT NULL, d DECIMAL(9, 2) NOT NULL)", "CREATE VIEW v AS " + query],
+                new HashSet<string>(StringComparer.Ordinal) { "v" }, dialect: SqlDialect.DuckDb).Views[0].Query;
+            var marks = new List<bool>();
+            var seen = new HashSet<LogicalPlan>(ReferenceEqualityComparer.Instance);
+            void Walk(LogicalPlan p)
+            {
+                // A correlated subquery above the aggregate reads its outer values from there too.
+                if (p is AggregatePlan a && seen.Add(a))
+                {
+                    marks.AddRange(a.Aggregates.Where(c => c.Kind == AggregateKind.Avg).Select(c => c.SumOverCount));
+                }
+
+                PlanToCircuit.ForEachChild(p, Walk);
+            }
+
+            Walk(plan);
+            return marks;
+        }
+
+        var below = Marks($"SELECT k, i, {Rest} FROM (SELECT {items} AS i, d FROM t) AS q GROUP BY k, i");
+        Assert.Single(below);
+        Assert.Equal(below, Marks($"SELECT {items} AS i, {Rest} FROM t GROUP BY 1, 2"));
     }
 
     /// <summary>A position that names an item with a subquery reading a column that is not a column key, in

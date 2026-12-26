@@ -3097,6 +3097,11 @@ public static partial class PlanToCircuit
             return lookup.Read(new LinearChain(plan, [], null, 1), plan.Schema, ctx);
         }
 
+        if (builder.Held is not null)
+        {
+            plan = EvaluatedBefore(plan);
+        }
+
         switch (plan)
         {
             case ScanPlan or CteScanPlan when Unwrap(plan, ctx) is { } inlined:
@@ -3966,6 +3971,9 @@ public static partial class PlanToCircuit
         public int[]? Columns { get; init; }
 
         public Dispatch? Dispatch { get; init; }
+
+        /// <summary>Whether an expression of it may raise.</summary>
+        public bool MayRaise { get; init; }
     }
 
     /// <summary>
@@ -4033,7 +4041,7 @@ public static partial class PlanToCircuit
 
         // Single stage: lower to the original dedicated operator so the common
         // single-filter / single-project case keeps its exact prior shape.
-        if (stages.Count == 1)
+        if (stages.Count == 1 && !IsHeld(builder, stages))
         {
             var only = stages[0];
             if (only.Kind == LinearStageKind.Filter)
@@ -4057,9 +4065,8 @@ public static partial class PlanToCircuit
 
         Stream<ZSet<StructuralRow, Z64>> RunAll()
         {
-            var all = stages.ToArray();
-            return builder.MapFilterRows<StructuralRow, StructuralRow, Z64>(input, row =>
-                RunStages(all, row, codec) is { } kept ? (true, kept) : (false, null!));
+            var step = StepOf(builder, input, stages.ToArray(), codec);
+            return builder.MapFilterRows<StructuralRow, StructuralRow, Z64>(input, row => step(row) is { } kept ? (true, kept) : (false, null!));
         }
 
         // Partition state survives a filters-only chain unchanged (filters touch
@@ -4142,6 +4149,7 @@ public static partial class PlanToCircuit
                 stages.Add(new LinearStage(LinearStageKind.Map, null, delegates, p.Schema)
                 {
                     Columns = [.. p.Projections.Select(i => i.Expression is ResolvedColumn c ? c.Index : -1)],
+                    MayRaise = p.Projections.Any(i => !ScalarPredicatePushdown.CannotRaise(i.Expression)),
                 });
                 first = null;
                 node = p.Input;
@@ -4168,10 +4176,16 @@ public static partial class PlanToCircuit
     /// every column reference replaced by the inner expression it reads (the optimizer's
     /// <c>SimplifyProject</c> rule, applied across an inlined CTE / view boundary).
     /// Declines (null) when that would compute a non-trivial inner expression more than
-    /// once per row, which composition would turn into repeated work.
+    /// once per row, which composition would turn into repeated work, or skip one that is
+    /// evaluated for every row (<see cref="ProjectPlan.ForEveryRow"/>).
     /// </summary>
     private static ProjectPlan? TryComposeProjections(ProjectPlan outer, ProjectPlan inner)
     {
+        if (inner.ForEveryRow)
+        {
+            return null;
+        }
+
         var uses = new Dictionary<int, int>();
         foreach (var item in outer.Projections)
         {
@@ -4352,13 +4366,13 @@ public static partial class PlanToCircuit
             input = CompilePlan(builder, plan, ctx);
         }
 
-        var codec = ctx.Codec;
+        var step = StepOf(builder, input, chain, ctx.Codec);
         Func<StructuralRow, StructuralRow?>? pre = (chain.Length, nullKeyIndices) switch
         {
             (0, null) => null,
             (0, { } idx) => row => HasNoNullKey(row, idx) ? row : null,
-            (_, null) => row => RunStages(chain, row, codec),
-            (_, { } idx) => row => RunStages(chain, row, codec) is { } m && HasNoNullKey(m, idx) ? m : null,
+            (_, null) => step,
+            (_, { } idx) => row => step(row) is { } m && HasNoNullKey(m, idx) ? m : null,
         };
         return (input, pre, projects);
     }
@@ -4379,6 +4393,7 @@ public static partial class PlanToCircuit
         if (!JoinProjectionFoldMode.Enabled
             || stages.Count == 0
             || stages[0].Kind != LinearStageKind.Map
+            || IsHeld(builder, stages.Take(1))
             || chain.Input is not JoinPlan { JoinType: DbspNet.Sql.Parser.Ast.JoinType.LeftOuter } join
             || !IsReadOnlyBy(top, join, ctx))
         {
@@ -6300,15 +6315,17 @@ public static partial class PlanToCircuit
         // Filter NULL probes (NULL = anything is NULL, never TRUE in WHERE)
         // and NULL inner-key tuples (same reason).
         var nullSafe = NullSafeKeys(plan.EquiKeys);
-        // In a trampoline an anti-join's outer rows move to their key's worker first, NULL keys to a
-        // fixed one, so that the Difference below leaves no row apart from what takes it back.
-        var settled = plan.IsAnti && ctx.InTrampoline && ctx.Workers > 1;
-        if (settled)
+        // An anti-join's outer rows move to their key's worker first: the Difference below takes the matched ones
+        // back there. A row on one worker and what takes it back on another sum to nothing, but an operator that
+        // looks at a worker's rows by themselves would see both: a filter on NOW() drops what is below zero, an
+        // expression fails for a row that is not there (docs/design-program-temporal.md §2 Q3).
+        var moves = plan.IsAnti && ctx.Workers > 1;
+        var outerNonNull = builder.Filter(outer, row => HasNoNullProbe(probeFns, nullSafe, row));
+        if (moves)
         {
-            outer = builder.Exchange(outer, row => keyPart(ProbeKeyOf(row)));
+            outerNonNull = builder.Exchange(outerNonNull, row => keyPart(ProbeKeyOf(row)));
         }
 
-        var outerNonNull = builder.Filter(outer, row => HasNoNullProbe(probeFns, nullSafe, row));
         var subqNonNull = builder.Filter(subqueryDistinct, row => HasNoNullKeyRow(row, nullSafe));
 
         StructuralRow ProbeKeyOf(StructuralRow row)
@@ -6322,7 +6339,7 @@ public static partial class PlanToCircuit
             return codec.AdoptRow(keySchema, vs);
         }
 
-        var outerIndexed = settled
+        var outerIndexed = moves
             ? builder.GroupProject<StructuralRow, StructuralRow, StructuralRow, Z64>(outerNonNull, ProbeKeyOf, static row => row)
             : builder.ExchangeIndex<StructuralRow, StructuralRow, Z64>(outerNonNull, row => keyPart(ProbeKeyOf(row)), ProbeKeyOf);
         // The subquery's distinct key tuples are the keys; the value would repeat them, so it is
@@ -6352,16 +6369,33 @@ public static partial class PlanToCircuit
             // matches nothing, so an outer row with a NULL probe or correlation key is kept: a
             // correlated NOT EXISTS over no rows is TRUE, and NOT IN's filter above (the resolver's
             // LayerStatusAndFilter) decides a NULL probe by whether the subquery is empty.
-            // Difference is linear, so at W>1 the unshuffled outer and the key-sharded matched rows
-            // need not share a worker; the result is unpartitioned.
-            matched = builder.Difference(outer, matched);
-            if (!settled)
+            if (!moves)
             {
-                return matched;
+                return builder.Difference(outer, matched);
+            }
+
+            matched = builder.Difference(outerNonNull, matched);
+            if (plan.EquiKeys.Any(k => !k.NullSafe && k.OuterKey.Type.Nullable))
+            {
+                // A row with a NULL key is taken back by nothing here. It stays on its worker, so that many of them
+                // are not one worker's; the result is then partitioned by no key.
+                var withNull = builder.Filter(outer, row => !HasNoNullProbe(probeFns, nullSafe, row));
+                ctx.SetPartition(withNull, ctx.GetPartition(outer));
+                if (ctx.WholeRowStreams.TryGetValue(outer, out var whole))
+                {
+                    ctx.WholeRowStreams[withNull] = whole;
+                }
+
+                if (ctx.InTrampoline)
+                {
+                    withNull = Settle(builder, withNull, plan.Input.Schema, ctx);
+                }
+
+                return MarkSettled(ctx, builder.Union(matched, withNull), ctx.GetPartition(withNull).IsSettled);
             }
         }
 
-        // A semi-join (and a settled anti-join) emits each outer row on the worker its probe tuple hashed to.
+        // A semi-join (and an anti-join without NULL keys) emits each outer row on the worker its probe tuple hashed to.
         // When every probe is a bare outer column, that is an honest partition on
         // those columns (the output schema is the outer schema).
         if (ctx.Workers > 1 && BareProbeIndices(plan.EquiKeys) is { } probeIndices)

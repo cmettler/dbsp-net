@@ -28,6 +28,8 @@ namespace DbspNet.Sql.Plan;
 /// only add a second join, with a second copy of the outer side;</item>
 /// <item>an empty subquery still gives the predicate's value over NULL, see below;</item>
 /// <item>its scalars are all uncorrelated, or it reads a single correlated one;</item>
+/// <item>the scalar is the subquery's: a correlated one that may raise is computed above its join, for the outer rows
+/// only (<see cref="Resolver.ComputeLast"/>), and what reads it stays above it;</item>
 /// <item>with <c>DBSPNET_SIGNED_INPUTS</c>, no row of the subquery can have a negative weight. The predicate maps
 /// different scalar rows to one boolean, and weights that cancel there would look like an empty subquery.</item>
 /// </list>
@@ -137,6 +139,7 @@ internal static class ScalarPredicatePushdown
         if (columns.Count == 0
             || columns.Any(c => !layers.IsScalar(c) || blocked.Contains(c))
             || (columns.Count > 1 && columns.Any(layers.IsCorrelated))
+            || columns.Any(layers.IsComputedAbove)
             || !CannotRaise(e)
             || (columns.Count == 1 && layers.ScalarMayRaise(columns.First()) && !AlwaysReadsTheScalar(e))
             || (SignedInputsMode.Enabled && !columns.All(c => PlanWeightPositivity.IsNonNegative(layers.Subquery(c)))))
@@ -247,11 +250,12 @@ internal static class ScalarPredicatePushdown
     }
 
     /// <summary>The joins <see cref="Resolver"/> layered on an input: the correlated ones from the bottom
-    /// up, one column each, then one join for all the uncorrelated.</summary>
+    /// up, one column each, which a projection may compute from what was joined, then one join for all the uncorrelated.</summary>
     private sealed class Layers
     {
         private readonly LogicalPlan _input;
         private readonly List<CorrelatedScalarSubqueryJoinPlan> _correlated = [];
+        private readonly List<ResolvedExpression?> _above = [];
         private readonly IReadOnlyList<LogicalPlan> _uncorrelated = [];
         private readonly Schema _schema;
 
@@ -268,8 +272,16 @@ internal static class ScalarPredicatePushdown
 
             while (!ReferenceEquals(plan, input))
             {
+                ResolvedExpression? above = null;
+                if (plan is ProjectPlan computed)
+                {
+                    above = computed.Projections[^1].Expression;
+                    plan = computed.Input;
+                }
+
                 var layer = (CorrelatedScalarSubqueryJoinPlan)plan;
                 _correlated.Insert(0, layer);
+                _above.Insert(0, above);
                 plan = layer.Input;
             }
         }
@@ -285,6 +297,8 @@ internal static class ScalarPredicatePushdown
         public bool IsScalar(int column) => column >= FirstScalar;
 
         public bool IsCorrelated(int column) => column >= FirstScalar && column < FirstUncorrelated;
+
+        public bool IsComputedAbove(int column) => IsCorrelated(column) && _above[column - FirstScalar] is not null;
 
         public LogicalPlan Subquery(int column) =>
             IsCorrelated(column) ? _correlated[column - FirstScalar].Subquery : _uncorrelated[column - FirstUncorrelated];
@@ -343,6 +357,10 @@ internal static class ScalarPredicatePushdown
                 }
 
                 plan = layer with { Input = plan, Schema = plan.Schema.Concat(HiddenColumn(column, type)) };
+                if (_above[i] is { } above)
+                {
+                    plan = Resolver.ComputeLast(plan, above);
+                }
             }
 
             if (_uncorrelated.Count == 0)

@@ -92,9 +92,13 @@ reflect that shape, not a backlog.
       rows it should keep, the decorrelation "COUNT bug"; the batch
       oracle did the same, and `RecursionAgainstIteratedDuckDbTests`
       found it).
-      The value is a joined column, so it is computed for every outer
-      row, matched or not, even when a `CASE` around the subquery never
-      reads it. `CASE WHEN a.k = 1 THEN (SELECT 100 / COUNT(*) FROM b
+      The value is computed for every outer row, matched or not, even
+      when a `CASE` around the subquery never reads it, and for no other
+      key: the aggregates are joined, and what the subquery computes from
+      them is computed above the join if it may raise (until 2026-12-26
+      below it, so a key that no outer row has failed the step). Below the
+      aggregates, its arguments and filters are still computed for every
+      inner row. `CASE WHEN a.k = 1 THEN (SELECT 100 / COUNT(*) FROM b
       WHERE b.k = a.k) END` therefore fails the step on an unmatched row
       the `CASE` excludes; guard inside the subquery instead:
       `100 / NULLIF(COUNT(*), 0)`.

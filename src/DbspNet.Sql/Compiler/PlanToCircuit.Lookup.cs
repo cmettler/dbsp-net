@@ -292,7 +292,7 @@ public static partial class PlanToCircuit
             return Give(way);
         }
 
-        public bool IsOfTheData(Exception error) => DeferredResidualErrors<Z64>.IsDataError(error) || error is InputContractException;
+        public bool IsOfTheData(Exception error) => PlanToCircuit.IsOfTheData(error);
 
         public IEnumerator<object?> GetEnumerator()
         {

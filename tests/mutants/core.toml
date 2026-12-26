@@ -360,8 +360,14 @@ expect  = "killed"
 [[mutant]]
 id      = "residual-outer-catches-nothing"
 file    = "src/DbspNet.Core/Operators/Stateful/ResidualOuterJoin.cs"
-find    = "catch (Exception e) when (DeferredResidualErrors<TWeight>.IsDataError(e))"
-replace = "catch (Exception e) when (Environment.ProcessorCount < 0 && e is not null)"
+find    = '''
+        catch (Exception e) when (DeferredResidualErrors<TWeight>.IsDataError(e))
+        {
+            errors.Defer('''
+replace = '''
+        catch (Exception e) when (Environment.ProcessorCount < 0 && e is not null)
+        {
+            errors.Defer('''
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.RandomProgramFindingsTests|FullyQualifiedName~DbspNet.Tests.Sql.OuterJoinResidualTests"
 expect  = "killed"
 
@@ -943,7 +949,7 @@ expect  = "killed"
 [[mutant]]
 id      = "nested-snapshot-fingerprint-without-kinds"
 file    = "src/DbspNet.Core/Operators/Nested/NestedCircuitOperator.cs"
-find    = "sb.Append(\";o\").Append(i).Append(':').Append(_operators[i].GetType().FullName)"
+find    = "sb.Append(\";o\").Append(i).Append(':').Append(StableTypeName.Of(_operators[i].GetType()))"
 replace = "sb.Append(\";o\").Append(i).Append(':')"
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitSnapshotTests"
 expect  = "killed"
@@ -1003,4 +1009,23 @@ file    = "src/DbspNet.Core/Collections/StructuralRowHash.cs"
 find    = "(ulong)value ^ (((ulong)(value >> 64) - (ulong)((long)value >> 63)) * Prime);"
 replace = "(ulong)value ^ ((ulong)(value >> 64) * Prime);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Checkpoints of nested circuits and trampolines name types without their assembly's version
+
+[[mutant]]
+id      = "nested-checkpoint-names-the-build"
+file    = "src/DbspNet.Core/Operators/Nested/NestedCircuitOperator.cs"
+find    = 'StableTypeName.Of(_operators[i].GetType())'
+replace = '_operators[i].GetType().FullName'
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.StateVersioningTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "trampoline-checkpoint-names-the-build"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineOp.cs"
+find    = 'StableTypeName.Of(type)'
+replace = 'type.FullName'
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.StateVersioningTests"
 expect  = "killed"

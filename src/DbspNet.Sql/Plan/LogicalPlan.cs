@@ -503,7 +503,13 @@ public sealed record ProjectionItem(ResolvedExpression Expression, string Name, 
 public sealed record ProjectPlan(
     LogicalPlan Input,
     IReadOnlyList<ProjectionItem> Projections,
-    Schema Schema) : LogicalPlan(Schema);
+    Schema Schema) : LogicalPlan(Schema)
+{
+    /// <summary>Whether its expressions are evaluated for every row, whatever reads them: nothing fuses it with a projection
+    /// above, whose <c>CASE</c> could skip one that raises. Not public, so no part of the
+    /// <see cref="PlanFingerprint"/>: in an optimized plan the projection itself says it.</summary>
+    internal bool ForEveryRow { get; init; }
+}
 
 public sealed record JoinPlan(
     LogicalPlan Left,

@@ -3,6 +3,7 @@
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Circuit;
 using DbspNet.Core.Collections;
+using DbspNet.Core.Operators.Trampoline;
 
 namespace DbspNet.Core.Operators.Stateful.Blocks;
 
@@ -71,6 +72,12 @@ internal sealed class BlockedJoinOp : IOperator, ISnapshotable, IIntrospectable,
     private readonly object?[] _decodedRhs;
     private long _lastGcFrontier = long.MinValue;
     private int _lastOutputSize;
+
+    /// <summary>What holds the residual's errors beyond a tick (<see cref="DeferredResidualErrors{TWeight}.HeldBy"/>).</summary>
+    internal HeldErrors? Held
+    {
+        init => _residualErrors.HeldBy = value;
+    }
 
     public BlockedJoinOp(
         Stream<IndexedZSet<StructuralRow, StructuralRow, Z64>> leftIn,

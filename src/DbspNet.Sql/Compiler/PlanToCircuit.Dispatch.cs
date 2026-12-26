@@ -70,7 +70,10 @@ public static partial class PlanToCircuit
     }
 
     private static LinearStage FilterStage(ResolvedExpression predicate) =>
-        new(LinearStageKind.Filter, ExpressionCompiler.CompilePredicate(predicate), null, null);
+        new(LinearStageKind.Filter, ExpressionCompiler.CompilePredicate(predicate), null, null)
+        {
+            MayRaise = !ScalarPredicatePushdown.CannotRaise(predicate),
+        };
 
     /// <summary>
     /// Who reads each node under <paramref name="root"/>, as <see cref="SharedPlanNodes"/> walks it: null for what reads the body of
@@ -248,7 +251,7 @@ public static partial class PlanToCircuit
 
         var codec = ctx.Codec;
         var arms = by.Arms();
-        var output = dispatch.Read(arms.Select(a => (a.Number, (Func<StructuralRow, StructuralRow?>)(row => RunStages(a.Stages, row, codec)))));
+        var output = dispatch.Read(arms.Select(a => (a.Number, StepOf(builder, input, a.Stages, codec))));
         AttachDeltaFormat(output, schema);
         if (ctx.Workers > 1)
         {

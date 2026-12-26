@@ -48,6 +48,10 @@ public sealed class CircuitBuilder
         _parallel.NextReduction(() => new GlobalMaxReduction(workers)).Join(_parallel.WorkerId, participant);
     }
 
+    /// <summary>Where the operators of this circuit hold the errors of the data until a step's end: in a trampoline with rounds,
+    /// null in any other circuit, where such an error is the tick's.</summary>
+    internal DbspNet.Core.Operators.Trampoline.HeldErrors? Held { get; set; }
+
     /// <summary>Operators registered so far (for compilers that annotate what they just built).</summary>
     internal int OperatorCount => _root.Operators.Count;
 

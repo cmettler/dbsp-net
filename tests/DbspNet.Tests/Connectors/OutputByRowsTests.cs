@@ -441,6 +441,9 @@ public sealed class OutputByRowsTests : IDisposable
         new SchemaColumn("t", new SqlTimeType(true)),
         new SchemaColumn("ts", new SqlTimestampType(true)),
         new SchemaColumn("x", new SqlDecimalType(12, 2, true)),
+        new SchemaColumn("h", new SqlHugeintType(true)),
+        new SchemaColumn("ls", new SqlListType(new SqlVarcharType(null, true), true)),
+        new SchemaColumn("st", new SqlStructType([new("a", new SqlIntegerType(true)), new("b", new SqlListType(new SqlHugeintType(true), true))], true)),
     ]);
 
     private static StructuralRow KindsRow(int i) => new(
@@ -453,7 +456,10 @@ public sealed class OutputByRowsTests : IDisposable
         i % 9 == 0 ? null : new Date32(i),
         i % 10 == 0 ? null : new Time64(i * 1_000L),
         i % 11 == 0 ? null : new Timestamp(i * 1_000_000L),
-        i % 12 == 0 ? null : new Clast.DatabaseDecimal.Values.Decimal128(i * 101));
+        i % 12 == 0 ? null : new Clast.DatabaseDecimal.Values.Decimal128(i * 101),
+        i % 13 == 0 ? null : (i % 2 == 0 ? 1 : -1) * i * (Int128)1e30,
+        i % 5 == 1 ? null : new StructuralRow([.. Enumerable.Range(0, i % 4).Select(k => k == 1 ? null : (object?)Utf8String.Of(new string('ü', k) + "x"))]),
+        i % 7 == 1 ? null : new StructuralRow(i % 3 == 0 ? null : i, i % 4 == 0 ? null : new StructuralRow([.. Enumerable.Range(0, i % 3).Select(k => k == 1 ? null : (object?)(Int128)(i - k))])));
 
     /// <summary>Every column kind, nulls included, comes out of a row stream's managed writers as Arrow's own builders
     /// make it (the whole write's columns).</summary>
@@ -475,6 +481,71 @@ public sealed class OutputByRowsTests : IDisposable
 
         // Last: the next batch reuses this one's buffers (native ones are freed).
         Assert.Null(stream.Next());
+    }
+
+    /// <summary>A HUGEINT of more than 38 digits has no Arrow decimal: the write by rows says so, as the whole one does,
+    /// wherever the value stands.</summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void ARowStream_RefusesAHugeintPast38Digits(int column)
+    {
+        var schema = new SqlSchema([AllKinds[10], new SchemaColumn("l", new SqlListType(new SqlHugeintType(true), true)), AllKinds[12]]);
+        object?[] cells = [(Int128)1, new StructuralRow([(Int128)1]), new StructuralRow(1, new StructuralRow([(Int128)1]))];
+        var row = new KeyValuePair<StructuralRow, Z64>(new StructuralRow(cells), new Z64(1));
+        using var fits = RowStream.Open(schema, DbspNet.Arrow.ArrowSchemaBridge.ToArrow(schema), [[row]]);
+        Assert.Equal(1, fits.Next()!.Batch.Length);
+
+        cells[column] = column switch
+        {
+            0 => Int128.MaxValue,
+            1 => new StructuralRow([(Int128)1, Int128.MinValue]),
+            _ => new StructuralRow(1, new StructuralRow([Int128.MaxValue])),
+        };
+        using var stream = RowStream.Open(schema, DbspNet.Arrow.ArrowSchemaBridge.ToArrow(schema), [[new(new StructuralRow(cells), new Z64(1))]]);
+        Assert.Contains("HUGEINT", Assert.Throws<OverflowException>(() => stream.Next()).Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>A view of DuckDB's types (a SUM of integers is a HUGEINT under its dialect) reaches a Delta table in every
+    /// mode: the write by rows had columns for the flat types only.</summary>
+    [Theory]
+    [InlineData(OutputMode.Truncate, 1)]
+    [InlineData(OutputMode.Incremental, 1)]
+    [InlineData(OutputMode.Truncate, 3)]
+    [InlineData(OutputMode.Incremental, 3)]
+    public async Task AViewOfHugeintsListsAndStructs_IsWritten(OutputMode mode, int workers)
+    {
+        string[] sql =
+        [
+            "CREATE TABLE t (g INT NOT NULL, x INT)",
+            "CREATE VIEW v AS SELECT g, SUM(x) AS s, LIST(x) AS l, {'n': g, 'm': MAX(x)} AS st FROM t GROUP BY g",
+        ];
+        var views = new HashSet<string>(["v"], StringComparer.Ordinal);
+        var schema = new SqlSchema([new SchemaColumn("g", new SqlIntegerType(false)), new SchemaColumn("x", new SqlIntegerType(true))]);
+        var input = new FakeInputConnector("t", schema, [[([1, 10], 1L), ([1, 10], 1L), ([2, 5], 1L), ([4, null], 1L)], [([1, 10], -1L), ([3, 7], 1L)]]);
+        var output = new DeltaOutputConnector("v", Dir("types", "v"), mode);
+        _outputs.Add(output);
+        ProgramRunner runner;
+        if (workers == 1)
+        {
+            runner = await ProgramRunner.CreateAsync(SqlProgram.Compile(sql, views, dialect: SqlDialect.DuckDb), [input], [output]);
+        }
+        else
+        {
+            Assert.True(SqlProgram.TryCompileParallel(sql, views, workers, out var parallel, dialect: SqlDialect.DuckDb));
+            runner = await ProgramRunner.CreateAsync(parallel!, [input], [output]);
+        }
+
+        _runners.Add(runner);
+        await runner.RunBatchAsync();
+        string[] rows =
+        [
+            "1|x0A000000000000000000000000000000|[10]|{1,10}", "2|x05000000000000000000000000000000|[5]|{2,5}",
+            "3|x07000000000000000000000000000000|[7]|{3,7}", "4|<null>|[<null>]|{4,<null>}",
+        ];
+        var table = await ReadSink(Dir("types", "v"));
+        Assert.True(Same(rows.ToDictionary(r => r, _ => 1L, StringComparer.Ordinal), table), Show(table));
     }
 
     /// <summary>
@@ -517,6 +588,7 @@ public sealed class OutputByRowsTests : IDisposable
             Assert.True(stream.Rows <= total, $"{stream.Rows} rows streamed of {total}"); // a repeated batch ends here
             Assert.InRange(batch.Batch.Length, 1, batchRows);
             Assert.True(batch.Bytes <= batchBytes || batch.Batch.Length == 1, $"batch of {batch.Batch.Length} rows holds {batch.Bytes} bytes");
+            Assert.Equal(Enumerable.Range(0, batch.Batch.ColumnCount).Sum(c => BytesOf(batch.Batch.Column(c).Data)), batch.Bytes);
             for (var i = 0; i < batch.Batch.Length; i++)
             {
                 var hash = (uint)batch.Rows[i].GetHashCode();
@@ -531,6 +603,23 @@ public sealed class OutputByRowsTests : IDisposable
         Assert.True(Same(expected, seen), $"expected {Show(expected)}\nseen {Show(seen)}");
         Assert.Equal(batches, stream.Batches);
         Assert.True(batches > 1);
+    }
+
+    // A column's buffers, with those of a list's elements and a struct's fields.
+    private static long BytesOf(ArrayData data)
+    {
+        long bytes = 0;
+        foreach (var buffer in data.Buffers)
+        {
+            bytes += buffer.Length;
+        }
+
+        foreach (var child in data.Children ?? [])
+        {
+            bytes += BytesOf(child);
+        }
+
+        return bytes;
     }
 
     /// <summary>

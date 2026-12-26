@@ -1007,3 +1007,46 @@ find    = "                bytes = _view!.ViewBytes;"
 replace = "                bytes = 0;"
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.PipelineRunnerStreamingTests"
 expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# A partition store's queue, and the nested columns of a view's stream of rows
+
+[[mutant]]
+id      = "partition-store-queues-for-ever"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/OrderedPartitionStore.cs"
+find    = 'if (Rows.Count > _sumAt)'
+replace = 'if (Rows.Count > int.MaxValue - 1)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.OrderedPartitionStoreTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "partition-store-queue-forgets-a-row"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/OrderedPartitionStore.cs"
+find    = 'for (var rest = sum; rest != 0;)'
+replace = 'for (var rest = sum; rest > 0;)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.OrderedPartitionStoreTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "partition-store-counts-what-it-let-go"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/OrderedPartitionStore.cs"
+find    = '                added -= CachedPartitionOverhead + ManagedSize.Row(key);'
+replace = '                added -= 0;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.OrderedPartitionStoreTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "row-stream-ignores-nested-bytes"
+file    = "src/DbspNet.Persistence/Blocks/ViewArrow.cs"
+find    = ' + (data.Children?.Sum(BufferBytes) ?? 0)'
+replace = ''
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests|FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "row-stream-shifts-a-lists-elements"
+file    = "src/DbspNet.Persistence/Blocks/RowStream.cs"
+find    = 'offsets.Span[((i + 1) * 4)..], elements.Count);'
+replace = 'offsets.Span[(i * 4)..], elements.Count);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests|FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
+expect  = "killed"

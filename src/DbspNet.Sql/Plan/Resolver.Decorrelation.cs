@@ -42,10 +42,9 @@ public sealed partial class Resolver
     /// <summary>
     /// A correlated scalar subquery (one column) of the query whose plan so far is <paramref name="outerPlan"/>,
     /// resolved in <paramref name="scope"/>, as a plan that reads no column outside itself: its correlation columns
-    /// in front of its value (at <c>ScalarColumnIndex</c>), the keys that join it back, and the value for an outer
-    /// row it has no row for (<c>EmptyValue</c>, null for NULL).
+    /// in front of its value, and the keys that join it back.
     /// </summary>
-    private static (LogicalPlan Plan, IReadOnlyList<SemiJoinEqui> CorrelationKeys, int ScalarColumnIndex, ResolvedExpression? EmptyValue)
+    private static DecorrelatedScalar
         DecorrelateScalarSubqueryPlan(LogicalPlan subPlan, LogicalPlan outerPlan, OuterScope scope)
     {
         if (TryDecorrelateScalarOnEqualities(subPlan, scope) is { } onEqualities)
@@ -63,16 +62,20 @@ public sealed partial class Resolver
             && project.Projections.All(p => ExpressionRewriter.CollectCorrelationIndices(p.Expression).Count == 0))
         {
             var grouped = (AggregatePlan)domain.PushAggregate(aggregate, withEmptyGroups: false);
-            var projected = domain.PushProjectOver(project, grouped);
 
             // The empty-set row is the aggregators' empty values, built from the pushed calls: the original ones
             // read the outer values.
-            var empty = EmptyScalar(aggregate with { Aggregates = grouped.Aggregates }, project.Projections[^1].Expression);
-            return (projected, domain.Keys, projected.Schema.Count - 1, empty);
+            var value = ScalarValue.Of(aggregate with { Aggregates = grouped.Aggregates }, project.Projections[^1].Expression);
+            List<ProjectionItem> items = [.. project.Projections];
+            items[^1] = items[^1] with { Expression = value.Joined };
+            var columns = project.Schema.Columns.ToList();
+            columns[^1] = columns[^1] with { Type = value.Joined.Type };
+            var projected = domain.PushProjectOver(new ProjectPlan(aggregate, items, new Schema(columns)), grouped);
+            return new(projected, domain.Keys, projected.Schema.Count - 1, value);
         }
 
         var pushed = domain.Push(subPlan);
-        return (pushed, domain.Keys, pushed.Schema.Count - 1, null);
+        return new(pushed, domain.Keys, pushed.Schema.Count - 1);
     }
 
     /// <summary>

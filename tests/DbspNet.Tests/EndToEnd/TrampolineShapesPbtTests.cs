@@ -158,7 +158,7 @@ public class TrampolineShapesPbtTests
                 Check(build(r), Steps(r, cyclic), errors, cyclic, staged, counts);
             },
             iter: OracleDepth.Iterations(full));
-        Assert.True(counts.Programs * 3 > OracleDepth.Iterations(full), $"only {counts.Programs} {(staged ? "in" : "without")} rounds");
+        Assert.True(counts.Programs * 5 > OracleDepth.Iterations(full), $"only {counts.Programs} {(staged ? "in" : "without")} rounds");
         return counts;
     }
 

@@ -2,6 +2,7 @@
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using System.Linq;
 using Clast.DatabaseDecimal.Values;
 using DbspNet.Core.Operators.Stateful;
@@ -477,6 +478,8 @@ public sealed partial class Resolver
         // GROUP BY n names the n-th item of the select list, as in PostgreSQL and DuckDB:
         // read as the constant n it would put every row into one group.
         stmt = stmt with { GroupBy = GroupByPositions(stmt.GroupBy, stmt.Items) };
+        var perGroup = new List<Expression>();
+        stmt = stmt with { GroupBy = KeysReadPerGroup(stmt.GroupBy, stmt.Items, plan.Schema, scope, outer, perGroup) };
 
         // Subqueries in a GROUP BY key (EXISTS and IN too) and scalar ones in an aggregate's arguments are evaluated
         // for each row before the aggregation: hidden columns of the pre-aggregate plan. Those elsewhere in SELECT
@@ -589,7 +592,7 @@ public sealed partial class Resolver
         var groupedSchema = new Schema([.. groupCols, .. aggCols]);
 
         // In place: the plan holds this list, which the passes below read by index.
-        var marked = MarkDuckDbAverages(aggregates, grouped: groupKeyExprs.Count > 0, plan);
+        var marked = MarkDuckDbAverages(aggregates, grouped: groupKeyExprs.Count > 0, AsDuckDbPlansIt(plan, perGroup, aggregates, scope, outer));
         for (var i = 0; i < aggregates.Count; i++)
         {
             aggregates[i] = marked[i];
@@ -4953,7 +4956,7 @@ public sealed partial class Resolver
     /// and the outer Project rebuilt to expose [corr_0, …, corr_N, scalar]. Returns the rewritten plan plus the
     /// equi-key list and the index of the scalar column in the new schema; null for any other shape.
     /// </summary>
-    private static (LogicalPlan Plan, IReadOnlyList<SemiJoinEqui> CorrelationKeys, int ScalarColumnIndex, ResolvedExpression? EmptyValue)?
+    private static DecorrelatedScalar?
         TryDecorrelateScalarOnEqualities(LogicalPlan subPlan, OuterScope scope)
     {
         // v1 only handles Project(Aggregate(Filter(...))) shape. Unwrap the
@@ -5102,9 +5105,15 @@ public sealed partial class Resolver
         // (where aggregate-result columns start at GroupKeys.Count). The
         // new aggregate schema shifts user GroupKey + aggregate-result
         // columns by N (the correlation columns added in front).
+        var value = ScalarValue.Of(aggregate, outerProject.Projections[^1].Expression);
         for (var i = 0; i < outerProject.Projections.Count; i++)
         {
             var p = outerProject.Projections[i];
+            if (i == outerProject.Projections.Count - 1)
+            {
+                p = p with { Expression = value.Joined };
+            }
+
             var shifted = ExpressionRewriter.ShiftColumnIndices(p.Expression, delta: orderedOuter.Count);
             newProjs.Add(new ProjectionItem(shifted, p.Name, p.Qualifier));
             newProjCols.Add(new SchemaColumn(p.Name, shifted.Type, p.Qualifier));
@@ -5112,7 +5121,76 @@ public sealed partial class Resolver
 
         var newProject = new ProjectPlan(newAggregate, newProjs, new Schema(newProjCols));
         var scalarIdx = newProject.Schema.Count - 1;
-        return (newProject, equiKeys, scalarIdx, EmptyScalar(aggregate, outerProject.Projections[^1].Expression));
+        return new(newProject, equiKeys, scalarIdx, value);
+    }
+
+    /// <summary>A correlated scalar subquery as a plan that reads no column outside itself.</summary>
+    /// <param name="Plan">Its correlation columns, then its value.</param>
+    /// <param name="CorrelationKeys">What joins it back to the outer rows.</param>
+    /// <param name="ScalarColumnIndex">Where the value is.</param>
+    /// <param name="Value">What the value is made of; null: the column holds it, and an outer row without a row gets NULL.</param>
+    private sealed record DecorrelatedScalar(
+        LogicalPlan Plan, IReadOnlyList<SemiJoinEqui> CorrelationKeys, int ScalarColumnIndex, ScalarValue? Value = null);
+
+    /// <summary>
+    /// The value of a correlated scalar subquery that aggregates: an expression over the aggregates of the outer row's group.
+    /// The subquery has a group for every key of its own table, also for one that no outer row has. So an expression that may
+    /// raise (<c>6 / COUNT(v)</c>) is not computed there, where it would fail for such a key, but for the joined rows: the join
+    /// brings the aggregates it reads.
+    /// </summary>
+    /// <param name="Joined">What the join brings, over the aggregates' columns.</param>
+    /// <param name="Empty">The same for an outer row without a group, a closed expression (<see cref="EmptyScalar"/>).</param>
+    /// <param name="Above">The value over what was joined, its column 0; null if that is the value.</param>
+    /// <param name="IsCounted">Whether the subquery has a value over no rows, not a plain NULL (<see cref="DuckDbDelimOf"/>).</param>
+    private sealed record ScalarValue(ResolvedExpression Joined, ResolvedExpression Empty, ResolvedExpression? Above, bool IsCounted)
+    {
+        /// <param name="aggregate">The subquery's aggregate, without keys.</param>
+        /// <param name="value">The value over its columns.</param>
+        public static ScalarValue Of(AggregatePlan aggregate, ResolvedExpression value)
+        {
+            var empty = EmptyScalar(aggregate, value);
+            var isCounted = empty is not ResolvedLiteral { Kind: LiteralKind.Null };
+            int[] reads = [.. ExpressionRewriter.CollectColumnIndices(value).Order()];
+            if (reads.Length == 0 || ScalarPredicatePushdown.CannotRaise(value))
+            {
+                return new(value, empty, null, isCounted);
+            }
+
+            var columns = Array.ConvertAll(reads, i => (ResolvedExpression)new ResolvedColumn(i, aggregate.Aggregates[i].ResultType));
+            var joined = columns[0];
+            var given = new ResolvedExpression[reads[^1] + 1];
+            if (reads.Length == 1)
+            {
+                given[reads[0]] = new ResolvedColumn(0, joined.Type.WithNullable(true));
+            }
+            else
+            {
+                joined = ScalarFunctionRegistry.Resolve(
+                    StructValues.PackName,
+                    [.. columns.SelectMany((c, i) => new[] { new ResolvedLiteral(LiteralKind.String, Utf8String.Of(Field(i)), new SqlVarcharType(null, false)), c })]);
+                var row = new ResolvedColumn(0, joined.Type.WithNullable(true));
+                for (var i = 0; i < reads.Length; i++)
+                {
+                    given[reads[i]] = StructValues.Access(row, Field(i));
+                }
+            }
+
+            // The join's column may be NULL by its type. An aggregate that never is keeps its own type, by its value over no rows.
+            foreach (var i in reads)
+            {
+                var type = aggregate.Aggregates[i].ResultType;
+                if (!type.Nullable)
+                {
+                    given[i] = BuiltinScalarFunctions.ResolveCoalesce([given[i], EmptyScalar(aggregate, new ResolvedColumn(i, type))]);
+                }
+            }
+
+            var above = ExpressionRewriter.SubstituteViaProjection(
+                value, [.. given.Select(g => new ProjectionItem(g ?? new ResolvedLiteral(LiteralKind.Null, null, SqlNullType.Instance), "$agg"))]);
+            return new(joined, EmptyScalar(aggregate, joined), above with { Type = above.Type.WithNullable(true) }, isCounted);
+        }
+
+        private static string Field(int i) => "a" + i.ToString(CultureInfo.InvariantCulture);
     }
 
     /// <summary>
@@ -5865,8 +5943,7 @@ public sealed partial class Resolver
             // LEFT JOIN. Layer one CorrelatedScalarSubqueryJoinPlan per
             // correlated subquery on top of the running plan; the binding
             // points at the appended scalar column on this new layer.
-            var (decorrelated, correlationKeys, scalarIdx, emptyValue) =
-                DecorrelateScalarSubqueryPlan(subPlan, domainSource, scope);
+            var (decorrelated, correlationKeys, scalarIdx, value) = DecorrelateScalarSubqueryPlan(subPlan, domainSource, scope);
             decorrelated = SingleRowGuard.Wrap(
                 decorrelated, correlationKeys.Select(k => k.InnerColumnIndex).ToList());
             var scalarType = decorrelated.Schema[scalarIdx].Type.WithNullable(true);
@@ -5875,11 +5952,16 @@ public sealed partial class Resolver
             var newSchema = plan.Schema.Concat(
                 new Schema([new SchemaColumn(hiddenColName, scalarType)]));
             plan = new CorrelatedScalarSubqueryJoinPlan(
-                plan, decorrelated, correlationKeys, scalarIdx, newSchema, emptyValue)
+                plan, decorrelated, correlationKeys, scalarIdx, newSchema, value?.Empty)
             {
-                DuckDbDelim = DuckDbDelimOf(
-                    plan, subPlan, scope, negated: false, countValued: emptyValue is not (null or ResolvedLiteral { Kind: LiteralKind.Null })),
+                DuckDbDelim = DuckDbDelimOf(plan, subPlan, scope, negated: false, countValued: value is { IsCounted: true }),
             };
+            if (value?.Above is { } above)
+            {
+                scalarType = above.Type;
+                plan = ComputeLast(plan, ExpressionRewriter.ShiftColumnIndices(above, hiddenColIdx));
+            }
+
             map[sq] = new SubqueryBinding(hiddenColIdx, scalarType);
         }
 
@@ -5900,6 +5982,17 @@ public sealed partial class Resolver
         }
 
         return plan;
+    }
+
+    /// <summary><paramref name="plan"/> with <paramref name="value"/>, over its columns, in place of its last column: a
+    /// scalar subquery's value, which is computed for every outer row, also where a <c>CASE</c> does not read it.</summary>
+    internal static ProjectPlan ComputeLast(LogicalPlan plan, ResolvedExpression value)
+    {
+        var columns = plan.Schema.Columns.ToList();
+        var items = columns.Select((c, i) => new ProjectionItem(new ResolvedColumn(i, c.Type), c.Name, c.Qualifier)).ToList();
+        items[^1] = items[^1] with { Expression = value };
+        columns[^1] = columns[^1] with { Type = value.Type };
+        return new ProjectPlan(plan, items, new Schema(columns)) { ForEveryRow = true };
     }
 
     /// <summary><see cref="ScalarPredicatePushdown"/> for a filter: <paramref name="joined"/> is
@@ -6194,7 +6287,7 @@ public sealed partial class Resolver
         return new ResolvedCaseWhen(clauses, resolvedElse, common);
     }
 
-    private static ResolvedColumn ResolveSubqueryReference(
+    private static ResolvedExpression ResolveSubqueryReference(
         SubqueryExpression sq,
         IReadOnlyDictionary<SubqueryExpression, SubqueryBinding>? subqueryMap)
     {
@@ -8253,8 +8346,9 @@ public sealed partial class Resolver
             return DuckDbDelim.Eliminated;
         }
 
-        // A filter above, of the outer columns alone, that DuckDB pushes in later selects too (KeptIfSelected).
-        return DuckDbDomainSelection(outer, correlated, new HashSet<object>(ReferenceEqualityComparer.Instance))
+        // A filter above, of the outer columns alone, that DuckDB pushes in later selects too (KeptIfSelected). What the
+        // subquery reads from further out is numbered after the outer columns and is none of them.
+        return DuckDbDomainSelection(outer, correlated.Where(i => i < outer.Schema.Count).ToList(), new HashSet<object>(ReferenceEqualityComparer.Instance))
             ? DuckDbDelim.Kept
             : DuckDbDelim.KeptIfSelected;
     }
@@ -9065,6 +9159,155 @@ public sealed partial class Resolver
 
         return result;
     }
+
+    /// <summary>
+    /// <paramref name="keys"/> with a constant for each one that a position names, that holds a subquery and that has one
+    /// value in a group anyway: outside and inside its subqueries it reads no column of <paramref name="schema"/> (the
+    /// FROM, where a key is resolved) but the columns that are keys. The select list then computes it for each group, as
+    /// it does an item that is no key, and a subquery's new value costs a row per group; as a key it is computed for each
+    /// row, and its new value moves every row to another group. The constant stays a key, as no row gives no group.
+    /// </summary>
+    /// <param name="keys">The keys, positions replaced by their items.</param>
+    /// <param name="items">The select list: a key that is one of these objects was named by its position.</param>
+    /// <param name="schema">The columns before the aggregation.</param>
+    /// <param name="cteScope">The CTEs in scope.</param>
+    /// <param name="outer">What the query sees outside itself. A key that reads it stays a key.</param>
+    /// <param name="perGroup">Receives the keys replaced.</param>
+    private IReadOnlyList<Expression> KeysReadPerGroup(
+        IReadOnlyList<Expression> keys,
+        IReadOnlyList<SelectItem> items,
+        Schema schema,
+        IReadOnlyDictionary<string, CteRef> cteScope,
+        OuterScope? outer,
+        List<Expression> perGroup)
+    {
+        bool IsItem(Expression key) => items.Any(i => i is ExpressionSelectItem e && ReferenceEquals(e.Expression, key));
+
+        if (!keys.Any(k => HasSubquery(k) && IsItem(k)))
+        {
+            return keys;
+        }
+
+        var others = keys.Where(k => !HasSubquery(k)).ToList();
+        var columns = others.OfType<ColumnReference>().Select(c => schema.Resolve(c.Qualifier, c.Name)).ToHashSet();
+        var result = new List<Expression>(keys.Count);
+        foreach (var key in keys)
+        {
+            if (HasSubquery(key) && IsItem(key) && !HasAggregate(key) && ReadsOnlyKeys(key))
+            {
+                perGroup.Add(key);
+                result.Add(new LiteralExpression(LiteralKind.Integer, 1L));
+                continue;
+            }
+
+            result.Add(key);
+        }
+
+        return result;
+
+        bool ReadsOnlyKeys(Expression e) => others.Any(k => AstEqual(e, k)) || e switch
+        {
+            LiteralExpression or NowExpression => true,
+            ColumnReference c => schema.TryResolve(c.Qualifier, c.Name) is var i && columns.Contains(i),
+            SubqueryExpression sq => CorrelatesOnlyWithKeys(sq.Query),
+            ExistsExpression ex => CorrelatesOnlyWithKeys(ex.Subquery.Query),
+            InSubqueryExpression isq => ReadsOnlyKeys(isq.Probe) && CorrelatesOnlyWithKeys(isq.Subquery.Query),
+            _ => Operands(e) is { } operands && operands.All(ReadsOnlyKeys),
+        };
+
+        // A query that does not resolve stays a key, where its error is raised as before.
+        bool CorrelatesOnlyWithKeys(SqlQuery query)
+        {
+            try
+            {
+                var scope = new OuterScope(schema, outer);
+                var plan = ResolveQuery(query, cteScope, scope);
+                var correlated = FindAllCorrelations(plan, scope);
+                return correlated.IsSubsetOf(columns) && !(correlated.Count > 0 && SqlDialectMode.IsDuckDb && HasDecimalAverage(plan));
+            }
+            catch (ResolveException)
+            {
+                return false;
+            }
+        }
+    }
+
+    // An average whose digits hang on what the outer query's plan says of NULLs (MarkDuckDbAverages), which is another for a group.
+    private static bool HasDecimalAverage(LogicalPlan plan)
+    {
+        var seen = new HashSet<LogicalPlan>(ReferenceEqualityComparer.Instance);
+        return Has(plan);
+
+        bool Has(LogicalPlan p)
+        {
+            if (!seen.Add(p))
+            {
+                return false;
+            }
+
+            var has = p is AggregatePlan a
+                && a.Aggregates.Any(c => c is { Kind: AggregateKind.Avg, ResultType: SqlDoubleType, Argument.Type: SqlDecimalType });
+            if (p is CteScanPlan scan)
+            {
+                return Has(scan.Cte.Plan);
+            }
+
+            PlanToCircuit.ForEachChild(p, child => has = has || Has(child));
+            return has;
+        }
+    }
+
+    /// <summary>
+    /// The plan DuckDB has below a grouped query's aggregates, which <see cref="MarkDuckDbAverages"/> reads:
+    /// <paramref name="plan"/> with the subqueries of the keys that <see cref="KeysReadPerGroup"/> moved above it, since
+    /// DuckDB computes them for each row. The aggregates' arguments keep their columns.
+    /// </summary>
+    private LogicalPlan AsDuckDbPlansIt(
+        LogicalPlan plan,
+        IReadOnlyList<Expression> perGroup,
+        IReadOnlyList<AggregateCall> aggregates,
+        IReadOnlyDictionary<string, CteRef> cteScope,
+        OuterScope? outer)
+    {
+        if (perGroup.Count == 0 || !SqlDialectMode.IsDuckDb || !aggregates.Any(a => a.Kind == AggregateKind.Avg))
+        {
+            return plan;
+        }
+
+        var exists = new List<ExistsExpression>();
+        var ins = new List<InSubqueryExpression>();
+        foreach (var key in perGroup)
+        {
+            CollectNonWhereBooleanSubqueries(key, exists, ins);
+        }
+
+        var (withBooleans, existsMap, inMap) = WrapWithNonWhereBooleanSubqueries(plan, cteScope, exists, ins, outer);
+        var scalars = new List<SubqueryExpression>();
+        foreach (var key in perGroup)
+        {
+            CollectSubqueriesIntoExcludingBound(key, scalars, existsMap, inMap);
+        }
+
+        return WrapWithScalarSubqueries(withBooleans, cteScope, scalars, outer, out _);
+    }
+
+    /// <summary>Whether an expression holds a subquery (scalar, <c>EXISTS</c> or <c>IN</c>) of this query.</summary>
+    private static bool HasSubquery(Expression e) =>
+        e is SubqueryExpression or ExistsExpression or InSubqueryExpression || (Operands(e)?.Any(HasSubquery) ?? false);
+
+    /// <summary>The expressions directly inside one, or null for a kind that is not a plain function of them (a window
+    /// function, a lambda).</summary>
+    private static IEnumerable<Expression>? Operands(Expression e) => e switch
+    {
+        BinaryExpression b => [b.Left, b.Right],
+        UnaryExpression u => [u.Operand],
+        IsNullExpression isn => [isn.Operand],
+        CastExpression cast => [cast.Operand],
+        FunctionCallExpression fn => fn.Arguments,
+        InListExpression il => il.Values.Prepend(il.Probe),
+        CaseExpression ce => ce.Whens.SelectMany(w => new[] { w.Condition, w.Result }).Concat(ce.ElseResult is { } other ? [other] : []),
+        _ => null,
+    };
 
     /// <summary>
     /// A column a subquery layers onto the FROM plan for the expressions that read it, never for

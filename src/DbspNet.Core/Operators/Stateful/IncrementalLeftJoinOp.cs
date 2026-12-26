@@ -3,6 +3,7 @@
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Circuit;
 using DbspNet.Core.Collections;
+using DbspNet.Core.Operators.Trampoline;
 
 namespace DbspNet.Core.Operators.Stateful;
 
@@ -75,6 +76,12 @@ internal sealed class IncrementalLeftJoinOp<TKey, TLeft, TRight, TOut, TWeight> 
     // (docs/design-row-representation.md §16.8). IncrementalJoinOp has carried this since §16.8; the
     // outer-join siblings were missed.
     private int _lastOutputSize;
+
+    /// <summary>What holds the residual's errors beyond a tick (<see cref="DeferredResidualErrors{TWeight}.HeldBy"/>).</summary>
+    internal HeldErrors? Held
+    {
+        init => _residualErrors.HeldBy = value;
+    }
 
     public IncrementalLeftJoinOp(
         Stream<IndexedZSet<TKey, TLeft, TWeight>> leftIn,
@@ -172,7 +179,7 @@ internal sealed class IncrementalLeftJoinOp<TKey, TLeft, TRight, TOut, TWeight> 
             {
                 var oldL = leftOld.GroupFor(key);
                 ResidualOuterJoin.JoinInto(builder, key, oldL, dlK, drK, newR, residual, _joinCombine, _residualErrors);
-                ResidualOuterJoin.PadInto(builder, key, oldL, dlK, oldR, drK, newR, residual, _nullPadCombine);
+                ResidualOuterJoin.PadInto(builder, key, oldL, dlK, oldR, drK, newR, residual, _nullPadCombine, _residualErrors);
                 Phase[3] += Mark(ref since);
                 continue;
             }

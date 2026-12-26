@@ -212,6 +212,7 @@ internal sealed class TrampolineDriver : IExchangeCoordinator, IHoldsNoStream
                             break;
                         }
 
+                        ThrowHeld();
                         throw _options.DidNotEnd();
                     }
 
@@ -226,9 +227,13 @@ internal sealed class TrampolineDriver : IExchangeCoordinator, IHoldsNoStream
                 }
             }
 
+            ThrowHeld();
             yield return new(TrampolineWork.Done);
         }
     }
+
+    // An error counts by what is left of its row after all rounds, at all workers.
+    private void ThrowHeld() => HeldErrors.ThrowIfAny(_replicas.Select(r => r.Held));
 
     private long RoundsBefore(long stage) => _replicas[0].Staged ? stage : -stage;
 

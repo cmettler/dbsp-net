@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Clast.DatabaseDecimal.Values;
+using DbspNet.Arrow;
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Collections;
 using DbspNet.Sql.TypeSystem;
@@ -41,6 +42,7 @@ internal sealed class RowStream : IDisposable
     private readonly bool _ownsBuffers;
     private readonly int _batchRows;
     private readonly long _batchBytes;
+    private readonly int _arrays;
     private readonly List<object> _rows = [];
 
     // The sources whose next row is waiting, by that row's hash (ties by source): a merge in hash order.
@@ -63,6 +65,7 @@ internal sealed class RowStream : IDisposable
         _buffers = buffers ?? new ViewArrow.OutputBuffers(ViewArrow.Native);
         _batchRows = batchRows;
         _batchBytes = batchBytes;
+        _arrays = sql.Columns.Sum(c => RowArrow.Arrays(c.Type));
     }
 
     /// <summary>A stream over <paramref name="sources"/>' rows (one per worker, or one for the whole view).</summary>
@@ -111,7 +114,7 @@ internal sealed class RowStream : IDisposable
         _rows.Clear();
         _buffers.NextBatch();
         var columns = _sql.Count;
-        long bytes = ViewArrow.BatchOverhead(columns);
+        long bytes = ViewArrow.BatchOverhead(_arrays);
         while (_rows.Count < _batchRows)
         {
             if (_carryLeft == 0 && !Advance())
@@ -154,6 +157,7 @@ internal sealed class RowStream : IDisposable
         var arrays = new IArrowArray[columns];
         for (var c = 0; c < columns; c++)
         {
+            ArrowColumns.CheckExport(_sql[c].Type, _rows, c);
             arrays[c] = RowArrow.Column(_sql[c].Type, _arrow.FieldsList[c].DataType, _rows, c, _buffers);
         }
 
@@ -238,18 +242,62 @@ internal static class RowArrow
         long bytes = (schema.Count + 7) / 8;
         for (var c = 0; c < schema.Count; c++)
         {
-            bytes += schema[c].Type switch
-            {
-                SqlVarcharType => 4 + (row[c] is Utf8String s ? s.Span.Length : 0),
-                SqlBigintType or SqlDoubleType or SqlTimeType or SqlTimestampType => 8,
-                SqlDecimalType => 16,
-                SqlBooleanType => 1,
-                _ => 4,
-            };
+            bytes += CellBytes(schema[c].Type, row[c]);
         }
 
         return bytes;
     }
+
+    // One cell's bytes. A list's offset and its elements, a struct's fields, each with its validity as a whole byte.
+    private static long CellBytes(SqlType type, object? cell)
+    {
+        switch (type)
+        {
+            case SqlListType list:
+            {
+                long bytes = 4;
+                if (cell is StructuralRow elements)
+                {
+                    for (var i = 0; i < elements.Count; i++)
+                    {
+                        bytes += 1 + CellBytes(list.Element, elements[i]);
+                    }
+                }
+
+                return bytes;
+            }
+
+            case SqlStructType s:
+            {
+                long bytes = 0;
+                for (var f = 0; f < s.Fields.Count; f++)
+                {
+                    bytes += 1 + CellBytes(s.Fields[f].Type, (cell as StructuralRow)?[f]);
+                }
+
+                return bytes;
+            }
+
+            default:
+                return type switch
+                {
+                    SqlVarcharType => 4 + (cell is Utf8String s ? s.Span.Length : 0),
+                    SqlBigintType or SqlDoubleType or SqlTimeType or SqlTimestampType => 8,
+                    SqlDecimalType or SqlHugeintType => 16,
+                    SqlBooleanType => 1,
+                    _ => 4,
+                };
+        }
+    }
+
+    /// <summary>The Arrow arrays a column of <paramref name="type"/> is made of: its own and, for a list or a struct,
+    /// those of its elements or fields. Each has the overhead of <see cref="ViewArrow.BatchOverhead"/>.</summary>
+    internal static int Arrays(SqlType type) => type switch
+    {
+        SqlListType list => 1 + Arrays(list.Element),
+        SqlStructType s => 1 + s.Fields.Sum(f => Arrays(f.Type)),
+        _ => 1,
+    };
 
     /// <summary>Column <paramref name="c"/> of <paramref name="rows"/> (each a <see cref="StructuralRow"/>) as an
     /// Arrow array of <paramref name="arrowType"/>, its buffers taken from <paramref name="memory"/>.</summary>
@@ -258,6 +306,7 @@ internal static class RowArrow
         var n = rows.Count;
         var (validity, nulls) = Validity(rows, c, memory);
         ArrowBuffer[] buffers;
+        ArrayData[] children = [];
         switch (type)
         {
             case SqlVarcharType:
@@ -307,12 +356,50 @@ internal static class RowArrow
                 break;
             }
 
+            case SqlListType list:
+            {
+                // The elements of all rows as one column: each as a row of one cell.
+                var offsets = memory.Allocate((n + 1) * 4L);
+                var elements = new List<object>();
+                for (var i = 0; i < n; i++)
+                {
+                    if (Cell(rows, i, c) is StructuralRow values)
+                    {
+                        for (var k = 0; k < values.Count; k++)
+                        {
+                            elements.Add(new StructuralRow(values[k]));
+                        }
+                    }
+
+                    BinaryPrimitives.WriteInt32LittleEndian(offsets.Span[((i + 1) * 4)..], elements.Count);
+                }
+
+                children = [Column(ArrowSchemaBridge.ListElement(list), ((ListType)arrowType).ValueDataType, elements, 0, memory).Data];
+                buffers = [validity, new ArrowBuffer(offsets)];
+                break;
+            }
+
+            case SqlStructType s:
+            {
+                // The structs are rows of their fields; a NULL one has a NULL in each.
+                StructuralRow? none = null;
+                var structs = new List<object>(n);
+                for (var i = 0; i < n; i++)
+                {
+                    structs.Add(Cell(rows, i, c) ?? (none ??= new StructuralRow(new object?[s.Fields.Count])));
+                }
+
+                children = [.. s.Fields.Select((f, k) => Column(f.Type, ((StructType)arrowType).Fields[k].DataType, structs, k, memory).Data)];
+                buffers = [validity];
+                break;
+            }
+
             default:
                 buffers = [validity, new ArrowBuffer(Fixed(type, rows, c, memory))];
                 break;
         }
 
-        return ArrowArrayFactory.BuildArray(new ArrayData(arrowType, n, nulls, 0, buffers));
+        return ArrowArrayFactory.BuildArray(new ArrayData(arrowType, n, nulls, 0, buffers, children));
     }
 
     // A fixed-width column's values; a null's slot stays zero.
@@ -437,6 +524,22 @@ internal static class RowArrow
                     {
                         var mantissa = ((Decimal128)v).Mantissa;
                         MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref mantissa, 1)).CopyTo(span[(i * 16)..]);
+                    }
+                }
+
+                return values;
+            }
+
+            case SqlHugeintType:
+            {
+                // The 128 bits as the mantissa of ArrowSchemaBridge.HugeintArrowType; CheckExport has seen the digits.
+                var values = memory.Allocate(n * 16L);
+                var span = MemoryMarshal.Cast<byte, Int128>(values.Span);
+                for (var i = 0; i < n; i++)
+                {
+                    if (Cell(rows, i, c) is { } v)
+                    {
+                        span[i] = (Int128)v;
                     }
                 }
 

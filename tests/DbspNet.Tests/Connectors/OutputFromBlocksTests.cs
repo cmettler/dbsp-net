@@ -784,27 +784,24 @@ public sealed class OutputFromBlocksTests : IDisposable
     // Row i of the batch, every column formatted from its Arrow bytes.
     internal static string FormatRow(RecordBatch batch, int i)
     {
-        var cells = new string[batch.ColumnCount];
-        for (var c = 0; c < batch.ColumnCount; c++)
-        {
-            var column = batch.Column(c);
-            cells[c] = column.IsNull(i) ? "<null>" : column switch
-            {
-                StringArray a => "'" + a.GetString(i) + "'",
-                Int32Array a => a.GetValue(i)!.Value.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                Int64Array a => a.GetValue(i)!.Value.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                DoubleArray a => BitConverter.DoubleToInt64Bits(a.GetValue(i)!.Value).ToString("x", System.Globalization.CultureInfo.InvariantCulture),
-                FloatArray a => BitConverter.SingleToInt32Bits(a.GetValue(i)!.Value).ToString("x", System.Globalization.CultureInfo.InvariantCulture),
-                BooleanArray a => a.GetValue(i)!.Value ? "T" : "F",
-                Date32Array a => "d" + a.GetValue(i)!.Value.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                Time64Array a => "h" + a.GetValue(i)!.Value.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                TimestampArray a => "t" + a.GetValue(i)!.Value.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                Decimal128Array a => "x" + Convert.ToHexString(a.ValueBuffer.Span.Slice((a.Offset + i) * 16, 16)),
-                var other => throw new InvalidOperationException($"unexpected column type {other.GetType().Name}"),
-            };
-        }
+        return string.Join("|", Enumerable.Range(0, batch.ColumnCount).Select(c => Format(batch.Column(c), i)));
 
-        return string.Join("|", cells);
+        static string Format(IArrowArray column, int i) => column.IsNull(i) ? "<null>" : column switch
+        {
+            ListArray a => "[" + string.Join(",", Enumerable.Range(a.ValueOffsets[i], a.GetValueLength(i)).Select(k => Format(a.Values, k))) + "]",
+            StructArray a => "{" + string.Join(",", a.Fields.Select(f => Format(f, i))) + "}",
+            StringArray a => "'" + a.GetString(i) + "'",
+            Int32Array a => a.GetValue(i)!.Value.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            Int64Array a => a.GetValue(i)!.Value.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            DoubleArray a => BitConverter.DoubleToInt64Bits(a.GetValue(i)!.Value).ToString("x", System.Globalization.CultureInfo.InvariantCulture),
+            FloatArray a => BitConverter.SingleToInt32Bits(a.GetValue(i)!.Value).ToString("x", System.Globalization.CultureInfo.InvariantCulture),
+            BooleanArray a => a.GetValue(i)!.Value ? "T" : "F",
+            Date32Array a => "d" + a.GetValue(i)!.Value.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            Time64Array a => "h" + a.GetValue(i)!.Value.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            TimestampArray a => "t" + a.GetValue(i)!.Value.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            Decimal128Array a => "x" + Convert.ToHexString(a.ValueBuffer.Span.Slice((a.Offset + i) * 16, 16)),
+            var other => throw new InvalidOperationException($"unexpected column type {other.GetType().Name}"),
+        };
     }
 
     internal static bool Same(Dictionary<string, long> a, Dictionary<string, long> b) =>

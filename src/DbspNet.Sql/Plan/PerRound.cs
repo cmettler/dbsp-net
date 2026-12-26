@@ -103,10 +103,12 @@ internal sealed class PerRound
         CteScanPlan c when ReferenceEquals(c.Cte, _frontier) => Frontier(),
         CteScanPlan c => new CteScanPlan(LiftCte(c.Cte), Widen(c.Schema)),
         FilterPlan f => new FilterPlan(Lift(f.Input), Shift(f.Predicate)),
-        ProjectPlan pr => new ProjectPlan(
-            Lift(pr.Input),
-            [.. KeyItems(), .. pr.Projections.Select(i => i with { Expression = Shift(i.Expression) })],
-            Widen(pr.Schema)),
+        ProjectPlan pr => pr with
+        {
+            Input = Lift(pr.Input),
+            Projections = [.. KeyItems(), .. pr.Projections.Select(i => i with { Expression = Shift(i.Expression) })],
+            Schema = Widen(pr.Schema),
+        },
         UnnestPlan u => new UnnestPlan(Lift(u.Input), Shift(u.List), Widen(u.Schema)),
         UnionAllPlan u => new UnionAllPlan([.. u.Branches.Select(Lift)], Widen(u.Schema)),
         DifferencePlan d => new DifferencePlan(Lift(d.Left), Lift(d.Right)),

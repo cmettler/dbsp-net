@@ -796,7 +796,7 @@ public static class StatefulOperators
         var output = new Stream<ZSet<TOut, TWeight>>(ZSet<TOut, TWeight>.Empty);
         builder.AddRawOperator(
             new IncrementalJoinOp<TKey, TLeft, TRight, TOut, TWeight>(
-                left, right, output, combine, leftSnapshotCodec, rightSnapshotCodec, frontier, monotoneKey, residual));
+                left, right, output, combine, leftSnapshotCodec, rightSnapshotCodec, frontier, monotoneKey, residual) { Held = builder.Held });
         return output;
     }
 
@@ -822,7 +822,7 @@ public static class StatefulOperators
         ArgumentNullException.ThrowIfNull(builder);
         var output = new Stream<ZSet<StructuralRow, Z64>>(ZSet<StructuralRow, Z64>.Empty);
         builder.AddRawOperator(new Blocks.BlockedJoinOp(
-            left, right, output, leftFormat, rightFormat, row, leftSnapshotCodec, rightSnapshotCodec, frontier, monotoneKey, residual, outputMode));
+            left, right, output, leftFormat, rightFormat, row, leftSnapshotCodec, rightSnapshotCodec, frontier, monotoneKey, residual, outputMode) { Held = builder.Held });
         return output;
     }
 
@@ -883,7 +883,7 @@ public static class StatefulOperators
         var output = new Stream<ZSet<TOut, TWeight>>(ZSet<TOut, TWeight>.Empty);
         builder.AddRawOperator(
             new IncrementalJoinSharedRightOp<TKey, TLeft, TRight, TOut, TWeight>(
-                left, rightDelta, rightArrangement, output, combine, residual));
+                left, rightDelta, rightArrangement, output, combine, residual) { Held = builder.Held });
         return output;
     }
 
@@ -1033,7 +1033,7 @@ public static class StatefulOperators
         builder.AddRawOperator(
             new IncrementalLeftJoinOp<StructuralRow, StructuralRow, StructuralRow, StructuralRow, Z64>(
                 left, right, output, joinCombine, nullPadCombine, leftSnapshotCodec, rightSnapshotCodec, frontier, monotoneKey,
-                new Blocks.BlockedGroupTrace(leftFormat), new Blocks.BlockedGroupTrace(rightFormat), residual));
+                new Blocks.BlockedGroupTrace(leftFormat), new Blocks.BlockedGroupTrace(rightFormat), residual) { Held = builder.Held });
         return output;
     }
 
@@ -1074,7 +1074,7 @@ public static class StatefulOperators
         builder.AddRawOperator(
             new IncrementalLeftJoinOp<StructuralRow, StructuralRow, StructuralRow, StructuralRow, Z64>(
                 left, right, output, joinCombine, nullPadCombine, leftSnapshotCodec, rightSnapshotCodec, frontier, monotoneKey,
-                residual: residual));
+                residual: residual) { Held = builder.Held });
         return output;
     }
 
@@ -1099,7 +1099,7 @@ public static class StatefulOperators
         builder.AddRawOperator(
             new IncrementalFullJoinOp<StructuralRow, StructuralRow, StructuralRow, StructuralRow, Z64>(
                 left, right, output, joinCombine, nullPadRightCombine, nullPadLeftCombine, leftSnapshotCodec, rightSnapshotCodec,
-                frontier, monotoneKey, new Blocks.BlockedGroupTrace(leftFormat), new Blocks.BlockedGroupTrace(rightFormat), residual));
+                frontier, monotoneKey, new Blocks.BlockedGroupTrace(leftFormat), new Blocks.BlockedGroupTrace(rightFormat), residual) { Held = builder.Held });
         return output;
     }
 
@@ -1123,7 +1123,7 @@ public static class StatefulOperators
         builder.AddRawOperator(
             new IncrementalFullJoinOp<StructuralRow, StructuralRow, StructuralRow, StructuralRow, Z64>(
                 left, right, output, joinCombine, nullPadRightCombine, nullPadLeftCombine, leftSnapshotCodec, rightSnapshotCodec,
-                frontier, monotoneKey, residual: residual));
+                frontier, monotoneKey, residual: residual) { Held = builder.Held });
         return output;
     }
 

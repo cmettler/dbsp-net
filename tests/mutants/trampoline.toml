@@ -971,3 +971,205 @@ find    = 'Any(i => HasAggregate(i.Expression) || MentionsWindowFunction'
 replace = 'Any(i => MentionsWindowFunction'
 tests   = "FullyQualifiedName~FlummiCompilerTests"
 expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Errors of the data in a step's rounds (Trampoline/HeldErrors.cs, Compiler/PlanToCircuit.HeldErrors.cs)
+
+[[mutant]]
+id      = "trampoline-errors-count-at-once"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineScope.cs"
+find    = 'Inner.Held ??= new HeldErrors();'
+replace = '_ = Inner;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "trampoline-held-errors-are-dropped"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineDriver.cs"
+find    = '''
+            ThrowHeld();
+            yield return new(TrampolineWork.Done);'''
+replace = '            yield return new(TrampolineWork.Done);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "trampoline-limit-hides-the-error"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineDriver.cs"
+find    = '''
+                        ThrowHeld();
+'''
+replace = ''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "held-errors-last-weight-counts"
+file    = "src/DbspNet.Core/Operators/Trampoline/HeldErrors.cs"
+find    = '(held.Weight + weight, held.Error)'
+replace = '(weight, held.Error)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests|FullyQualifiedName~DbspNet.Tests.Operators.HeldErrorsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "held-errors-of-one-worker"
+file    = "src/DbspNet.Core/Operators/Trampoline/HeldErrors.cs"
+find    = '                all.Add(place, row, weight, error);'
+replace = '                _ = (place, row, weight, error);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.HeldErrorsTests|FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "held-errors-stay"
+file    = "src/DbspNet.Core/Operators/Trampoline/HeldErrors.cs"
+find    = '''
+        all.Clear();
+'''
+replace = ''
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.HeldErrorsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "held-errors-residual-counts-at-once"
+file    = "src/DbspNet.Core/Operators/Stateful/DeferredResidualErrors.cs"
+find    = 'on.Add(_place, pair, held.Exact, held.Error);'
+replace = 'held.Error.Throw();'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "held-errors-outer-join-pads-at-once"
+file    = "src/DbspNet.Core/Operators/Stateful/ResidualOuterJoin.cs"
+find    = '''
+                    return false;
+                }
+            };'''
+replace = '''
+                    throw;
+                }
+            };'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "held-errors-single-step-not-held"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = 'if (stages.Count == 1 && !IsHeld(builder, stages))'
+replace = 'if (stages.Count == 1)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "held-errors-folded-into-the-join"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = '''
+            || IsHeld(builder, stages.Take(1))
+'''
+replace = ''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "held-errors-not-of-a-dispatch"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.HeldErrors.cs"
+find    = 'stage.MayRaise || (stage.Dispatch is { } dispatch && dispatch.Arms.Exists(a => a.Stages.Any(MayRaise)))'
+replace = 'stage.MayRaise'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "held-errors-star-join"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.StarJoin.cs"
+find    = '''
+        if (builder.Held is not null
+'''
+replace = '''
+        if (builder.Held is { } h && h is null
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "held-errors-not-of-an-argument"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.HeldErrors.cs"
+find    = 'a.GroupKeys.Concat(a.Aggregates.SelectMany(c => c.Expressions()))'
+replace = 'a.GroupKeys'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "held-errors-not-of-a-group-key"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.HeldErrors.cs"
+find    = 'a.GroupKeys.Concat(a.Aggregates.SelectMany(c => c.Expressions()))'
+replace = 'a.Aggregates.SelectMany(c => c.Expressions())'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "held-errors-not-of-an-in"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.HeldErrors.cs"
+find    = 'Evaluating(s.Input, s.EquiKeys.Select(k => k.OuterKey))'
+replace = 's.Input'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "held-errors-not-of-a-scalars-key"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.HeldErrors.cs"
+find    = 'Evaluating(s.Input, s.CorrelationKeys.Select(k => k.OuterKey))'
+replace = 's.Input'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "held-errors-not-of-an-unnest"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.HeldErrors.cs"
+find    = 'Evaluating(u.Input, [u.List])'
+replace = 'u.Input'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "held-errors-not-of-a-top-k"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.HeldErrors.cs"
+find    = 'Evaluating(t.Input, t.PartitionKeys.Concat(KeysOf(t.SortKeys)))'
+replace = 't.Input'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "held-errors-not-of-a-rank"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.HeldErrors.cs"
+find    = 'Evaluating(r.Input, r.PartitionKeys.Concat(KeysOf(r.SortKeys)))'
+replace = 'r.Input'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "held-errors-not-of-a-window"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.HeldErrors.cs"
+find    = '[.. w.PartitionKeys, .. w.OrderKey is { } o ? KeysOf([o]) : [], .. w.Aggregates.SelectMany(c => c.Expressions())]'
+replace = '[]'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "held-errors-not-of-an-offset"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.HeldErrors.cs"
+find    = '[.. w.PartitionKeys, .. KeysOf(w.OrderKeys), .. w.Functions.Select(f => f.Value)]'
+replace = '[]'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "per-round-forgets-for-every-row"
+file    = "src/DbspNet.Sql/Plan/PerRound.cs"
+find    = '''
+        {
+            Input = Lift(pr.Input),'''
+replace = '''
+        {
+            ForEveryRow = false,
+            Input = Lift(pr.Input),'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"

@@ -402,6 +402,21 @@ public sealed class StateVersioningTests : IDisposable
         Assert.NotEqual(StableTypeName.Of(typeof(int[])), StableTypeName.Of(typeof(int[,])));
     }
 
+    /// <summary>The fingerprint of a loop and of a trampoline names their inner operators, without a version too: with
+    /// one, the next release and the next .NET would refuse, and could not migrate, every checkpoint of a recursion.</summary>
+    [Theory]
+    [InlineData("WITH RECURSIVE p(k, v) AS (SELECT g, v FROM a UNION SELECT p.k, a.v FROM p JOIN a ON p.v = a.g) SELECT k, v FROM p")]
+    [InlineData("WITH TRAMPOLINE w(b, n, x) BRANCH(b) AS (SELECT 1, g, v FROM a BRANCH 1: SELECT 0, w.n, COUNT(*) FROM w JOIN a ON w.x = a.g GROUP BY w.n) SELECT n, x FROM w")]
+    [InlineData("WITH TRAMPOLINE w(b, n, x) BRANCH(b) AS (SELECT 1, g, v FROM a BRANCH 1: SELECT 0, w.n, a.v FROM w LEFT JOIN a ON w.x = a.g) SELECT n, x FROM w")]
+    public void InnerOperatorsNames_HoldNoAssemblyVersion(string query)
+    {
+        var program = SqlProgram.Compile(["CREATE TABLE a (g INT NOT NULL, v INT NOT NULL)", "CREATE VIEW w AS " + query], new HashSet<string> { "w" }, ArrowSqlSnapshotCodecs.Instance);
+        var circuit = program.Circuit;
+        var prints = circuit.Operators.OfType<ISnapshotable>().Select(o => o.SchemaFingerprint).ToList();
+        Assert.Contains(prints, p => p.StartsWith("nested(", StringComparison.Ordinal) || p.StartsWith("trampoline(", StringComparison.Ordinal));
+        Assert.All(prints, p => Assert.DoesNotContain("Version=", p, StringComparison.Ordinal));
+    }
+
     /// <summary>A hand-built circuit has no plan fingerprint, so its operators' names must tell apart the
     /// same-named types of two assemblies, though not two versions of one.</summary>
     [Fact]

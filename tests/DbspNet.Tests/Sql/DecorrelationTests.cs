@@ -6,6 +6,7 @@ using DbspNet.Core.Collections;
 using DbspNet.Sql.Compiler;
 using DbspNet.Sql.Parser;
 using DbspNet.Sql.Plan;
+using DbspNet.Sql.TypeSystem;
 
 namespace DbspNet.Tests.Sql;
 
@@ -183,6 +184,49 @@ public class DecorrelationTests
             {
                 stack.Push(c);
             }
+        }
+    }
+
+    /// <summary>A condition that reads no outer value, beside one that needs the domain, still filters the subquery's rows.</summary>
+    [Fact]
+    public void AConjunctOfTheSubquerysOwn_StillFilters()
+    {
+        var p = SqlProgram.Compile(
+            [
+                "CREATE TABLE a (x INT)", "CREATE TABLE b (y INT, k INT)",
+                "CREATE VIEW v AS SELECT a.x, (SELECT COUNT(*) FROM b WHERE b.y < a.x AND b.k IS NOT NULL) AS n FROM a",
+            ],
+            new HashSet<string>(["v"], StringComparer.Ordinal));
+        p.Table("a").Push([([1], 1L), ([5], 1L)]);
+        p.Table("b").Push([([0, 1], 1L), ([0, null], 1L), ([2, null], 1L), ([3, 7], 1L)]);
+        p.Step();
+        Assert.Equal("(1,1)*1 (5,2)*1", TrampolineHarness.Show(p.Outputs["v"].CurrentView));
+    }
+
+    /// <summary>A negated subquery in a subquery that reads the outermost query, over a derived table or a view: DuckDB's dialect asked
+    /// the inner query's plan for the outermost one's column, by its number (an ArgumentOutOfRangeException).</summary>
+    [Theory]
+    [InlineData("(SELECT y FROM b)", "NOT EXISTS (SELECT 1 FROM c WHERE c.y = p.y AND c.x = a.x)", "(1,1)*1 (2,2)*1")]
+    [InlineData("(SELECT y FROM b)", "p.y NOT IN (SELECT c.y FROM c WHERE c.x = a.x)", "(1,1)*1 (2,2)*1")]
+    [InlineData("(SELECT y FROM b)", "NOT EXISTS (SELECT 1 FROM c WHERE c.x = a.x)", "(1,0)*1 (2,2)*1")]
+    [InlineData("w", "NOT EXISTS (SELECT 1 FROM c WHERE c.y = p.y AND c.x = a.x)", "(1,1)*1 (2,2)*1")]
+    [InlineData("b", "NOT EXISTS (SELECT 1 FROM c WHERE c.y = p.y AND c.x = a.x)", "(1,1)*1 (2,2)*1")]
+    public void ASubqueryInASubquery_ThatReadsTheOutermostQuery(string from, string where, string expected)
+    {
+        foreach (var dialect in new[] { SqlDialect.Default, SqlDialect.DuckDb })
+        {
+            var p = SqlProgram.Compile(
+                [
+                    "CREATE TABLE a (x INT)", "CREATE TABLE b (y INT)", "CREATE TABLE c (y INT, x INT)", "CREATE VIEW w AS SELECT y FROM b",
+                    $"CREATE VIEW v AS SELECT a.x, (SELECT COUNT(*) FROM {from} p WHERE {where}) AS n FROM a",
+                ],
+                new HashSet<string>(["v"], StringComparer.Ordinal),
+                dialect: dialect);
+            p.Table("a").Push([([1], 1L), ([2], 1L)]);
+            p.Table("b").Push([([10], 1L), ([20], 1L)]);
+            p.Table("c").Push([([10, 1], 1L)]);
+            p.Step();
+            Assert.Equal((dialect, expected), (dialect, TrampolineHarness.Show(p.Outputs["v"].CurrentView)));
         }
     }
 }

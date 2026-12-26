@@ -149,7 +149,8 @@ while pending is not empty:
 What a round receives comes from the rounds below only, so when `r` is the smallest pending round its change is complete;
 it is fed once, consolidated. Hence:
 
-- the output is exact: the driver never derives a row it takes back in the same step;
+- the output is exact at the step's end. Within the step it is not yet: the imports' change meets the old rows of all rounds
+  in the first tick, and what it gives with a row that a later round takes away is taken back then;
 - a change that evens out stops: rows that arrive the same by another way cancel in `pending` and cost nothing further;
 - the step ends after at most the larger of the old and new number of rounds, on cyclic data too. "Nothing is pending" is
   an exact test: there is no history by iteration from which a later change could still come, which is why stopping at the
@@ -157,6 +158,19 @@ it is fed once, consolidated. Hence:
 
 A step costs the ticks for the rounds it changes, each tick what it changes. The price of the mode is the column: a run
 that takes one hop more than before has all its later rows at another round, and they are taken back and derived again.
+
+**Errors.** So a row of an old solution may meet an entry that it is never there with at a step's end, and `6 / f.k` for the two
+is no error of the program. An expression that raises gives nothing for its row then, and the error is held with the row's weight
+(`HeldErrors`). When the step takes the row back, the same expression raises the same error with the opposite weight. Before the
+step ends, by coming to its end or to its limit, the weights are summed over all workers, for the two may be at different ones:
+what is not zero is an error of a row that is there, and fails the step as anywhere else (docs/design-data-errors.md). State
+needs no repair, as what gave nothing gives nothing when it is taken back.
+
+They are held in filters and projections, and in the residual of a join. Any other operator that computes something from a row, a
+group's key or argument, a sort key, the list of an `UNNEST`, has a filter before it that computes it first, so that no row comes
+to it that raises (`PlanToCircuit.EvaluatedBefore`); there is none if the expression cannot raise. Not held is what is no
+expression of one row: a sum that overflows for a group that is there for a round only, and an error in a loop inside a branch.
+These fail the step at once, though they might have gone.
 
 ### Linear (every branch treats rows one by one)
 
@@ -440,7 +454,7 @@ Principles, each a decision the plan can carry:
 A checkpoint is taken between outer steps, when nothing is in flight. So the state of a trampoline is the state of its
 inner operators and nothing else: `TrampolineOp` saves each inner operator under a name of its own (`inner{i}.`), through
 the same codecs and run chains; unchanged runs are not written again. The fingerprint of its operators covers the inner ones, the mode,
-imports and variables. That of the plan (`PlanFingerprint`, docs/persistence.md) covers the whole program, a trampoline's branches,
+imports and variables, by names of types that do not say which build they are of (`StableTypeName`), as the outer circuit's does. That of the plan (`PlanFingerprint`, docs/persistence.md) covers the whole program, a trampoline's branches,
 loops and limits included: one that changed, be it by a constant, does not restore, for what its operators hold is of rows that the
 new one would never have sent. Only the aliases of tables and the names of CTEs do not count. A checkpoint of `n` workers restores on `m`:
 the inner operators re-shard like outer ones, each asked for the order and the store of its own files
@@ -482,6 +496,8 @@ all of it data in batches already, so it is possible. It is not built.
   program has branches that look in one table by one column, the kind that goes wrong if they are mixed up.
 - **Waiting.** The pressure rises while one thread is in a long operator; a spill is stuck; a worker fails while another goes
   round alone; more ticks than the hang watch has patience for (`TrampolineWaitingTests`).
+- **Errors.** A step in which the row goes and the entry comes that would fail together, for every kind of expression a branch can
+  have, in both modes, on one worker and several: it does not fail, and it does if both are there (`TrampolineDataErrorTests`).
 - **By hand.** The cycles that a one-phase linear mode gets wrong; exact limits; errors by name; checkpoints given to programs that
   differ in a constant, a branch or a column.
 

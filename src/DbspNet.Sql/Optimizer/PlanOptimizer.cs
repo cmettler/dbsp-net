@@ -212,7 +212,7 @@ public static class PlanOptimizer
         }
 
         var innerSemi = new SemiJoinPlan(j.Left, j.Right, semiKeys, IsAnti: false);
-        return sj with { Subquery = new ProjectPlan(innerSemi, p.Projections, p.Schema) };
+        return sj with { Subquery = p with { Input = innerSemi } };
     }
 
     // ---------- Filter simplification ----------
@@ -380,7 +380,7 @@ public static class PlanOptimizer
 
     private static LogicalPlan SimplifyProject(ProjectPlan plan, Dictionary<LogicalPlan, LogicalPlan> memo)
     {
-        if (plan.Input is ProjectPlan inner)
+        if (plan.Input is ProjectPlan { ForEveryRow: false } inner)
         {
             // Project(Project(x, inner), outer) → Project(x, composed) where
             // each composed[i] is outer[i] with every ResolvedColumn(j)
@@ -730,8 +730,7 @@ public static class PlanOptimizer
         // the new output space. Output schema is unchanged (same projected columns).
         return parent switch
         {
-            ProjectPlan p => new ProjectPlan(
-                newJoin, RemapProjections(p.Projections, concatRemap), p.Schema),
+            ProjectPlan p => p with { Input = newJoin, Projections = RemapProjections(p.Projections, concatRemap) },
             AggregatePlan a => a with
             {
                 Input = newJoin,
