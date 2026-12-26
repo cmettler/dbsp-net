@@ -325,10 +325,121 @@ replace = "NullPadInto(builder, key, dlK);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.IncrementalLeftJoinTests"
 expect  = "killed"
 
+# A projection folded into a LEFT join raises for a pair that cancels within the tick.
+[[mutant]]
+id      = "folded-projection-error-not-held"
+file    = "src/DbspNet.Core/Operators/Stateful/DeferredResidualErrors.cs"
+find    = '''
+            Defer((key, left, right), leftWeight, rightWeight, e);
+            return;'''
+replace = '''
+            throw;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.FoldedProjectionErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "star-output-error-at-unit-weight"
+file    = "src/DbspNet.Core/Operators/Stateful/StarLeftJoinOp.cs"
+find    = "_errors.Defer(new Expansion(r, [.. _matches], null), new Z64(w), new Z64(weight), e, negate: !fresh);"
+replace = "_errors.Defer(new Expansion(r, [.. _matches], null), Z64.One, Z64.One, e);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.FoldedProjectionErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "star-residual-error-at-unit-weight"
+file    = "src/DbspNet.Core/Operators/Stateful/StarLeftJoinOp.cs"
+find    = "_errors.Defer(new Expansion(r, _matches[..j], d), new Z64(w), new Z64(checked(weight * candidateWeight)), e, negate: !fresh);"
+replace = "_errors.Defer(new Expansion(r, _matches[..j], d), Z64.One, Z64.One, e);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.FoldedProjectionErrorTests"
+expect  = "killed"
+
+# Matches past a long wrap: to 0, which drops the row.
+[[mutant]]
+id      = "star-match-weights-wrap"
+file    = "src/DbspNet.Core/Operators/Stateful/StarLeftJoinOp.cs"
+find    = "Expand(output, r, tuple, w, fresh, j + 1, checked(weight * dw.Value));"
+replace = "Expand(output, r, tuple, w, fresh, j + 1, unchecked(weight * dw.Value));"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.FoldedProjectionErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "star-smallest-weight-not-retracted"
+file    = "src/DbspNet.Core/Operators/Stateful/StarLeftJoinOp.cs"
+find    = "output.AddExact(row, -((Int128)w * weight));"
+replace = "output.AddExact(row, (Int128)w * weight);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.FoldedProjectionErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "star-errors-swallowed"
+file    = "src/DbspNet.Core/Operators/Stateful/StarLeftJoinOp.cs"
+find    = "_errors.ThrowIfAny();"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.FoldedProjectionErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "filtered-scalar-join-scans-with-the-wrong-sign"
+file    = "src/DbspNet.Core/Operators/Stateful/FilteredScalarJoinOp.cs"
+find    = '''op.Emit(output, weight, after ? Z64.One : new Z64(-1));'''
+replace = '''op.Emit(output, weight, Z64.One);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarFilterFoldTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "filtered-scalar-join-errors-swallowed"
+file    = "src/DbspNet.Core/Operators/Stateful/FilteredScalarJoinOp.cs"
+find    = '''_errors.ThrowIfAny();'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarFilterFoldTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "filtered-scalar-join-new-rows-see-the-old-scalar"
+file    = "src/DbspNet.Core/Operators/Stateful/FilteredScalarJoinOp.cs"
+find    = '''if (Passes(now, w, Z64.One))'''
+replace = '''if (Passes(was, w, Z64.One))'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarFilterFoldTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "filtered-scalar-join-empty-value-is-null"
+file    = "src/DbspNet.Core/Operators/Stateful/FilteredScalarJoinOp.cs"
+find    = '''_emptyScalar = _empty();'''
+replace = '''_emptyScalar = null;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarFilterFoldTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "filtered-scalar-join-filter-error-not-held"
+file    = "src/DbspNet.Core/Operators/Stateful/FilteredScalarJoinOp.cs"
+find    = '''_errors.Defer((_row.Outer, scalar), weight, sign, e);
+            return false;'''
+replace = '''throw;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarFilterFoldTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "filtered-scalar-join-projection-error-not-held"
+file    = "src/DbspNet.Core/Operators/Stateful/FilteredScalarJoinOp.cs"
+find    = '''_errors.Defer(_row.Outer, weight, sign, e);
+            return;'''
+replace = '''throw;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarFilterFoldTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "filtered-scalar-join-retraction-negated-early"
+file    = "src/DbspNet.Core/Operators/Stateful/FilteredScalarJoinOp.cs"
+find    = '''output.AddProduct(projected, weight, sign);'''
+replace = '''output.Add(projected, Z64.Multiply(weight, sign));'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarFilterFoldTests"
+expect  = "killed"
+
 [[mutant]]
 id      = "left-join-residual-error-swallowed"
 file    = "src/DbspNet.Core/Operators/Stateful/IncrementalLeftJoinOp.cs"
-find    = "_residualErrors.ThrowIfAny();"
+find    = "_errors.ThrowIfAny();"
 replace = ""
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.IncrementalLeftJoinTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.RandomProgramFindingsTests|FullyQualifiedName~DbspNet.Tests.Sql.OuterJoinResidualTests"
 expect  = "killed"
@@ -497,7 +608,9 @@ id      = "ptopk-row-number-keeps-all-duplicates"
 file    = "src/DbspNet.Core/Operators/Stateful/PartitionedTopKCompactOp.cs"
 find    = "var take = Math.Min(weight, _limit - _rowsBefore);"
 replace = "var take = weight;"
-tests   = "FullyQualifiedName~DbspNet.Tests.Sql.PartitionedTopKTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.PartitionedTopKCompactPbtTests"
+# Not the test with a row of weight 2^40: this mutant keeps every copy, and numbering them takes all the memory
+# there is, which stops the CI runner before the other tests' failures are reported.
+tests   = "(FullyQualifiedName~DbspNet.Tests.Sql.PartitionedTopKTests&FullyQualifiedName!~HeavyRow_IsCutBeforeItIsNumbered)|FullyQualifiedName~DbspNet.Tests.EndToEnd.PartitionedTopKCompactPbtTests"
 expect  = "killed"
 
 [[mutant]]

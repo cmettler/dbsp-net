@@ -1173,3 +1173,19 @@ replace = '''
             Input = Lift(pr.Input),'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
 expect  = "killed"
+
+[[mutant]]
+id      = "held-errors-old-scalar-keeps-its-error"
+file    = "src/DbspNet.Core/Operators/Stateful/FilteredScalarJoinOp.cs"
+find    = 'op.Passes(was, weight, new Z64(-1))'
+replace = 'op.Passes(was, weight, Z64.One)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "held-errors-not-of-a-filtered-scalar"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = 'leftCodec, rightCodec) { Held = builder.Held });'
+replace = 'leftCodec, rightCodec));'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"

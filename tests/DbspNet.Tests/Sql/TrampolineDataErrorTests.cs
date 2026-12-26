@@ -39,6 +39,8 @@ public class TrampolineDataErrorTests
         { "key-of-a-scalar", $"SELECT 0, n, (SELECT MAX(dst) FROM e WHERE e.src = 6 / f.k) {Found}" },
         { "scalar", "SELECT 0, n, (SELECT 6 / SUM(f.k) FROM f WHERE f.k = w.n) FROM w" },
         { "scalar-by-inequality", "SELECT 0, n, (SELECT 6 / SUM(f.k) FROM f WHERE f.k <= w.n) FROM w" },
+        { "filter-by-a-scalar", "SELECT 0, n, n FROM w WHERE 6 / (SELECT SUM(f.k) FROM f WHERE f.k = w.n) > 0" },
+        { "projection-behind-a-scalar", "SELECT 0, n, 6 / n FROM w WHERE (SELECT MAX(f.v) FROM f WHERE f.k = w.n) > 0" },
         { "more-than-one-row", "SELECT 0, n, (SELECT g.v FROM f g WHERE g.k = f.k OR f.k = 0) FROM w JOIN f ON f.k = w.n" },
         { "window-partition", $"SELECT 0, n, SUM(f.v) OVER (PARTITION BY 6 / f.k) {Found}" },
         { "window-argument", $"SELECT 0, n, SUM(6 / f.k) OVER (PARTITION BY n) {Found}" },
@@ -195,6 +197,22 @@ public class TrampolineDataErrorTests
             {
                 Assert.IsType<DivideByZeroException>(Record.Exception(() => Run(Query(branch), true, workers, small, new Change([0], [], [0], []))));
             }
+        }
+    }
+
+    /// <summary>A value that rows are compared with is one that cannot be used between two ticks only: the entries come in the first,
+    /// the row that puts it right in the second.</summary>
+    [Theory]
+    [InlineData("6 / ((SELECT SUM(f.k) FROM w AS o JOIN f ON f.k = o.n) - 8) > -100")]
+    [InlineData("6 / ((SELECT SUM(f.k) FROM w AS o JOIN f ON f.k = o.n WHERE o.y = w.y) - 8) > -100")]
+    public void AValueThatIsBadBetweenTwoTicks_IsNoError(string condition)
+    {
+        var query = Query("SELECT 0, n, y FROM w WHERE " + condition);
+        foreach (var workers in new[] { 1, 2, 3 })
+        {
+            Assert.Equal("(1,1,0)*2 (1,2,0)*2", Run(query, true, workers, new Change([1], [], [1, 1, 1], [])));
+            Assert.Equal("(1,1,0)*1 (1,2,0)*2", Run(query, true, workers, new Change([1], [], [1, 1, 1], []), new Change([1], [1, 1], [1], [])));
+            Assert.IsType<DivideByZeroException>(Record.Exception(() => Run(query, true, workers, new Change([], [], [1, 1, 1], []))));
         }
     }
 

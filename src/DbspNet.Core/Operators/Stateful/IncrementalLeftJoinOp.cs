@@ -68,7 +68,10 @@ internal sealed class IncrementalLeftJoinOp<TKey, TLeft, TRight, TOut, TWeight> 
     // A non-equi ON conjunct (docs/design-flat-trace-state.md §3.30): match-presence is then per
     // (key, left row) — some right row of the key's group satisfies it — instead of per key.
     private readonly Func<TKey, TLeft, TRight, bool>? _residual;
-    private readonly DeferredResidualErrors<TWeight> _residualErrors = new();
+
+    // Errors of the residual and of a projection folded into _joinCombine. A pad needs none: its rows are summed
+    // before it is built. (Where errors are held beyond a tick, nothing that may raise is folded.)
+    private readonly DeferredResidualErrors<TWeight> _errors = new();
     private long _lastGcFrontier = long.MinValue;
     private long _gcDropped;
 
@@ -80,7 +83,7 @@ internal sealed class IncrementalLeftJoinOp<TKey, TLeft, TRight, TOut, TWeight> 
     /// <summary>What holds the residual's errors beyond a tick (<see cref="DeferredResidualErrors{TWeight}.HeldBy"/>).</summary>
     internal HeldErrors? Held
     {
-        init => _residualErrors.HeldBy = value;
+        init => _errors.HeldBy = value;
     }
 
     public IncrementalLeftJoinOp(
@@ -178,8 +181,8 @@ internal sealed class IncrementalLeftJoinOp<TKey, TLeft, TRight, TOut, TWeight> 
             if (_residual is { } residual)
             {
                 var oldL = leftOld.GroupFor(key);
-                ResidualOuterJoin.JoinInto(builder, key, oldL, dlK, drK, newR, residual, _joinCombine, _residualErrors);
-                ResidualOuterJoin.PadInto(builder, key, oldL, dlK, oldR, drK, newR, residual, _nullPadCombine, _residualErrors);
+                ResidualOuterJoin.JoinInto(builder, key, oldL, dlK, drK, newR, residual, _joinCombine, _errors);
+                ResidualOuterJoin.PadInto(builder, key, oldL, dlK, oldR, drK, newR, residual, _nullPadCombine, _errors);
                 Phase[3] += Mark(ref since);
                 continue;
             }
@@ -235,7 +238,7 @@ internal sealed class IncrementalLeftJoinOp<TKey, TLeft, TRight, TOut, TWeight> 
 
         var t1 = GC.GetAllocatedBytesForCurrentThread();
         Phase[0] += t1 - t0 - (Phase[1] + Phase[2] + Phase[3] + Phase[4] - inner0);
-        _residualErrors.ThrowIfAny();
+        _errors.ThrowIfAny();
         var result = builder.Build();
         _lastOutputSize = result.Count;
         _output.SetCurrent(result);
@@ -338,7 +341,7 @@ internal sealed class IncrementalLeftJoinOp<TKey, TLeft, TRight, TOut, TWeight> 
         {
             foreach (var (rv, rw) in right)
             {
-                output.AddProduct(_joinCombine(key, lv, rv), lw, rw);
+                _errors.AddBuilt(output, _joinCombine, key, lv, rv, lw, rw);
             }
         }
     }

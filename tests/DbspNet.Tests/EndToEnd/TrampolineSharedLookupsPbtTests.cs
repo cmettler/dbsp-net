@@ -349,7 +349,7 @@ public class TrampolineSharedLookupsPbtTests
         },
     };
 
-    private static readonly string[] Kinds = ["IncrementalJoinOp", "IncrementalLeftJoinOp", "BlockedJoinOp", "TrampolineLookupOp"];
+    private static readonly string[] Kinds = ["IncrementalJoinOp", "IncrementalLeftJoinOp", "BlockedJoinOp", "FilteredScalarJoinOp", "TrampolineLookupOp"];
 
     [Theory]
     [MemberData(nameof(Shared))]
