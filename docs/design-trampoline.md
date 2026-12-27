@@ -432,7 +432,8 @@ otherwise would at the next meeting. If a tick fails, the circuits of all worker
 A step of a parallel circuit is a tick like those, but before it the workers are asleep. Waking 8 of them takes 197 µs, and
 bringing a `GROUP BY` up to date for one row a fraction of that. So the thread that asks for a step (`ParallelCircuit.Step`) runs a
 small one itself, for all workers and in the same way, and wakes them for the rest of one that turns out not to be small. That is
-for every parallel circuit, with a trampoline in it or not. Results, state and checkpoints are the same to the byte here, too.
+for every parallel circuit, with a trampoline in it or not. Results, state and checkpoints are the same to the byte here, too. (In a
+chain of incremental checkpoints it is what they hold: the files of merged runs differ between two runs on the workers, too.)
 
 **Which steps** (`StepTogether`, `SmallSteps`):
 
@@ -440,12 +441,16 @@ for every parallel circuit, with a trampoline in it or not. Results, state and c
 2. Any other is begun here, for *workers* × (25 + 2 × *meetings*) µs, which is about what waking them and their meetings
    take. Then every worker goes on with its own circuit from where it is.
 3. After one that was handed over, the next 1, 2, 4 and at last 32 steps with as many rows or more are for the workers from the
-   start. When one as large is done here again, that is forgotten.
+   start. When one as large is done here again, the next such rest is half as long, and after a rest of 1 all is forgotten. So
+   where small and large steps with as many rows take turns, half of the large ones begin in vain; with more small ones between
+   them it is nearly all.
 
 The third is what a tick inside a trampoline does without. There the workers spin at a meeting, and having begun in vain costs
 little; here it costs the whole time of 2 on top of waking them, up to 1.8 times what the step takes otherwise. How much work a
 step is does not show in its rows, since one may meet none or a thousand others. But a program is fed much the same from one step to
-the next, so the last ones tell. With this rule the worst was a third more, on steps of 3 and 13 µs, and a fifth on longer ones (§ Measurements).
+the next, so the last ones tell. With this rule the six programs measured lost a third at worst, on steps of 3 and 13 µs, and a
+fifth on longer ones. Steps made to end just before the time of 2 is up lose more, since none of them counts as too large
+(§ Measurements). What would tell a small step from a large one with as many rows is which tables they are for: not built.
 
 **Trampolines in it** go by their own rule, whichever thread is there first, so the time they take does not count for 2. But the
 whole step has to end after 10 ms: then the trampoline leaves its ticks to all workers, and they take over the rest of the
@@ -454,13 +459,18 @@ step. Waking them is nothing beside that, and only they are watched and free mem
 **Where it cannot**: as above on a first step, while operators are timed and with an operator that meets others unsaid. And
 
 - where each worker's time in a step is taken (`StepProfiler`);
+- in a task of a scheduler of the caller's own. It may run one task at a time, and what a step reads from a file has to go on
+  somewhere while the step waits for it. (A `SynchronizationContext` of the caller's is put aside for the step.)
 - if there is a stall timeout: the watch is for the workers' threads, and the one that steps here is the one that watches;
 - under memory pressure, from `Moderate` on. A worker that waits for others inside a step frees its traces, one that has not
   begun it does not. What remains is a step begun while there was enough, one part of which on one worker takes all there is: the
   others free theirs when that part is over, and not before.
 
-A step that fails does so as on the workers' threads: one error, every replica poisoned, the same place named. The tests of faults
-run both ways, and the random programs four: as it is, on the workers only, on one thread only, and handed over somewhere.
+A step that fails does so as on the workers' threads: one error, every replica poisoned, the same place named, and of the other
+workers where they were when it stopped them. While it runs, a worker whose turn it is not says so (`WorkerState.AtTurn`), so that
+`/stats` shows which one is stuck. From "done" to the next "go" the thread that asks for steps writes down where the workers are, not
+they: they may wake up when it is in the next step already. The tests of faults run both ways, and the random programs four: as it
+is, on the workers only, on one thread only, and handed over somewhere.
 
 ## Memory
 
@@ -522,7 +532,9 @@ all of it data in batches already, so it is possible. It is not built.
   branch runs on one worker, so only the first suite has it.)
 - **Who runs a tick.** One thread hands over at every place there is, one run for each; every worker's checkpoint is the same
   to the byte whoever ran the ticks; the random programs once with every worker at its part and once handed over now and
-  then; faults and hangs in each operator, both ways (`TrampolineTogetherTests`, `StepFaultInjectionTests`).
+  then; faults in each operator with one thread at every step and with none, hangs on the workers' threads
+  (`TrampolineTogetherTests`, `StepFaultInjectionTests`); what others see of such a step, what it frees and in whose context it is
+  (`SmallStepSurroundingsTests`).
 - **A lookup on its own**, over random ticks: the first phase only takes away, the second only adds, a row that gives the same is in
   neither (`TrampolineLookupOpTests`); and a pair that cannot be computed fails a step only if it is there after it.
 - **Programs of any shape.** The tests above have a list of programs and random data. `TrampolineShapesPbtTests` makes up the
@@ -668,6 +680,11 @@ runs all of them:
 
 The largest losses of a program are 4 µs for 3 and 17 for 13 (`filter` and `group`, 3 rows, 4 workers), then a fifth (`many`, 10 rows
 after a pause, 2 workers).
+
+Two kinds of steps were made to lose. Of steps that end just before the time is up (a filter of 4, 12 or 30 string terms, 8 to 63
+rows, 2 to 8 workers) the worst are 14 µs for 6 (6 workers, 4 terms, 16 rows) and 145 µs for 88 (6 workers, 12, 63 rows). And
+of a table that every worker has, one changed row meets 10,000 others, while one of the large table meets one: in turns, 8 workers
+begin 50 of 100 of the large steps in vain, and each can take up to twice as long.
 
 Which numbers for a trampoline's ticks: `climb` over 40,000 rows on 8 workers, the median step in ms, by the nodes that move in it, the mean of
 two runs:

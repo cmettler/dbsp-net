@@ -1208,7 +1208,8 @@ hosting boundary, so it's needed whether we end up standalone or embedded.
       second abandoned worker still stuck holding every replica's handles keeps only its own. A worker that returns after being abandoned exits at once (a disposed barrier
       or the cancelled abort is all it can meet), and stops counting. `ProgramRunner.Progress` and the
       server's `/stats` (`progress`, `abandonedWorkers`) show every worker's place at any time, during a
-      step too, serial included: that is what makes a serial hang visible. `/stats` leaves the output
+      step too, serial included: that is what makes a serial hang visible, and one in a small step that the
+      caller's thread runs for all workers (docs/design-trampoline.md), where the others are `AtTurn`. `/stats` leaves the output
       row counts out while a batch runs: a parallel output's first count runs a job on the workers,
       which would overwrite the job of a step in flight (or hung).
     - *Tests.* `HangDetectionTests`: a deadlock (a worker leaves its step inside an exchange) fails at

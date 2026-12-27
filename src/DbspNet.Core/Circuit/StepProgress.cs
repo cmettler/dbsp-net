@@ -25,6 +25,9 @@ public enum WorkerState
 
     /// <summary>Finished the step or job, waiting for its peers to finish theirs.</summary>
     AtDone,
+
+    /// <summary>In a step that one thread runs for all workers: that thread is at another worker's part.</summary>
+    AtTurn,
 }
 
 /// <summary>
@@ -38,8 +41,8 @@ public enum WorkerState
 /// <param name="OperatorName">The operator's kind, or null.</param>
 /// <param name="View">The view the operator was built for, or null.</param>
 /// <param name="State">What it is doing there.</param>
-/// <param name="Seconds">How long it has been in this state (for <see cref="WorkerState.Running"/>, since
-/// its step or job began).</param>
+/// <param name="Seconds">How long it has been in this state (for <see cref="WorkerState.Running"/> and
+/// <see cref="WorkerState.AtTurn"/>, since its step or job began).</param>
 public sealed record WorkerPosition(
     int Worker, long Tick, int Operator, string? OperatorName, string? View, WorkerState State, double Seconds)
 {
@@ -55,6 +58,7 @@ public sealed record WorkerPosition(
             WorkerState.Running => "running " + where,
             WorkerState.AtExchange => "waiting in the exchange of " + where,
             WorkerState.AtPhaseSync => "waiting in a phase sync of a data-parallel job",
+            WorkerState.AtTurn => "waiting for the one thread that runs this step for all, " + (Operator < 0 ? "before its first operator" : "at " + where),
             _ => "finished, waiting for its peers",
         };
         return string.Create(CultureInfo.InvariantCulture, $"worker {Worker}: tick {Tick}, {what}, for {Seconds:F1} s");
@@ -62,9 +66,10 @@ public sealed record WorkerPosition(
 }
 
 /// <summary>
-/// One worker's (or a serial circuit's) place in its step, written by the worker's own thread only:
-/// the operator it is in, and the rendezvous it waits at. The hang watch reads it from the controlling
-/// thread (<see cref="ParallelCircuit"/>), and <c>/stats</c> from any thread.
+/// One worker's (or a serial circuit's) place in its step: the operator it is in, and the rendezvous it
+/// waits at. One thread writes it at a time: the worker's own, from the "go" of a step or job until it
+/// waits at "done"; otherwise the controlling thread (<see cref="ParallelCircuit"/>), which may run a step
+/// for all workers itself. The hang watch reads it from that thread, and <c>/stats</c> from any.
 /// </summary>
 /// <remarks>
 /// <see cref="Version"/> moves on every change, so a reader that sees the same version twice saw no
@@ -137,6 +142,13 @@ internal sealed class WorkerProgress
 
     /// <summary>This worker, on whose thread this is, is further on in the operator in flight, which is a long one.</summary>
     internal void Moved() => Volatile.Write(ref _version, _version + 2);
+
+    /// <summary>One thread runs this step for all workers, and comes to this one's part, or leaves it.</summary>
+    internal void Turn(bool here)
+    {
+        _state = here ? WorkerState.Running : WorkerState.AtTurn;
+        Volatile.Write(ref _version, _version + 2);
+    }
 
     /// <summary>Between steps.</summary>
     internal void End()
@@ -261,7 +273,7 @@ internal sealed class WorkerProgress
 
         // A step in progress is on its next tick; finished (or idle, or in a job before the step) it
         // has the ticks it completed.
-        var stepping = state is WorkerState.Running or WorkerState.AtExchange && op >= 0;
+        var stepping = state is WorkerState.Running or WorkerState.AtExchange or WorkerState.AtTurn && op >= 0;
         return new WorkerPosition(Worker, stepping ? ticks + 1 : ticks, op, name, view, state, seconds);
     }
 

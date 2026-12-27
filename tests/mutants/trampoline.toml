@@ -335,16 +335,24 @@ expect  = "killed"
 [[mutant]]
 id      = "small-step-as-large-is-not-forgiven"
 file    = "src/DbspNet.Core/Circuit/Together.cs"
-find    = 'else if (rows >= _tooMany)'
-replace = 'else if (rows > _tooMany)'
+find    = 'else if (rows >= _tooMany && (_nextRest /= 2) <= 1)'
+replace = 'else if (rows > _tooMany && (_nextRest /= 2) <= 1)'
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepsTests.TooLarge"
 expect  = "killed"
 
 [[mutant]]
 id      = "small-step-smaller-forgives"
 file    = "src/DbspNet.Core/Circuit/Together.cs"
-find    = 'else if (rows >= _tooMany)'
-replace = 'else if (rows > 0)'
+find    = 'else if (rows >= _tooMany && (_nextRest /= 2) <= 1)'
+replace = 'else if ((_nextRest /= 2) <= 1)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepsTests.TooLarge"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-one-forgives-all"
+file    = "src/DbspNet.Core/Circuit/Together.cs"
+find    = '(_nextRest /= 2) <= 1)'
+replace = '(_nextRest /= 2) >= 0)'
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepsTests.TooLarge"
 expect  = "killed"
 
@@ -463,8 +471,8 @@ expect  = "killed"
 [[mutant]]
 id      = "pending-rows-of-the-last-push"
 file    = "src/DbspNet.Core/Circuit/InputHandle.cs"
-find    = '_pendingRows += Stream<T>.Rows(value);'
-replace = '_pendingRows = Stream<T>.Rows(value);'
+find    = '_root.PendingRows += rows;'
+replace = '_root.PendingRows = rows;'
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepsTests.PendingRows"
 expect  = "killed"
 
@@ -472,10 +480,183 @@ expect  = "killed"
 id      = "pending-rows-never-taken"
 file    = "src/DbspNet.Core/Circuit/InputHandle.cs"
 find    = '''
-        _pendingRows = 0;
+        CountPending(-_pendingRows);
         if (_mergeMany is not null)'''
 replace = '        if (_mergeMany is not null)'
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepsTests.PendingRows"
+expect  = "killed"
+
+# What is around a step that one thread runs: the workers' places, the memory they free, the caller's thread.
+[[mutant]]
+id      = "small-step-never-rests"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '_smallSteps.End(rows, done);'
+replace = '_ = rows;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepSurroundingsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-in-the-callers-context"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = 'SynchronizationContext.SetSynchronizationContext(null);'
+replace = 'SynchronizationContext.SetSynchronizationContext(context);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepSurroundingsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-takes-the-callers-context"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = 'SynchronizationContext.SetSynchronizationContext(context);'
+replace = '_ = context;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepSurroundingsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-on-any-scheduler"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = ' && TaskScheduler.Current == TaskScheduler.Default'
+replace = ''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepSurroundingsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "workers-places-after-a-job-left"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '                _progress[w].End();'
+replace = '                _ = w;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepSurroundingsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "worker-writes-its-place-after-the-job"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '''
+                AbandonedReturned(replica);
+                return;
+            }
+        }
+    }'''
+replace = '''
+                AbandonedReturned(replica);
+                return;
+            }
+
+            progress.End();
+        }
+    }'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepSurroundingsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-fault-at-the-first-worker"
+file    = "src/DbspNet.Core/Circuit/RootCircuit.cs"
+find    = 'replicas[w].CaptureFaultSite(w == at ? e : null);'
+replace = 'replicas[w].CaptureFaultSite(w == 0 ? e : null);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepSurroundingsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-fault-without-the-others"
+file    = "src/DbspNet.Core/Circuit/RootCircuit.cs"
+find    = 'replicas[w].CaptureFaultSite(w == at ? e : null);'
+replace = 'replicas[at].CaptureFaultSite(e);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepSurroundingsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-failed-and-still-running"
+file    = "src/DbspNet.Core/Circuit/RootCircuit.cs"
+find    = '                replicas[w].Progress.End();'
+replace = '                _ = w;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepSurroundingsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-turn-not-shown"
+file    = "src/DbspNet.Core/Circuit/RootCircuit.cs"
+find    = '''
+        Progress.Turn(here: true);
+        PressureRelief.Current = _relief;'''
+replace = '        PressureRelief.Current = _relief;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepSurroundingsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-turn-never-over"
+file    = "src/DbspNet.Core/Circuit/RootCircuit.cs"
+find    = '''
+        Progress.Turn(here: false);
+    }
+
+    private void ReceiveIfMet()'''
+replace = '''
+    }
+
+    private void ReceiveIfMet()'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepSurroundingsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-turn-before-the-first"
+file    = "src/DbspNet.Core/Circuit/RootCircuit.cs"
+find    = '''
+        _meeting = Meeting.None;
+        Progress.Turn(here: false);'''
+replace = '        _meeting = Meeting.None;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepSurroundingsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-trampoline-is-nobodys-work"
+file    = "src/DbspNet.Core/Circuit/RootCircuit.cs"
+find    = '                        replica.Progress.Turn(here: true);'
+replace = '                        _ = replica;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepSurroundingsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-relief-unknown"
+file    = "src/DbspNet.Core/Circuit/RootCircuit.cs"
+find    = '''
+        Progress.Turn(here: true);
+        PressureRelief.Current = _relief;'''
+replace = '        Progress.Turn(here: true);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepSurroundingsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-relief-kept"
+file    = "src/DbspNet.Core/Circuit/RootCircuit.cs"
+find    = '''
+            PressureRelief.Current = outerRelief;
+            StreamRelease.CurrentFirstTick = outerFirst;
+            StreamRelease.CurrentOp = outerOp;
+            replicas[0]'''
+replace = '''
+            StreamRelease.CurrentFirstTick = outerFirst;
+            StreamRelease.CurrentOp = outerOp;
+            replicas[0]'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepSurroundingsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rest-of-a-step-relief-unknown"
+file    = "src/DbspNet.Core/Circuit/RootCircuit.cs"
+find    = '''
+        PressureRelief.Current = _relief;
+        StreamRelease.CurrentFirstTick = null;'''
+replace = '        StreamRelease.CurrentFirstTick = null;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepSurroundingsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-frees-nothing"
+file    = "src/DbspNet.Core/Circuit/RootCircuit.cs"
+find    = '''
+        _relief.AtBoundary();
+        AfterOperatorStep?.Invoke(this, op);'''
+replace = '        AfterOperatorStep?.Invoke(this, op);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepSurroundingsTests"
 expect  = "killed"
 
 [[mutant]]

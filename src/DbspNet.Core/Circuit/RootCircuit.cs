@@ -19,7 +19,9 @@ namespace DbspNet.Core.Circuit;
 ///
 /// A circuit is single-threaded per <see cref="Step"/>. External threads may
 /// <see cref="InputHandle{T}.Push"/> at any time; pushes are serialized with
-/// step execution by a single lock at the root (<see cref="SyncRoot"/>).
+/// step execution by a single lock at the root (<see cref="SyncRoot"/>). A step
+/// that one thread runs for all replicas of a <see cref="ParallelCircuit"/> holds
+/// it only while it takes the inputs: a row pushed later is the next step's.
 /// </remarks>
 public sealed class RootCircuit
 {
@@ -244,7 +246,8 @@ public sealed class RootCircuit
     /// <summary>
     /// Wall-clock duration of the most recent <see cref="Step"/> (the operator
     /// firing loop only, not input commit), for per-tick throughput tracking.
-    /// <see cref="TimeSpan.Zero"/> before the first step.
+    /// <see cref="TimeSpan.Zero"/> before the first step. Not of a step that one thread runs for all replicas of a
+    /// <see cref="ParallelCircuit"/>.
     /// </summary>
     public TimeSpan LastStepDuration =>
         new(Interlocked.Read(ref _lastStepTicks) * TimeSpan.TicksPerSecond / System.Diagnostics.Stopwatch.Frequency);
@@ -410,7 +413,7 @@ public sealed class RootCircuit
 
     /// <summary>Record where this circuit's step is, as its own thread last wrote it, for a fault's report:
     /// before anything resets the position.</summary>
-    internal void CaptureFaultSite(Exception fault)
+    internal void CaptureFaultSite(Exception? fault)
     {
         var op = Progress.OperatorIndex;
         FaultSite.Capture(op, op >= 0 ? TickCount + 1 : TickCount, fault);
@@ -701,20 +704,11 @@ public sealed class RootCircuit
     /// <summary>How often the replicas meet in a tick.</summary>
     internal int Meetings => _operators.Count(o => o is IMeetingOperator { Coordinators: > 0 });
 
-    /// <summary>About how many rows the next tick begins with.</summary>
-    internal long PendingRows
-    {
-        get
-        {
-            long rows = 0;
-            foreach (var input in _inputs)
-            {
-                rows += input.PendingRows;
-            }
+    /// <summary>About how many rows the next tick begins with: those of every value pushed. Counted by the inputs, under
+    /// <see cref="SyncRoot"/>.</summary>
+    internal long PendingRows { get => Interlocked.Read(ref _pendingRows); set => Interlocked.Exchange(ref _pendingRows, value); }
 
-            return rows;
-        }
-    }
+    private long _pendingRows;
 
     /// <summary>
     /// Whether <see cref="StepTogether"/> can step this circuit's replicas now. Not on the first tick, which learns the
@@ -752,9 +746,9 @@ public sealed class RootCircuit
         var at = 0;
         try
         {
-            foreach (var replica in replicas)
+            for (; at < replicas.Length; at++)
             {
-                replica.BeginTogether();
+                replicas[at].BeginTogether();
             }
 
             var meetings = replicas[0]._meetings!;
@@ -776,6 +770,12 @@ public sealed class RootCircuit
                 at = 0;
                 if (m < meetings.Length)
                 {
+                    // All of them are in it: a trampoline runs its ticks there.
+                    foreach (var replica in replicas)
+                    {
+                        replica.Progress.Turn(here: true);
+                    }
+
                     if (!clock.MeetHere((IMeetingOperator)replicas[0]._operators[until]))
                     {
                         return false;
@@ -784,6 +784,7 @@ public sealed class RootCircuit
                     foreach (var replica in replicas)
                     {
                         replica._meeting = Meeting.Met;
+                        replica.Progress.Turn(here: false);
                     }
                 }
             }
@@ -797,10 +798,12 @@ public sealed class RootCircuit
         }
         catch (Exception e)
         {
-            replicas[at].CaptureFaultSite(e);
-            foreach (var replica in replicas)
+            // Where each is, before that is reset: the others were stopped by this one's fault.
+            for (var w = 0; w < replicas.Length; w++)
             {
-                replica.Poison(e);
+                replicas[w].CaptureFaultSite(w == at ? e : null);
+                replicas[w].Poison(e);
+                replicas[w].Progress.End();
             }
 
             throw;
@@ -810,6 +813,7 @@ public sealed class RootCircuit
             PressureRelief.Current = outerRelief;
             StreamRelease.CurrentFirstTick = outerFirst;
             StreamRelease.CurrentOp = outerOp;
+            replicas[0].ProfileSpillsOf(-1);
             StepFaults.EndStep();
         }
     }
@@ -817,8 +821,10 @@ public sealed class RootCircuit
     /// <summary>The rest of a tick that <see cref="StepTogether"/> has begun, on this replica's own thread.</summary>
     internal void GoOn()
     {
+        var outerRelief = PressureRelief.Current;
         var outerFirst = StreamRelease.CurrentFirstTick;
         var outerOp = StreamRelease.CurrentOp;
+        PressureRelief.Current = _relief;
         StreamRelease.CurrentFirstTick = null;
         try
         {
@@ -847,8 +853,10 @@ public sealed class RootCircuit
         }
         finally
         {
+            PressureRelief.Current = outerRelief;
             StreamRelease.CurrentFirstTick = outerFirst;
             StreamRelease.CurrentOp = outerOp;
+            ProfileSpillsOf(-1);
             StepFaults.EndStep();
         }
     }
@@ -867,6 +875,7 @@ public sealed class RootCircuit
 
         _at = 0;
         _meeting = Meeting.None;
+        Progress.Turn(here: false);
     }
 
     private void EndTogether()
@@ -878,6 +887,7 @@ public sealed class RootCircuit
     // On to the meeting at operator `until`, and into it, or to the end.
     private void Advance(int until)
     {
+        Progress.Turn(here: true);
         PressureRelief.Current = _relief;
         ReceiveIfMet();
         for (; _at < until; _at++)
@@ -894,6 +904,8 @@ public sealed class RootCircuit
             _meeting = Meeting.Sent;
             StepFaults.InExchange();
         }
+
+        Progress.Turn(here: false);
     }
 
     private void ReceiveIfMet()
@@ -913,8 +925,18 @@ public sealed class RootCircuit
     private void Before(int op)
     {
         StreamRelease.CurrentOp = op;
+        ProfileSpillsOf(op);
         Progress.Operator(op);
         StepFaults.BeforeOperator(this, op);
+    }
+
+    // An inner circuit's operators count for the one of the owner that steps them (StepOperators).
+    private void ProfileSpillsOf(int op)
+    {
+        if (StepSpillProfile.Enabled && _owner is null)
+        {
+            StepSpillProfile.CurrentOp = op;
+        }
     }
 
     private void After(int op)

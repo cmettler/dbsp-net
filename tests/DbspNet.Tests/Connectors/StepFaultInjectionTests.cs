@@ -285,14 +285,14 @@ public sealed class StepFaultInjectionTests : IDisposable
 
         public HashSet<string> Views { get; }
 
-        /// <param name="apart">Every worker runs its part of every step on its own thread.</param>
+        /// <param name="apart">Every worker runs its part of every step on its own thread; else one thread all of them.</param>
         public static async Task<Driver> CreateAsync(Case c, int workers, string policy, bool apart = false)
         {
             var serial = workers == 1 ? Serial(c) : null;
             var parallel = workers > 1 ? Parallel(c, workers) ?? throw new InvalidOperationException("does not shard") : null;
-            if (apart && parallel is not null)
+            if (parallel is not null)
             {
-                parallel.Circuit.Together = null;
+                parallel.Circuit.Together = apart ? null : Circuit.SmallStepsTests.Always;
             }
 
             var data = Data(c, serial ?? Serial(c));

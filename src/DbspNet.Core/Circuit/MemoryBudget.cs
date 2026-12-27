@@ -161,8 +161,9 @@ internal sealed class FaultSite
 
     internal bool Captured => Volatile.Read(ref _set) != 0;
 
-    /// <summary>Record the position; the first capture wins.</summary>
-    internal void Capture(int op, long tick, Exception fault)
+    /// <summary>Record the position; the first capture wins. Without a <paramref name="fault"/> of its own the
+    /// circuit was stopped by another's.</summary>
+    internal void Capture(int op, long tick, Exception? fault)
     {
         if (Interlocked.CompareExchange(ref _set, 1, 0) != 0)
         {
@@ -171,8 +172,8 @@ internal sealed class FaultSite
 
         Operator = op;
         Tick = tick;
-        Kind = MemoryBudget.FindOutOfMemory(fault) is not null ? OutOfMemory
-            : fault is OperationCanceledException ? Released
+        Kind = fault is null or OperationCanceledException ? Released
+            : MemoryBudget.FindOutOfMemory(fault) is not null ? OutOfMemory
             : OtherFault;
     }
 }

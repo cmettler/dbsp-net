@@ -592,8 +592,10 @@ Phase 2; `tests/DbspNet.Tests/Persistence/CrashLoops`):
   `/stats` `abandonedWorkers`). Unset (the default, as in Feldera, which has no hang detection) a slow
   worker is waited for. Either way the circuit is poisoned and `RecoverAsync` (or `POST /recover`)
   recovers it like any failed step. A serial or W=1 step is never failed for a hang, since the
-  caller's own thread is the one stuck; `ProgramRunner.Progress` and `/stats` `progress` show where
-  every worker (or the serial circuit) is, during a step too (`/stats` leaves the output row counts
+  caller's own thread is the one stuck, nor is a small step that this thread runs for all workers (none is with a
+  stall timeout set). `ProgramRunner.Progress` and `/stats` `progress` show where
+  every worker (or the serial circuit) is, during a step too: in a small one a single worker is `Running` and the others
+  are `AtTurn` (`/stats` leaves the output row counts
   out while a batch runs, so reading it never touches the workers), and a process restart recovers to the
   last commit.
 - **Out of memory is a failed step** (docs/design-memory-limits.md, D1, D3, D4). An

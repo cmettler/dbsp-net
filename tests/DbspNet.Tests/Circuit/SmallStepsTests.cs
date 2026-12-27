@@ -225,16 +225,23 @@ public class SmallStepsTests
         Assert.False(rule.Begin(5));
         Assert.True(rule.Begin(4));
 
-        // All is forgotten when one as large is done, or a larger one.
+        // One as large that is done, or a larger one, halves the next rest.
         Assert.Equal(31, Rest(5));
         rule.End(5, done: true);
         Assert.Equal(0, Rest(20));
         rule.End(20, done: false);
-        Assert.Equal(1, Rest(20));
+        Assert.Equal(16, Rest(5));
+        foreach (var next in new[] { 16, 8, 4, 2 })
+        {
+            _ = next;
+            rule.End(21, done: true);
+            Assert.Equal(0, Rest(5));
+        }
+
+        // Then all is forgotten, also with how many rows it was too large.
+        rule.End(5, done: true);
         rule.End(20, done: false);
-        rule.End(21, done: true);
-        Assert.Equal(0, Rest(20));
-        rule.End(20, done: false);
+        Assert.Equal(0, Rest(19));
         Assert.Equal(1, Rest(20));
     }
 

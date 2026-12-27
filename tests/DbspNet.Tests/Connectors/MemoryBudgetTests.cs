@@ -139,14 +139,9 @@ public sealed class MemoryBudgetTests : IDisposable
         AssertOracle(v => r.Program!.Outputs[v].CurrentView);
     }
 
-    // Whether every worker runs its part of a small step on its own thread, too.
-    private static void Apart(ParallelCompiledProgram p, bool apart)
-    {
-        if (apart)
-        {
-            p.Circuit.Together = null;
-        }
-    }
+    // Whether every worker runs its part of a step on its own thread, or one thread all of them.
+    private static void Apart(ParallelCompiledProgram p, bool apart) =>
+        p.Circuit.Together = apart ? null : Circuit.SmallStepsTests.Always;
 
     /// <summary>
     /// Parallel step, W=1 inline and W=2 on worker threads: one budget error for the step (not an

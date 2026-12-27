@@ -363,10 +363,11 @@ public sealed class ParallelCircuit : IDisposable
     }
 
     /// <summary>
-    /// Advance every replica by one logical tick, running their <see cref="RootCircuit.Step"/>
-    /// loops concurrently. Returns once all workers have finished the tick. If
-    /// any worker's step throws, the others still complete and the failures are
-    /// rethrown together as an <see cref="AggregateException"/>.
+    /// Advance every replica by one logical tick: a small one on this thread, one replica after the other
+    /// (docs/design-trampoline.md, Small steps on one thread), any other concurrently, each on its worker.
+    /// Returns once all replicas have finished the tick. If one's step throws, the others stop where they
+    /// next meet it, and the circuit is poisoned; several failures are rethrown together as an
+    /// <see cref="AggregateException"/>.
     /// </summary>
     public void Step()
     {
@@ -459,9 +460,12 @@ public sealed class ParallelCircuit : IDisposable
             return;
         }
 
+        // As on a worker's thread, nothing in it is to come back to this one, which waits for it.
+        var context = SynchronizationContext.Current;
         bool done;
         try
         {
+            SynchronizationContext.SetSynchronizationContext(null);
             done = RootCircuit.StepTogether(_replicas, _smallSteps.Clock, _abort.Token);
         }
         catch (Exception e)
@@ -469,6 +473,10 @@ public sealed class ParallelCircuit : IDisposable
             // As if a worker had met it: the caller of this takes it from there.
             _stepErrors[0] = e;
             return;
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(context);
         }
 
         _smallSteps.End(rows, done);
@@ -481,9 +489,10 @@ public sealed class ParallelCircuit : IDisposable
 
     // Not while a worker's own time is measured. Not where a stuck operator has to be found: the watch is for the workers'
     // threads, and it is this one that watches. And not when memory is short: a worker that waits for others in a step frees
-    // some, but one that has not begun it does not.
+    // some, but one that has not begun it does not. And not in a task of a scheduler that may have no other thread for what
+    // the step reads.
     private bool CanStepHere =>
-        _smallSteps is not null && !StepProfiler.Enabled && HangWatch.StallTimeout is null
+        _smallSteps is not null && !StepProfiler.Enabled && HangWatch.StallTimeout is null && TaskScheduler.Current == TaskScheduler.Default
         && MemoryPressure.Current == PressureLevel.Low && _replicas[0].CanStepTogether(_coordinators.Count);
 
     /// <summary>
@@ -551,6 +560,16 @@ public sealed class ParallelCircuit : IDisposable
         _barrier!.SignalAndWait();   // "go": release the parked workers
         WaitDone();                  // "done": rendezvous after every worker's job
         _job = null;
+
+        // From "done" on this thread says where the workers are, since it may run the next step for them.
+        for (var w = 0; w < _progress.Length; w++)
+        {
+            if (Volatile.Read(ref _status[w]) != Abandoned)
+            {
+                _progress[w].ExitWait();
+                _progress[w].End();
+            }
+        }
     }
 
     /// <summary>
@@ -948,7 +967,8 @@ public sealed class ParallelCircuit : IDisposable
                 return;
             }
 
-            // "done". A worker that finished first waits relieving its traces under pressure (§5.28).
+            // "done". A worker that finished first waits relieving its traces under pressure (§5.28). Once it is let
+            // through it does not touch its progress again: that is the dispatching thread's until the next "go".
             progress.EnterWait(WorkerState.AtDone, barrier);
             try
             {
@@ -960,12 +980,6 @@ public sealed class ParallelCircuit : IDisposable
                 AbandonedReturned(replica);
                 return;
             }
-            finally
-            {
-                progress.ExitWait();
-            }
-
-            progress.End();
         }
     }
 

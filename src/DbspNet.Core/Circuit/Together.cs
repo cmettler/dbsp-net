@@ -74,7 +74,7 @@ internal sealed class TogetherClock(Together together)
 /// Which steps of a <see cref="ParallelCircuit"/> the thread that asks for them begins for all workers. How much work a
 /// step is shows only on the way, so a step that turns out too large costs that thread's time beside the workers'. If steps
 /// of some size do so again and again, every worker runs its part of them from the start: for the next 1, 2, 4 and at last
-/// <see cref="StepTogether.LongestRest"/> of them.
+/// <see cref="StepTogether.LongestRest"/> of them. One of that size that is done here halves that again.
 /// </summary>
 internal sealed class SmallSteps(StepTogether together)
 {
@@ -112,7 +112,7 @@ internal sealed class SmallSteps(StepTogether together)
             _rest = Math.Min(together.LongestRest, _nextRest);
             _nextRest = Math.Min(together.LongestRest, 2 * _nextRest);
         }
-        else if (rows >= _tooMany)
+        else if (rows >= _tooMany && (_nextRest /= 2) <= 1)
         {
             _tooMany = long.MaxValue;
             _nextRest = 1;
