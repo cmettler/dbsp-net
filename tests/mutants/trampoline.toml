@@ -287,6 +287,197 @@ replace = 'for (var from = 0; from < 1; from++)'
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineTogetherTests"
 expect  = "killed"
 
+# The same for a step of the whole circuit: when the thread that asks for it runs it for all workers.
+[[mutant]]
+id      = "small-step-however-many-rows"
+file    = "src/DbspNet.Core/Circuit/Together.cs"
+find    = 'if (rows >= together.Rows)'
+replace = 'if (rows > together.Rows)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepsTests.TooLarge"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-smaller-ones-rest-too"
+file    = "src/DbspNet.Core/Circuit/Together.cs"
+find    = 'if (rows >= _tooMany && _rest > 0)'
+replace = 'if (_rest > 0)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepsTests.TooLarge"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-rest-never-grows"
+file    = "src/DbspNet.Core/Circuit/Together.cs"
+find    = '_nextRest = Math.Min(together.LongestRest, 2 * _nextRest);'
+replace = '_nextRest = 1;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepsTests.TooLarge"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-rest-without-end"
+file    = "src/DbspNet.Core/Circuit/Together.cs"
+find    = '''
+_rest = Math.Min(together.LongestRest, _nextRest);
+            _nextRest = Math.Min(together.LongestRest, 2 * _nextRest);'''
+replace = '''
+_rest = _nextRest;
+            _nextRest = 2 * _nextRest;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepsTests.TooLarge"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-too-large-with-more-rows-only"
+file    = "src/DbspNet.Core/Circuit/Together.cs"
+find    = '_tooMany = Math.Min(_tooMany, rows);'
+replace = '_tooMany = rows;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepsTests.TooLarge"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-as-large-is-not-forgiven"
+file    = "src/DbspNet.Core/Circuit/Together.cs"
+find    = 'else if (rows >= _tooMany)'
+replace = 'else if (rows > _tooMany)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepsTests.TooLarge"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-smaller-forgives"
+file    = "src/DbspNet.Core/Circuit/Together.cs"
+find    = 'else if (rows >= _tooMany)'
+replace = 'else if (rows > 0)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepsTests.TooLarge"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-time-of-one-worker"
+file    = "src/DbspNet.Core/Circuit/Together.cs"
+find    = 'Microseconds: workers * (25 + (2 * meetings))'
+replace = 'Microseconds: 25 + (2 * meetings)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepsTests.TheTime"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-clock-goes-on-in-a-trampoline"
+file    = "src/DbspNet.Core/Circuit/Together.cs"
+find    = '_until += Stopwatch.GetTimestamp() - start;'
+replace = '_until += 0 * start;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepsTests.TheClock"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-trampoline-without-end"
+file    = "src/DbspNet.Core/Circuit/Together.cs"
+find    = 'meeting.MeetHere(_latest);'
+replace = 'meeting.MeetHere(long.MaxValue);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepsTests.TheClock|FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepThreadsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-trampoline-deaf-to-the-time"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineDriver.cs"
+find    = '|| (_latest != long.MaxValue && Stopwatch.GetTimestamp() >= _latest))'
+replace = '|| _latest < 0)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepThreadsTests.ALong"
+expect  = "killed"
+
+# Once the workers have taken over, whichever of them decides runs a small tick for all again.
+[[mutant]]
+id      = "small-step-trampoline-late-for-ever"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineDriver.cs"
+find    = '            _latest = long.MaxValue;'
+replace = '            _latest = latest;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepThreadsTests.ALong"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-not-by-default"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = 'Together = StepTogether.For(replicas.Length, replicas[0].Meetings);'
+replace = 'Together = null;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepThreadsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-rows-of-one-worker"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = 'rows += replica.PendingRows;'
+replace = 'rows = replica.PendingRows;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepThreadsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-while-timed"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '_smallSteps is not null && !StepProfiler.Enabled'
+replace = '_smallSteps is not null'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepThreadsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-while-watched"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '!StepProfiler.Enabled && HangWatch.StallTimeout is null'
+replace = '!StepProfiler.Enabled'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepThreadsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-under-pressure"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = 'MemoryPressure.Current == PressureLevel.Low'
+replace = 'MemoryPressure.Current <= PressureLevel.Moderate'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepThreadsTests"
+expect  = "killed"
+
+# The caller of a step hears of a failed worker in one way, with the circuit marked, whoever ran it.
+[[mutant]]
+id      = "small-step-fails-by-itself"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '''
+            _stepErrors[0] = e;
+            return;'''
+replace = '''
+            _ = e;
+            throw;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepThreadsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-begun-anew"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = 'Dispatch(_restOfStepJob);'
+replace = 'Dispatch(_stepJob);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepsTests.However|FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepThreadsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-exchange-without-its-fault"
+file    = "src/DbspNet.Core/Circuit/RootCircuit.cs"
+find    = '''
+_meeting = Meeting.Sent;
+            StepFaults.InExchange();'''
+replace = '_meeting = Meeting.Sent;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.StepFaultInjectionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "pending-rows-of-the-last-push"
+file    = "src/DbspNet.Core/Circuit/InputHandle.cs"
+find    = '_pendingRows += Stream<T>.Rows(value);'
+replace = '_pendingRows = Stream<T>.Rows(value);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepsTests.PendingRows"
+expect  = "killed"
+
+[[mutant]]
+id      = "pending-rows-never-taken"
+file    = "src/DbspNet.Core/Circuit/InputHandle.cs"
+find    = '''
+        _pendingRows = 0;
+        if (_mergeMany is not null)'''
+replace = '        if (_mergeMany is not null)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepsTests.PendingRows"
+expect  = "killed"
+
 [[mutant]]
 id      = "relief-while-another-thread-steps"
 file    = "src/DbspNet.Core/Operators/Stateful/Blocks/PressureRelief.cs"

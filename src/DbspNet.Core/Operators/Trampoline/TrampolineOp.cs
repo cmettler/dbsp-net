@@ -148,7 +148,7 @@ internal sealed class TrampolineOp : IMeetingOperator, ISnapshotable, ISnapshotO
         }
     }
 
-    bool IMeetingOperator.MeetHere() => _driver.GoOnHere();
+    bool IMeetingOperator.MeetHere(long latest) => _driver.GoOnHere(latest);
 
     public void Receive()
     {

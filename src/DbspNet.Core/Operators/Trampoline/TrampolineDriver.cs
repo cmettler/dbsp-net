@@ -6,18 +6,13 @@ using DbspNet.Core.Operators.Stateful.Blocks;
 
 namespace DbspNet.Core.Operators.Trampoline;
 
-/// <summary>When one thread runs a tick for all workers (docs/design-trampoline.md, Small ticks on one thread).</summary>
+/// <summary>When one thread runs a tick of a trampoline for all workers, which wait at a meeting then.</summary>
 /// <param name="Rows">
 /// With so many rows to feed at other workers than the one that has most, every worker runs its part from the start: one
 /// thread would hardly be done with them before the workers have met.
 /// </param>
-/// <param name="Microseconds">How long one thread may run a tick before every worker goes on with its part. About what
-/// a tick's meetings cost, so that a tick never takes much more than twice what the better way takes.</param>
-internal sealed record TrampolineTogether(int Rows = 256, double Microseconds = 100)
-{
-    /// <summary>Tests: asked instead of the clock, before each replica's way to its next meeting.</summary>
-    internal Func<bool>? Enough { get; init; }
-}
+/// <param name="Microseconds"><inheritdoc cref="Together" path="/param[@name='Microseconds']"/></param>
+internal sealed record TrampolineTogether(int Rows = 256, double Microseconds = 100) : Together(Microseconds);
 
 /// <summary>What every worker has to do next, and after it ask again.</summary>
 internal enum TrampolineWork
@@ -58,13 +53,15 @@ internal sealed class TrampolineDriver : IExchangeCoordinator, IHoldsNoStream
     private readonly Barrier? _barrier;
     private readonly CancellationToken _abort;
     private readonly IEnumerator<TrampolineTurn> _control;
-    private readonly Func<bool> _enough;
+    private readonly TogetherClock? _clock;
     private int _arrived;
-    private long _until;
     private TrampolineTurn _turn;
 
     // The workers that have a turn already without meeting for it (MeetHere).
     private readonly bool[] _hasTurn;
+
+    // From when on every worker has to run its part, if one thread steps the circuit around (GoOnHere).
+    private long _latest = long.MaxValue;
 
     internal TrampolineDriver(int workers, TrampolineOptions options, CancellationToken abort)
     {
@@ -75,7 +72,7 @@ internal sealed class TrampolineDriver : IExchangeCoordinator, IHoldsNoStream
         _abort = abort;
         _barrier = workers > 1 ? new Barrier(workers) : null;
         _control = Control();
-        _enough = options.Together?.Enough ?? (() => Stopwatch.GetTimestamp() >= _until);
+        _clock = options.Together is { } together ? new TogetherClock(together) : null;
     }
 
     public int Id { get; set; } = -1;
@@ -135,10 +132,20 @@ internal sealed class TrampolineDriver : IExchangeCoordinator, IHoldsNoStream
     }
 
     /// <summary>All workers are here, on this thread, which steps the circuit around for them: go on until the step has
-    /// ended, or false: until all have to work. They take that turn when they next ask, and meet from then on.</summary>
-    internal bool GoOnHere()
+    /// ended, or false: until all have to work, or until <paramref name="latest"/>. They take that turn when they next ask,
+    /// and meet from then on.</summary>
+    internal bool GoOnHere(long latest)
     {
-        _turn = Decide();
+        _latest = latest;
+        try
+        {
+            _turn = Decide();
+        }
+        finally
+        {
+            _latest = long.MaxValue;
+        }
+
         if (_turn.Work == TrampolineWork.Done)
         {
             return true;
@@ -269,7 +276,8 @@ internal sealed class TrampolineDriver : IExchangeCoordinator, IHoldsNoStream
             return false;
         }
 
-        if (_options.Together is not { } together || (work == TrampolineWork.Tick && !_replicas[0].CanTickTogether))
+        if (_options.Together is not { } together || (work == TrampolineWork.Tick && !_replicas[0].CanTickTogether)
+            || (_latest != long.MaxValue && Stopwatch.GetTimestamp() >= _latest))
         {
             return true;
         }
@@ -304,8 +312,8 @@ internal sealed class TrampolineDriver : IExchangeCoordinator, IHoldsNoStream
         else
         {
             TicksTogether++;
-            _until = Stopwatch.GetTimestamp() + (long)(_options.Together!.Microseconds * Stopwatch.Frequency / 1e6);
-            if (!RootCircuit.StepTogether(_circuits, _enough, _abort))
+            _clock!.Start(_latest);
+            if (!RootCircuit.StepTogether(_circuits, _clock, _abort))
             {
                 return false;
             }

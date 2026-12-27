@@ -179,6 +179,10 @@ across W workers.
   outputs are gathered.
 - Exchange operators (`Circuit/Operators/Exchange*`, `BroadcastExchangeOp`)
   repartition streams at a barrier coordinated by `ExchangeCoordinator`.
+- A small step is not worth waking the workers for. The thread that calls `Step`
+  runs it for all of them, replica by replica from exchange to exchange, with
+  the same results and state (`docs/design-trampoline.md`, Small steps on one
+  thread).
 - The SQL compilers insert exchanges where a keyed operator needs
   co-partitioned input.
 - Small dimensions in INNER and LEFT joins can be broadcast instead of

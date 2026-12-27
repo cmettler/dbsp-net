@@ -677,7 +677,7 @@ public sealed class RootCircuit
     // Whether the next tick is the one that says who writes each stream.
     private bool IsFirstTick => StreamRelease.Enabled && _release is null && !_learning;
 
-    // ---- Replicas of an inner circuit stepped by one thread (docs/design-trampoline.md, Small ticks on one thread) ----
+    // ---- Replicas stepped by one thread (docs/design-trampoline.md, Small ticks on one thread) ----
 
     // How far a tick has come that one thread began for all replicas: this one is at operator _at.
     private int _at;
@@ -696,6 +696,24 @@ public sealed class RootCircuit
 
         /// <summary>All have sent.</summary>
         Met,
+    }
+
+    /// <summary>How often the replicas meet in a tick.</summary>
+    internal int Meetings => _operators.Count(o => o is IMeetingOperator { Coordinators: > 0 });
+
+    /// <summary>About how many rows the next tick begins with.</summary>
+    internal long PendingRows
+    {
+        get
+        {
+            long rows = 0;
+            foreach (var input in _inputs)
+            {
+                rows += input.PendingRows;
+            }
+
+            return rows;
+        }
     }
 
     /// <summary>
@@ -719,13 +737,13 @@ public sealed class RootCircuit
     private bool IsTimed => ProfileOperators || _owner is { IsTimed: true };
 
     /// <summary>
-    /// Advance all <paramref name="replicas"/> of an inner circuit by one tick on this thread, one after the other from
+    /// Advance all <paramref name="replicas"/> of a circuit by one tick on this thread, one after the other from
     /// meeting to meeting, while their own threads wait and may free memory in the others
     /// (<see cref="PressureRelief.Borrow"/>). What a replica computes, and from what, is the same as on its own thread.
-    /// False when <paramref name="enough"/> said so on the way: then every replica has to <see cref="GoOn"/> on its own
+    /// False when the <paramref name="clock"/> was up on the way: then every replica has to <see cref="GoOn"/> on its own
     /// thread from where it is.
     /// </summary>
-    internal static bool StepTogether(RootCircuit[] replicas, Func<bool> enough, CancellationToken abort)
+    internal static bool StepTogether(RootCircuit[] replicas, TogetherClock clock, CancellationToken abort)
     {
         var outerRelief = PressureRelief.Current;
         var outerFirst = StreamRelease.CurrentFirstTick;
@@ -746,7 +764,7 @@ public sealed class RootCircuit
                 for (at = 0; at < replicas.Length; at++)
                 {
                     // What one replica does up to its next meeting is one thread's in any case.
-                    if (at + m > 0 && enough())
+                    if (at + m > 0 && clock.IsUp)
                     {
                         return false;
                     }
@@ -758,7 +776,7 @@ public sealed class RootCircuit
                 at = 0;
                 if (m < meetings.Length)
                 {
-                    if (!((IMeetingOperator)replicas[0]._operators[until]).MeetHere())
+                    if (!clock.MeetHere((IMeetingOperator)replicas[0]._operators[until]))
                     {
                         return false;
                     }
@@ -839,9 +857,12 @@ public sealed class RootCircuit
     {
         ThrowIfPoisoned();
         Progress.Begin();
-        foreach (var input in _inputs)
+        lock (SyncRoot)
         {
-            input.Commit();
+            foreach (var input in _inputs)
+            {
+                input.Commit();
+            }
         }
 
         _at = 0;
@@ -871,6 +892,7 @@ public sealed class RootCircuit
             Before(until);
             ((IMeetingOperator)_operators[until]).Send();
             _meeting = Meeting.Sent;
+            StepFaults.InExchange();
         }
     }
 

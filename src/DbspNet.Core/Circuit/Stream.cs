@@ -29,13 +29,16 @@ public sealed class Stream<T> : IReleasableStream
 
     void IReleasableStream.Release()
     {
-        _releasedCount = Current is null || CountOf is null ? 0 : CountOf(Current);
+        _releasedCount = Rows(Current);
         Current = default!;
     }
 
     /// <summary>The current value's <c>Count</c>, or the count it had when release dropped it
     /// (docs/design-bounded-memory.md §3b); 0 for no value or a type without <c>Count</c>.</summary>
-    internal long LastCount => Current is { } v ? (CountOf is null ? 0 : CountOf(v)) : Math.Max(_releasedCount, 0);
+    internal long LastCount => Current is { } v ? Rows(v) : Math.Max(_releasedCount, 0);
+
+    /// <summary><paramref name="value"/>'s <c>Count</c>; 0 for no value or a type without <c>Count</c>.</summary>
+    internal static long Rows(T value) => value is null || CountOf is null ? 0 : CountOf(value);
 
     // T's public int or long Count property, read through a compiled delegate; null if it has none.
     private static readonly Func<T, long>? CountOf = BuildCountOf();

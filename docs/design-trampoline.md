@@ -301,7 +301,7 @@ lookups there are `bⁿ` ways to the first one. So what walks a plan in the comp
 holds for the resolver, since CTEs of a branch that each read the one before twice are such a graph as they are written.
 
 Not shared are a table with a filter and the same table with another one or none; two that read other columns of it; an inner join and
-an outer one; and an entry of the circuit around the trampoline (Next, 2). With
+an outer one; and an entry of the circuit around the trampoline (Next, 1). With
 `DBSPNET_SIGNED_INPUTS` nothing is shared: whether entries that sum to nothing are there depends on the columns that are read. And if
 rows of two branches have a frequent key each and not the same, only the first one's is spread over the workers.
 
@@ -424,6 +424,41 @@ Waiting for a worker that frees memory is a sign of life, too, so if that one is
 found, and only its place is lost. The thread that goes on alone asks in every tick whether another worker has failed, as it
 otherwise would at the next meeting. If a tick fails, the circuits of all workers are poisoned, as when each runs its own.
 
+### Small steps on one thread
+
+A step of a parallel circuit is a tick like those, but before it the workers are asleep. Waking 8 of them takes 197 µs, and
+bringing a `GROUP BY` up to date for one row a fraction of that. So the thread that asks for a step (`ParallelCircuit.Step`) runs a
+small one itself, for all workers and in the same way, and wakes them for the rest of one that turns out not to be small. That is
+for every parallel circuit, with a trampoline in it or not. Results, state and checkpoints are the same to the byte here, too.
+
+**Which steps** (`StepTogether`, `SmallSteps`):
+
+1. Not one that has 64 rows or more to begin with. Every worker runs its part of it from the start.
+2. Any other is begun here, for *workers* × (25 + 2 × *meetings*) µs, which is about what waking them and their meetings
+   take. Then every worker goes on with its own circuit from where it is.
+3. After one that was handed over, the next 1, 2, 4 and at last 32 steps with as many rows or more are for the workers from the
+   start. When one as large is done here again, that is forgotten.
+
+The third is what a tick inside a trampoline does without. There the workers spin at a meeting, and having begun in vain costs
+little; here it costs the whole time of 2 on top of waking them, up to 1.8 times what the step takes otherwise. How much work a
+step is does not show in its rows, since one may meet none or a thousand others. But a program is fed much the same from one step to
+the next, so the last ones tell. With this rule the worst was a third more, on steps of 3 and 13 µs, and a fifth on longer ones (§ Measurements).
+
+**Trampolines in it** go by their own rule, whichever thread is there first, so the time they take does not count for 2. But the
+whole step has to end after 10 ms: then the trampoline leaves its ticks to all workers, and they take over the rest of the
+step. Waking them is nothing beside that, and only they are watched and free memory while they wait.
+
+**Where it cannot**: as above on a first step, while operators are timed and with an operator that meets others unsaid. And
+
+- where each worker's time in a step is taken (`StepProfiler`);
+- if there is a stall timeout: the watch is for the workers' threads, and the one that steps here is the one that watches;
+- under memory pressure, from `Moderate` on. A worker that waits for others inside a step frees its traces, one that has not
+  begun it does not. What remains is a step begun while there was enough, one part of which on one worker takes all there is: the
+  others free theirs when that part is over, and not before.
+
+A step that fails does so as on the workers' threads: one error, every replica poisoned, the same place named. The tests of faults
+run both ways, and the random programs four: as it is, on the workers only, on one thread only, and handed over somewhere.
+
 ## Memory
 
 What is held between steps:
@@ -534,21 +569,21 @@ is what that circuit is for, and still the better way to write it.
 | `reach` | 691 | 448 | 311 | 250 |
 | `labels` | 1,231 | 847 | 522 | 497 |
 
-One changed row in µs, the same sizes, and what it takes if every worker runs its part of every tick:
+One changed row in µs, the same sizes, and what it takes if every worker runs its part of the step and of every tick in it:
 
 | program | ticks | 1 | 2 | 4 | 8 | every worker: 2 | 4 | 8 |
 |---|---|---|---|---|---|---|---|---|
-| `climb`, linear | 23 | 64 | 161 | 215 | 371 | 165 | 215 | 976 |
-| `reach` | 4 | 25 | 132 | 216 | 292 | 170 | 251 | 530 |
-| `labels` | 10 | 311 | 529 | 615 | 817 | 474 | 492 | 1,831 |
+| `climb`, linear | 23 | 73 | 101 | 133 | 209 | 151 | 185 | 1,495 |
+| `reach` | 4 | 27 | 42 | 45 | 67 | 160 | 267 | 632 |
+| `labels` | 10 | 337 | 428 | 538 | 784 | 477 | 501 | 1,869 |
 
-With 8 workers one thread takes about half the time or less. With 2 and 4 it is a draw, from a quarter faster to a
-quarter slower: so few threads all go on spinning between two ticks, a meeting costs next to nothing then (below), and what is left
-is that one does the work of all. The rule is the same for any number of workers nevertheless. What it costs here is 120 µs at
+With 8 workers one thread is two to nine times as fast. With 2 and 4 it is 1.4 to 6 times as fast where a step is short, and a
+draw in `labels`: so few threads all go on spinning between two ticks, a meeting costs next to nothing then (below), and what is left
+is that one does the work of all. The rule is the same for any number of workers nevertheless. What it costs here is 40 µs at
 most, and whether threads get to spin is not for the engine to say when other programs run on the machine.
 
-All these ticks are one thread's. What is left over one worker is mostly not theirs: on 8 workers a step of an empty circuit
-already takes 197 µs (below), which is waking the workers, here for the circuit around the trampoline.
+What is left over one worker is what a step does for each of them: every operator of every replica is stepped, in every tick,
+whether it has rows or not.
 
 What it costs that workers meet (`DbspNet.Benchmarks rendezvous`), in µs, by how long the last one lets the others wait, and
 for a step of an empty circuit after a pause of 2 ms:
@@ -580,7 +615,7 @@ phases take almost twice the ticks (21 for 12): one changed row takes about as l
 rows of all of them are one. In `ways` a branch with a `LEFT JOIN` counted as one that sees its wave, so before, every row
 carried the way it came too.
 
-On 8 workers it is the same picture: first step and one changed row take 82 ms and 329 µs for 84 and 364 in `c-left`, 85 and 366 for 106
+On 8 workers it is the same picture (before small steps were one thread's): first step and one changed row take 82 ms and 329 µs for 84 and 364 in `c-left`, 85 and 366 for 106
 and 446 in `c-scalar`, 68 and 911 for 517 and 1,721 in `ways`. If the bound itself moves (`c-bound`, 5,000 rows), every row it
 was asked for is asked again: 4.4 ms for 8.4.
 
@@ -590,19 +625,48 @@ One lookup for all branches: four branches that look in one table of 200,000 row
 | program | workers | first step, ms | one changed row, µs | held, MB | exchanges a tick |
 |---|---|---|---|---|---|
 | `hops` | 1 | 554 → 152 | 19 → 12 | 153 → 65 | – |
-| | 4 | 352 → 110 | 76 → 108 | 154 → 65 | 8 → 2 |
-| | 8 | 288 → 80 | 210 → 169 | 155 → 65 | 8 → 2 |
+| | 4 | 331 → 144 | 27 → 50 | 154 → 65 | 8 → 2 |
+| | 8 | 299 → 86 | 50 → 54 | 155 → 65 | 8 → 2 |
 | `hops-left` | 1 | 550 → 182 | 11 → 10 | 153 → 65 | – |
-| | 4 | 402 → 118 | 78 → 75 | 154 → 65 | 8 → 2 |
-| | 8 | 335 → 94 | 213 → 198 | 155 → 65 | 8 → 2 |
+| | 4 | 372 → 125 | 43 → 38 | 154 → 65 | 8 → 2 |
+| | 8 | 312 → 93 | 42 → 24 | 155 → 65 | 8 → 2 |
 | `ways` | 1 | 189 → 158 | 303 → 251 | 28 → 21 | – |
-| | 4 | 91 → 90 | 702 → 587 | 29 → 22 | 4 → 2 |
-| | 8 | 93 → 72 | 1,068 → 876 | 30 → 22 | 4 → 2 |
+| | 4 | 93 → 77 | 526 → 417 | 29 → 22 | 4 → 2 |
+| | 8 | 79 → 66 | 775 → 589 | 30 → 22 | 4 → 2 |
 
 Each copy of the table by its key took 30 MB, and now there is one. A changed row that meets a few rows of `hops` takes as long as
-before, within what one process differs from the next (67 to 119 µs on 4 workers).
+before, within what one process differs from the next (19 to 76 µs on 8 workers).
 
-Which numbers for the rule: `climb` over 40,000 rows on 8 workers, the median step in ms, by the nodes that move in it, the mean of
+Small steps on one thread, `DbspNet.Benchmarks small-steps`: 100,000 rows, the median step in µs that changes one of them, if every
+worker always runs its part and as it is. One process for each program and number of workers, in which both take turns:
+
+| program | 2 workers | 4 | 8 |
+|---|---|---|---|
+| `filter` | 6 → 5 | 7 → 6 | 93 → 10 |
+| `group`: a `GROUP BY` | 63 → 38 | 75 → 43 | 170 → 55 |
+| `joins`: two joins and a `GROUP BY` | 162 → 165 | 187 → 222 | 386 → 209 |
+| `rank`: a `RANK` in groups of 100 | 220 → 242 | 303 → 306 | 358 → 403 |
+| `many`: 12 `GROUP BY`, six behind a join | 242 → 225 | 474 → 422 | 804 → 257 |
+| `climb` | 331 → 253 | 388 → 327 | 518 → 356 |
+
+And by the rows that change, as a part of what every worker always takes, the geometric mean of the six; in brackets if one thread
+runs all of them:
+
+| rows changed | 2 workers | 4 | 8 |
+|---|---|---|---|
+| 1 | 0.86 (0.83) | 0.87 (0.80) | 0.41 (0.38) |
+| 1, after a pause of 2 ms | 0.82 (0.71) | 0.68 (0.66) | 0.38 (0.36) |
+| 3 | 0.73 (0.78) | 0.93 (0.97) | 0.31 (0.31) |
+| 10 | 0.93 (1.03) | 0.88 (1.04) | 0.47 (0.52) |
+| 10, after a pause of 2 ms | 0.95 (0.93) | 0.94 (0.96) | 0.73 (0.67) |
+| 30 | 0.91 (1.03) | 0.87 (1.21) | 0.67 (0.88) |
+| 100 | 1.02 (1.25) | 0.99 (1.50) | 1.00 (1.44) |
+| 1,000 | 1.00 (1.39) | 1.02 (1.81) | 0.99 (2.09) |
+
+The largest losses of a program are 4 µs for 3 and 17 for 13 (`filter` and `group`, 3 rows, 4 workers), then a fifth (`many`, 10 rows
+after a pause, 2 workers).
+
+Which numbers for a trampoline's ticks: `climb` over 40,000 rows on 8 workers, the median step in ms, by the nodes that move in it, the mean of
 two runs:
 
 | rows, µs | 1 | 8 | 32 | 128 | 512 | 2,048 |
@@ -629,7 +693,7 @@ measurements are decisions here: setting up a wave to run in parallel (0.2 to 0.
 memory, so a wave here is a hash in a row.
 
 **BiGJoin** (Ammar et al.). Rows in flight bounded by a batch, the deepest first (§ Memory, 3). Its answer to frequent keys is not
-taken yet (Next, 10).
+taken yet (Next, 9).
 
 **Trampolined Style** (Ganz et al.), **Stackless Scala** (Bjarnason). A thread in flight is a continuation as data, and the
 scheduler is a separate part that can be exchanged: here `ITrampolinePending`. Not taken: a closure per bounce, which is
@@ -642,38 +706,35 @@ and no code or program of it is here. The language has a compiler of our own (do
 ## Status and next steps
 
 Built: both syntaxes, DuckDB's semantics, both modes, runs, several workers, checkpoints and re-sharding, outer rows read from
-inside, loops inside branches, small ticks on one thread, lookups without rounds, one lookup for all branches, and Flummi in front
-(docs/design-flummi.md).
+inside, loops inside branches, small ticks and small steps on one thread, lookups without rounds, one lookup for all branches, and
+Flummi in front (docs/design-flummi.md).
 
 Of DuckDB's own tests 240 statements give DuckDB's result and none another; the rest use something else that is not here
 (`outcomes.txt` says what, statement by statement).
 
 Next, in the order of what they give:
 
-1. **Small steps on one thread.** Of a step that changes one row, most of the time now goes into waking the workers for the
-   circuit around the trampoline. The thread that starts the step could run it for all workers in the same way. That is
-   about every parallel circuit, not only these.
-2. **The outer circuit's own arrangement.** If the circuit around the trampoline has a trace of the table by the same key, the one
+1. **The outer circuit's own arrangement.** If the circuit around the trampoline has a trace of the table by the same key, the one
    inside is a copy. A step would have to see that trace as it was before the change and as it is after it
    (docs/design-nested-circuit-optimizations.md, N7). The same would do for uses that read other columns of a table
    (§ One lookup for all branches): one trace of it with all the columns, and each use joins with what it reads of an entry.
-3. **A branch with several lookups as a delta query** (BiGJoin §3.3), without a trace of the intermediate join.
-4. **Straight-line branches joined**: dispatch only on a way back, before an exchange, or before a branch that sees waves.
+2. **A branch with several lookups as a delta query** (BiGJoin §3.3), without a trace of the intermediate join.
+3. **Straight-line branches joined**: dispatch only on a way back, before an exchange, or before a branch that sees waves.
    The hops saved still count as rounds where the round is seen.
-5. **Live columns per branch**, not only per join.
-6. **`BRANCH k DISTINCT` without a second table**: admission and the join's trace hold the same rows.
-7. **Outer rows through a linear trampoline themselves**, as they go through a join in `LATERAL`: no `DISTINCT` over them, no
+4. **Live columns per branch**, not only per join.
+5. **`BRANCH k DISTINCT` without a second table**: admission and the join's trace hold the same rows.
+6. **Outer rows through a linear trampoline themselves**, as they go through a join in `LATERAL`: no `DISTINCT` over them, no
    join back.
-8. **Joins as lookups.** An inner join is a lookup that gives nothing for nothing. A changed table would then send round only the
+7. **Joins as lookups.** An inner join is a lookup that gives nothing for nothing. A changed table would then send round only the
    rows for which the join and what follows it give something else.
-9. **The rows in flight put before their branches.** DuckDB puts a row in its branch's buffer when it arrives. Here a branch whose rows
+8. **The rows in flight put before their branches.** DuckDB puts a row in its branch's buffer when it arrives. Here a branch whose rows
    are summed with the others' has them from the one pass (§ One lookup for all branches), but one that aggregates the rows in
    flight, or looks them up in a table of its own, still filters them for itself.
-10. **One question for each key.** The rows with one key all go to the worker that has it, so if most have the same, that one works
+9. **One question for each key.** The rows with one key all go to the worker that has it, so if most have the same, that one works
    and the others wait. BiGJoin leaves the rows where they are and sends each key once, with the answers coming back: at most as many
    questions for a key as there are workers. For an inner join and a `LEFT JOIN` in rounds a frequent key is spread
    (docs/design-bounded-memory.md §5.49) if it is a constant of the query; this would do for any.
-11. **Work stealing for runs.** Runs have no state, so a worker that is done could take rows from one that is not. It would help
+10. **Work stealing for runs.** Runs have no state, so a worker that is done could take rows from one that is not. It would help
    where some rows run much longer than others.
 
 ## References

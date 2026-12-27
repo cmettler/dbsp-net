@@ -112,6 +112,12 @@ hierarchies have that shape. The benchmark `climb` is one: 194 ms against 425 ms
 row, 32 MB against 54 MB. This is a rewrite of plans, no new operator, and the first of the candidates that also brings
 scale-out.
 
+As a set, too: a recursion with `UNION` and one recursive reference is a branch that is `DISTINCT` and gives out what it
+finds (`TEE`), under `EMIT DISTINCT`. What can be reached from 100 of 100,000 nodes with 200,000 edges takes 845, 777, 587 and
+442 ms on 1, 2, 4 and 8 workers that way, against 561 ms in the nested circuit, which has one only. The price is memory, 142 MB for
+116, and most of it is the `DISTINCT`: `climb` holds 143 MB as a set and 32 MB as rows. So the rule should leave the
+`DISTINCT` out where a key shows that no row comes twice, and on one worker a set is better left to the nested circuit.
+
 **N11. A bounded loop as rounds.** `RETURN AT RECURSION LIMIT n` over relations that are replaced in every round (the
 control rows, counters and aggregates of a compiled program) holds about as many entries with the round as a column as in
 two dimensions, and in that form it runs on the trampoline's rounds mode, with spilling, workers and run-chain

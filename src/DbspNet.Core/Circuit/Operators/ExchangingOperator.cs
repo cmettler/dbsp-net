@@ -20,8 +20,9 @@ internal interface IMeetingOperator : IOperator
     void Meet();
 
     /// <summary>All replicas have sent, on this thread: do for all what remains of the meeting. False when that is
-    /// more than one thread should do; every replica then has to <see cref="Meet"/> on its own.</summary>
-    bool MeetHere();
+    /// more than one thread should do, or when some of it is still to be done at <paramref name="latest"/> (a time stamp);
+    /// every replica then has to <see cref="Meet"/> on its own.</summary>
+    bool MeetHere(long latest);
 
     /// <summary>What comes after it.</summary>
     void Receive();
@@ -60,7 +61,7 @@ internal abstract class ExchangingOperator<T>(ExchangeCoordinator<T> coordinator
         }
     }
 
-    public bool MeetHere() => true;
+    public bool MeetHere(long latest) => true;
 
     public abstract void Receive();
 

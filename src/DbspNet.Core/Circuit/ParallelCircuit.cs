@@ -33,7 +33,12 @@ namespace DbspNet.Core.Circuit;
 /// <para>
 /// Threading: each replica runs on its own long-lived background thread parked
 /// on a shared barrier. <see cref="Step"/> releases all workers, then blocks
-/// until every one has finished its tick. As a special case <c>W == 1</c> spawns
+/// until every one has finished its tick. A small tick takes less time than
+/// that: the caller runs it itself, one replica after the other from exchange to
+/// exchange, and releases the workers only for what is left of one that turns
+/// out not to be small (docs/design-trampoline.md, Small ticks on one thread;
+/// the results and every replica's state are the same). As a special case
+/// <c>W == 1</c> spawns
 /// no thread and steps inline on the caller — the single-threaded hot path is
 /// preserved byte-for-byte. The driver itself never reads the wall clock, so a
 /// run is as deterministic as the underlying circuit.
@@ -55,6 +60,8 @@ public sealed class ParallelCircuit : IDisposable
     private readonly Barrier? _workerBarrier;
     private readonly IPhaseSync? _phaseSync;
     private readonly Action<int> _stepJob;
+    private readonly Action<int> _restOfStepJob;
+    private SmallSteps? _smallSteps;
     private readonly Exception?[] _stepErrors;
     private volatile Action<int>? _job;
     private volatile bool _stopping;
@@ -100,6 +107,8 @@ public sealed class ParallelCircuit : IDisposable
             progress.Status = _status; // a worker in pressure relief at "done" can be abandoned
         }
         _stepJob = StepJob;
+        _restOfStepJob = worker => _replicas[worker].GoOn();
+        Together = StepTogether.For(replicas.Length, replicas[0].Meetings);
         if (ExchangeCensus.Enabled)
         {
             _census = ExchangeCensus.NextCircuit();
@@ -395,7 +404,7 @@ public sealed class ParallelCircuit : IDisposable
             return;
         }
 
-        Dispatch(_stepJob);
+        StepReplicas();
 
         // A mid-tick fault means the replicas have diverged (some operators ran,
         // some did not); the run is unrecoverable.
@@ -419,6 +428,63 @@ public sealed class ParallelCircuit : IDisposable
             StepProfiler.CountStep();
         }
     }
+
+    /// <summary>When this thread runs a step for all workers; null: never (tests).</summary>
+    internal StepTogether? Together
+    {
+        set => _smallSteps = value is null ? null : new SmallSteps(value);
+    }
+
+    /// <summary>The steps this thread has run for all workers to the end, and those it only began.</summary>
+    internal (long Done, long Begun) StepsHere { get; private set; }
+
+    // One tick: a small one here, or as much of one as is found not to be small, and the rest by every worker.
+    private void StepReplicas()
+    {
+        if (!CanStepHere)
+        {
+            Dispatch(_stepJob);
+            return;
+        }
+
+        long rows = 0;
+        foreach (var replica in _replicas)
+        {
+            rows += replica.PendingRows;
+        }
+
+        if (!_smallSteps!.Begin(rows))
+        {
+            Dispatch(_stepJob);
+            return;
+        }
+
+        bool done;
+        try
+        {
+            done = RootCircuit.StepTogether(_replicas, _smallSteps.Clock, _abort.Token);
+        }
+        catch (Exception e)
+        {
+            // As if a worker had met it: the caller of this takes it from there.
+            _stepErrors[0] = e;
+            return;
+        }
+
+        _smallSteps.End(rows, done);
+        StepsHere = done ? (StepsHere.Done + 1, StepsHere.Begun) : (StepsHere.Done, StepsHere.Begun + 1);
+        if (!done)
+        {
+            Dispatch(_restOfStepJob);
+        }
+    }
+
+    // Not while a worker's own time is measured. Not where a stuck operator has to be found: the watch is for the workers'
+    // threads, and it is this one that watches. And not when memory is short: a worker that waits for others in a step frees
+    // some, but one that has not begun it does not.
+    private bool CanStepHere =>
+        _smallSteps is not null && !StepProfiler.Enabled && HangWatch.StallTimeout is null
+        && MemoryPressure.Current == PressureLevel.Low && _replicas[0].CanStepTogether(_coordinators.Count);
 
     /// <summary>
     /// Run a data-parallel job across the workers: each worker <c>w</c> runs

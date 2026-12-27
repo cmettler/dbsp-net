@@ -51,6 +51,7 @@ public sealed class HangDetectionTests : IDisposable
     {
         var versions = new List<IReadOnlyList<(object?[] Row, long Weight)>>();
         Assert.True(SqlProgram.TryCompileParallel(FailStopTests.ProgramSql, FailStopTests.Views, workers, out var p, ArrowSqlSnapshotCodecs.Instance));
+        p!.Circuit.Together = null; // one thread that steps for all waits for nobody
         var store = policy == "none" ? null : new SnapshotCheckpointStore(new InMemoryTableFileSystem());
         var checkpointPolicy = policy switch
         {
@@ -828,6 +829,7 @@ public sealed class HangDetectionTests : IDisposable
             await Append(1);
             var exchange = FirstExchange(engine.DeployedParallel!.Circuit.Replicas[0]);
             Assert.True(exchange >= 0, "no exchange in the deployed program: " + string.Join(", ", engine.DeployedParallel!.Circuit.Replicas[0].Operators.Select(o => o.GetType().Name)));
+            engine.DeployedParallel.Circuit.Together = null; // the workers' threads, which wait for each other
             var fired = HangHarness.SkipOnce(stats.TickCount, exchange, worker: 1, StepFaultPoint.InExchange);
             engine.Resume();
             var done = await Record.ExceptionAsync(() => HangHarness.Bounded(engine.WaitAsync()));

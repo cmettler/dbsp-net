@@ -69,6 +69,12 @@ if (args.Length > 0 && args[0] == "rendezvous")
     return DbspNet.Benchmarks.RendezvousBenchmark.Run(args);
 }
 
+// Small steps on one thread or on all: `dotnet run -c Release -- small-steps [programs] [W,W,..] [rows]`
+if (args.Length > 0 && args[0] == "small-steps")
+{
+    return DbspNet.Benchmarks.SmallStepsBenchmark.Run(args);
+}
+
 // State-variant census of an ivm-bench program spec: `dotnet run -- statecensus program.json`
 if (args.Length > 0 && args[0] == "statecensus")
 {

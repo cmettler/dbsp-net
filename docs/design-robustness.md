@@ -1187,6 +1187,8 @@ hosting boundary, so it's needed whether we end up standalone or embedded.
         barrier. The abort releases its peers, and the step fails without it. The watch goes on looking
         for stalls after a first hang, until "done" completes: a worker still running then may yet stop
         in an operator, where the abort cannot reach it, and is abandoned the same way.
+        Only a worker's thread can be abandoned, so with the timeout set no small step runs on the
+        caller's thread for all of them (docs/design-trampoline.md, Small steps on one thread).
       - *pressure relief* inside a wait (a worker waiting under High pressure freezes, and so spills,
         between wait slices, §5.28 of docs/design-bounded-memory.md) is work, not waiting: the worker
         is recorded as running while it relieves, so a spill that blocks is a stall like any other. At

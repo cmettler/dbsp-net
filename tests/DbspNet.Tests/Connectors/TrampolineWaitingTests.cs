@@ -27,7 +27,8 @@ public class TrampolineWaitingTests
                 $"CREATE VIEW v AS WITH TRAMPOLINE w(b, n, at) BRANCH(b) AS (SELECT 1, n, id FROM t BRANCH 1: {branch}) SELECT * FROM w",
             ],
             new HashSet<string>(["v"], StringComparer.Ordinal), workers, out var p, ArrowSqlSnapshotCodecs.Instance, options));
-        return p!;
+        p!.Circuit.Together = null; // it is the workers' own threads that wait here
+        return p;
     }
 
     // Past a join, so that rows go from worker to worker.

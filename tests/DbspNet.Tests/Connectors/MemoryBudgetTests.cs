@@ -139,6 +139,15 @@ public sealed class MemoryBudgetTests : IDisposable
         AssertOracle(v => r.Program!.Outputs[v].CurrentView);
     }
 
+    // Whether every worker runs its part of a small step on its own thread, too.
+    private static void Apart(ParallelCompiledProgram p, bool apart)
+    {
+        if (apart)
+        {
+            p.Circuit.Together = null;
+        }
+    }
+
     /// <summary>
     /// Parallel step, W=1 inline and W=2 on worker threads: one budget error for the step (not an
     /// aggregate), with every worker's position. The failing worker's is captured in its own catch, before
@@ -147,7 +156,8 @@ public sealed class MemoryBudgetTests : IDisposable
     [Theory]
     [InlineData(1)]
     [InlineData(2)]
-    public async Task ParallelStep_OutOfMemory_IsOneBudgetError_WithEveryWorker_ThenRecovers(int workers)
+    [InlineData(2, true)] // every worker on its own thread
+    public async Task ParallelStep_OutOfMemory_IsOneBudgetError_WithEveryWorker_ThenRecovers(int workers, bool apart = false)
     {
         var versions = new List<IReadOnlyList<(object?[] Row, long Weight)>>(Versions().Take(2));
         var store = new SnapshotCheckpointStore(new InMemoryTableFileSystem());
@@ -157,6 +167,7 @@ public sealed class MemoryBudgetTests : IDisposable
         {
             await r.RunBatchAsync();
             versions.AddRange(Versions().Skip(2));
+            Apart(p!, apart);
             var victim = p!.Circuit.Replicas[workers - 1];
             var target = victim.Operators.Count - 2;
             var fired = OomOnce(tick: 3, op: target, only: c => ReferenceEquals(c, victim));
@@ -412,7 +423,8 @@ public sealed class MemoryBudgetTests : IDisposable
     [InlineData(0)]
     [InlineData(1)]
     [InlineData(2)]
-    public void Step_ReportThrowsSomethingElse_StillPoisonsWithTheOriginal(int workers)
+    [InlineData(2, true)]
+    public void Step_ReportThrowsSomethingElse_StillPoisonsWithTheOriginal(int workers, bool apart = false)
     {
         CompiledProgram? serial = null;
         ParallelCompiledProgram? parallel = null;
@@ -423,6 +435,7 @@ public sealed class MemoryBudgetTests : IDisposable
         else
         {
             Assert.True(SqlProgram.TryCompileParallel(ProgramSql, Views, workers, out parallel));
+            Apart(parallel!, apart);
         }
 
         try
@@ -484,7 +497,8 @@ public sealed class MemoryBudgetTests : IDisposable
     [Theory]
     [InlineData(0)]
     [InlineData(2)]
-    public async Task Step_NestedOutOfMemory_IsTheBudgetError(int workers)
+    [InlineData(2, true)]
+    public async Task Step_NestedOutOfMemory_IsTheBudgetError(int workers, bool apart = false)
     {
         var versions = new List<IReadOnlyList<(object?[] Row, long Weight)>>(Versions().Take(2));
         CompiledProgram? serial = null;
@@ -498,6 +512,7 @@ public sealed class MemoryBudgetTests : IDisposable
         else
         {
             Assert.True(SqlProgram.TryCompileParallel(ProgramSql, Views, workers, out parallel));
+            Apart(parallel!, apart);
             r = await ProgramRunner.CreateAsync(parallel!, [new FakeInputConnector("t", TwoInts(), versions)], []);
         }
 

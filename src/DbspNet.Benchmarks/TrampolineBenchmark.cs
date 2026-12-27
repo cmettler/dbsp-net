@@ -16,7 +16,8 @@ namespace DbspNet.Benchmarks;
 /// Trampolines (docs/design-trampoline.md) against the nested circuit that runs the same loop as a recursion: the first
 /// step over all rows, the median of steps that change one row, and the live bytes after a full GC.
 /// <c>dotnet run -c Release -- trampoline [rows] [program,..|all] [arm,..|all] [W,W,..] [ops] [rows,µs|never]</c>: <c>ops</c> to list
-/// what the inner circuit's operators cost on one worker, the last to say when one thread runs a tick for all. The arm
+/// what the inner circuit's operators cost on one worker, the last to say when one thread runs a tick for all
+/// (<c>never</c>: nor a whole step). The arm
 /// <c>apart</c> is <c>linear</c> with a lookup for every branch.
 /// </summary>
 internal static class TrampolineBenchmark
@@ -369,6 +370,11 @@ internal static class TrampolineBenchmark
         }
 
         using var _ = many;
+        if (many is not null && _together is null)
+        {
+            many.Circuit.Together = null;
+        }
+
         void Push(string table, IEnumerable<(object?[], long)> changes)
         {
             if (one is not null)

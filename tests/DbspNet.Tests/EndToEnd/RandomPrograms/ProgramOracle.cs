@@ -531,7 +531,8 @@ internal static class ProgramOracle
 
         if (SqlProgram.TryCompileParallel(statements, viewSet, workers, out var parallel, dialect: program.Family.Dialect))
         {
-            var pe = new ParallelProgramEngine(parallel!);
+            Circuit.SmallStepsTests.Way(parallel!.Circuit, Core.Circuit.StableHash.Of(string.Concat(statements)) & 3);
+            var pe = new ParallelProgramEngine(parallel);
             engines.Add(pe);
             pairs.Add((pe, serial));
         }

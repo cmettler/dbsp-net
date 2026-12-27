@@ -67,6 +67,7 @@ internal static class RendezvousBenchmark
     private static double EmptyStep(int workers, int pauseMs)
     {
         using var circuit = ParallelCircuit.Build(workers, _ => { });
+        circuit.Together = null; // the workers', not this thread's
         var steps = new List<double>();
         for (var i = 0; i < (pauseMs == 0 ? 2_000 : 100); i++)
         {
