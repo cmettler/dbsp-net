@@ -1077,7 +1077,8 @@ public sealed partial class Resolver
         JoinClause jc =>
             FromReferencesName(jc.Left, name)
             || FromReferencesName(jc.Right, name)
-            || (jc.OnCondition is not null && ExpressionReferencesName(jc.OnCondition, name)),
+            || (jc.OnCondition is not null && ExpressionReferencesName(jc.OnCondition, name))
+            || (jc.MatchCondition is not null && ExpressionReferencesName(jc.MatchCondition, name)),
         _ => throw new InvalidOperationException($"unexpected FROM node {from.GetType().Name}"),
     };
 
@@ -3132,6 +3133,11 @@ public sealed partial class Resolver
 
     private LogicalPlan ResolveJoin(JoinClause join, IReadOnlyDictionary<string, CteRef> cteScope, OuterScope? outer)
     {
+        if (join.Asof)
+        {
+            return ResolveAsofJoin(join, cteScope, outer);
+        }
+
         if (LateralUnnest(join.Right) is not null)
         {
             return ResolveUnnestJoin(join, cteScope, outer);
@@ -3506,18 +3512,41 @@ public sealed partial class Resolver
         };
 
         var joinPlan = new JoinPlan(left, right, join.Type, equi, Residual: null, joinOutputSchema);
+        return ProjectUsing(
+            join.Type, joinPlan, join.UsingColumns!, usingLeftIdx, usingRightCombinedIdx, [.. equi.Select(e => e.KeyType)], leftCount);
+    }
+
+    /// <summary>
+    /// The output of a <c>JOIN … USING (c1, …)</c> over <paramref name="joinPlan"/> (its left columns then its right
+    /// ones): each USING column merged to one copy, in DuckDB's place or the standard's (below).
+    /// <paramref name="mergedTypes"/> are the merged columns' types, read for FULL's COALESCE. With
+    /// <paramref name="hideRightCopies"/> (an ASOF join, whose right time differs from the left one) the right side's
+    /// copies stay in their places under a hidden name (<see cref="Schema.HiddenUsingName"/>), so a qualified reference
+    /// to one reads it, as in DuckDB; a plain join drops them (docs/design-asof-join.md, known differences).
+    /// </summary>
+    private static ProjectPlan ProjectUsing(
+        JoinType type,
+        LogicalPlan joinPlan,
+        IReadOnlyList<string> usingColumns,
+        List<int> usingLeftIdx,
+        List<int> usingRightCombinedIdx,
+        IReadOnlyList<SqlType> mergedTypes,
+        int leftCount,
+        bool hideRightCopies = false)
+    {
+        var joinOutputSchema = joinPlan.Schema;
 
         // INNER and LEFT keep the (non-null) left copy of each shared column;
         // RIGHT keeps the (non-null) right copy. FULL has no non-null side, so
         // each shared column merges via COALESCE(left, right) — at least one
         // side is non-null for any output row (the join key is present on the
         // preserved side).
-        var takeLeftForMerged = join.Type != JoinType.RightOuter;
+        var takeLeftForMerged = type != JoinType.RightOuter;
         var mergedLeft = new HashSet<int>(usingLeftIdx);
         var mergedRight = new HashSet<int>(usingRightCombinedIdx);
 
         var merged = new List<ProjectionItem>();
-        for (var i = 0; i < join.UsingColumns!.Count; i++)
+        for (var i = 0; i < usingColumns.Count; i++)
         {
             // The merged column carries the source side's qualifier (the side it
             // is taken from; the left side for FULL's COALESCE), NOT null. This
@@ -3526,11 +3555,11 @@ public sealed partial class Resolver
             // (`s1.*` keeps only `Qualifier == "s1"`), which is how the ivm-bench
             // SCD2 models (`select s1.* … using (symbol)`) lost the key. Bare-name
             // access still works: an unqualified reference ignores the qualifier.
-            if (join.Type == JoinType.FullOuter)
+            if (type == JoinType.FullOuter)
             {
                 var leftCol = joinOutputSchema[usingLeftIdx[i]];
                 var rightCol = joinOutputSchema[usingRightCombinedIdx[i]];
-                var mergedType = equi[i].KeyType.WithNullable(false);
+                var mergedType = mergedTypes[i].WithNullable(false);
                 var coalesce = new ResolvedFunctionCall(
                     "coalesce",
                     new ResolvedExpression[]
@@ -3539,13 +3568,13 @@ public sealed partial class Resolver
                         new ResolvedColumn(usingRightCombinedIdx[i], rightCol.Type),
                     },
                     mergedType);
-                merged.Add(new ProjectionItem(coalesce, join.UsingColumns[i], leftCol.Qualifier));
+                merged.Add(new ProjectionItem(coalesce, usingColumns[i], leftCol.Qualifier));
                 continue;
             }
 
             var idx = takeLeftForMerged ? usingLeftIdx[i] : usingRightCombinedIdx[i];
             var c = joinOutputSchema[idx];
-            merged.Add(new ProjectionItem(new ResolvedColumn(idx, c.Type), join.UsingColumns[i], c.Qualifier));
+            merged.Add(new ProjectionItem(new ResolvedColumn(idx, c.Type), usingColumns[i], c.Qualifier));
         }
 
         // DuckDB keeps the left side's order, a merged column where the left side has it; the standard puts the merged
@@ -3572,6 +3601,12 @@ public sealed partial class Resolver
         {
             if (mergedRight.Contains(i))
             {
+                if (hideRightCopies && joinOutputSchema[i] is { Qualifier: { } qualifier } copy)
+                {
+                    projections.Add(new ProjectionItem(
+                        new ResolvedColumn(i, copy.Type), Schema.HiddenUsingName(qualifier, copy.Name), Qualifier: null));
+                }
+
                 continue;
             }
 
@@ -3758,8 +3793,8 @@ public sealed partial class Resolver
                     for (var i = 0; i < starLimit; i++)
                     {
                         var c = schema[i];
-                        // Don't expand the hidden subquery-join columns.
-                        if (IsHiddenSubqueryColumn(c))
+                        // Don't expand the hidden subquery-join columns, nor the hidden copies of USING columns.
+                        if (IsHiddenColumn(c))
                         {
                             continue;
                         }
@@ -3768,21 +3803,27 @@ public sealed partial class Resolver
                     }
 
                     break;
-                case StarSelectItem s:
+                case StarSelectItem { TableQualifier: { } table }:
                     var any = false;
                     for (var i = 0; i < starLimit; i++)
                     {
                         var c = schema[i];
-                        if (string.Equals(c.Qualifier, s.TableQualifier, StringComparison.Ordinal))
+                        if (string.Equals(c.Qualifier, table, StringComparison.Ordinal))
                         {
                             result.Add(new ProjectionItem(new ResolvedColumn(i, c.Type), c.Name, c.Qualifier));
+                            any = true;
+                        }
+                        else if (Schema.IsHiddenUsingCopy(c, table, null))
+                        {
+                            // That side's copy of a USING column, in its place among the side's columns, as in DuckDB.
+                            result.Add(new ProjectionItem(new ResolvedColumn(i, c.Type), Schema.HiddenUsingColumnName(c, table), table));
                             any = true;
                         }
                     }
 
                     if (!any)
                     {
-                        throw new ResolveException($"unknown table '{s.TableQualifier}' in SELECT {s.TableQualifier}.*");
+                        throw UnknownStarTable(table);
                     }
 
                     break;
@@ -5294,6 +5335,12 @@ public sealed partial class Resolver
                 WalkResolvedExpressions(j.Left, action, relation, seen);
                 WalkResolvedExpressions(j.Right, action, relation, seen);
                 break;
+            case AsofJoinPlan aj:
+                if (aj.LeftGate is { } gate) action(gate);
+                if (aj.Residual is { } asofResidual) action(asofResidual);
+                WalkResolvedExpressions(aj.Left, action, relation, seen);
+                WalkResolvedExpressions(aj.Right, action, relation, seen);
+                break;
             case AggregatePlan a:
                 foreach (var k in a.GroupKeys) action(k);
                 foreach (var c in a.Aggregates)
@@ -6443,6 +6490,13 @@ public sealed partial class Resolver
         if (!NamesAColumn(cr, schema))
         {
             _ = LambdaScope.TryField(cr, strict: true);
+        }
+
+        // `FROM l asof JOIN r` is an ASOF join, where `asof` named l before ASOF joins came: say how to name it.
+        if (cr.Qualifier == "asof" && schema.TryResolve(cr.Qualifier, cr.Name) < 0)
+        {
+            throw new ResolveException(
+                $"unknown column 'asof.{cr.Name}': ASOF before JOIN starts an ASOF join; to name a table asof, write AS asof");
         }
 
         // Re-call the throwing form on the local schema so the error message
@@ -9327,6 +9381,19 @@ public sealed partial class Resolver
     private static bool IsHiddenStatus(SchemaColumn c) =>
         c.Qualifier is null && c.Name.StartsWith("$status", StringComparison.Ordinal);
 
+    /// <summary><c>q.*</c> where no FROM item is named q; <c>FROM l asof JOIN r</c> is an ASOF join, where <c>asof</c>
+    /// named l before ASOF joins came.</summary>
+    private static ResolveException UnknownStarTable(string qualifier) =>
+        new($"unknown table '{qualifier}' in SELECT {qualifier}.*" + (qualifier == "asof"
+            ? ": ASOF before JOIN starts an ASOF join; to name a table asof, write AS asof"
+            : ""));
+
+    /// <summary>A column <c>*</c> passes by: a hidden subquery-join column (<see cref="IsHiddenSubqueryColumn"/>), or the
+    /// hidden copy of a USING column (<see cref="Schema.HiddenUsingName"/>).</summary>
+    private static bool IsHiddenColumn(SchemaColumn c) =>
+        IsHiddenSubqueryColumn(c)
+        || (c.Qualifier is null && c.Name.StartsWith(Schema.HiddenUsingPrefix, StringComparison.Ordinal));
+
     /// <summary>A grouped SELECT's items with each star replaced by a reference to every column it names
     /// (the hidden subquery-join columns excepted, as <c>ResolveProjections</c> does).</summary>
     private static IReadOnlyList<SelectItem> ExpandStarsForGrouping(IReadOnlyList<SelectItem> items, Schema schema)
@@ -9348,7 +9415,15 @@ public sealed partial class Resolver
             var any = false;
             foreach (var c in schema.Columns)
             {
-                if (IsHiddenSubqueryColumn(c))
+                if (star.TableQualifier is not null && Schema.IsHiddenUsingCopy(c, star.TableQualifier, null))
+                {
+                    result.Add(new ExpressionSelectItem(
+                        new ColumnReference(star.TableQualifier, Schema.HiddenUsingColumnName(c, star.TableQualifier)), null));
+                    any = true;
+                    continue;
+                }
+
+                if (IsHiddenColumn(c))
                 {
                     continue;
                 }
@@ -9362,7 +9437,7 @@ public sealed partial class Resolver
 
             if (!any && star.TableQualifier is not null)
             {
-                throw new ResolveException($"unknown table '{star.TableQualifier}' in SELECT {star.TableQualifier}.*");
+                throw UnknownStarTable(star.TableQualifier);
             }
         }
 

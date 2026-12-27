@@ -1380,3 +1380,35 @@ find    = 'leftCodec, rightCodec) { Held = builder.Held });'
 replace = 'leftCodec, rightCodec));'
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
 expect  = "killed"
+
+[[mutant]]
+id      = "round-not-a-key-of-an-asof-join"
+file    = "src/DbspNet.Sql/Plan/PerRound.cs"
+find    = '.. _key.Columns.Take(width).Select((c, i) => new AsofKey(i, i, c.Type, NullSafe: false)),'
+replace = ''
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineRoundsPbtTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "asof-join-keeps-every-round"
+file    = "src/DbspNet.Sql/Plan/PerRound.cs"
+find    = 'AsofJoinPlan { JoinType: JoinType.LeftOuter } aj => InEveryRound(aj.Left),'
+replace = 'AsofJoinPlan aj => InEveryRound(aj.Left),'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineRoundsPbtTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "asof-residual-may-raise-in-rounds"
+file    = "src/DbspNet.Sql/Plan/PerRound.cs"
+find    = 'if (aj.Residual is { } residual && !ScalarPredicatePushdown.CannotRaise(residual))'
+replace = 'if (aj.Residual is { } residual && _width > 9 && !ScalarPredicatePushdown.CannotRaise(residual))'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "held-errors-not-of-an-asof-gate"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.HeldErrors.cs"
+find    = '            AsofJoinPlan { LeftGate: { } gate } a => a with { Left = Evaluating(a.Left, [gate]) },'
+replace = ''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"

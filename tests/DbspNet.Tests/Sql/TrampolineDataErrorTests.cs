@@ -42,6 +42,9 @@ public class TrampolineDataErrorTests
         { "filter-by-a-scalar", "SELECT 0, n, n FROM w WHERE 6 / (SELECT SUM(f.k) FROM f WHERE f.k = w.n) > 0" },
         { "projection-behind-a-scalar", "SELECT 0, n, 6 / n FROM w WHERE (SELECT MAX(f.v) FROM f WHERE f.k = w.n) > 0" },
         { "more-than-one-row", "SELECT 0, n, (SELECT g.v FROM f g WHERE g.k = f.k OR f.k = 0) FROM w JOIN f ON f.k = w.n" },
+        { "asof-gate", $"SELECT 0, n, e.dst FROM (SELECT w.n, f.k, f.v {Found}) AS x ASOF LEFT JOIN e ON e.src = x.n AND e.dst <= x.v AND 6 / x.k > 1" },
+        { "asof-key", $"SELECT 0, n, e.dst FROM (SELECT w.n, f.k, f.v {Found}) AS x ASOF LEFT JOIN e ON e.src = 6 / x.k AND e.dst <= x.v" },
+        { "asof-time", $"SELECT 0, n, e.dst FROM (SELECT w.n, f.k {Found}) AS x ASOF LEFT JOIN e ON e.src = x.n AND e.dst <= 6 / x.k" },
         { "window-partition", $"SELECT 0, n, SUM(f.v) OVER (PARTITION BY 6 / f.k) {Found}" },
         { "window-argument", $"SELECT 0, n, SUM(6 / f.k) OVER (PARTITION BY n) {Found}" },
         { "window-order", $"SELECT 0, n, SUM(f.v) OVER (PARTITION BY n ORDER BY 6 / f.k) {Found}" },
@@ -237,8 +240,8 @@ public class TrampolineDataErrorTests
     {
         Assert.Equal(
             [
-                nameof(AggregatePlan), nameof(CorrelatedScalarSubqueryJoinPlan), nameof(FilterPlan), nameof(JoinPlan),
-                nameof(PartitionedRankPlan), nameof(PartitionedTopKPlan), nameof(ProjectPlan), nameof(SemiJoinPlan),
+                nameof(AggregatePlan), nameof(AsofJoinPlan), nameof(CorrelatedScalarSubqueryJoinPlan), nameof(FilterPlan),
+                nameof(JoinPlan), nameof(PartitionedRankPlan), nameof(PartitionedTopKPlan), nameof(ProjectPlan), nameof(SemiJoinPlan),
                 nameof(TemporalFilterPlan), nameof(TopKPlan), nameof(UnnestPlan), nameof(ValuesPlan),
                 nameof(WindowAggregatePlan), nameof(WindowOffsetPlan),
             ],

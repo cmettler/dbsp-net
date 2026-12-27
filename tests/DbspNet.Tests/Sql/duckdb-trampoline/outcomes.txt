@@ -18,7 +18,7 @@ trampoline_active_domains.test:177: pass
 trampoline_active_domains.test:193: skip: expected RParen, got ',' (at line 3, column 25)
 trampoline_active_domains.test:211: pass
 trampoline_active_domains.test:225: pass
-trampoline_active_domains.test:228: skip: scalar subquery is not allowed here (it may stand in WHERE, a select list, HAVING, an aggregate's arguments, a GROUP BY key and an UNNEST's list)
+trampoline_active_domains.test:228: skip: SEMI JOIN is not supported: DbspNet has no SEMI or ANTI join (an EXISTS or NOT EXISTS subquery is one); to name a table semi, write AS semi (at line 4, column 35)
 trampoline_active_domains.test:241: skip: SET threads=8
 trampoline_active_domains.test:244: skip: expected RParen, got ',' (at line 3, column 25)
 trampoline_active_domains.test:263: skip: the table function 'range' is not supported in FROM: DbspNet has no table functions (UNNEST(range(…)) reads the elements of a list function of that name) (at line 4, column 14)
@@ -91,12 +91,12 @@ trampoline_correlated_ctes.test:208: skip: EXPLAIN
 trampoline_correlated_ctes.test:220: skip: EXPLAIN
 trampoline_correlated_ctes.test:231: skip: EXPLAIN
 trampoline_correlated_ctes.test:242: skip: unknown table 'cast_probe'
-trampoline_correlated_ctes.test:256: skip: expected RParen, got identifier 'asof' (at line 5, column 44)
+trampoline_correlated_ctes.test:256: skip: unknown table 'cast_probe'
 trampoline_correlated_ctes.test:267: skip: unknown table 'cast_probe'
 trampoline_correlated_ctes.test:279: skip: unknown table 'cast_probe'
 trampoline_correlated_ctes.test:290: skip: unknown table 'cast_probe'
-trampoline_correlated_ctes.test:302: skip: unknown table 'cast_probe'
-trampoline_correlated_ctes.test:313: skip: unknown table 'cast_probe'
+trampoline_correlated_ctes.test:302: skip: SEMI JOIN is not supported: DbspNet has no SEMI or ANTI join (an EXISTS or NOT EXISTS subquery is one); to name a table semi, write AS semi (at line 5, column 33)
+trampoline_correlated_ctes.test:313: skip: ANTI JOIN is not supported: DbspNet has no SEMI or ANTI join (an EXISTS or NOT EXISTS subquery is one); to name a table anti, write AS anti (at line 5, column 33)
 trampoline_correlated_ctes.test:323: skip: unknown table 'cast_probe'
 trampoline_correlated_ctes.test:334: skip: unknown table 'cast_probe'
 trampoline_correlated_ctes.test:346: skip: unknown table 'cast_probe'

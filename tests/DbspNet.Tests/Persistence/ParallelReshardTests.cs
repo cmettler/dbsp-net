@@ -86,12 +86,16 @@ public class ParallelReshardTests
         "CREATE VIEW left_grouped AS SELECT x.a, SUM(x.s + g.n) AS s FROM (SELECT a, SUM(b) AS s FROM t GROUP BY a) x LEFT JOIN (SELECT COUNT(*) AS n FROM u) g ON TRUE GROUP BY x.a",
         "CREATE VIEW scal_grouped AS SELECT x.a, SUM(x.s) AS s FROM (SELECT a, SUM(b) AS s FROM t GROUP BY a) x WHERE x.s > (SELECT AVG(b) FROM t) GROUP BY x.a",
         "CREATE VIEW scal_joined AS SELECT t.a, SUM(t.b) AS s FROM t JOIN u ON t.a = u.a WHERE t.b > (SELECT AVG(b) FROM t) GROUP BY t.a",
+        // ASOF joins (docs/design-asof-join.md): placed by the key, and gathered to worker 0 without one
+        "CREATE VIEW asof_k AS SELECT t.a, t.b, u.c FROM t ASOF LEFT JOIN u ON t.a = u.a AND t.b >= u.c",
+        "CREATE VIEW asof_g AS SELECT t.a, t.b, u.c FROM t ASOF JOIN u ON t.b < u.c",
     ];
 
     private static readonly HashSet<string> Views =
         new(["by_c", "by_a", "nested", "dist", "lo", "ro", "fo", "lor", "semi", "anti", "total", "share", "top2", "ranked",
              "running", "prev", "best", "grun", "exc", "scal", "corr", "vals", "walk", "found", "rounds", "reach",
-             "within", "each", "full_each", "within_windows", "cross_grouped", "left_grouped", "scal_grouped", "scal_joined"],
+             "within", "each", "full_each", "within_windows", "cross_grouped", "left_grouped", "scal_grouped", "scal_joined",
+             "asof_k", "asof_g"],
             StringComparer.Ordinal);
 
     // Enough of them for a rewrite of many files: crashing at every write costs the square of their number.
@@ -104,7 +108,7 @@ public class ParallelReshardTests
             SqlProgram.TryCompileParallel(
                 Sql, views ?? Views, workers, out var p, ArrowSqlSnapshotCodecs.Instance,
                 new CompileOptions { TraceFamily = family }),
-            "parallel compile refused: " + string.Join("; ", SqlProgram.ParallelBlockers(Sql, Views)
+            "parallel compile refused: " + string.Join("; ", SqlProgram.ParallelBlockers(Sql, views ?? Views)
                 .Select(b => b.View + " [" + string.Join(", ", b.Blockers) + "]")));
         return p!;
     }

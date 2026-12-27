@@ -73,6 +73,10 @@ public class PersistenceConformanceTests : IDisposable
         // A filter on a scalar subquery, run inside its join: the scalar goes on moving after the restore.
         ["scalar_filter"] = "SELECT k, v FROM t WHERE v > (SELECT COUNT(*) FROM u)",
         ["scalar_filter_corr"] = "SELECT k, v FROM t WHERE v > (SELECT COUNT(*) FROM u WHERE u.k = t.k)",
+
+        // ASOF joins (docs/design-asof-join.md): the stored matches are derived, rebuilt by the restore.
+        ["asof_left"] = "SELECT t.k AS k, t.v AS v, u.w AS w FROM t ASOF LEFT JOIN u ON t.g * 10 >= u.w",
+        ["asof_inner"] = "SELECT t.k AS k, u.w AS w FROM t ASOF JOIN u ON t.k = u.k AND t.v < u.w",
         ["window_agg"] = "SELECT k, g, SUM(v) OVER (PARTITION BY g ORDER BY k) AS rs FROM t",
         ["window_offset"] = "SELECT k, g, LAG(v) OVER (PARTITION BY g ORDER BY k, v) AS prv, " +
                             "LEAD(v) OVER (PARTITION BY g ORDER BY k, v) AS nxt FROM t",

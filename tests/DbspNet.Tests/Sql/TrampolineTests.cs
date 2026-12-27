@@ -22,6 +22,17 @@ public class TrampolineTests
         SELECT at FROM w
         """;
 
+    /// <summary>A pair of rows met on the way to a round's rows could fail what the round's own rows do not.</summary>
+    [Fact]
+    public void AnAsofJoinWhoseConditionMayRaise_IsRefused()
+    {
+        string Query(string condition) =>
+            $"WITH TRAMPOLINE w(b, at) BRANCH(b) AS (SELECT 1, id FROM t BRANCH 1: SELECT 0, e.dst FROM w ASOF JOIN e ON w.at >= e.src AND {condition}) SELECT at FROM w";
+        var error = Assert.Throws<ResolveException>(() => TrampolineHarness.Resolve(Query("6 / (w.at + e.dst) > 0")));
+        Assert.Contains("an ASOF join over a trampoline's working table whose ON", error.Message, StringComparison.Ordinal);
+        Assert.NotNull(TrampolineHarness.Resolve(Query("w.at <> e.dst")));
+    }
+
     /// <summary>The same with the edges of a row looked up by a LATERAL subquery.</summary>
     private const string ReachedLaterally =
         """

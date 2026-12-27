@@ -90,6 +90,9 @@ internal static class CardinalityEstimator
             case WindowOffsetPlan wo:
                 return Estimate(wo.Input, lookup);
 
+            case AsofJoinPlan aj:
+                return Estimate(aj.Left, lookup); // At most one row per left row.
+
             case TopKPlan t:
                 return Estimate(t.Input, lookup);
 

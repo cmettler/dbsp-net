@@ -116,6 +116,7 @@ internal sealed class PerRound
         AggregatePlan a => Aggregate(a),
         JoinPlan j => Join(j),
         SemiJoinPlan sj => SemiJoin(sj),
+        AsofJoinPlan aj => AsofJoin(aj),
         ScalarSubqueryJoinPlan s => Scalars(s),
         CorrelatedScalarSubqueryJoinPlan cs => CorrelatedScalar(cs),
 
@@ -211,6 +212,7 @@ internal sealed class PerRound
         UnionAllPlan u => u.Branches.Any(InEveryRound),
         JoinPlan { JoinType: JoinType.LeftOuter or JoinType.FullOuter } j => InEveryRound(j.Left),
         JoinPlan { JoinType: JoinType.RightOuter } j => InEveryRound(j.Right),
+        AsofJoinPlan { JoinType: JoinType.LeftOuter } aj => InEveryRound(aj.Left),
         ScalarSubqueryJoinPlan s => InEveryRound(s.Input),
         CorrelatedScalarSubqueryJoinPlan cs => InEveryRound(cs.Input),
         PartitionedRankPlan r => InEveryRound(r.Input),
@@ -300,6 +302,49 @@ internal sealed class PerRound
         return Reads(sj.Subquery)
             ? new SemiJoinPlan(Lift(sj.Input), Lift(sj.Subquery), [.. SameRound(), .. keys.Select(Behind)], sj.IsAnti)
             : new SemiJoinPlan(Lift(sj.Input), sj.Subquery, [.. keys], sj.IsAnti);
+    }
+
+    // The closest row of the round: one more equality in front of the keys where the right side reads the working
+    // table; a left side that does not is given once per round.
+    private LogicalPlan AsofJoin(AsofJoinPlan aj)
+    {
+        // A pair of rows met on the way to a round's rows may fail the residual that the round's own rows do not.
+        if (aj.Residual is { } residual && !ScalarPredicatePushdown.CannotRaise(residual))
+        {
+            throw new ResolveException(
+                "an ASOF join over a trampoline's working table whose ON compares both sides by an expression that may raise an " +
+                "error is not supported");
+        }
+
+        var leftCount = aj.Left.Schema.Count;
+        var width = Reads(aj.Right) ? _width : 0;
+        var lifted = aj with
+        {
+            Left = Lift(aj.Left),
+            Right = width > 0 ? Lift(aj.Right) : aj.Right,
+            Keys =
+            [
+                .. _key.Columns.Take(width).Select((c, i) => new AsofKey(i, i, c.Type, NullSafe: false)),
+                .. aj.Keys.Select(k => k with { LeftIndex = k.LeftIndex + _width, RightIndex = k.RightIndex + width }),
+            ],
+            LeftTime = aj.LeftTime + _width,
+            RightTime = aj.RightTime + width,
+            LeftGate = aj.LeftGate is null ? null : Shift(aj.LeftGate),
+            Residual = aj.Residual is null ? null : Moved(aj.Residual, i => i < leftCount ? i + _width : i + _width + width),
+            Schema = new Schema(
+            [
+                .. _key.Columns,
+                .. aj.Schema.Columns.Take(leftCount),
+                .. _key.Columns.Take(width).Select(c => c with { Type = c.Type.WithNullable(aj.JoinType == JoinType.LeftOuter) }),
+                .. aj.Schema.Columns.Skip(leftCount),
+            ]),
+        };
+        return width == 0
+            ? lifted
+            : Columns(
+                lifted,
+                Widen(aj.Schema),
+                [.. Range(lifted.Schema, 0, _width + leftCount), .. Range(lifted.Schema, (2 * _width) + leftCount, aj.Right.Schema.Count)]);
     }
 
     private LogicalPlan CorrelatedScalar(CorrelatedScalarSubqueryJoinPlan cs)

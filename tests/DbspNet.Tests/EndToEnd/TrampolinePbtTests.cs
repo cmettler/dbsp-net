@@ -510,6 +510,20 @@ public class TrampolineRoundsPbtTests
             """
         },
         {
+            // The closest row of a table, of the round for a table's row, and of the round for a row of the round.
+            "asof",
+            """
+            WITH TRAMPOLINE w(b, n, x, y) BRANCH(b) AS (
+              SELECT id % 5, 3, x, y FROM t
+              BRANCH 1: SELECT 2, w.n - 1, w.x, e.dst FROM w ASOF JOIN e ON w.x = e.src AND w.y >= e.dst
+              BRANCH 2: SELECT CASE WHEN w.n > 0 THEN 3 ELSE 0 END, w.n - 1, f.k, w.y FROM f ASOF LEFT JOIN w ON f.k = w.x AND f.v < w.y
+              BRANCH 3: SELECT CASE WHEN o.n > 0 THEN 1 ELSE 0 END, o.n - 1, o.x, w.y
+                        FROM w AS o ASOF LEFT JOIN w ON o.y > w.y AND o.x <> w.x AND o.n > 1
+              BRANCH 4: SELECT 0, COUNT(*), MAX(e.dst), 0 FROM w ASOF JOIN e ON w.x = e.src AND w.y > e.dst)
+            SELECT * FROM w
+            """
+        },
+        {
             // Queries of a branch that do not read the round are given once for each round that reaches it.
             "beside-the-round",
             """
@@ -553,9 +567,9 @@ public class TrampolineRoundsPbtTests
         },
     };
 
-    /// <summary>Whether a program has windows or loops of its own, which the nested circuit does not run.</summary>
+    /// <summary>Whether a program has windows, ASOF joins or loops of its own, which the nested circuit does not run.</summary>
     internal static bool HasWindows(string name) =>
-        name is "windows" or "lag" or "top-k" or "waves-in-subqueries" || TrampolineLoopsPbtTests.WithLoops.Any(p => (string)p[0] == name);
+        name is "windows" or "lag" or "top-k" or "asof" or "waves-in-subqueries" || TrampolineLoopsPbtTests.WithLoops.Any(p => (string)p[0] == name);
 
     [Theory]
     [MemberData(nameof(InRounds))]

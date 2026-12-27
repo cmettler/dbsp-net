@@ -61,6 +61,7 @@ public sealed class StepFaultInjectionTests : IDisposable
             "CREATE VIEW lj AS SELECT t.k AS k, t.v AS v, u.w AS w FROM t LEFT JOIN u ON t.k = u.k",
             "CREATE VIEW fj AS SELECT t.k AS k, t.v AS v, u.w AS w FROM t FULL OUTER JOIN u ON t.k = u.k",
             "CREATE VIEW un AS SELECT k FROM t UNION SELECT k FROM u",
+            "CREATE VIEW asof AS SELECT t.k AS k, t.v AS v, u.w AS w FROM t ASOF LEFT JOIN u ON t.k = u.k AND t.g * 10 >= u.w",
         ]),
         new("scalar_filter", TU,
         [

@@ -314,6 +314,7 @@ public static class PlanColumnLiveness
         UnnestPlan un => new[] { un.Input },
         ProjectPlan pr => new[] { pr.Input },
         JoinPlan j => new[] { j.Left, j.Right },
+        AsofJoinPlan aj => new[] { aj.Left, aj.Right },
         AggregatePlan a => new[] { a.Input },
         WindowAggregatePlan wa => new[] { wa.Input },
         WindowOffsetPlan wo => new[] { wo.Input },
@@ -645,6 +646,13 @@ public static class PlanColumnLiveness
             case SemiJoinPlan sj:
                 MarkAllLive(sj.Input, acc, active, demanded);
                 MarkAllLive(sj.Subquery, acc, active, demanded);
+                break;
+
+            // An ASOF join (docs/design-asof-join.md): its right rows break ties, so a narrowed right side could pick
+            // another row; both sides stay whole (Prune's default leaves the node intact).
+            case AsofJoinPlan aj:
+                MarkAllLive(aj.Left, acc, active, demanded);
+                MarkAllLive(aj.Right, acc, active, demanded);
                 break;
             case ScalarSubqueryJoinPlan s:
                 MarkAllLive(s.Input, acc, active, demanded);

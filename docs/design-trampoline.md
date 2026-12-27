@@ -97,7 +97,10 @@ the plan: it is a `RecursiveLoop` with a marker (`TrampolineLoop`), and the batc
 what it means without knowing the word. They are the oracle and the baseline.
 
 "Evaluated per `$round`" is a rewrite of the branch's plan (`PerRound`): the round joins the keys of joins, `GROUP BY`,
-`DISTINCT` and windows. `DISTINCT` on a branch is `SELECT MIN($round), row … GROUP BY row` over what was sent to it.
+`DISTINCT`, windows and ASOF joins. `DISTINCT` on a branch is `SELECT MIN($round), row … GROUP BY row` over what was sent to it.
+
+An ASOF join is refused where its `ON` compares both sides by an expression that may raise an error: on the way to a
+round's rows it meets pairs that the round itself does not have, and there is no place yet that holds their errors.
 
 ### Waves
 

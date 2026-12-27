@@ -141,6 +141,10 @@ public static class PlanOptimizer
             // the rank beside its cut costs the TOP-K's input none of its rewrites.
             PartitionedRankPlan { Input: not PartitionedTopKPlan } or TemporalFilterPlan => plan,
 
+            // An ASOF join is a pushdown barrier on both sides (docs/design-asof-join.md): a filter moved into its
+            // right side changes which right row is the best, and its right rows break ties, so the right side is
+            // never narrowed either. Only its inputs are optimized, as below.
+
             // ScanPlan / CteScanPlan are leaves of MapChildren (a CTE body was already optimized at
             // its defining site, or we skip it to avoid breaking sharing). So is RecursivePlan: the
             // loop's bodies compile onto the nested circuit or the trampoline as resolved; leaving

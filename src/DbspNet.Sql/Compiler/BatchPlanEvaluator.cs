@@ -115,6 +115,9 @@ internal static class BatchPlanEvaluator
                     _ => throw new InvalidOperationException($"unsupported JoinType {j.JoinType}"),
                 };
 
+            case AsofJoinPlan aj:
+                return BatchAsofJoin(aj, ctx);
+
             case UnionAllPlan u:
                 {
                     var result = Evaluate(u.Branches[0], ctx);
@@ -372,6 +375,115 @@ internal static class BatchPlanEvaluator
             }
 
             if (!matchedAny)
+            {
+                builder.Add(NullPadRight(ctx.Codec, lrow, leftCount, rightCount), lw);
+            }
+        }
+
+        return builder.Build();
+    }
+
+    /// <summary>
+    /// An ASOF join (docs/design-asof-join.md) as its definition states it: each left row with its best candidate
+    /// among the right rows of its keys (a NULL in a key that is not null-safe, or a NULL time, matches nothing),
+    /// whose time the comparison admits and with which the residual is TRUE: the best time, and among the rows at it
+    /// the greatest in the row order. A right row counts once while its weight is positive; a left row keeps its
+    /// weight. Under LEFT a left row without one, or one whose gate is not TRUE, is padded.
+    /// </summary>
+    private static ZSet<StructuralRow, Z64> BatchAsofJoin(AsofJoinPlan plan, BatchEvalContext ctx)
+    {
+        var left = Evaluate(plan.Left, ctx);
+        var right = Evaluate(plan.Right, ctx);
+        var leftCount = plan.Left.Schema.Count;
+        var rightCount = plan.Right.Schema.Count;
+        var leftIdx = plan.Keys.Select(k => k.LeftIndex).ToArray();
+        var rightIdx = plan.Keys.Select(k => k.RightIndex).ToArray();
+        var gate = plan.LeftGate is null ? null : CompileScalar(plan.LeftGate);
+        var residual = plan.Residual is null ? null : CompileScalar(plan.Residual);
+
+        bool Unmatchable(StructuralRow row, int[] indices, int time)
+        {
+            if (row[time] is null)
+            {
+                return true;
+            }
+
+            for (var i = 0; i < indices.Length; i++)
+            {
+                if (!plan.Keys[i].NullSafe && row[indices[i]] is null)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        var rightByKey = new Dictionary<StructuralRow, List<StructuralRow>>();
+        foreach (var (row, w) in right)
+        {
+            if (w.Value <= 0 || Unmatchable(row, rightIdx, plan.RightTime))
+            {
+                continue;
+            }
+
+            var key = ExtractKey(ctx.Codec, row, rightIdx);
+            if (!rightByKey.TryGetValue(key, out var list))
+            {
+                list = [];
+                rightByKey[key] = list;
+            }
+
+            list.Add(row);
+        }
+
+        var later = plan.Comparison is AsofComparison.GreaterEqual or AsofComparison.Greater;
+        var builder = new ZSetBuilder<StructuralRow, Z64>();
+        foreach (var (lrow, lw) in left)
+        {
+            StructuralRow? best = null;
+            if ((gate is null || gate(lrow) is true)
+                && !Unmatchable(lrow, leftIdx, plan.LeftTime)
+                && rightByKey.TryGetValue(ExtractKey(ctx.Codec, lrow, leftIdx), out var candidates))
+            {
+                var lt = lrow[plan.LeftTime]!;
+                foreach (var rrow in candidates)
+                {
+                    var rt = rrow[plan.RightTime]!;
+                    var c = SqlValueOrder.Compare(lt, rt);
+                    var admitted = plan.Comparison switch
+                    {
+                        AsofComparison.GreaterEqual => c >= 0,
+                        AsofComparison.Greater => c > 0,
+                        AsofComparison.LessEqual => c <= 0,
+                        _ => c < 0,
+                    };
+                    if (!admitted
+                        || (residual is not null && residual(MergeRows(ctx.Codec, lrow, rrow, leftCount, rightCount)) is not true))
+                    {
+                        continue;
+                    }
+
+                    if (best is null)
+                    {
+                        best = rrow;
+                        continue;
+                    }
+
+                    var against = SqlValueOrder.Compare(rt, best[plan.RightTime]!);
+                    if ((later ? against > 0 : against < 0)
+                        || (against == 0 && StructuralRowComparer.Instance.Compare(rrow, best) > 0))
+                    {
+                        best = rrow;
+                    }
+                }
+            }
+
+            if (best is not null)
+            {
+                builder.Add(MergeRows(ctx.Codec, lrow, best, leftCount, rightCount), lw);
+            }
+            else if (plan.JoinType == DbspNet.Sql.Parser.Ast.JoinType.LeftOuter)
             {
                 builder.Add(NullPadRight(ctx.Codec, lrow, leftCount, rightCount), lw);
             }

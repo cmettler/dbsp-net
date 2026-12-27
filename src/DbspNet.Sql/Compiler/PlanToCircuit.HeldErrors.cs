@@ -45,6 +45,7 @@ public static partial class PlanToCircuit
             AggregatePlan a => a with { Input = Evaluating(a.Input, a.GroupKeys.Concat(a.Aggregates.SelectMany(c => c.Expressions()))) },
             SemiJoinPlan s => s with { Input = Evaluating(s.Input, s.EquiKeys.Select(k => k.OuterKey)) },
             CorrelatedScalarSubqueryJoinPlan s => s with { Input = Evaluating(s.Input, s.CorrelationKeys.Select(k => k.OuterKey)) },
+            AsofJoinPlan { LeftGate: { } gate } a => a with { Left = Evaluating(a.Left, [gate]) },
             UnnestPlan u => u with { Input = Evaluating(u.Input, [u.List]) },
             TemporalFilterPlan t => t with { Input = Evaluating(t.Input, [t.TimeKey]) },
             TopKPlan t => t with { Input = Evaluating(t.Input, KeysOf(t.SortKeys)) },

@@ -115,6 +115,7 @@ public static class PlanCse
             PartitionedRankPlan pr => pr with { Input = Intern(pr.Input, interner, seen) },
             WindowAggregatePlan wa => wa with { Input = Intern(wa.Input, interner, seen) },
             WindowOffsetPlan wo => wo with { Input = Intern(wo.Input, interner, seen) },
+            AsofJoinPlan aj => aj with { Left = Intern(aj.Left, interner, seen), Right = Intern(aj.Right, interner, seen) },
             TemporalFilterPlan tf => tf with { Input = Intern(tf.Input, interner, seen) },
             UnnestPlan u => u with { Input = Intern(u.Input, interner, seen) },
             ScalarSubqueryJoinPlan s => s with

@@ -190,6 +190,8 @@ public sealed partial class Resolver
                     Sort(w.OrderKeys),
                     [.. w.Functions.Select(f => f with { Value = Shift(f.Value) })],
                     Widen(w.Schema)),
+                AsofJoinPlan => throw new ResolveException(
+                    "a correlated subquery that reads an outer column below an ASOF join is not supported"),
                 _ => throw new ResolveException(
                     $"a correlated subquery that reads an outer column below {p.GetType().Name} is not supported"),
             };

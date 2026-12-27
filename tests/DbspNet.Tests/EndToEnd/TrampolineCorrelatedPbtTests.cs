@@ -16,7 +16,8 @@ namespace DbspNet.Tests.EndToEnd;
 /// </summary>
 internal static partial class TrampolineCorrelated
 {
-    /// <summary>The programs, and which of their tables are filtered.</summary>
+    /// <summary>The programs, and which of their tables are filtered; those without an ASOF join, below which a subquery
+    /// reads no outer column.</summary>
     /// <param name="programs">Rows with a program's name and, in column <paramref name="query"/>, the program.</param>
     /// <param name="query">Its column.</param>
     public static TheoryData<string, string, string> Programs(IEnumerable<object[]> programs, int query = 1)
@@ -25,6 +26,12 @@ internal static partial class TrampolineCorrelated
         foreach (var program in programs)
         {
             var text = (string)program[query];
+            if (text.Contains("ASOF", StringComparison.Ordinal))
+            {
+                // Refused by name: AsofJoinTests.ACorrelatedSubqueryBelowAnAsofJoin_IsRefused_AndAboveItResolves.
+                continue;
+            }
+
             foreach (var filtered in Tables().Count(text) > 1 ? new[] { "all", "first", "last" } : ["all"])
             {
                 rows.Add((string)program[0], text, filtered);
