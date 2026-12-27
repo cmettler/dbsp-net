@@ -89,9 +89,11 @@ public class OuterJoinFiltersDuckDbTests
     public void EveryStep_UnderDuckDbsDialect_EqualsDuckDb(string name, string sql) => EveryStep(name, sql, SqlDialect.DuckDb);
 
     /// <summary>The check of both theories for a query over <c>a</c> and <c>b</c> under <paramref name="dialect"/>: after every
-    /// step, every compile path and the batch oracle equal DuckDB's rows (also <see cref="DialectDefaultsDuckDbTests"/>).</summary>
-    internal static void EveryStep(string name, string sql, SqlDialect dialect)
+    /// step, every compile path and the batch oracle equal DuckDB's rows (also <see cref="DialectDefaultsDuckDbTests"/> and
+    /// <see cref="WhereJoinKeysDuckDbTests"/>, whose recursions run on one worker only).</summary>
+    internal static void EveryStep(string name, string sql, SqlDialect dialect, bool onWorkers = true)
     {
+        var paths = Enum.GetValues<CompilePath>().Where(p => onWorkers || p != CompilePath.ParallelProgram).ToList();
         string[] program = [TableA, TableB, "CREATE VIEW v AS " + sql];
         var plan = SqlProgram.Resolve(program, new HashSet<string>(["v"]), dialect: dialect).Views.Single(v => v.ViewName == "v").Query;
 
@@ -101,7 +103,7 @@ public class OuterJoinFiltersDuckDbTests
         genOp.Array[0, 8].Array[1, 6].Sample(steps =>
         {
             var duck = DuckDbOracle.Open(TableA, TableB);
-            var engines = Enum.GetValues<CompilePath>().ToDictionary(p => p, p => Engine.Of(p, plan, program, dialect));
+            var engines = paths.ToDictionary(p => p, p => Engine.Of(p, plan, program, dialect));
             try
             {
                 var bags = new Dictionary<string, Dictionary<string, (object?[] Row, long Count)>>

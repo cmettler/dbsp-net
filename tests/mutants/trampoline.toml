@@ -1386,7 +1386,7 @@ id      = "round-not-a-key-of-an-asof-join"
 file    = "src/DbspNet.Sql/Plan/PerRound.cs"
 find    = '.. _key.Columns.Take(width).Select((c, i) => new AsofKey(i, i, c.Type, NullSafe: false)),'
 replace = ''
-tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineRoundsPbtTests"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineTests"
 expect  = "killed"
 
 [[mutant]]

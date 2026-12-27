@@ -3185,7 +3185,12 @@ public sealed partial class Resolver
     /// over their columns side by side: its equalities between the sides are the join's keys (an equality of
     /// expressions keys on them, projected onto each side and stripped above), the rest its residual.
     /// </summary>
-    private static LogicalPlan BuildJoin(LogicalPlan left, LogicalPlan right, JoinType type, ResolvedExpression on)
+    private static LogicalPlan BuildJoin(LogicalPlan left, LogicalPlan right, JoinType type, ResolvedExpression on) =>
+        BuildJoin(left, right, type, on, static _ => true);
+
+    // As above, where only the equalities of expressions that mayKey takes become keys.
+    private static LogicalPlan BuildJoin(
+        LogicalPlan left, LogicalPlan right, JoinType type, ResolvedExpression on, Func<ResolvedExpression, bool> mayKey)
     {
         var leftCount = left.Schema.Count;
         var equi = new List<JoinEquality>();
@@ -3197,7 +3202,7 @@ public sealed partial class Resolver
             {
                 equi.Add(eq);
             }
-            else if (TryExtractComputedEquiKey(conjunct, leftCount, out var ck))
+            else if (TryExtractComputedEquiKey(conjunct, leftCount, out var ck) && mayKey(conjunct))
             {
                 computed.Add(ck);
             }
@@ -3294,6 +3299,36 @@ public sealed partial class Resolver
         return ProjectColumns(joinPlan, keep);
     }
 
+    /// <summary>
+    /// The inner join of <paramref name="left"/> and <paramref name="right"/> under the <paramref name="conjuncts"/> of its
+    /// ON and of a WHERE that read both sides: its equalities are the join's keys, as those of an ON are (<c>FROM a, b
+    /// WHERE a.x = b.y</c>). Null when none can be one.
+    /// </summary>
+    /// <remarks>
+    /// An equality of expressions is computed for every row of a side, also for one that no row of the other side is
+    /// there for, or that a conjunct before it keeps from it. One that may raise an error is therefore a key only where
+    /// the join had none without it, and no conjunct stands before it: then it raises for no row it did not, but where
+    /// the other side is empty.
+    /// </remarks>
+    internal static LogicalPlan? JoinOfWhere(LogicalPlan left, LogicalPlan right, IReadOnlyList<ResolvedExpression> conjuncts)
+    {
+        var leftCount = left.Schema.Count;
+        var on = conjuncts.Where(static c => c is not ResolvedLiteral { Value: true }).ToList(); // a comma is ON TRUE
+        var safe = on.Where(c => TryExtractEquiKey(c, leftCount, out _)
+            || (TryExtractComputedEquiKey(c, leftCount, out var key) && !key.MayRaise)).ToHashSet(ReferenceEqualityComparer.Instance);
+        if (safe.Count == 0)
+        {
+            if (!TryExtractComputedEquiKey(on[0], leftCount, out _))
+            {
+                return null;
+            }
+
+            safe.Add(on[0]);
+        }
+
+        return BuildJoin(left, right, JoinType.Inner, ExpressionRewriter.AndAll(on), safe.Contains);
+    }
+
     /// <summary>Side of a join a resolved expression reads from.</summary>
     private enum JoinSide
     {
@@ -3309,7 +3344,12 @@ public sealed partial class Resolver
     private sealed record ComputedEquiKey(
         ResolvedExpression LeftExpr,
         ResolvedExpression RightExpr,
-        SqlType KeyType);
+        SqlType KeyType)
+    {
+        /// <summary>Whether computing the key may raise an error, its casts to the common type included.</summary>
+        public bool MayRaise =>
+            !ScalarPredicatePushdown.CannotRaise(MaybeCast(LeftExpr, KeyType)) || !ScalarPredicatePushdown.CannotRaise(MaybeCast(RightExpr, KeyType));
+    }
 
     private static JoinSide SideOf(ResolvedExpression e, int leftCount)
     {

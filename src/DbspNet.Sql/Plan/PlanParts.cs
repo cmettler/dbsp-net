@@ -10,8 +10,8 @@ namespace DbspNet.Sql.Plan;
 /// <summary>
 /// Every record a plan or a parsed statement is made of, for the checks that ask whether a program uses
 /// a construct (docs/persistence.md, "Migrating to the next release"). Walked by reflection over the
-/// properties <see cref="PlanFingerprint"/> covers, so a new kind of node cannot be missed. A CTE's body
-/// is walked as the compiler builds it, optimized.
+/// properties <see cref="PlanFingerprint"/> covers, so a new kind of node cannot be missed. The body of a
+/// CTE or of a recursive loop's relation is walked as the compiler builds it, optimized.
 /// </summary>
 internal static class PlanParts
 {
@@ -52,7 +52,10 @@ internal static class PlanParts
                     yield return value;
                     foreach (var property in PlanFingerprint.PropertiesOf(type))
                     {
-                        pending.Push(property.GetValue(value));
+                        pending.Push(
+                            value is RecursiveRelation relation && property.Name == nameof(RecursiveRelation.Body)
+                                ? PlanOptimizer.OptimizeCteBody(relation.Body)
+                                : property.GetValue(value));
                     }
 
                     break;

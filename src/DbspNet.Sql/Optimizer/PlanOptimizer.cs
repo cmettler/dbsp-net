@@ -74,9 +74,10 @@ public static class PlanOptimizer
     }
 
     /// <summary>
-    /// <see cref="Optimize"/> for a CTE body the compiler optimizes on its own. It skips the
-    /// CTE-inlining pass, whose reference counts would see only this body; the optimize of the
-    /// plan the body belongs to has already inlined what it should.
+    /// <see cref="Optimize"/> for the body of a CTE or of a recursive loop's relation, which the
+    /// compiler optimizes on its own. It skips the CTE-inlining pass, whose reference counts would
+    /// see only this body; the optimize of the plan the body belongs to has already inlined what it
+    /// should.
     /// </summary>
     internal static LogicalPlan OptimizeCteBody(LogicalPlan plan)
     {
@@ -147,8 +148,7 @@ public static class PlanOptimizer
 
             // ScanPlan / CteScanPlan are leaves of MapChildren (a CTE body was already optimized at
             // its defining site, or we skip it to avoid breaking sharing). So is RecursivePlan: the
-            // loop's bodies compile onto the nested circuit or the trampoline as resolved; leaving
-            // them unoptimized is the safe default.
+            // compiler optimizes a loop's bodies where it compiles the loop, as it does a CTE's.
             _ => RankTopK.MapChildren(plan, child => OptimizeNode(child, memo)),
         };
 
@@ -370,6 +370,18 @@ public static class PlanOptimizer
         // residual — it would drop NULL-padded rows the outer join must emit.
         if (join.JoinType == JoinType.Inner)
         {
+            // An equality of the two sides is a key of a join that has none, as it is in ON: FROM a, b WHERE a.x = b.y is
+            // a join on x = y, not all pairs with a residual. A join that has keys keeps them, and with them its state
+            // and what shares it.
+            if (join.EquiKeys.Count == 0
+                && Resolver.JoinOfWhere(
+                    newLeft,
+                    newRight,
+                    join.Residual is null ? keepAbove : [.. ExpressionRewriter.SplitAnd(join.Residual), .. keepAbove]) is { } keyed)
+            {
+                return OptimizeNode(keyed, memo);
+            }
+
             var folded = ExpressionRewriter.AndAll(keepAbove);
             var combined = newJoin.Residual is null
                 ? folded

@@ -23,6 +23,18 @@ public class TrampolinePbtTests
     public static TheoryData<string, string> Linear => new()
     {
         {
+            // Joins by a WHERE: with the round first, last or between two tables, and with a comparison before the equality.
+            "commas",
+            """
+            WITH TRAMPOLINE w(b, n, x) BRANCH(b) AS (
+              SELECT 1 + id % 3, 2, x FROM t
+              BRANCH 1: SELECT 2, w.n, e.dst FROM w, e WHERE w.n < e.dst AND w.x = e.src
+              BRANCH 2: SELECT CASE WHEN w.n > 0 THEN 1 + e.dst % 3 ELSE 0 END, w.n - 1, f.v FROM f, w, e WHERE f.k = w.x AND e.src = f.v
+              BRANCH 3: SELECT CASE WHEN w.n > 0 THEN 1 ELSE 0 END, w.n - 1, a.dst FROM e a, e, w WHERE a.src = e.dst AND w.x + 1 = e.src)
+            SELECT * FROM w
+            """
+        },
+        {
             "gcd",
             """
             WITH TRAMPOLINE g(b, id, x, y) BRANCH(b) AS (
@@ -367,6 +379,17 @@ public class TrampolineRoundsPbtTests
     /// <summary>Programs with a branch that looks at several rows of a round.</summary>
     public static TheoryData<string, string> InRounds => new()
     {
+        {
+            "commas-in-rounds",
+            """
+            WITH TRAMPOLINE w(b, n, x, y) BRANCH(b) AS (
+              SELECT DISTINCT 1 + src % 2, 2, src, dst FROM e
+              BRANCH 1: SELECT DISTINCT CASE WHEN p.n > 0 THEN 1 + q.y % 2 ELSE 0 END, p.n - 1, p.x, q.y FROM w p, w q WHERE p.y = q.x AND p.n = q.n
+              BRANCH 2: SELECT CASE WHEN w.n > 0 THEN 1 ELSE 0 END, w.n - 1, m.k, w.y
+                        FROM w, (SELECT k, COUNT(*) AS c FROM f GROUP BY k) m, t WHERE m.c = w.n AND w.x = t.id AND m.k = t.x)
+            SELECT * FROM w
+            """
+        },
         {
             "least-label",
             """

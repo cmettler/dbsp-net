@@ -96,6 +96,8 @@ carries its output `Schema`.
 
 **Optimizer** (`Sql/Optimizer/`). It rewrites bottom-up to a fixed point.
 - Predicate pushdown (respecting outer-join rules) and filter merging.
+- Join keys from a WHERE: an inner join without a key takes the equalities between its sides
+  (`FROM a, b WHERE a.x = b.y`).
 - Projection composition, unless expressions of more than about a thousand nodes would be computed more than once.
 - Aggregate-input narrowing, including non-linear aggregates when the input's
   weights are provably positive.
@@ -105,6 +107,9 @@ carries its output `Schema`.
 - A final hash-consing CSE (`PlanCse`).
 - Program-level dead-column elimination (`PlanColumnLiveness`), opt-in via
   `CompileOptions.EliminateDeadColumns`.
+
+The bodies of CTEs and of recursive loops are optimized by the compiler, each where it is
+compiled (`OptimizeCteBody`); the plan holds them as resolved.
 
 **Compile-time lowering.** These rewrites happen in the compilers, not in the
 plan. Each is a `*Mode.cs` switch, default on, that tests can turn off per

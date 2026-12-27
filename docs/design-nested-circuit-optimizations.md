@@ -41,6 +41,27 @@ Three failures that others have reported were checked against ours.
 Restoring the state inside a loop (feldera#6765: silently empty after a restore) was covered before
 (`RecursiveCteSnapshotTests`, `NestedCircuitSnapshotTests`).
 
+## Built
+
+**Keys for the joins of a body** (2026-12-27). Bodies were compiled as they were written, not optimized, and a join written
+`FROM r AS p, r AS q WHERE q.x = p.y` was every pair of rows with a filter behind it, in a loop and outside one. Logica prints
+all its joins like this: 944 of the 946 joins of its 634 goals had no key. Now a join without a key takes the equalities
+between its sides from the WHERE (docs/skipped.md, comma joins), and each relation of a loop, with the ordinary CTEs that read
+it, goes through the optimizer. Medians of three to five runs, one after the other on a quiet machine, .NET 10, one worker; "one
+change" is a step with one changed edge:
+
+| program | nodes | first step | one change |
+|---|---:|---:|---:|
+| Logica's non-linear closure | 240 | 4,726 → 71 ms | 7.6 → 0.4 ms |
+| the same, linear | 600 | 2,593 → 93 ms | 8.7 → 0.7 ms |
+| shortest distances, non-linear, `MIN` | 240 | 5,808 → 127 ms | 30.4 → 0.8 ms |
+| paths, `MIN` over a struct | 60 | 830 → 44 ms | 573 → 16 ms |
+| no loop: a join of two in a WHERE | 3,000 | 66 → 12 ms | 73 → 6 µs |
+| no loop: a join of three in a WHERE | 600 | 64 → 5 ms | 332 → 19 µs |
+
+Programs that had their keys, `JOIN … ON`, cost what they did. The optimizer keeps the order of FROM, so tables that nothing
+links stay all pairs.
+
 ## Candidates
 
 In the order in which they should be taken up.
@@ -48,7 +69,8 @@ In the order in which they should be taken up.
 **N4. Fuse a join with the filters and projections around it, and keep only live columns in its traces** (FlowLog §4). The
 SQL path builds a merged row of all columns for each joined pair and then a projected row, each hashed into a Z-set; the
 Core API's body builds one. The non-linear closure costs seventeen times as much through SQL as in Core
-(docs/design-nested-circuit.md, § Cost), which is about 640 ns against 38 ns per pair, and this is the first suspect.
+(docs/design-nested-circuit.md, § Cost), which is about 640 ns against 38 ns per pair, and this is the first suspect (that
+closure is written with `JOIN … ON`: the keys above are not what it lacks).
 Linear operators commute with both dimensions of change, so there is no condition. The loop compiler is also the only one
 that does not fuse chains of filters and projections (`PlanToCircuit`, "Linear chain"): each is a pass and a Z-set.
 

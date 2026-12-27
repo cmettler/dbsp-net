@@ -1854,7 +1854,7 @@ public static partial class PlanToCircuit
         /// <summary>Plan nodes this compile reaches by more than one parent (by reference, as
         /// <see cref="Optimizer.PlanCse"/> shares them), from <see cref="SharedPlanNodes"/>.
         /// Null where not computed: a join then never folds its consumer's projection.</summary>
-        public IReadOnlySet<LogicalPlan>? SharedPlans { get; init; }
+        public IReadOnlySet<LogicalPlan>? SharedPlans { get; set; }
 
         /// <summary>Who reads each plan of a trampoline that tells them apart in one pass (<see cref="ReadersOf"/>); null in any
         /// other circuit, where each looks at all the rows.</summary>
@@ -2620,12 +2620,25 @@ public static partial class PlanToCircuit
     /// <see cref="CountReferences"/> does). A node reached twice is not walked twice.
     /// </summary>
     internal static IReadOnlySet<LogicalPlan> SharedPlanNodes(
-        LogicalPlan root, IReadOnlyDictionary<string, LogicalPlan>? inlineViews = null)
+        LogicalPlan root, IReadOnlyDictionary<string, LogicalPlan>? inlineViews = null) =>
+        SharedPlanNodes([root], [], inlineViews);
+
+    /// <summary>The plan nodes reached through more than one parent under <paramref name="bodies"/>, those of
+    /// <paramref name="loop"/> as they compile.</summary>
+    private static IReadOnlySet<LogicalPlan> SharedPlanNodes(IReadOnlyList<LogicalPlan> bodies, RecursiveLoop loop) =>
+        SharedPlanNodes(bodies, loop.Relations.Select(r => r.Ref), null);
+
+    private static HashSet<LogicalPlan> SharedPlanNodes(
+        IEnumerable<LogicalPlan> roots, IEnumerable<CteRef> notInto, IReadOnlyDictionary<string, LogicalPlan>? inlineViews)
     {
         var seen = new HashSet<LogicalPlan>(ReferenceEqualityComparer.Instance);
         var shared = new HashSet<LogicalPlan>(ReferenceEqualityComparer.Instance);
-        var ctes = new HashSet<CteRef>();
-        Walk(root);
+        var ctes = new HashSet<CteRef>(notInto);
+        foreach (var root in roots)
+        {
+            Walk(root);
+        }
+
         return shared;
 
         void Walk(LogicalPlan p)
@@ -5755,13 +5768,21 @@ public static partial class PlanToCircuit
 
         var reads = new LoopReads(loop);
 
+        // The bodies as they compile, and those of the ordinary CTEs that read the loop: optimized, each once. An
+        // iteration evaluates a body as a query over the relations' values, so what holds for a query holds for it.
+        var bodies = loop.Relations.Select(relation => DbspNet.Sql.Optimizer.PlanOptimizer.OptimizeCteBody(relation.Body)).ToList();
+        var ctes = new Dictionary<CteRef, LogicalPlan>(ReferenceEqualityComparer.Instance);
+        if (ctx.SharedPlans is { } known)
+        {
+            ctx.SharedPlans = known.Union(SharedPlanNodes(bodies, loop)).ToHashSet<LogicalPlan>(ReferenceEqualityComparer.Instance);
+        }
+
         // Every largest subplan of the bodies that reads no relation of the loop compiles here, in
         // front of the loop, and enters it as an import.
         var hoisted = new Dictionary<LogicalPlan, Stream<ZSet<StructuralRow, Z64>>>(ReferenceEqualityComparer.Instance);
-        var visitedCtes = new HashSet<CteRef>();
-        foreach (var relation in loop.Relations)
+        foreach (var body in bodies)
         {
-            Hoist(relation.Body);
+            Hoist(body);
         }
 
         var global = ctx.Options.ResolvedRecursionLimit;
@@ -5772,7 +5793,7 @@ public static partial class PlanToCircuit
             Name = string.Join(", ", loop.Relations.Select(r => r.Ref.Name)),
         };
 
-        return builder.Nested(scope => new LoopBodyCompiler(builder, scope, loop, hoisted, ctx).Build(), options);
+        return builder.Nested(scope => new LoopBodyCompiler(builder, scope, loop, bodies, ctes, hoisted, ctx).Build(), options);
 
         void Hoist(LogicalPlan p)
         {
@@ -5792,9 +5813,9 @@ public static partial class PlanToCircuit
                     return;
                 case CteScanPlan c:
                     // An ordinary CTE that reads the loop compiles inside it, in place.
-                    if (visitedCtes.Add(c.Cte))
+                    if (!ctes.ContainsKey(c.Cte))
                     {
-                        Hoist(c.Cte.Plan);
+                        Hoist(ctes[c.Cte] = OptimizedBody(c.Cte));
                     }
 
                     return;
@@ -5887,10 +5908,19 @@ public static partial class PlanToCircuit
     /// Builds a loop's bodies of the nested scope's operators: the subplans that read a relation;
     /// everything else arrives compiled (<c>hoisted</c>) and is imported once per stream.
     /// </summary>
+    /// <param name="builder">Builds the circuit around the loop.</param>
+    /// <param name="scope">The loop's scope.</param>
+    /// <param name="loop">The loop.</param>
+    /// <param name="optimized">The bodies of the loop's relations as they compile.</param>
+    /// <param name="cteBodies">Those of the ordinary CTEs that read the loop.</param>
+    /// <param name="hoisted">What is compiled in front of the loop.</param>
+    /// <param name="ctx">The context of the compile.</param>
     private sealed class LoopBodyCompiler(
         CircuitBuilder builder,
         NestedScope scope,
         RecursiveLoop loop,
+        IReadOnlyList<LogicalPlan> optimized,
+        IReadOnlyDictionary<CteRef, LogicalPlan> cteBodies,
         IReadOnlyDictionary<LogicalPlan, Stream<ZSet<StructuralRow, Z64>>> hoisted,
         CompileContext ctx)
     {
@@ -5926,7 +5956,7 @@ public static partial class PlanToCircuit
             {
                 _ctes.Clear();
                 _plans.Clear();
-                bodies[k] = Compile(relations[k].Body);
+                bodies[k] = Compile(optimized[k]);
                 variables[k].Define(bodies[k]);
 
                 // The bodies after this one read its new value.
@@ -5969,7 +5999,7 @@ public static partial class PlanToCircuit
                 {
                     if (!_ctes.TryGetValue(c.Cte, out var body))
                     {
-                        body = Compile(c.Cte.Plan);
+                        body = Compile(cteBodies[c.Cte]);
                         _ctes[c.Cte] = body;
                     }
 

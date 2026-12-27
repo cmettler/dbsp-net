@@ -7180,7 +7180,7 @@ id      = "asof-null-safe-key-filtered"
 file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Asof.cs"
 find    = "var nullSafe = plan.Keys.Select(k => k.NullSafe).ToArray();"
 replace = "var nullSafe = plan.Keys.Select(k => false).ToArray();"
-tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.AsofJoinDuckDbTests"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.AsofJoinTests"
 expect  = "killed"
 
 # The residual filters the candidates of a pair.
@@ -7734,4 +7734,94 @@ file    = "src/DbspNet.Sql/Plan/Resolver.cs"
 find    = 'AsDuckDbPlansIt(plan, perGroup, aggregates, scope, outer));'
 replace = 'plan);'
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.GroupByPositionTests"
+expect  = "killed"
+
+# ---- Join keys from a WHERE, and the bodies of a loop optimized (docs/skipped.md, comma joins) ----
+
+[[mutant]]
+id      = "sql-where-key-also-of-a-join-that-has-one"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = 'if (join.EquiKeys.Count == 0'
+replace = 'if (join.EquiKeys.Count >= 0'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.WhereJoinKeyTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "sql-where-key-forgets-the-residual"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = 'join.Residual is null ? keepAbove : [.. ExpressionRewriter.SplitAnd(join.Residual), .. keepAbove]) is { } keyed'
+replace = 'keepAbove) is { } keyed'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.WhereJoinKeyTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "sql-where-key-that-may-raise"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '&& !key.MayRaise)).ToHashSet'
+replace = '&& (key.MayRaise || true))).ToHashSet'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.WhereJoinKeyTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "sql-where-key-that-may-raise-after-another"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'if (!TryExtractComputedEquiKey(on[0], leftCount, out _))'
+replace = 'if (!TryExtractComputedEquiKey(on[^1], leftCount, out _))'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.WhereJoinKeyTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "sql-where-key-behind-the-commas-true"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'conjuncts.Where(static c => c is not ResolvedLiteral { Value: true }).ToList();'
+replace = 'conjuncts.ToList();'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.WhereJoinKeyTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "sql-where-key-its-casts-may-raise"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '!ScalarPredicatePushdown.CannotRaise(MaybeCast(LeftExpr, KeyType)) || '
+replace = 'false || '
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.WhereJoinKeyTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "sql-loop-body-as-resolved"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = 'loop.Relations.Select(relation => DbspNet.Sql.Optimizer.PlanOptimizer.OptimizeCteBody(relation.Body)).ToList();'
+replace = 'loop.Relations.Select(relation => relation.Body).ToList();'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.WhereJoinKeyTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "sql-loop-cte-as-resolved"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = 'Hoist(ctes[c.Cte] = OptimizedBody(c.Cte));'
+replace = 'Hoist(ctes[c.Cte] = c.Cte.Plan);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.WhereJoinKeyTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "sql-loop-bodies-share-unseen"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = 'if (ctx.SharedPlans is { } known)'
+replace = 'if (ctx.SharedPlans is { Count: < 0 } known)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.WhereJoinKeyTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "sql-typed-cte-as-resolved"
+file    = "src/DbspNet.Sql/Compiler/TypedPlanCompiler.cs"
+find    = 'TryCompileNode(PlanToCircuit.OptimizedBody(plan.Cte), ctx)'
+replace = 'TryCompileNode(plan.Cte.Plan, ctx)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.WhereJoinKeyTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "sql-fingerprint-of-a-loop-as-resolved"
+file    = "src/DbspNet.Sql/Plan/PlanFingerprint.cs"
+find    = '_bodies[relation] = body = PlanOptimizer.OptimizeCteBody(relation.Body);'
+replace = '_bodies[relation] = body = relation.Body;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.WhereJoinKeyTests"
 expect  = "killed"

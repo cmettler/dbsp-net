@@ -33,6 +33,27 @@ public class TrampolineTests
         Assert.NotNull(TrampolineHarness.Resolve(Query("w.at <> e.dst")));
     }
 
+    /// <summary>Two rows of one key come to a branch in different rounds, the closer one first: the later one's round
+    /// does not see it.</summary>
+    [Fact]
+    public void AnAsofJoin_FindsTheClosestRowOfItsRound()
+    {
+        var plan = TrampolineHarness.Resolve(
+            """
+            WITH TRAMPOLINE w(b, x, y) BRANCH(b) AS (
+              SELECT id, x, y FROM t
+              BRANCH 1: SELECT 2, x, y FROM w
+              BRANCH 2: SELECT 0, w.x, w.y FROM f ASOF JOIN w ON f.k = w.x AND f.v < w.y)
+            SELECT x, y FROM w
+            """);
+        var q = PlanToCircuit.Compile(plan);
+        q.Table("f").Insert(7, 1);
+        q.Table("t").Insert(2, 7, 5);
+        q.Table("t").Insert(1, 7, 10);
+        q.Step();
+        Assert.Equal("(7,10)*1 (7,5)*1", TrampolineHarness.Show(q.Current));
+    }
+
     /// <summary>The same with the edges of a row looked up by a LATERAL subquery.</summary>
     private const string ReachedLaterally =
         """

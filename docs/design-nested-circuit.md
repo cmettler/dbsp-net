@@ -321,6 +321,12 @@ relation.
 
 `PlanToCircuit.CompileLoop` compiles a loop once, however many `RecursivePlan`s read it:
 
+- **Optimizing** (since 2026-12-27). Each body, and each ordinary CTE that reads the loop, is optimized like a CTE's
+  body before anything of it compiles: an iteration evaluates it as a query over the relations' values, so what holds
+  for a query holds for it. It matters most for a step written with commas, `FROM r, e WHERE r.dst = e.src`, which was all
+  pairs of the two under a filter, in every iteration (docs/skipped.md, comma joins). The plan keeps the bodies as
+  resolved, and so the batch evaluator, the oracle of the tests, evaluates them as written; the fingerprint is of what
+  compiles.
 - **Hoisting.** Every largest subplan of the bodies that reads no relation of the loop (`LoopReads`, through CTE
   bodies too) compiles in front of the loop with the whole compiler, and enters the loop as an import, once per
   stream. So whatever a body reads beside the recursion is any query: aggregates, outer joins, subqueries, window

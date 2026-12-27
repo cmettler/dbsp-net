@@ -93,6 +93,9 @@ internal static class PlanFingerprint
         // reference a recursive CTE's step makes to itself ends there.
         private readonly Dictionary<object, int> _seen = new(ReferenceEqualityComparer.Instance);
 
+        // The bodies of recursive loops as the compiler builds them, each once: a loop is met at every relation read.
+        private readonly Dictionary<RecursiveRelation, LogicalPlan> _bodies = new(ReferenceEqualityComparer.Instance);
+
         public override string ToString() => _text.ToString();
 
         public void View(string name, bool isOutput, LogicalPlan plan)
@@ -184,6 +187,16 @@ internal static class PlanFingerprint
             }
         }
 
+        private LogicalPlan Body(RecursiveRelation relation)
+        {
+            if (!_bodies.TryGetValue(relation, out var body))
+            {
+                _bodies[relation] = body = PlanOptimizer.OptimizeCteBody(relation.Body);
+            }
+
+            return body;
+        }
+
         // Whether value was written before (then a reference to it is written now).
         private bool Again(object value)
         {
@@ -214,7 +227,9 @@ internal static class PlanFingerprint
             _text.Append(type.Name).Append('{');
             foreach (var property in PropertiesOf(type))
             {
-                var value = property.GetValue(node);
+                var value = node is RecursiveRelation relation && property.Name == nameof(RecursiveRelation.Body)
+                    ? Body(relation)
+                    : property.GetValue(node);
                 if (EarlierPlans.Omits(type, property.Name, value))
                 {
                     continue;
