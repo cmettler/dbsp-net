@@ -4,8 +4,25 @@ using System.Runtime.InteropServices;
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Circuit;
 using DbspNet.Core.Collections;
+using DbspNet.Core.Operators.Stateful;
 
 namespace DbspNet.Core.Operators.Nested;
+
+/// <summary>
+/// Adds what a join makes of a pair of rows with equal keys, if anything, to <paramref name="changes"/>, with the product of the two
+/// weights (<see cref="ZSetBuilder{TKey,TWeight}.AddProduct"/>). What it adds depends on the two rows alone.
+/// </summary>
+/// <param name="left">The left row.</param>
+/// <param name="right">The right row.</param>
+/// <param name="leftWeight">The weight of the left row.</param>
+/// <param name="rightWeight">The weight of the right row.</param>
+/// <param name="changes">The join's output.</param>
+/// <typeparam name="TLeft">The type of a left row.</typeparam>
+/// <typeparam name="TRight">The type of a right row.</typeparam>
+/// <typeparam name="TOut">The type of an output row.</typeparam>
+public delegate void AddPair<in TLeft, in TRight, TOut>(
+    TLeft left, TRight right, Z64 leftWeight, Z64 rightWeight, ZSetBuilder<TOut, Z64> changes)
+    where TOut : notnull;
 
 /// <summary>
 /// Inner equi-join of two streams of a nested scope, incremental in both dimensions.
@@ -49,14 +66,18 @@ namespace DbspNet.Core.Operators.Nested;
 /// earlier steps' updates of a key sorted by iteration for the cursors). The cursors, the schedule
 /// and the rows computed ahead live for one step. A snapshot saves the traces' rows; their keys are
 /// computed again on load.</para>
+/// <para>A row whose key is null has none: it matches nothing and is not kept.</para>
+/// <para>The pairs of one iteration may cancel: a step that deletes a left row and inserts a right one with its key joins the two
+/// at 1 and at −1, though they never stood side by side. So an error of the data that a pair raises is held, and thrown at the end
+/// of the pair's iteration if the pair is left (<see cref="DeferredResidualErrors{TWeight}"/>).</para>
 /// </remarks>
 internal sealed class NestedJoinOp<TKey, TLeft, TRight, TOut>(
     NestedStream<TLeft> left,
     NestedStream<TRight> right,
     NestedStream<TOut> output,
-    Func<TLeft, TKey> leftKey,
-    Func<TRight, TKey> rightKey,
-    Func<TLeft, TRight, TOut> combine,
+    Func<TLeft, TKey?> leftKey,
+    Func<TRight, TKey?> rightKey,
+    AddPair<TLeft, TRight, TOut> addPair,
     INestedRowCodec<TLeft>? leftCodec,
     INestedRowCodec<TRight>? rightCodec) : INestedOperator
     where TKey : notnull
@@ -70,6 +91,7 @@ internal sealed class NestedJoinOp<TKey, TLeft, TRight, TOut>(
     private readonly List<(TKey Key, KeyState State)> _touched = [];
     private readonly KeysOfInterest<TKey> _scheduled = new();
     private readonly SortedDictionary<int, ZSetBuilder<TOut, Z64>> _future = [];
+    private readonly SortedDictionary<int, DeferredResidualErrors<Z64>> _errors = [];
 
     public int NextScheduled => Math.Min(_scheduled.Next, _future.Count == 0 ? int.MaxValue : _future.Keys.First());
 
@@ -102,7 +124,7 @@ internal sealed class NestedJoinOp<TKey, TLeft, TRight, TOut>(
                     {
                         foreach (var (value, w) in leftSum)
                         {
-                            Emit(ref changes, combine(value, rightEntries[j].Value), w, rightEntries[j].Weight);
+                            Emit(ref changes, iteration, value, rightEntries[j].Value, w, rightEntries[j].Weight);
                         }
                     }
                 }
@@ -113,7 +135,7 @@ internal sealed class NestedJoinOp<TKey, TLeft, TRight, TOut>(
                     {
                         foreach (var (value, w) in rightSum)
                         {
-                            Emit(ref changes, combine(leftEntries[j].Value, value), leftEntries[j].Weight, w);
+                            Emit(ref changes, iteration, leftEntries[j].Value, value, leftEntries[j].Weight, w);
                         }
                     }
                 }
@@ -124,7 +146,10 @@ internal sealed class NestedJoinOp<TKey, TLeft, TRight, TOut>(
 
         foreach (var (row, w) in b)
         {
-            _rightTrace.Add(rightKey(row), row, iteration, w);
+            if (rightKey(row) is { } k)
+            {
+                _rightTrace.Add(k, row, iteration, w);
+            }
         }
 
         // A side whose change retracts a row is summed for pairs 3 and 4 from this iteration on.
@@ -135,9 +160,7 @@ internal sealed class NestedJoinOp<TKey, TLeft, TRight, TOut>(
         // right's updates of earlier steps ahead (3).
         foreach (var (row, wl) in a)
         {
-            var k = leftKey(row);
-            var entries = _rightTrace.Get(k);
-            if (entries is null)
+            if (leftKey(row) is not { } k || _rightTrace.Get(k) is not { } entries)
             {
                 continue;
             }
@@ -150,14 +173,14 @@ internal sealed class NestedJoinOp<TKey, TLeft, TRight, TOut>(
                 {
                     foreach (var (value, w) in sum)
                     {
-                        Emit(ref changes, combine(row, value), wl, w);
+                        Emit(ref changes, iteration, row, value, wl, w);
                     }
                 }
                 else
                 {
                     for (var j = 0; j < r.FoldedEarlier; j++)
                     {
-                        Emit(ref changes, combine(row, entries[j].Value), wl, entries[j].Weight);
+                        Emit(ref changes, iteration, row, entries[j].Value, wl, entries[j].Weight);
                     }
                 }
             }
@@ -168,14 +191,14 @@ internal sealed class NestedJoinOp<TKey, TLeft, TRight, TOut>(
                 {
                     foreach (var (value, w) in sum)
                     {
-                        Emit(ref changes, combine(row, value), wl, w);
+                        Emit(ref changes, iteration, row, value, wl, w);
                     }
                 }
                 else
                 {
                     for (var j = r.CurrentStart; j < entries.Count; j++)
                     {
-                        Emit(ref changes, combine(row, entries[j].Value), wl, entries[j].Weight);
+                        Emit(ref changes, iteration, row, entries[j].Value, wl, entries[j].Weight);
                     }
                 }
             }
@@ -191,7 +214,7 @@ internal sealed class NestedJoinOp<TKey, TLeft, TRight, TOut>(
                 {
                     for (var j = r.FoldedEarlier; j < r.CurrentStart; j++)
                     {
-                        Ahead(entries[j].Iteration, combine(row, entries[j].Value), wl, entries[j].Weight);
+                        Ahead(entries[j].Iteration, row, entries[j].Value, wl, entries[j].Weight);
                     }
                 }
             }
@@ -201,9 +224,7 @@ internal sealed class NestedJoinOp<TKey, TLeft, TRight, TOut>(
         // updates of earlier steps ahead (4).
         foreach (var (row, wr) in b)
         {
-            var k = rightKey(row);
-            var entries = _leftTrace.Get(k);
-            if (entries is null)
+            if (rightKey(row) is not { } k || _leftTrace.Get(k) is not { } entries)
             {
                 continue;
             }
@@ -216,14 +237,14 @@ internal sealed class NestedJoinOp<TKey, TLeft, TRight, TOut>(
                 {
                     foreach (var (value, w) in sum)
                     {
-                        Emit(ref changes, combine(value, row), w, wr);
+                        Emit(ref changes, iteration, value, row, w, wr);
                     }
                 }
                 else
                 {
                     for (var j = 0; j < l.FoldedEarlier; j++)
                     {
-                        Emit(ref changes, combine(entries[j].Value, row), entries[j].Weight, wr);
+                        Emit(ref changes, iteration, entries[j].Value, row, entries[j].Weight, wr);
                     }
                 }
             }
@@ -234,14 +255,14 @@ internal sealed class NestedJoinOp<TKey, TLeft, TRight, TOut>(
                 {
                     foreach (var (value, w) in sum)
                     {
-                        Emit(ref changes, combine(value, row), w, wr);
+                        Emit(ref changes, iteration, value, row, w, wr);
                     }
                 }
                 else
                 {
                     for (var j = l.CurrentStart; j < entries.Count; j++)
                     {
-                        Emit(ref changes, combine(entries[j].Value, row), entries[j].Weight, wr);
+                        Emit(ref changes, iteration, entries[j].Value, row, entries[j].Weight, wr);
                     }
                 }
             }
@@ -257,7 +278,7 @@ internal sealed class NestedJoinOp<TKey, TLeft, TRight, TOut>(
                 {
                     for (var j = l.FoldedEarlier; j < l.CurrentStart; j++)
                     {
-                        Ahead(entries[j].Iteration, combine(entries[j].Value, row), entries[j].Weight, wr);
+                        Ahead(entries[j].Iteration, entries[j].Value, row, entries[j].Weight, wr);
                     }
                 }
             }
@@ -265,7 +286,10 @@ internal sealed class NestedJoinOp<TKey, TLeft, TRight, TOut>(
 
         foreach (var (row, w) in a)
         {
-            _leftTrace.Add(leftKey(row), row, iteration, w);
+            if (leftKey(row) is { } k)
+            {
+                _leftTrace.Add(k, row, iteration, w);
+            }
         }
 
         foreach (var (k, state) in _touched)
@@ -274,6 +298,11 @@ internal sealed class NestedJoinOp<TKey, TLeft, TRight, TOut>(
         }
 
         _touched.Clear();
+        if (_errors.Take(iteration, out var errors))
+        {
+            errors.ThrowIfAny();
+        }
+
         output.Current = changes?.Build() ?? ZSet<TOut, Z64>.Empty;
     }
 
@@ -346,21 +375,32 @@ internal sealed class NestedJoinOp<TKey, TLeft, TRight, TOut>(
 
     // A pair's weight is the product of its sides' (AddProduct: exact, only a row whose total doesn't fit
     // a long overflows, #49).
-    private static void Emit(ref ZSetBuilder<TOut, Z64>? changes, TOut row, Z64 left, Z64 right)
+    private void Emit(ref ZSetBuilder<TOut, Z64>? changes, int iteration, TLeft left, TRight right, Z64 leftWeight, Z64 rightWeight)
     {
-        changes ??= new ZSetBuilder<TOut, Z64>();
-        changes.AddProduct(row, left, right);
+        try
+        {
+            addPair(left, right, leftWeight, rightWeight, changes ??= new ZSetBuilder<TOut, Z64>());
+        }
+        catch (Exception e) when (DeferredResidualErrors<Z64>.IsDataError(e))
+        {
+            if (!_errors.TryGetValue(iteration, out var errors))
+            {
+                _errors[iteration] = errors = new DeferredResidualErrors<Z64>();
+            }
+
+            errors.Defer((left, right), leftWeight, rightWeight, e);
+        }
     }
 
     /// <summary>A row of a later iteration of this step; several pairs may land on one, their rows add up.</summary>
-    private void Ahead(int at, TOut row, Z64 left, Z64 right)
+    private void Ahead(int at, TLeft left, TRight right, Z64 leftWeight, Z64 rightWeight)
     {
         if (!_future.TryGetValue(at, out var later))
         {
             _future[at] = later = new ZSetBuilder<TOut, Z64>();
         }
 
-        later.AddProduct(row, left, right);
+        Emit(ref later, at, left, right, leftWeight, rightWeight);
     }
 
     public void EndStep()
@@ -395,9 +435,10 @@ internal sealed class NestedJoinOp<TKey, TLeft, TRight, TOut>(
         var rights = await rightCodec!.LoadAsync(reader, prefix + "right.arrows", cancellationToken).ConfigureAwait(false);
         _scheduled.Clear();
         _future.Clear();
+        _errors.Clear();
         _keys.Clear();
-        _leftTrace.Restore(lefts.Select(r => (leftKey(r.Row), r.Row, r.Iteration, r.Weight)));
-        _rightTrace.Restore(rights.Select(r => (rightKey(r.Row), r.Row, r.Iteration, r.Weight)));
+        _leftTrace.Restore(lefts.Select(r => (leftKey(r.Row)!, r.Row, r.Iteration, r.Weight)));
+        _rightTrace.Restore(rights.Select(r => (rightKey(r.Row)!, r.Row, r.Iteration, r.Weight)));
     }
 
     /// <summary>

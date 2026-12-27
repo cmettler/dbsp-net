@@ -705,6 +705,85 @@ public class RecursiveCteTests
         Assert.Equal(one + (7 * each), OperatorsInTheLoop(8));
     }
 
+    /// <summary>
+    /// The filters and projections behind a join of the loop are evaluated in it: an operator fewer for each, with one row for each
+    /// row that they make. A join that two places read stays one, with its rows once.
+    /// </summary>
+    [Theory]
+    [InlineData("SELECT r.n FROM r JOIN edges e ON r.n = e.src", 3)]
+    [InlineData("SELECT e.dst + 1 AS n FROM r JOIN edges e ON r.n = e.src AND r.n < e.dst WHERE e.dst < 9", 3)]
+    [InlineData("SELECT k.n + 1 AS n FROM (WITH k AS (SELECT e.dst AS n FROM r JOIN edges e ON r.n = e.src) SELECT n FROM k WHERE n < 9) AS k", 3)]
+    [InlineData("SELECT x.n FROM (WITH k AS (SELECT e.dst AS n FROM r JOIN edges e ON r.n = e.src) SELECT p.n FROM k p JOIN k q ON p.n = q.n + 1) AS x", 5)]
+    [InlineData("SELECT x.n FROM (WITH k AS (SELECT e.dst AS n FROM r JOIN edges e ON r.n = e.src) SELECT p.n FROM (SELECT n FROM k WHERE n > 0) p JOIN (SELECT n + 1 AS n FROM k) q ON p.n = q.n) AS x", 6)]
+    [InlineData("SELECT 9 / e.dst AS n FROM r JOIN edges e ON r.n = e.src WHERE e.dst < 9", 3)]
+    [InlineData("SELECT r.n + 1 AS n FROM r WHERE r.n < 9", 3)]
+    public void WhatStandsBehindAJoin_IsPartOfIt(string step, int operators)
+    {
+        var q = Compile(Graph, $"WITH RECURSIVE r AS (SELECT n FROM starts UNION {step}) SELECT n FROM r");
+        Assert.Equal(operators, q.Circuit.Operators.OfType<NestedCircuitOperator>().Single().OperatorCount);
+    }
+
+    /// <summary>Two projections behind a join, which the optimizer leaves apart as the inner one's column is a large expression
+    /// that is read again and again: the row is the last one's.</summary>
+    [Fact]
+    public void ProjectionsBehindAJoin_GiveTheLastOnesRow()
+    {
+        var doubled = Enumerable.Range(0, 11).Aggregate(
+            "SELECT e.dst AS n FROM r JOIN edges e ON r.n = e.src", (inner, i) => $"SELECT n + n AS n FROM ({inner}) AS x{i}");
+        var q = Compile(
+            Graph, $"WITH RECURSIVE r AS (SELECT n FROM starts UNION SELECT n / 2048 AS n FROM ({doubled}) AS x WHERE n > 0) SELECT n FROM r");
+        q.Table("starts").Insert(1);
+        q.Table("edges").Insert(1, 2);
+        q.Table("edges").Insert(2, 5);
+        q.Step();
+        Assert.Equal([1, 2, 5], q.Current.Select(r => (int)r.Key[0]!).Order());
+    }
+
+    /// <summary>A NULL in the key of a loop's join matches nothing, not a NULL either.</summary>
+    [Fact]
+    public void ANullInAKey_OfALoopsJoin_MatchesNothing()
+    {
+        var q = Compile(
+            ["CREATE TABLE e (a INT, b INT)"],
+            "WITH RECURSIVE r(a, b) AS (SELECT a, b FROM e UNION SELECT r.a, e.b FROM r JOIN e ON r.b = e.a) SELECT a, b FROM r");
+        q.Table("e").Insert(1, null);
+        q.Table("e").Insert(null, 2);
+        q.Table("e").Insert(2, 3);
+        q.Step();
+        Assert.Equal(["(1, )", "(2, 3)", "(, 2)", "(, 3)"], q.Current.Select(r => $"({r.Key[0]}, {r.Key[1]})").Order(StringComparer.Ordinal).OrderBy(s => s[1] == ','));
+    }
+
+    /// <summary>
+    /// A step deletes a row and inserts one that it would have joined: the two never stood side by side, so an expression that
+    /// cannot be evaluated for the pair does not fail the step, wherever it stands.
+    /// </summary>
+    [Theory]
+    [InlineData("SELECT r.a, 12 / w.v FROM r JOIN w ON r.b = w.k")]
+    [InlineData("SELECT r.a, w.v FROM r JOIN w ON r.b = w.k WHERE (11 + r.a) / w.v > 1")]
+    [InlineData("SELECT r.a, w.v FROM r JOIN w ON r.b = w.k AND 12 / w.v > 1")]
+    [InlineData("SELECT x.a, 12 / x.v FROM (SELECT r.a, w.v + 0 AS v FROM r JOIN w ON r.b = w.k) AS x")]
+    [InlineData("SELECT r.a, COALESCE(w.v, 100) FROM r LEFT JOIN w ON r.b = w.k AND 12 / w.v > 1")]
+    public void AnExpressionThatMayRaise_IsNotEvaluatedForAPairThatNeverStood(string step)
+    {
+        var q = Compile(
+            ["CREATE TABLE e (a INT NOT NULL, b INT NOT NULL)", "CREATE TABLE w (k INT NOT NULL, v INT NOT NULL)"],
+            $"WITH RECURSIVE r(a, b) AS (SELECT a, b FROM e UNION {step}) SELECT a, b FROM r");
+        q.Table("e").Insert(1, 5);
+        q.Table("e").Insert(2, 6);
+        q.Table("w").Insert(6, 4);
+        q.Step();
+        Assert.True(q.Current.Count >= 3);
+
+        q.Table("e").Delete(1, 5);
+        q.Table("w").Insert(5, 0);
+        q.Step();
+        Assert.Equal(-1, WeightOf(q.Current, 1, 5));
+
+        // Side by side, they fail it.
+        q.Table("e").Insert(1, 5);
+        Assert.ThrowsAny<Exception>(q.Step);
+    }
+
     [Fact]
     public void MinOnTheRecursion_ShortestDistances()
     {

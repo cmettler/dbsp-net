@@ -100,6 +100,28 @@ public sealed class NestedScope
         return Unary(input, z => z.MapKeys(projection));
     }
 
+    /// <summary>Transform every row by <paramref name="step"/>, which drops the rows it gives null for; rows that map to one row
+    /// add their weights.</summary>
+    public NestedStream<TOut> MapFilter<TIn, TOut>(NestedStream<TIn> input, Func<TIn, TOut?> step)
+        where TIn : notnull
+        where TOut : class
+    {
+        ArgumentNullException.ThrowIfNull(step);
+        return Unary<TIn, TOut>(input, z =>
+        {
+            var builder = new ZSetBuilder<TOut, Z64>();
+            foreach (var (row, w) in z)
+            {
+                if (step(row) is { } mapped)
+                {
+                    builder.Add(mapped, w);
+                }
+            }
+
+            return builder.Build();
+        });
+    }
+
     /// <summary>Replace every row by the rows <paramref name="expand"/> gives, each with its weight.</summary>
     public NestedStream<TOut> FlatMap<TIn, TOut>(NestedStream<TIn> input, Func<TIn, IEnumerable<TOut>> expand)
         where TIn : notnull
@@ -160,14 +182,49 @@ public sealed class NestedScope
         where TRight : notnull
         where TOut : notnull
     {
+        ArgumentNullException.ThrowIfNull(combine);
+        return Join<TKey, TLeft, TRight, TOut>(
+            left,
+            right,
+            leftKey,
+            rightKey,
+            (l, r, wl, wr, changes) => changes.AddProduct(combine(l, r), wl, wr),
+            leftCodec,
+            rightCodec);
+    }
+
+    /// <summary>
+    /// Inner equi-join: for every left row and right row with equal keys what <paramref name="addPair"/> makes of the two. A row whose
+    /// key is null matches nothing.
+    /// </summary>
+    /// <param name="left">The left input.</param>
+    /// <param name="right">The right input.</param>
+    /// <param name="leftKey">The join key of a left row, or null.</param>
+    /// <param name="rightKey">The join key of a right row, or null.</param>
+    /// <param name="addPair">Adds the output of a matching pair.</param>
+    /// <param name="leftCodec">Saves the left rows the join keeps; needed for a snapshot.</param>
+    /// <param name="rightCodec">Saves the right rows the join keeps; needed for a snapshot.</param>
+    public NestedStream<TOut> Join<TKey, TLeft, TRight, TOut>(
+        NestedStream<TLeft> left,
+        NestedStream<TRight> right,
+        Func<TLeft, TKey?> leftKey,
+        Func<TRight, TKey?> rightKey,
+        AddPair<TLeft, TRight, TOut> addPair,
+        INestedRowCodec<TLeft>? leftCodec = null,
+        INestedRowCodec<TRight>? rightCodec = null)
+        where TKey : notnull
+        where TLeft : notnull
+        where TRight : notnull
+        where TOut : notnull
+    {
         Own(left);
         Own(right);
         ArgumentNullException.ThrowIfNull(leftKey);
         ArgumentNullException.ThrowIfNull(rightKey);
-        ArgumentNullException.ThrowIfNull(combine);
+        ArgumentNullException.ThrowIfNull(addPair);
         var output = new NestedStream<TOut>(this);
         _operators.Add(new NestedJoinOp<TKey, TLeft, TRight, TOut>(
-            left, right, output, leftKey, rightKey, combine, leftCodec, rightCodec));
+            left, right, output, leftKey, rightKey, addPair, leftCodec, rightCodec));
         return output;
     }
 

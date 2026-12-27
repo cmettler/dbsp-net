@@ -156,6 +156,16 @@ internal sealed class ChunkedMap<TKey, TValue> : IEnumerable<KeyValuePair<TKey, 
     internal bool TryGetValue<TProbe>(in TProbe probe, out TValue value)
         where TProbe : struct, IMapProbe<TKey>
     {
+        ref var found = ref Find(probe);
+        value = Unsafe.IsNullRef(ref found) ? default! : found;
+        return !Unsafe.IsNullRef(ref found);
+    }
+
+    /// <summary>The value of the key a <paramref name="probe"/> stands for, or a null reference. To be written before the map
+    /// changes.</summary>
+    internal ref TValue Find<TProbe>(in TProbe probe)
+        where TProbe : struct, IMapProbe<TKey>
+    {
         if (_bucketCount != 0)
         {
             var hash = (uint)probe.Hash;
@@ -164,16 +174,14 @@ internal sealed class ChunkedMap<TKey, TValue> : IEnumerable<KeyValuePair<TKey, 
                 ref var e = ref EntryAt(i);
                 if (e.HashCode == hash && probe.Matches(e.Key))
                 {
-                    value = e.Value;
-                    return true;
+                    return ref e.Value;
                 }
 
                 i = e.Next;
             }
         }
 
-        value = default!;
-        return false;
+        return ref Unsafe.NullRef<TValue>();
     }
 
     public bool Remove(TKey key)

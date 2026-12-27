@@ -62,22 +62,46 @@ change" is a step with one changed edge:
 Programs that had their keys, `JOIN … ON`, cost what they did. The optimizer keeps the order of FROM, so tables that nothing
 links stay all pairs.
 
+**N4. A join with the filters and projections behind it** (2026-12-27). The body of a loop made a row of all columns for each pair,
+a set of those rows, and from it, operator by operator, the next set. Now the filters and projections behind an inner join are
+evaluated in the join, on the two rows as they lie, and what they give is looked up by its cells: a row is made only if the
+iteration has none like it yet. For a path of 200 nodes the closure's join meets 1.33 million pairs and gives 20,100 rows. What
+another part of the loop reads too stays an operator of its own, and a chain that stands behind no join is one pass over its
+input.
+
+It has a condition, though a linear operator commutes with both dimensions of change: an expression that cannot be evaluated.
+A step that deletes a row and inserts another that it would have joined meets the two at 1 and at −1, though they never stood
+side by side, and a filter behind the join never saw the pair, as the set had dropped it. So the join holds the error of a pair
+and raises it at the end of the pair's iteration if the pair is left, as the outer circuit's joins do for a residual
+(`DeferredResidualErrors`). The join's own residual now stands in the join as well, under the same rule.
+
+**N5, the first half: short histories** (2026-12-27). `Fold` made a dictionary for every key the step had touched. Up to eight updates
+are now added up by comparing them, and a key's list begins with room for one: a distinct has one update a key as long as rows are
+only added.
+
+Both together, medians of three runs of three, before and after in turn on a quiet machine, .NET 10, one worker:
+
+| program | nodes | first step | one change | held |
+|---|---:|---:|---:|---:|
+| non-linear closure of a path | 200 | 527 → 96 ms | 231 → 57 ms | 25 → 8 MB |
+| the same as Logica writes it | 200 | 452 → 144 ms | 244 → 76 ms | 36 → 16 MB |
+| the same body through the Core API | 200 | 59 → 41 ms | 29 → 26 ms | 8 → 6 MB |
+| linear closure of a path | 600 | 247 → 193 ms | 82 → 73 ms | 72 → 55 MB |
+| non-linear closure of a random graph | 240 | 14 → 8 ms | 0.13 → 0.11 ms | 2 → 2 MB |
+| shortest distances, non-linear, `MIN` | 240 | 39 → 26 ms | 0.43 → 0.39 ms | 8 → 7 MB |
+
+The gain is where many pairs give the same row. The two random graphs, with 300 changes a run, are a tenth to a fifth faster at a
+change. A path in SQL now costs two to two and a half times what the same loop costs through the Core API; it was eight to nine.
+Not done: the traces of a join still hold all columns of its sides, not only those that the body reads.
+
+A loop has fewer operators than before, so a checkpoint of one from before is refused, by its fingerprint.
+
 ## Candidates
 
 In the order in which they should be taken up.
 
-**N4. Fuse a join with the filters and projections around it, and keep only live columns in its traces** (FlowLog §4). The
-SQL path builds a merged row of all columns for each joined pair and then a projected row, each hashed into a Z-set; the
-Core API's body builds one. The non-linear closure costs seventeen times as much through SQL as in Core
-(docs/design-nested-circuit.md, § Cost), which is about 640 ns against 38 ns per pair, and this is the first suspect (that
-closure is written with `JOIN … ON`: the keys above are not what it lacks).
-Linear operators commute with both dimensions of change, so there is no condition. The loop compiler is also the only one
-that does not fuse chains of filters and projections (`PlanToCircuit`, "Linear chain"): each is a pass and a Z-set.
-
-**N5. Two cheap fixes in the driver and the trace.** `Fold` builds a dictionary for each key the step touched, also for
-the key with one update, which is most keys: half a million of them in the load of the linear closure at n = 1,000
-(*est.*). A list of one needs a flag set, a short list a scan. And an iteration should step the operators that have input
-or work scheduled, by a ready queue, not all of them: 41 for the chain of `EXCEPT`s in docs/design-nested-circuit.md.
+**N5, the second half. Step only what has work.** An iteration should step the operators that have input or work scheduled, by a
+ready queue, not all of them: 41 for the chain of `EXCEPT`s in docs/design-nested-circuit.md.
 
 **N6. Timed traces as sorted runs** (LFTJ §3.1 for what the index must offer), the outer circuit's spine with an iteration
 column, a key's history contiguous and sorted by iteration. It gives about a factor of ten in memory for a distinct,

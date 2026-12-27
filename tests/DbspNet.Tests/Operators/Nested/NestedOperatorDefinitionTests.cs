@@ -52,6 +52,42 @@ public class NestedOperatorDefinitionTests
             },
             rng => (rng.Next(2), rng.Next(3)));
 
+    /// <summary>The same where a row may have no key, and where most pairs give a row that another gave (<see cref="RowCells"/>),
+    /// a cell of which may be NULL.</summary>
+    [Fact]
+    public void Join_OfRowsWithoutAKey_IntoRowsMadeOnce_EqualsItsDefinition()
+    {
+        static object? Cell(int l, int r) => l + r == 0 ? null : (l + r) % 2;
+        static string? Key(int k) => k == 2 ? null : k.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        Check2<(int K, int V), (int K, int V), StructuralRow>(
+            (scope, a, b) =>
+            {
+                var cells = new object?[2];
+                return scope.Join<string, (int K, int V), (int K, int V), StructuralRow>(a, b, l => Key(l.K), r => Key(r.K), (l, r, wl, wr, changes) =>
+                {
+                    (cells[0], cells[1]) = (Cell(l.V, r.V), 7);
+                    changes.AddProduct(cells, wl, wr);
+                });
+            },
+            (va, vb) =>
+            {
+                var result = new Dictionary<StructuralRow, long>();
+                foreach (var (l, wl) in va)
+                {
+                    foreach (var (r, wr) in vb)
+                    {
+                        if (l.K == r.K && l.K != 2)
+                        {
+                            Add(result, new StructuralRow(Cell(l.V, r.V), 7), wl * wr);
+                        }
+                    }
+                }
+
+                return result;
+            },
+            rng => (rng.Next(3), rng.Next(3)));
+    }
+
     [Fact]
     public void AggregateMin_EqualsItsDefinition() =>
         Check1<(int K, int V), (int, int)>(

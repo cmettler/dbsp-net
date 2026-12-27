@@ -4276,18 +4276,7 @@ public static partial class PlanToCircuit
                     continue;
                 }
 
-                var delegates = new Func<IReadOnlyList<object?>, object?>[p.Projections.Count];
-                for (var i = 0; i < delegates.Length; i++)
-                {
-                    delegates[i] = ExpressionCompiler.CompileScalar(p.Projections[i].Expression);
-                }
-
-                stages.Add(new LinearStage(LinearStageKind.Map, null, delegates, p.Schema)
-                {
-                    Columns = [.. p.Projections.Select(i => i.Expression is ResolvedColumn c ? c.Index : -1)],
-                    MayRaise = p.Projections.Any(i => !ScalarPredicatePushdown.CannotRaise(i.Expression)),
-                    Reads = [.. p.Projections.SelectMany(i => DbspNet.Sql.Optimizer.ExpressionRewriter.CollectColumnIndices(i.Expression))],
-                });
+                stages.Add(MapStage(p));
                 first = null;
                 node = p.Input;
             }
@@ -4306,6 +4295,22 @@ public static partial class PlanToCircuit
         // Collected outermost-first; data flows from the input upward.
         stages.Reverse();
         return new LinearChain(node, stages, first, readers);
+    }
+
+    private static LinearStage MapStage(ProjectPlan p)
+    {
+        var delegates = new Func<IReadOnlyList<object?>, object?>[p.Projections.Count];
+        for (var i = 0; i < delegates.Length; i++)
+        {
+            delegates[i] = ExpressionCompiler.CompileScalar(p.Projections[i].Expression);
+        }
+
+        return new LinearStage(LinearStageKind.Map, null, delegates, p.Schema)
+        {
+            Columns = [.. p.Projections.Select(i => i.Expression is ResolvedColumn c ? c.Index : -1)],
+            MayRaise = p.Projections.Any(i => !ScalarPredicatePushdown.CannotRaise(i.Expression)),
+            Reads = [.. p.Projections.SelectMany(i => DbspNet.Sql.Optimizer.ExpressionRewriter.CollectColumnIndices(i.Expression))],
+        };
     }
 
     /// <summary>
@@ -5930,14 +5935,15 @@ public static partial class PlanToCircuit
         // The value each relation is read at by the body being compiled.
         private readonly Dictionary<CteRef, NestedStream<StructuralRow>> _relations = new(ReferenceEqualityComparer.Instance);
 
-        // Ordinary CTEs that read the loop, compiled once per body (what they read depends on it).
-        private readonly Dictionary<CteRef, NestedStream<StructuralRow>> _ctes = new(ReferenceEqualityComparer.Instance);
-
         // Every subplan compiled once per body, by reference: the resolver shares nodes (EXCEPT reads
         // its left side twice, the single-row guard and NOT IN their subquery), and compiling each
         // occurrence doubled the operators and their state per sharing. Per body, as a subplan that
-        // reads a relation reads it at another value in the next body.
+        // reads a relation reads it at another value in the next body. So are the ordinary CTEs that
+        // read the loop, by their bodies.
         private readonly Dictionary<LogicalPlan, NestedStream<StructuralRow>> _plans = new(ReferenceEqualityComparer.Instance);
+
+        // How many places of the body being compiled read a subplan.
+        private readonly Dictionary<LogicalPlan, int> _readers = new(ReferenceEqualityComparer.Instance);
 
         private IRowCodec<StructuralRow> Codec => ctx.Codec;
 
@@ -5954,8 +5960,9 @@ public static partial class PlanToCircuit
             var bodies = new NestedStream<StructuralRow>[relations.Count];
             for (var k = 0; k < relations.Count; k++)
             {
-                _ctes.Clear();
                 _plans.Clear();
+                _readers.Clear();
+                CountReaders(optimized[k]);
                 bodies[k] = Compile(optimized[k]);
                 variables[k].Define(bodies[k]);
 
@@ -5965,6 +5972,27 @@ public static partial class PlanToCircuit
 
             return [.. bodies.Select(scope.Export)];
         }
+
+        private void CountReaders(LogicalPlan plan)
+        {
+            var readers = _readers.GetValueOrDefault(plan);
+            _readers[plan] = readers + 1;
+            if (readers > 0 || hoisted.ContainsKey(plan))
+            {
+                return;
+            }
+
+            if (plan is not CteScanPlan c)
+            {
+                ForEachChild(plan, CountReaders);
+            }
+            else if (loop.IndexOf(c.Cte) < 0)
+            {
+                CountReaders(cteBodies[c.Cte]);
+            }
+        }
+
+        private bool IsReadHereOnly(LogicalPlan plan) => _readers.GetValueOrDefault(plan) == 1;
 
         private NestedStream<StructuralRow> Compile(LogicalPlan plan)
         {
@@ -5995,46 +6023,8 @@ public static partial class PlanToCircuit
                 case CteScanPlan c when _relations.TryGetValue(c.Cte, out var relation):
                     return relation;
 
-                case CteScanPlan c:
-                {
-                    if (!_ctes.TryGetValue(c.Cte, out var body))
-                    {
-                        body = Compile(cteBodies[c.Cte]);
-                        _ctes[c.Cte] = body;
-                    }
-
-                    return body;
-                }
-
-                case FilterPlan f:
-                {
-                    var input = Compile(f.Input);
-                    var predicate = ExpressionCompiler.CompilePredicate(f.Predicate);
-                    return scope.Filter(input, row => predicate(row));
-                }
-
-                case ProjectPlan p:
-                {
-                    var input = Compile(p.Input);
-                    var delegates = new Func<IReadOnlyList<object?>, object?>[p.Projections.Count];
-                    for (var i = 0; i < p.Projections.Count; i++)
-                    {
-                        delegates[i] = ExpressionCompiler.CompileScalar(p.Projections[i].Expression);
-                    }
-
-                    var codec = Codec;
-                    var outSchema = p.Schema;
-                    return scope.Map(input, row =>
-                    {
-                        var vs = new object?[delegates.Length];
-                        for (var i = 0; i < delegates.Length; i++)
-                        {
-                            vs[i] = delegates[i](row);
-                        }
-
-                        return codec.AdoptRow(outSchema, vs);
-                    });
-                }
+                case CteScanPlan or FilterPlan or ProjectPlan or JoinPlan { JoinType: DbspNet.Sql.Parser.Ast.JoinType.Inner }:
+                    return Chain(plan);
 
                 case UnionAllPlan u:
                 {
@@ -6115,6 +6105,145 @@ public static partial class PlanToCircuit
             new($"{what} is not supported where it reads the recursion (in the recursive body of '{Names()}')");
 
         /// <summary>
+        /// The filters and projections from <paramref name="plan"/> down to a subplan that others read too, or that is another kind of
+        /// node, in one pass over that subplan's rows; or, over an inner join, in the join, which then makes no row that a filter
+        /// drops and no column that a projection does.
+        /// </summary>
+        private NestedStream<StructuralRow> Chain(LogicalPlan plan)
+        {
+            var steps = new List<LinearStage>();
+            var input = plan;
+            while (ReferenceEquals(input, plan) || IsReadHereOnly(input))
+            {
+                if (input is CteScanPlan c && loop.IndexOf(c.Cte) < 0)
+                {
+                    input = cteBodies[c.Cte];
+                }
+                else if (input is FilterPlan f)
+                {
+                    steps.Add(FilterStage(f.Predicate));
+                    input = f.Input;
+                }
+                else if (input is ProjectPlan p)
+                {
+                    if (!IsIdentityProjection(p))
+                    {
+                        steps.Add(MapStage(p));
+                    }
+
+                    input = p.Input;
+                }
+                else
+                {
+                    break;
+                }
+            }
+
+            steps.Reverse();
+            if (input is JoinPlan { JoinType: DbspNet.Sql.Parser.Ast.JoinType.Inner } join
+                && (ReferenceEquals(input, plan) || IsReadHereOnly(input)))
+            {
+                return Join(join, steps);
+            }
+
+            var rows = Compile(input);
+            if (steps.Count == 0)
+            {
+                return rows;
+            }
+
+            LinearStage[] pass = [.. steps];
+            var codec = Codec;
+            return scope.MapFilter(rows, row => RunStages(pass, row, codec));
+        }
+
+        /// <summary>The pairs that match, of an inner join or an outer one, as <paramref name="then"/> leaves them.</summary>
+        private NestedStream<StructuralRow> Join(JoinPlan j, IReadOnlyList<LinearStage> then)
+        {
+            var (leftIndices, rightIndices) = ExtractEquiKeyIndices(j);
+            var codec = Codec;
+            LinearStage[] steps = j.Residual is { } residual ? [FilterStage(residual), .. then] : [.. then];
+
+            // A row with a NULL in its key matches nothing, unless a NULL is a key like any other.
+            return scope.Join(
+                Compile(j.Left),
+                Compile(j.Right),
+                KeyOrNone(j.Left.Schema, leftIndices),
+                KeyOrNone(j.Right.Schema, rightIndices),
+                PairOf(j, steps, codec),
+                RowCodec(j.Left.Schema),
+                RowCodec(j.Right.Schema));
+
+            Func<StructuralRow, StructuralRow?> KeyOrNone(Schema schema, int[] indices)
+            {
+                var key = KeyOf(codec, schema.SubsetByIndex(indices), indices);
+                if (j.AllowNullKeys)
+                {
+                    return key;
+                }
+
+                return row => HasNoNullKey(row, indices) ? key(row) : null;
+            }
+        }
+
+        /// <summary>
+        /// Adds the row that <paramref name="steps"/> make of a pair. They read it in place, and a projection writes its columns to an
+        /// array of its own that the next pair uses again, so that a row is made only if it is new (<see cref="RowCells"/>).
+        /// </summary>
+        private static AddPair<StructuralRow, StructuralRow, StructuralRow> PairOf(
+            JoinPlan j, LinearStage[] steps, IRowCodec<StructuralRow> codec)
+        {
+            var schema = j.Schema;
+            var leftCount = j.Left.Schema.Count;
+            var rightCount = j.Right.Schema.Count;
+            var last = Array.FindLastIndex(steps, step => step.Kind == LinearStageKind.Map);
+            var columns = Array.ConvertAll(steps, step => step.Kind == LinearStageKind.Map ? new object?[step.Delegates!.Length] : []);
+            var outSchema = last < 0 ? schema : steps[last].OutSchema!;
+            var makesPlainRows = codec is StructuralRowCodec;
+            return (left, right, leftWeight, rightWeight, changes) =>
+            {
+                if (steps.Length > 0)
+                {
+                    IReadOnlyList<object?> row = JoinedRowView.Of(left, right, leftCount, rightCount);
+                    for (var i = 0; i < steps.Length; i++)
+                    {
+                        if (steps[i].Kind == LinearStageKind.Filter)
+                        {
+                            if (!steps[i].Predicate!(row))
+                            {
+                                return;
+                            }
+
+                            continue;
+                        }
+
+                        var delegates = steps[i].Delegates!;
+                        var made = columns[i];
+                        for (var c = 0; c < made.Length; c++)
+                        {
+                            made[c] = delegates[c](row);
+                        }
+
+                        row = made;
+                    }
+                }
+
+                if (last < 0)
+                {
+                    changes.AddProduct(MergeRows(codec, schema, left, right, leftCount, rightCount), leftWeight, rightWeight);
+                }
+                else if (makesPlainRows)
+                {
+                    changes.AddProduct(columns[last], leftWeight, rightWeight);
+                }
+                else
+                {
+                    changes.AddProduct(codec.BuildRow(outSchema, columns[last]), leftWeight, rightWeight);
+                }
+            };
+        }
+
+        /// <summary>
         /// An outer join as the operator-free template does it outside
         /// (<see cref="CompileOuterJoinWithResidual"/>): the inner join with its residual, plus each
         /// preserved side's rows that made no matched pair, NULL-padded. A preserved row with a NULL
@@ -6124,33 +6253,11 @@ public static partial class PlanToCircuit
         {
             var left = Compile(j.Left);
             var right = Compile(j.Right);
-            var (leftIndices, rightIndices) = ExtractEquiKeyIndices(j);
             var codec = Codec;
             var joinedSchema = j.Schema;
             var leftCount = j.Left.Schema.Count;
             var rightCount = j.Right.Schema.Count;
-
-            // NULL-keyed rows never match, unless a NULL is a key like any other.
-            var matched = scope.Join(
-                j.AllowNullKeys ? left : scope.Filter(left, row => HasNoNullKey(row, leftIndices)),
-                j.AllowNullKeys ? right : scope.Filter(right, row => HasNoNullKey(row, rightIndices)),
-                leftKey: KeyOf(codec, j.Left.Schema.SubsetByIndex(leftIndices), leftIndices),
-                rightKey: KeyOf(codec, j.Right.Schema.SubsetByIndex(rightIndices), rightIndices),
-                combine: (lrow, rrow) => MergeRows(codec, joinedSchema, lrow, rrow, leftCount, rightCount),
-                leftCodec: RowCodec(j.Left.Schema),
-                rightCodec: RowCodec(j.Right.Schema));
-
-            if (j.Residual is { } residual)
-            {
-                var residualPredicate = ExpressionCompiler.CompilePredicate(residual);
-                matched = scope.Filter(matched, row => residualPredicate(row));
-            }
-
-            if (j.JoinType == DbspNet.Sql.Parser.Ast.JoinType.Inner)
-            {
-                return matched;
-            }
-
+            var matched = Join(j, []);
             var result = matched;
             if (j.JoinType is DbspNet.Sql.Parser.Ast.JoinType.LeftOuter or DbspNet.Sql.Parser.Ast.JoinType.FullOuter)
             {

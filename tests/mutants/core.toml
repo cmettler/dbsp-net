@@ -899,8 +899,8 @@ expect  = "killed"
 [[mutant]]
 id      = "nested-join-left-pair-at-current-iteration"
 file    = "src/DbspNet.Core/Operators/Nested/NestedJoinOp.cs"
-find    = 'Ahead(entries[j].Iteration, combine(row, entries[j].Value), wl, entries[j].Weight);'
-replace = 'Emit(ref changes, combine(row, entries[j].Value), wl, entries[j].Weight);'
+find    = 'Ahead(entries[j].Iteration, row, entries[j].Value, wl, entries[j].Weight);'
+replace = 'Emit(ref changes, iteration, row, entries[j].Value, wl, entries[j].Weight);'
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedOperatorDefinitionTests|FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
 expect  = "killed"
 
@@ -908,8 +908,8 @@ expect  = "killed"
 [[mutant]]
 id      = "nested-join-right-pair-at-current-iteration"
 file    = "src/DbspNet.Core/Operators/Nested/NestedJoinOp.cs"
-find    = 'Ahead(entries[j].Iteration, combine(entries[j].Value, row), entries[j].Weight, wr);'
-replace = 'Emit(ref changes, combine(entries[j].Value, row), entries[j].Weight, wr);'
+find    = 'Ahead(entries[j].Iteration, entries[j].Value, row, entries[j].Weight, wr);'
+replace = 'Emit(ref changes, iteration, entries[j].Value, row, entries[j].Weight, wr);'
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedOperatorDefinitionTests|FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
 expect  = "killed"
 
@@ -1105,13 +1105,13 @@ replace = "            _ = cursor;"
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedOperatorDefinitionTests|FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
 expect  = "killed"
 
-# The cursor needs each key's earlier steps sorted by iteration.
+# The cursor needs each key's earlier steps sorted by iteration, after a restore too.
 [[mutant]]
 id      = "nested-aggregate-trace-unordered"
 file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
 find    = "ByIteration = (a, b) => a.Iteration.CompareTo(b.Iteration);"
 replace = "ByIteration = (a, b) => b.Iteration.CompareTo(a.Iteration);"
-tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedOperatorDefinitionTests|FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
 expect  = "killed"
 
 # Folding a step into the past keeps each update's iteration (only the outer coordinate folds)...
@@ -1120,7 +1120,7 @@ id      = "nested-fold-forgets-iteration"
 file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
 find    = "list.Add(new TimedEntry<TValue>(value, iteration, Current: false, w));"
 replace = "list.Add(new TimedEntry<TValue>(value, 0, Current: false, w));"
-tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedOperatorDefinitionTests|FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
 expect  = "killed"
 
 # ...and marks the updates as of an earlier step.
@@ -1129,7 +1129,124 @@ id      = "nested-fold-keeps-them-current"
 file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
 find    = "list.Add(new TimedEntry<TValue>(value, iteration, Current: false, w));"
 replace = "list.Add(new TimedEntry<TValue>(value, iteration, Current: true, w));"
-tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedOperatorDefinitionTests|FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# A short history is added up in place: by value and iteration,
+[[mutant]]
+id      = "nested-short-fold-forgets-iteration"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = '!(list[at].Iteration == e.Iteration && EqualityComparer'
+replace = '!(list[at].Iteration <= e.Iteration && EqualityComparer'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# both weights,
+[[mutant]]
+id      = "nested-short-fold-loses-a-weight"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'list[at] = e with { Weight = list[at].Weight + e.Weight };'
+replace = 'list[at] = e;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# as updates of an earlier step,
+[[mutant]]
+id      = "nested-short-fold-keeps-them-current"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'var e = list[i] with { Current = false };'
+replace = 'var e = list[i];'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# without the ones that cancel.
+[[mutant]]
+id      = "nested-short-fold-keeps-zeros"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'list.RemoveAll(static e => Z64.IsZero(e.Weight));'
+replace = ''
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# A key with updates of earlier steps is folded again when it gets another.
+[[mutant]]
+id      = "nested-fold-only-new-keys"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'if (list.Count == 0 || !list[^1].Current)'
+replace = 'if (list.Count == 0)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# An error of the data that a pair raises is held until its iteration's pairs are added up,
+[[mutant]]
+id      = "nested-join-error-thrown-at-once"
+file    = "src/DbspNet.Core/Operators/Nested/NestedJoinOp.cs"
+find    = 'when (DeferredResidualErrors<Z64>.IsDataError(e))'
+replace = 'when (DeferredResidualErrors<Z64>.IsDataError(e) && iteration < 0)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests"
+expect  = "killed"
+
+# the iteration the pair belongs to,
+[[mutant]]
+id      = "nested-join-error-held-for-iteration-0"
+file    = "src/DbspNet.Core/Operators/Nested/NestedJoinOp.cs"
+find    = 'Emit(ref later, at, left, right, leftWeight, rightWeight);'
+replace = 'Emit(ref later, 0, left, right, leftWeight, rightWeight);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests"
+expect  = "killed"
+
+# and thrown then if the pair is left.
+[[mutant]]
+id      = "nested-join-error-lost"
+file    = "src/DbspNet.Core/Operators/Nested/NestedJoinOp.cs"
+find    = '            errors.ThrowIfAny();'
+replace = '            _ = errors;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests"
+expect  = "killed"
+
+# A row made of cells is a row of its own: the array is written again for the next pair.
+[[mutant]]
+id      = "row-cells-kept-by-the-row"
+file    = "src/DbspNet.Core/Collections/RowCells.cs"
+find    = 'new StructuralRow([.. cells], hash)'
+replace = 'new StructuralRow(cells, hash)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.RowCellsTests"
+expect  = "killed"
+
+# Its weights are multiplied without a check only where the product fits: the left one,
+[[mutant]]
+id      = "row-cells-left-weight-unchecked"
+file    = "src/DbspNet.Core/Collections/RowCells.cs"
+find    = 'if ((int)a.Value == a.Value'
+replace = 'if (a.Value != 0'
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.RowCellsTests"
+expect  = "killed"
+
+# and the right one.
+[[mutant]]
+id      = "row-cells-right-weight-unchecked"
+file    = "src/DbspNet.Core/Collections/RowCells.cs"
+find    = '&& (int)b.Value == b.Value'
+replace = '&& b.Value != 0'
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.RowCellsTests"
+expect  = "killed"
+
+# A row whose weight becomes zero leaves the builder.
+[[mutant]]
+id      = "row-cells-zero-kept"
+file    = "src/DbspNet.Core/Collections/ZSetBuilder.cs"
+find    = '&& TryCombine(had, weight, out var total) && !TWeight.IsZero(total))'
+replace = '&& TryCombine(had, weight, out var total))'
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.RowCellsTests"
+expect  = "killed"
+
+# The probe compares every cell.
+[[mutant]]
+id      = "row-cells-first-cell-only"
+file    = "src/DbspNet.Core/Collections/RowCells.cs"
+find    = 'for (var i = 0; i < cells.Length; i++)'
+replace = 'for (var i = 0; i < 1; i++)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.RowCellsTests"
 expect  = "killed"
 
 # The loop ends only when no definition changed and no operator has work scheduled.

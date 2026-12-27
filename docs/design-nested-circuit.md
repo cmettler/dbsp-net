@@ -229,7 +229,8 @@ moved to the nested circuit (`f837c0b`, the semi-naive operator) against the bui
 The nested circuit is ahead on every measure, so `SemiNaiveFixpointOperator`, the naive `FixpointOperator`, their
 `NestedScopeBuilder` and import traces, and Core's `Fixpoint` and `SemiNaiveFixpoint` are removed. Through SQL the
 linear closure costs about what it costs in Core (1.0 s against 0.64 s to load at n = 1,000); the non-linear one
-costs about seventeen times as much (107 s against 6.3 s), which is not examined yet (§ Next).
+cost about seventeen times as much (107 s against 6.3 s). That was the rows made for each pair of its join; since they are
+made only once (docs/design-nested-circuit-optimizations.md, N4) it is two to two and a half times.
 
 A row replaced in every iteration and read by a join is the shape of Logica's loops: a counter `C() Max= C() + 1 :-
 C() < n; C() Max= C()`, an aggregate read back by the next round, a loop's control row. Through the Core API, the
@@ -436,5 +437,5 @@ RECURSION LIMIT`).
 
 ## Next
 
-- Cost: the non-linear closure through SQL, seventeen times its cost in Core (§ Cost); sorted per-key histories,
-  spine-backed traces, sharing an import's trace with the outer circuit.
+- Cost: sorted per-key histories, spine-backed traces, sharing an import's trace with the outer circuit
+  (docs/design-nested-circuit-optimizations.md).

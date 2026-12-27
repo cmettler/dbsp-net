@@ -136,6 +136,24 @@ public class WhereJoinKeyTests
         Assert.True(withOn.Result > 12);
     }
 
+    /// <summary>What may fail is computed in a loop only for pairs with one key, in the body and in a CTE that the body reads.</summary>
+    [Theory]
+    [InlineData("SELECT r.x, b.v FROM r, b WHERE 100 / (r.y - b.g + 1) > 0 AND r.y = b.g")]
+    [InlineData("SELECT z.x, z.v FROM (WITH k AS (SELECT r.x, b.v FROM r, b WHERE 100 / (r.y - b.g + 1) > 0 AND r.y = b.g) SELECT p.x, p.v FROM k p JOIN k q ON p.v = q.v) z")]
+    public void InARecursion_WhatMayFail_IsComputedForPairsWithOneKey(string step)
+    {
+        var q = PlanToCircuit.Compile(PlanOptimizer.Optimize(Resolve(
+            $"WITH MUTUALLY RECURSIVE r(x INT, y INT) AS (SELECT g, v FROM a UNION {step}) SELECT x, y FROM r")));
+        for (var i = 0; i < 12; i++)
+        {
+            q.Table("a").Insert(i, i + 1, "x");
+            q.Table("b").Insert(i, i + 1, "x");
+        }
+
+        q.Step();
+        Assert.Equal(12 * 13 / 2, q.Current.Count);
+    }
+
     /// <summary>A cast that may fail is computed only for the rows it was: those that another key, or a conjunct before it,
     /// lets through.</summary>
     [Theory]

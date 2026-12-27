@@ -43,8 +43,13 @@ internal sealed class TimedTrace<TKey, TValue>(bool ordered = false)
 {
     private static readonly Comparison<TimedEntry<TValue>> ByIteration = (a, b) => a.Iteration.CompareTo(b.Iteration);
 
+    /// <summary>Up to this many updates are added up by comparing each with those before it, not in a dictionary.</summary>
+    internal const int Short = 8;
+
     private readonly Dictionary<TKey, List<TimedEntry<TValue>>> _byKey = [];
-    private readonly HashSet<TKey> _touched = [];
+
+    // The keys updated in the current step, each once: a list ends with an update of the current step from its first one on.
+    private readonly List<TKey> _touched = [];
     private long _count;
 
     /// <summary>Entries held, current and earlier steps.</summary>
@@ -59,9 +64,15 @@ internal sealed class TimedTrace<TKey, TValue>(bool ordered = false)
         }
 
         ref var list = ref CollectionsMarshal.GetValueRefOrAddDefault(_byKey, key, out _);
-        list ??= [];
+
+        // Most keys have one update (a distinct's all have, while rows are only added).
+        list ??= new List<TimedEntry<TValue>>(1);
+        if (list.Count == 0 || !list[^1].Current)
+        {
+            _touched.Add(key);
+        }
+
         list.Add(new TimedEntry<TValue>(value, iteration, Current: true, weight));
-        _touched.Add(key);
         _count++;
     }
 
@@ -77,23 +88,8 @@ internal sealed class TimedTrace<TKey, TValue>(bool ordered = false)
         foreach (var key in _touched)
         {
             var list = _byKey[key];
-            var sums = new Dictionary<(TValue, int), Z64>(list.Count);
-            foreach (var e in list)
-            {
-                ref var w = ref CollectionsMarshal.GetValueRefOrAddDefault(sums, (e.Value, e.Iteration), out _);
-                w += e.Weight;
-            }
-
             _count -= list.Count;
-            list.Clear();
-            foreach (var ((value, iteration), w) in sums)
-            {
-                if (!Z64.IsZero(w))
-                {
-                    list.Add(new TimedEntry<TValue>(value, iteration, Current: false, w));
-                }
-            }
-
+            Consolidate(list);
             _count += list.Count;
             if (list.Count == 0)
             {
@@ -108,9 +104,57 @@ internal sealed class TimedTrace<TKey, TValue>(bool ordered = false)
         _touched.Clear();
     }
 
+    /// <summary>Add up the updates of <paramref name="list"/> with one value and iteration, in the order of the first of each, and mark
+    /// them as of an earlier step.</summary>
+    private static void Consolidate(List<TimedEntry<TValue>> list)
+    {
+        if (list.Count <= Short)
+        {
+            var kept = 0;
+            for (var i = 0; i < list.Count; i++)
+            {
+                var e = list[i] with { Current = false };
+                var at = 0;
+                while (at < kept && !(list[at].Iteration == e.Iteration && EqualityComparer<TValue>.Default.Equals(list[at].Value, e.Value)))
+                {
+                    at++;
+                }
+
+                if (at == kept)
+                {
+                    list[kept++] = e;
+                }
+                else
+                {
+                    list[at] = e with { Weight = list[at].Weight + e.Weight };
+                }
+            }
+
+            list.RemoveRange(kept, list.Count - kept);
+            list.RemoveAll(static e => Z64.IsZero(e.Weight));
+            return;
+        }
+
+        var sums = new Dictionary<(TValue, int), Z64>(list.Count);
+        foreach (var e in list)
+        {
+            ref var w = ref CollectionsMarshal.GetValueRefOrAddDefault(sums, (e.Value, e.Iteration), out _);
+            w += e.Weight;
+        }
+
+        list.Clear();
+        foreach (var ((value, iteration), w) in sums)
+        {
+            if (!Z64.IsZero(w))
+            {
+                list.Add(new TimedEntry<TValue>(value, iteration, Current: false, w));
+            }
+        }
+    }
+
     /// <summary>
-    /// Sort a folded key's updates by iteration. Consolidated in the order they were held, they are
-    /// usually two sorted runs, the earlier steps' and this step's: those are merged in one pass, so a
+    /// Sort a folded key's updates by iteration. Consolidated in the order they were held, they are at
+    /// most two sorted runs, the earlier steps' and this step's: those are merged in one pass, so a
     /// key with a long history does not pay a sort for each step that touches it.
     /// </summary>
     private static void SortByIteration(List<TimedEntry<TValue>> list)
@@ -124,15 +168,6 @@ internal sealed class TimedTrace<TKey, TValue>(bool ordered = false)
         if (split >= list.Count)
         {
             return;
-        }
-
-        for (var j = split + 1; j < list.Count; j++)
-        {
-            if (list[j - 1].Iteration > list[j].Iteration)
-            {
-                list.Sort(ByIteration);
-                return;
-            }
         }
 
         // Merge [0, split) and [split, Count) from the back, the second run copied out first.
@@ -193,7 +228,7 @@ internal sealed class TimedTrace<TKey, TValue>(bool ordered = false)
             }
 
             ref var list = ref CollectionsMarshal.GetValueRefOrAddDefault(_byKey, key, out _);
-            list ??= [];
+            list ??= new List<TimedEntry<TValue>>(1);
             list.Add(new TimedEntry<TValue>(value, iteration, Current: false, weight));
             _count++;
         }

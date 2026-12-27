@@ -7825,3 +7825,49 @@ find    = '_bodies[relation] = body = PlanOptimizer.OptimizeCteBody(relation.Bod
 replace = '_bodies[relation] = body = relation.Body;'
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.WhereJoinKeyTests"
 expect  = "killed"
+
+# A join of a loop's body evaluates the filters and projections behind it (docs/design-nested-circuit-optimizations.md, N4):
+# none that another reader's rows go through too,
+[[mutant]]
+id      = "loop-chain-through-a-shared-plan"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = '_readers.GetValueOrDefault(plan) == 1;'
+replace = '_readers.GetValueOrDefault(plan) >= 1;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests"
+expect  = "killed"
+
+# those of a CTE's body as well,
+[[mutant]]
+id      = "loop-chain-stops-at-a-cte"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = '                CountReaders(cteBodies[c.Cte]);'
+replace = '                _ = cteBodies[c.Cte];'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests"
+expect  = "killed"
+
+# the join's own residual first,
+[[mutant]]
+id      = "loop-chain-without-the-residual"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = 'LinearStage[] steps = j.Residual is { } residual ?'
+replace = 'LinearStage[] steps = j.Residual is { } residual && then.Count == 0 ?'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests"
+expect  = "killed"
+
+# and the row is the last projection's.
+[[mutant]]
+id      = "loop-chain-gives-the-first-projection"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = 'var last = Array.FindLastIndex(steps, step'
+replace = 'var last = Array.FindIndex(steps, step'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests"
+expect  = "killed"
+
+# A NULL in a key of a loop's join matches nothing.
+[[mutant]]
+id      = "loop-join-null-keys-match"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = '                if (j.AllowNullKeys)'
+replace = '                if (j.AllowNullKeys || indices.Length > 0)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests"
+expect  = "killed"

@@ -821,8 +821,8 @@ expect  = "killed"
 [[mutant]]
 id      = "nested-outer-join-null-safe-ignored"
 file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
-find    = '                j.AllowNullKeys ? left : scope.Filter(left,'
-replace = '                leftIndices.Length == 0 ? left : scope.Filter(left,'
+find    = '                if (j.AllowNullKeys)'
+replace = '                if (leftIndices.Length == 0)'
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineCorrelatedRoundsPbtTests"
 expect  = "killed"
 
