@@ -7353,6 +7353,89 @@ replace = '''
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests.A_resharded_run"
 expect  = "killed"
 
+# A left that claims no partition may go anywhere: a row's later delete then misses it.
+[[mutant]]
+id      = "reshard-broadcast-arrival-ignored"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Trampoline.cs"
+find    = "ctx.Arrival(left) is { } arrival ?"
+replace = "ctx.Arrival(left) is { } arrival && Environment.ProcessorCount < 0 ?"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests"
+expect  = "killed"
+
+# The same for the rows a star join keeps.
+[[mutant]]
+id      = "reshard-star-fact-anywhere"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.StarJoin.cs"
+find    = "workers <= 1 ? null : factPlacement, factCodec"
+replace = "workers <= 1 ? null : ReshardPlacement.Anywhere, factCodec"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests"
+expect  = "killed"
+
+# Where rows arrive is carried through each operator that keeps them in place, and to the views that read a view.
+[[mutant]]
+id      = "reshard-arrival-lost-by-filter"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "ctx.SetArrival(result, ctx.Arrival(input));"
+replace = "_ = input;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "reshard-arrival-lost-by-inner-join"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "ctx.SetArrival(joined, ctx.Arrival(left));"
+replace = "_ = left;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "reshard-arrival-lost-by-left-join"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "ctx.SetArrival(result, leftArrival);"
+replace = "_ = leftArrival;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "reshard-arrival-lost-by-scalar-join"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "ctx.SetArrival(result, ctx.Arrival(outer));"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "reshard-arrival-lost-by-star"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.StarJoin.cs"
+find    = "ctx.SetArrival(result, arrival);"
+replace = "_ = arrival;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "reshard-arrival-lost-by-view"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "ctx.SetArrival(viewStream, hash);"
+replace = "_ = hash;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "reshard-arrival-of-view-ignores-its-partition"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "viewArrivals.Add((stream, ArrivalOf(ctx.GetPartition(stream), ctx.Arrival(stream))));"
+replace = "viewArrivals.Add((stream, ctx.Arrival(stream)));"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "reshard-star-gathered-fact-anywhere"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.StarJoin.cs"
+find    = "projects && !factPartition.Gathered ? null"
+replace = "projects ? null"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests"
+expect  = "killed"
+
 # ---------------------------------------------------------------------------------------------
 # Scalar subqueries at W > 1 (#115)
 

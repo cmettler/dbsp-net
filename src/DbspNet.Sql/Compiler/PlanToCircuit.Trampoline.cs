@@ -143,15 +143,16 @@ public static partial class PlanToCircuit
 
     /// <summary>
     /// Where a broadcast join keeps its left rows, which are not exchanged: where <paramref name="left"/> puts them,
-    /// if a row says where that is. A join's result claims its left side's partition, so a re-shard has to restore it.
+    /// if a row says where that is. A join's result claims its left side's partition, so a re-shard has to restore it;
+    /// where that claims none, what takes a row back later has to find it (<see cref="ReshardPlacement.Arrival"/>).
     /// Else anywhere: the join sums to the same, and its result claims nothing.
     /// </summary>
     private static ReshardPlacement KeptWhereItCame(CompileContext ctx, Stream<ZSet<StructuralRow, Z64>> left) =>
-        PlacementOf(ctx.GetPartition(left), ctx.WholeRowStreams.GetValueOrDefault(left)) switch
+        PlacementOf(ctx.GetPartition(left), wholeRow: null) switch
         {
             ReshardPlacement.Hash hash => new ReshardPlacement.HashOfValue(hash.Of),
             { } place => place,
-            null => ReshardPlacement.Anywhere,
+            null => ctx.Arrival(left) is { } arrival ? new ReshardPlacement.Arrival(arrival) : ReshardPlacement.Anywhere,
         };
 
     /// <summary>What a broadcast join's result claims, its left rows being kept at <paramref name="place"/>.</summary>

@@ -985,6 +985,9 @@ public static partial class PlanToCircuit
                 var frontiers = new Dictionary<LatenessSource, IFrontier>();
                 var viewMonotonicity = new Dictionary<string, MonotoneColumn?[]>(StringComparer.Ordinal);
 
+                // Partition info does not cross a view boundary; where a view's rows arrive does, for a re-shard.
+                var viewArrivals = new List<(Stream<ZSet<StructuralRow, Z64>> Stream, Func<StructuralRow, int>? Hash)>();
+
                 var replicaLate = new List<LateSource>();
                 foreach (var t in tables)
                 {
@@ -1055,6 +1058,11 @@ public static partial class PlanToCircuit
                         ctx.WholeRowStreams[streams[t.TableName]] = t.Schema;
                     }
 
+                    foreach (var (viewStream, hash) in viewArrivals)
+                    {
+                        ctx.SetArrival(viewStream, hash);
+                    }
+
                     // This view's clock frontiers, into this replica's program-wide set, as
                     // CompileProgram does (docs/design-program-temporal.md §2 Q2).
                     RegisterTemporalFrontiers(builder, CollectScans(optimized).Temporal, frontiers);
@@ -1063,6 +1071,7 @@ public static partial class PlanToCircuit
                     var stream = CompilePlan(builder, optimized, ctx);
                     streams[v.ViewName] = stream;
                     schemas[v.ViewName] = v.Query.Schema;
+                    viewArrivals.Add((stream, ArrivalOf(ctx.GetPartition(stream), ctx.Arrival(stream))));
 
                     if (v.IsOutput)
                     {
@@ -1715,6 +1724,27 @@ public static partial class PlanToCircuit
         /// </summary>
         public Dictionary<Stream<ZSet<StructuralRow, Z64>>, Schema> WholeRowStreams { get; } =
             new(ReferenceEqualityComparer.Instance);
+
+        /// <summary>
+        /// Parallel (W&gt;1) only: the hash, of its leading columns, that each row of a stream arrived by, for the
+        /// streams that claim no partition: outputs of broadcast joins, filters over them, and scans of other views.
+        /// </summary>
+        private readonly Dictionary<Stream<ZSet<StructuralRow, Z64>>, Func<StructuralRow, int>> _arrival =
+            new(ReferenceEqualityComparer.Instance);
+
+        /// <summary>The hash that placed a row of the stream, and will place its later delete; null when that is
+        /// not known.</summary>
+        public Func<StructuralRow, int>? Arrival(Stream<ZSet<StructuralRow, Z64>> stream) =>
+            WholeRowStreams.TryGetValue(stream, out var whole) ? ArrivalOfTable(whole) : _arrival.GetValueOrDefault(stream);
+
+        /// <summary>Rows of <paramref name="stream"/> arrived by <paramref name="hash"/>.</summary>
+        public void SetArrival(Stream<ZSet<StructuralRow, Z64>> stream, Func<StructuralRow, int>? hash)
+        {
+            if (hash is not null)
+            {
+                _arrival[stream] = hash;
+            }
+        }
 
         /// <summary>
         /// Replica count W when this compile targets a <see cref="ParallelCircuit"/>;
@@ -3419,6 +3449,16 @@ public static partial class PlanToCircuit
         }
     }
 
+    // Static, so that no recorded placement holds a compile's context.
+    private static Func<StructuralRow, int> ArrivalOfTable(Schema schema) => StablePartitionHash.WholeRow(schema);
+
+    /// <summary>Where a stream's rows arrive, claimed or not: for a reader that cannot rely on the claim, but whose stored
+    /// rows must still meet their later deletes.</summary>
+    private static Func<StructuralRow, int>? ArrivalOf(PartitionInfo input, Func<StructuralRow, int>? arrival) =>
+        input.Gathered ? static _ => 0
+        : input.PartitionKey is { } key && input.KeySchema is { } keySchema ? StablePartitionHash.Key(key, keySchema)
+        : arrival;
+
     /// <summary>
     /// Where a stream puts each of its rows at W&gt;1, or null when that is not a reproducible hash of the row: the
     /// placement of the rows an operator keeps where they arrived (a temporal filter,
@@ -4129,6 +4169,10 @@ public static partial class PlanToCircuit
                 if (ctx.WholeRowStreams.TryGetValue(input, out var wholeRowSchema))
                 {
                     ctx.WholeRowStreams[result] = wholeRowSchema;
+                }
+                else
+                {
+                    ctx.SetArrival(result, ctx.Arrival(input));
                 }
             }
 
@@ -4862,6 +4906,10 @@ public static partial class PlanToCircuit
                 ctx.SetPartition(joined, leftPlace is not null
                     ? LeftWhereItCame(ctx.GetPartition(left), leftPlace)
                     : new PartitionInfo(ShardDisjoint: false, PartitionKey: leftIndices, KeySchema: leftKeySchema));
+                if (broadcastRight)
+                {
+                    ctx.SetArrival(joined, ctx.Arrival(left));
+                }
             }
 
             return joined;
@@ -5082,6 +5130,7 @@ public static partial class PlanToCircuit
         // The partition a broadcast output inherits: the preserved side's, after its chain.
         var leftPartition = ctx.Workers > 1 && !leftProjects ? ctx.GetPartition(left) : default;
         var leftPlace = !broadcastRight ? null : leftProjects ? ReshardPlacement.Anywhere : KeptWhereItCame(ctx, left);
+        var leftArrival = broadcastRight && !leftProjects ? ctx.Arrival(left) : null;
         if (!broadcastRight && !fuseExchange)
         {
             left = builder.Exchange(left, StablePartitionHash.Key(leftIndices, leftKeySchema));
@@ -5181,6 +5230,7 @@ public static partial class PlanToCircuit
             ctx.SetPartition(result, leftPlace is not null
                 ? LeftWhereItCame(leftPartition, leftPlace)
                 : new PartitionInfo(ShardDisjoint: false, PartitionKey: leftIndices, KeySchema: leftKeySchema));
+            ctx.SetArrival(result, leftArrival);
         }
 
         return result;
@@ -6487,6 +6537,10 @@ public static partial class PlanToCircuit
                 {
                     ctx.WholeRowStreams[withNull] = whole;
                 }
+                else
+                {
+                    ctx.SetArrival(withNull, ctx.Arrival(outer));
+                }
 
                 if (ctx.InTrampoline)
                 {
@@ -6659,6 +6713,7 @@ public static partial class PlanToCircuit
         if (ctx.Workers > 1)
         {
             ctx.SetPartition(result, LeftWhereItCame(ctx.GetPartition(outer), outerPlace));
+            ctx.SetArrival(result, ctx.Arrival(outer));
         }
 
         return result;

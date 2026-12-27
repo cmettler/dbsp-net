@@ -371,9 +371,15 @@ public static class ParallelReshard
                             continue;
                         }
 
+                        ReshardPlacement? place = ix.Placement switch
+                        {
+                            ReshardPlacement.HashOfValue h => new ReshardPlacement.Hash(h.Of),
+                            ReshardPlacement.Arrival a => a,
+                            _ => null,
+                        };
                         foreach (var group in trace)
                         {
-                            if (ix.Placement is ReshardPlacement.HashOfValue or ReshardPlacement.Linear)
+                            if (ix.Placement is ReshardPlacement.HashOfValue or ReshardPlacement.Arrival or ReshardPlacement.Linear)
                             {
                                 // The rows of one key are on more than one worker.
                                 foreach (var (value, weight) in group.Value)
@@ -569,6 +575,9 @@ public static class ParallelReshard
 
             case ReshardPlacement.Replicated:
                 return Enumerable.Range(0, newW);
+
+            case ReshardPlacement.Arrival a:
+                return [Bucket(a.Of(entry), newW)];
 
             case ReshardPlacement.Linear:
                 // Any placement sums to the same result; spread deterministically.
