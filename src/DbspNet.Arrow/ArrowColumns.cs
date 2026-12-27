@@ -153,7 +153,7 @@ internal static class ArrowColumns
 
         // A LIST's elements hold its element type.
         if (type is SqlListType listType
-            && ShapeError(((ListArray)array).Values, ArrowSchemaBridge.ListElement(listType)) is { } elementError)
+            && ShapeError(((ListArray)array).Values, listType.Element) is { } elementError)
         {
             return elementError;
         }
@@ -225,7 +225,7 @@ internal static class ArrowColumns
     {
         // INTEGER binds against any narrow signed int (FromArrowType widens Int8/Int16/Int32
         // → INTEGER), so the source array can be any of the three widths; widen to int here.
-        SqlIntegerType => array switch
+        SqlIntegerType or SqlNullType => array switch
         {
             Int32Array a32 => ExtractInt32(a32, from, rowCount),
             Int16Array a16 => ExtractInt16(a16, from, rowCount),
@@ -290,7 +290,7 @@ internal static class ArrowColumns
         var offsets = lists.ValueOffsets;
         var first = n == 0 ? 0 : offsets[from];
         var last = n == 0 ? 0 : offsets[from + n];
-        var elements = Extract(lists.Values, ArrowSchemaBridge.ListElement(type), first, last - first, strings);
+        var elements = Extract(lists.Values, type.Element, first, last - first, strings);
         var result = new object?[n];
         for (var i = 0; i < n; i++)
         {
@@ -852,7 +852,7 @@ internal static class ArrowColumns
     private static IArrowArray Build<TCells>(SqlType type, TCells values)
         where TCells : struct, ICells => type switch
     {
-        SqlIntegerType => BuildInt32(values),
+        SqlIntegerType or SqlNullType => BuildInt32(values),
         SqlBigintType => BuildInt64(values),
         SqlHugeintType => BuildHugeint(values),
         SqlRealType => BuildFloat(values),
@@ -899,7 +899,7 @@ internal static class ArrowColumns
             offsets.Append(elements.Count);
         }
 
-        var child = Build(ArrowSchemaBridge.ListElement(type), elements.ToArray());
+        var child = Build(type.Element, elements.ToArray());
         return new ListArray(ArrowSchemaBridge.ToArrowType(type), n, offsets.Build(), child, validity.Build(), nulls);
     }
 

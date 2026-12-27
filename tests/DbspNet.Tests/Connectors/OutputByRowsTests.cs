@@ -444,6 +444,9 @@ public sealed class OutputByRowsTests : IDisposable
         new SchemaColumn("h", new SqlHugeintType(true)),
         new SchemaColumn("ls", new SqlListType(new SqlVarcharType(null, true), true)),
         new SchemaColumn("st", new SqlStructType([new("a", new SqlIntegerType(true)), new("b", new SqlListType(new SqlHugeintType(true), true))], true)),
+        new SchemaColumn("n", SqlNullType.Instance),
+        new SchemaColumn("ln", new SqlListType(SqlNullType.Instance, true)),
+        new SchemaColumn("sn", new SqlStructType([new("a", SqlNullType.Instance)], true)),
     ]);
 
     private static StructuralRow KindsRow(int i) => new(
@@ -459,7 +462,10 @@ public sealed class OutputByRowsTests : IDisposable
         i % 12 == 0 ? null : new Clast.DatabaseDecimal.Values.Decimal128(i * 101),
         i % 13 == 0 ? null : (i % 2 == 0 ? 1 : -1) * i * (Int128)1e30,
         i % 5 == 1 ? null : new StructuralRow([.. Enumerable.Range(0, i % 4).Select(k => k == 1 ? null : (object?)Utf8String.Of(new string('ü', k) + "x"))]),
-        i % 7 == 1 ? null : new StructuralRow(i % 3 == 0 ? null : i, i % 4 == 0 ? null : new StructuralRow([.. Enumerable.Range(0, i % 3).Select(k => k == 1 ? null : (object?)(Int128)(i - k))])));
+        i % 7 == 1 ? null : new StructuralRow(i % 3 == 0 ? null : i, i % 4 == 0 ? null : new StructuralRow([.. Enumerable.Range(0, i % 3).Select(k => k == 1 ? null : (object?)(Int128)(i - k))])),
+        null,
+        i % 5 == 2 ? null : new StructuralRow(new object?[i % 3]),
+        i % 7 == 2 ? null : new StructuralRow(new object?[1]));
 
     /// <summary>Every column kind, nulls included, comes out of a row stream's managed writers as Arrow's own builders
     /// make it (the whole write's columns).</summary>
@@ -519,7 +525,7 @@ public sealed class OutputByRowsTests : IDisposable
         string[] sql =
         [
             "CREATE TABLE t (g INT NOT NULL, x INT)",
-            "CREATE VIEW v AS SELECT g, SUM(x) AS s, LIST(x) AS l, {'n': g, 'm': MAX(x)} AS st FROM t GROUP BY g",
+            "CREATE VIEW v AS SELECT g, SUM(x) AS s, LIST(x) AS l, {'n': g, 'm': MAX(x)} AS st, NULL AS u FROM t GROUP BY g",
         ];
         var views = new HashSet<string>(["v"], StringComparer.Ordinal);
         var schema = new SqlSchema([new SchemaColumn("g", new SqlIntegerType(false)), new SchemaColumn("x", new SqlIntegerType(true))]);
@@ -541,8 +547,8 @@ public sealed class OutputByRowsTests : IDisposable
         await runner.RunBatchAsync();
         string[] rows =
         [
-            "1|x0A000000000000000000000000000000|[10]|{1,10}", "2|x05000000000000000000000000000000|[5]|{2,5}",
-            "3|x07000000000000000000000000000000|[7]|{3,7}", "4|<null>|[<null>]|{4,<null>}",
+            "1|x0A000000000000000000000000000000|[10]|{1,10}|<null>", "2|x05000000000000000000000000000000|[5]|{2,5}|<null>",
+            "3|x07000000000000000000000000000000|[7]|{3,7}|<null>", "4|<null>|[<null>]|{4,<null>}|<null>",
         ];
         var table = await ReadSink(Dir("types", "v"));
         Assert.True(Same(rows.ToDictionary(r => r, _ => 1L, StringComparer.Ordinal), table), Show(table));

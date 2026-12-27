@@ -456,7 +456,7 @@ internal static class RowArrow
                     BinaryPrimitives.WriteInt32LittleEndian(offsets.Span[((i + 1) * 4)..], elements.Count);
                 }
 
-                children = [Column(ArrowSchemaBridge.ListElement(list), ((ListType)arrowType).ValueDataType, elements, 0, memory).Data];
+                children = [Column(list.Element, ((ListType)arrowType).ValueDataType, elements, 0, memory).Data];
                 buffers = [validity, new ArrowBuffer(offsets)];
                 break;
             }
@@ -490,7 +490,7 @@ internal static class RowArrow
         var n = rows.Count;
         switch (type)
         {
-            case SqlIntegerType:
+            case SqlIntegerType or SqlNullType:
             {
                 var values = memory.Allocate(n * 4L);
                 var span = MemoryMarshal.Cast<byte, int>(values.Span);

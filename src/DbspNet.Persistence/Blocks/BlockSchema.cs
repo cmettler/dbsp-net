@@ -285,7 +285,7 @@ internal sealed class BlockSchema : ITraceBlockFormat
         {
             CellKind? kind = schema[c].Type switch
             {
-                SqlIntegerType => CellKind.Int32,
+                SqlIntegerType or SqlNullType => CellKind.Int32,
                 SqlBigintType => CellKind.Int64,
                 SqlRealType => CellKind.Float32,
                 SqlDoubleType => CellKind.Float64,

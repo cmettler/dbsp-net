@@ -7,6 +7,7 @@ using DbspNet.Sql.Compiler;
 using DbspNet.Sql.Parser;
 using DbspNet.Sql.Parser.Ast;
 using DbspNet.Sql.Plan;
+using DbspNet.Sql.TypeSystem;
 
 namespace DbspNet.Tests.Sql;
 
@@ -164,11 +165,20 @@ public class RecursiveCteTests
     [Fact]
     public void ParallelBlockers_WalkAnOrdinaryCteReadTwiceOnce()
     {
-        var resolver = new Resolver(new Catalog());
-        resolver.Resolve(Parser.ParseStatement("CREATE TABLE t (x INT NOT NULL)"));
-        var plan = ((SelectPlan)resolver.Resolve(Parser.ParseStatement(
-            "WITH c AS (SELECT DISTINCT x, NULL AS n FROM t) SELECT x FROM c UNION ALL SELECT x FROM c"))).Query;
-        Assert.StartsWith("DISTINCT over a non-hashable column type", Assert.Single(PlanToCircuit.ParallelBlockers(plan)), StringComparison.Ordinal);
+        var schema = new Schema([new SchemaColumn("x", new TypeWithoutAHash())]);
+        var c = new CteScanPlan(new CteRef("c", new DistinctPlan(new ScanPlan("t", schema))), schema);
+        var blocker = Assert.Single(PlanToCircuit.ParallelBlockers(new UnionAllPlan([c, c with { }], schema)));
+        Assert.StartsWith("DISTINCT over a non-hashable column type", blocker, StringComparison.Ordinal);
+    }
+
+    // No type of the engine is one: a new one is, until it has a hash.
+    private sealed record TypeWithoutAHash() : SqlType(true)
+    {
+        public override Type ClrType => typeof(object);
+
+        public override string Name => "NEW";
+
+        public override SqlType WithNullable(bool nullable) => this;
     }
 
     // ---- Transitive closure ----

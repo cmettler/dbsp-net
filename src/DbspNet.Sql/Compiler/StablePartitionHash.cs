@@ -189,8 +189,8 @@ internal static class StablePartitionHash
     /// </summary>
     /// <remarks>
     /// NULL (a <see langword="null"/> slot) collapses to <see cref="NullHash"/>,
-    /// matching the typed Nullable path. A column type outside the stable-hash
-    /// surface (REAL, INTERVAL, the untyped NULL literal) throws
+    /// matching the typed Nullable path, and so does every value of the untyped
+    /// NULL literal. A column type outside the stable-hash surface throws
     /// <see cref="NotSupportedException"/> — mirroring the typed compiler, which
     /// refuses the parallel compile rather than shard on an unstable key.
     /// </remarks>

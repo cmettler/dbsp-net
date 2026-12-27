@@ -1647,9 +1647,9 @@ public static partial class PlanToCircuit
 
     /// <summary>
     /// Whether a column of this SQL type has a stable partition hash
-    /// (<see cref="StablePartitionHash.OfBoxed"/>). REAL, INTERVAL and the untyped
-    /// NULL literal have none — a stream keyed on one cannot be sharded
-    /// deterministically, mirroring the typed compiler's refuse-parallel guard.
+    /// (<see cref="StablePartitionHash.OfBoxed"/>). A stream keyed on one without
+    /// cannot be sharded deterministically, mirroring the typed compiler's
+    /// refuse-parallel guard.
     /// </summary>
     private static bool IsHashableType(SqlType type) => type switch
     {
@@ -1657,10 +1657,12 @@ public static partial class PlanToCircuit
             or SqlDecimalType or SqlVarcharType or SqlDateType or SqlTimeType
             or SqlTimestampType or SqlIntervalType => true,
 
-        // A LIST or STRUCT by its content (StablePartitionHash.OfNested), when its elements have a hash; an element
-        // of the untyped NULL literal is always NULL.
-        SqlListType l => l.Element is SqlNullType || IsHashableType(l.Element),
-        SqlStructType s => s.Fields.All(f => f.Type is SqlNullType || IsHashableType(f.Type)),
+        // The untyped NULL literal: always NULL.
+        SqlNullType => true,
+
+        // A LIST or STRUCT by its content (StablePartitionHash.OfNested), when its elements have a hash.
+        SqlListType l => IsHashableType(l.Element),
+        SqlStructType s => s.Fields.All(f => IsHashableType(f.Type)),
         _ => false,
     };
 

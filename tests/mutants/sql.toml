@@ -1349,6 +1349,50 @@ expect  = "killed"
 
 # NULL AS x, a column no type is known of, is stored as an INTEGER one.
 [[mutant]]
+id      = "null-type-no-arrow-type"
+file    = "src/DbspNet.Arrow/ArrowSchemaBridge.cs"
+find    = "            SqlNullType => Int32Type.Default,"
+replace = ""
+tests   = "FullyQualifiedName~NullTypeSnapshotTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "null-type-not-read"
+file    = "src/DbspNet.Arrow/ArrowColumns.cs"
+find    = "SqlIntegerType or SqlNullType => array switch"
+replace = "SqlIntegerType => array switch"
+tests   = "FullyQualifiedName~NullTypeSnapshotTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "null-type-not-built"
+file    = "src/DbspNet.Arrow/ArrowColumns.cs"
+find    = "SqlIntegerType or SqlNullType => BuildInt32(values),"
+replace = "SqlIntegerType => BuildInt32(values),"
+tests   = "FullyQualifiedName~NullTypeSnapshotTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "null-type-not-streamed"
+file    = "src/DbspNet.Persistence/Blocks/RowStream.cs"
+find    = "case SqlIntegerType or SqlNullType:"
+replace = "case SqlIntegerType:"
+tests   = "FullyQualifiedName~OutputByRowsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "null-type-not-sharded"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = '''
+        SqlNullType => true,
+
+        // A LIST or STRUCT'''
+replace = "        // A LIST or STRUCT"
+tests   = "FullyQualifiedName~NullTypeSnapshotTests"
+expect  = "killed"
+
+# Layers of expressions that read each other's columns twice double with each layer, wherever they are put into each other.
+[[mutant]]
 id      = "repeated-layers-composed"
 file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
 find    = "            && !ExpressionRewriter.IsBetterApart(plan.Projections.Select(p => p.Expression), inner.Projections))"
@@ -5658,7 +5702,7 @@ expect  = "killed"
 [[mutant]]
 id      = "nested-list-not-hashable"
 file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
-find    = "SqlListType l => l.Element is SqlNullType || IsHashableType(l.Element),"
+find    = "SqlListType l => IsHashableType(l.Element),"
 replace = "SqlListType l => false,"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NestedPartitionHashTests|FullyQualifiedName~DbspNet.Tests.Sql.StablePartitionHashTests"
 expect  = "killed"
@@ -5667,7 +5711,7 @@ expect  = "killed"
 [[mutant]]
 id      = "nested-struct-not-hashable"
 file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
-find    = "SqlStructType s => s.Fields.All(f => f.Type is SqlNullType || IsHashableType(f.Type)),"
+find    = "SqlStructType s => s.Fields.All(f => IsHashableType(f.Type)),"
 replace = "SqlStructType s => false,"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NestedPartitionHashTests|FullyQualifiedName~DbspNet.Tests.Sql.StablePartitionHashTests"
 expect  = "killed"

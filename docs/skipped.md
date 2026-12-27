@@ -1114,7 +1114,8 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
   `CASE WHEN … THEN NULL ELSE <date>`, and `CAST(NULL AS DATE)` all resolve now.
   `SqlNullType` is always nullable and should not reach the compiler; a
   context-free `SELECT NULL` leaves a null cell and forces structural compile
-  (its `ClrType` is `object`, outside the typed-codec allowlist). One behaviour
+  (its `ClrType` is `object`, outside the typed-codec allowlist); such a column
+  is stored and written as an INTEGER one, as DuckDB does. One behaviour
   shift: aggregating a bare `NULL` (`SUM(NULL)`) now errors "numeric operand
   expected" rather than silently treating it as `INTEGER` — arguably more
   correct, and unexercised.
