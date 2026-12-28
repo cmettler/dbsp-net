@@ -110,6 +110,8 @@ internal sealed class NestedDistinctOp<T>(NestedStream<T> input, NestedStream<T>
 
     public string? MissingCodec => codec is null ? "a nested distinct's trace" : null;
 
+    public IEnumerable<(string Name, object Codec)> Files => [("trace.arrows", codec!)];
+
     public string CodecFingerprint => codec?.SchemaFingerprint ?? string.Empty;
 
     public ValueTask SaveAsync(ISnapshotWriter writer, string prefix, CancellationToken cancellationToken) =>

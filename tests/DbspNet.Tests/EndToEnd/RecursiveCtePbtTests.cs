@@ -420,9 +420,17 @@ public class RecursiveCtePbtTests
     public void Shape_RandomInsertDeleteTicks_EqualsBatchEachTick_SpineOptimized(string name, string[] tables, string sql) =>
         RunShapeProperty(name, tables, sql, TraceFamily.Spine, optimize: true);
 
+    // The loop on one worker, what is around it on all of them.
+    [Theory]
+    [MemberData(nameof(Shapes))]
+    [Trait("Category", OracleDepth.Category)]
+    public void Shape_RandomInsertDeleteTicks_EqualsBatchEachTick_OnThreeWorkers(string name, string[] tables, string sql) =>
+        RunShapeProperty(name, tables, sql, TraceFamily.Flat, optimize: true, workers: 3);
+
     // The batch side evaluates the recursive CTE as its least fixpoint by naive
     // iteration (BatchPlanEvaluator), which shares no code with the circuit.
-    private static void RunShapeProperty(string name, string[] tables, string sql, TraceFamily traceFamily, bool optimize)
+    private static void RunShapeProperty(
+        string name, string[] tables, string sql, TraceFamily traceFamily, bool optimize, int workers = 1)
     {
         var genTable = Gen.Int[0, tables.Length - 1];
         var genNode = Gen.Int[0, 4];
@@ -440,10 +448,12 @@ public class RecursiveCtePbtTests
             }
 
             var logical = ((SelectPlan)resolver.Resolve(Parser.ParseStatement(sql))).Query;
-            var q = PlanToCircuit.Compile(
-                optimize ? PlanOptimizer.Optimize(logical) : logical,
-                snapshotCodecs: null,
-                new CompileOptions { TraceFamily = traceFamily });
+            var compiled = optimize ? PlanOptimizer.Optimize(logical) : logical;
+            var options = new CompileOptions { TraceFamily = traceFamily };
+            ParallelStructuralCompiledQuery? many = null;
+            Assert.True(workers == 1 || PlanToCircuit.TryCompileParallel(compiled, workers, out many, options: options), "refused");
+            using var stopped = many;
+            var one = many is null ? PlanToCircuit.Compile(compiled, snapshotCodecs: null, options) : null;
 
             var contents = tables.ToDictionary(t => t, _ => new HashSet<(int Src, int Dst)>(), StringComparer.Ordinal);
             var accumulated = ZSet<StructuralRow, Z64>.Empty;
@@ -456,17 +466,20 @@ public class RecursiveCtePbtTests
                     {
                         if (contents[table].Add((src, dst)))
                         {
-                            q.Table(table).Insert(src, dst);
+                            many?.Table(table).Insert(src, dst);
+                            one?.Table(table).Insert(src, dst);
                         }
                     }
                     else if (contents[table].Remove((src, dst)))
                     {
-                        q.Table(table).Delete(src, dst);
+                        many?.Table(table).Delete(src, dst);
+                        one?.Table(table).Delete(src, dst);
                     }
                 }
 
-                q.Step();
-                accumulated += q.Current;
+                many?.Step();
+                one?.Step();
+                accumulated += many?.Current ?? one!.Current;
 
                 var states = contents.ToDictionary(
                     kv => kv.Key,
@@ -476,7 +489,7 @@ public class RecursiveCtePbtTests
                     logical, new BatchEvalContext(states, new Dictionary<CteRef, ZSet<StructuralRow, Z64>>()));
                 if (!accumulated.Equals(batch))
                 {
-                    Console.Error.WriteLine($"{name} ({traceFamily}, optimize={optimize})");
+                    Console.Error.WriteLine($"{name} ({traceFamily}, optimize={optimize}, workers={workers})");
                     Console.Error.WriteLine("tables: " + string.Join("; ", contents.Select(kv =>
                         kv.Key + " " + string.Join(" ", kv.Value.Order().Select(e => $"{e.Src}->{e.Dst}")))));
                     Console.Error.WriteLine("accumulated (circuit): " + accumulated);
@@ -486,7 +499,7 @@ public class RecursiveCtePbtTests
             }
 
             return true;
-        }, iter: OracleDepth.Iterations(500));
+        }, iter: OracleDepth.Iterations(workers == 1 ? 500 : 200));
     }
 
     // Programs whose recursive view reads a view that is no output and is read
@@ -552,9 +565,15 @@ public class RecursiveCtePbtTests
     public void ProgramShape_RandomInsertDeleteTicks_EqualsBatchEachTick_Spine(string name, string[] tables, string[] views) =>
         RunProgramProperty(name, tables, views, TraceFamily.Spine);
 
+    [Theory]
+    [MemberData(nameof(ProgramShapes))]
+    [Trait("Category", OracleDepth.Category)]
+    public void ProgramShape_RandomInsertDeleteTicks_EqualsBatchEachTick_OnThreeWorkers(string name, string[] tables, string[] views) =>
+        RunProgramProperty(name, tables, views, TraceFamily.Flat, workers: 3);
+
     // The last view is the program's only output. The batch side evaluates every
     // view in order with BatchPlanEvaluator, each reading the ones before it.
-    private static void RunProgramProperty(string name, string[] tables, string[] views, TraceFamily traceFamily)
+    private static void RunProgramProperty(string name, string[] tables, string[] views, TraceFamily traceFamily, int workers = 1)
     {
         string[] statements = [.. tables.Select(t => $"CREATE TABLE {t} (src INT NOT NULL, dst INT NOT NULL)"), .. views];
         var output = SqlProgram.Resolve(statements, new HashSet<string>(StringComparer.Ordinal)).Views[^1].ViewName;
@@ -569,7 +588,11 @@ public class RecursiveCtePbtTests
 
         genPlan.Sample(plan =>
         {
-            var program = SqlProgram.Compile(statements, outputs, options: new CompileOptions { TraceFamily = traceFamily });
+            var options = new CompileOptions { TraceFamily = traceFamily };
+            ParallelCompiledProgram? many = null;
+            Assert.True(workers == 1 || SqlProgram.TryCompileParallel(statements, outputs, workers, out many, options: options), "refused");
+            using var stopped = many;
+            var one = many is null ? SqlProgram.Compile(statements, outputs, options: options) : null;
             var contents = tables.ToDictionary(t => t, _ => new HashSet<(int Src, int Dst)>(), StringComparer.Ordinal);
             foreach (var tick in plan)
             {
@@ -580,16 +603,19 @@ public class RecursiveCtePbtTests
                     {
                         if (contents[table].Add((src, dst)))
                         {
-                            program.Table(table).Insert(src, dst);
+                            many?.Table(table).Insert(src, dst);
+                            one?.Table(table).Insert(src, dst);
                         }
                     }
                     else if (contents[table].Remove((src, dst)))
                     {
-                        program.Table(table).Delete(src, dst);
+                        many?.Table(table).Delete(src, dst);
+                        one?.Table(table).Delete(src, dst);
                     }
                 }
 
-                program.Step();
+                many?.Step();
+                one?.Step();
 
                 var states = contents.ToDictionary(
                     kv => kv.Key,
@@ -601,10 +627,10 @@ public class RecursiveCtePbtTests
                         view.Query, new BatchEvalContext(states, new Dictionary<CteRef, ZSet<StructuralRow, Z64>>()));
                 }
 
-                var actual = program.Outputs[output].CurrentView;
+                var actual = many?.Outputs[output].CurrentView ?? one!.Outputs[output].CurrentView;
                 if (!actual.Equals(states[output]))
                 {
-                    Console.Error.WriteLine($"{name} ({traceFamily})");
+                    Console.Error.WriteLine($"{name} ({traceFamily}, workers={workers})");
                     Console.Error.WriteLine("tables: " + string.Join("; ", contents.Select(kv =>
                         kv.Key + " " + string.Join(" ", kv.Value.Order().Select(e => $"{e.Src}->{e.Dst}")))));
                     Console.Error.WriteLine("program (circuit): " + actual);
@@ -614,7 +640,7 @@ public class RecursiveCtePbtTests
             }
 
             return true;
-        }, iter: OracleDepth.Iterations(300));
+        }, iter: OracleDepth.Iterations(workers == 1 ? 300 : 200));
     }
 
     private static HashSet<(int, int)> BatchTransitiveClosure(IEnumerable<(int Src, int Dst)> edges)

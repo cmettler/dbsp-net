@@ -119,6 +119,8 @@ internal sealed class NestedCircuitOperator : IOperator, ISnapshotable, IIntrosp
                         : $"recursive query '{_name}' did not converge after {_maxIterations} iterations");
             }
 
+            // One of many iterations is no hang.
+            WorkerProgress.Current?.Moved();
             var iteration = next;
             foreach (var import in _imports)
             {
@@ -201,6 +203,10 @@ internal sealed class NestedCircuitOperator : IOperator, ISnapshotable, IIntrosp
             variable.Reset();
         }
     }
+
+    /// <summary>The files of a snapshot, each with the nested codec that writes it.</summary>
+    internal IEnumerable<(string Name, object Codec)> Files =>
+        _operators.SelectMany((op, i) => op.Files.Select(f => (Prefix(i) + f.Name, f.Codec)));
 
     private static string Prefix(int index) => $"nested{index}.";
 

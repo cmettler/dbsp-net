@@ -1,7 +1,9 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
+using DbspNet.Core.Algebra;
 using DbspNet.Core.Collections;
 using DbspNet.Core.Operators.Nested;
+using DbspNet.Core.Operators.Stateful;
 using DbspNet.Sql.Plan;
 using DbspNet.Sql.TypeSystem;
 
@@ -18,18 +20,25 @@ internal static class NestedSqlCodecs
     internal static readonly SchemaColumn IterationColumn = new("$iteration", new SqlIntegerType(Nullable: false));
 
     /// <summary>Timed rows of <paramref name="rowSchema"/>: a nested join's side or a nested distinct's input.</summary>
-    public static INestedRowCodec<StructuralRow> Rows(ISqlSnapshotCodecs codecs, Schema rowSchema)
+    /// <param name="codecs">The codecs of the outer circuit.</param>
+    /// <param name="rowSchema">The rows' schema.</param>
+    /// <param name="stored">The codec of what is stored, a row with its iteration.</param>
+    public static INestedRowCodec<StructuralRow> Rows(ISqlSnapshotCodecs codecs, Schema rowSchema, out IZSetTraceCodec<StructuralRow, Z64> stored)
     {
         ArgumentNullException.ThrowIfNull(codecs);
-        return NestedCodecs.Rows(codecs.CreateZSetTraceCodec(WithIteration(rowSchema)), Attach, Detach);
+        return NestedCodecs.Rows(stored = codecs.CreateZSetTraceCodec(WithIteration(rowSchema)), Attach, Detach);
     }
 
     /// <summary>Timed values of <paramref name="valueSchema"/> per key of <paramref name="keySchema"/>: a nested aggregate's trace.</summary>
+    /// <param name="codecs">The codecs of the outer circuit.</param>
+    /// <param name="keySchema">The keys' schema.</param>
+    /// <param name="valueSchema">The values' schema.</param>
+    /// <param name="stored">The codec of what is stored, a value with its iteration under its key.</param>
     public static INestedKeyedCodec<StructuralRow, StructuralRow> Keyed(
-        ISqlSnapshotCodecs codecs, Schema keySchema, Schema valueSchema)
+        ISqlSnapshotCodecs codecs, Schema keySchema, Schema valueSchema, out IIndexedZSetTraceCodec<StructuralRow, StructuralRow, Z64> stored)
     {
         ArgumentNullException.ThrowIfNull(codecs);
-        return NestedCodecs.Keyed(codecs.CreateIndexedZSetTraceCodec(keySchema, WithIteration(valueSchema)), Attach, Detach);
+        return NestedCodecs.Keyed(stored = codecs.CreateIndexedZSetTraceCodec(keySchema, WithIteration(valueSchema)), Attach, Detach);
     }
 
     private static Schema WithIteration(Schema schema)

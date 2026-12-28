@@ -120,19 +120,17 @@ public class RecursiveCteTests
         Assert.Contains($"(got {width} vs 2)", e.Message, StringComparison.Ordinal);
     }
 
-    // ---- Why a program does not compile in parallel ----
+    // ---- On several workers ----
 
-    // The blockers walk went from the step's read of the CTE back into the recursive CTE, round and
-    // round, until the stack overflowed and took the process with it (the server asks for the
-    // blockers when a program with more than one worker falls back to serial). The recursion is
-    // named once, also when it is read twice.
+    // The walk for what keeps a program on one worker went from the step's read of the CTE back into the
+    // recursive CTE, round and round, until the stack overflowed and took the process with it.
     [Theory]
     [InlineData("WITH RECURSIVE n AS (SELECT x FROM t UNION ALL SELECT x + 1 FROM n WHERE x < 3) SELECT x FROM n")]
     [InlineData("WITH RECURSIVE n AS (SELECT x FROM t UNION ALL SELECT x + 1 FROM n WHERE x < 3) " +
                 "SELECT a.x FROM n AS a JOIN n AS b ON a.x = b.x")]
     [InlineData("WITH RECURSIVE r AS (SELECT s, d FROM e UNION ALL SELECT r.s, e.d FROM r JOIN e ON r.d = e.s) " +
                 "SELECT s, d FROM r")]
-    public void ParallelBlockers_NameTheRecursionOnce(string query)
+    public void ParallelBlockers_WalkTheRecursionOnce(string query)
     {
         string[] sql =
         [
@@ -141,27 +139,12 @@ public class RecursiveCteTests
             "CREATE VIEW v AS " + query,
         ];
         var outputs = new HashSet<string>(StringComparer.Ordinal) { "v" };
-        var view = Assert.Single(SqlProgram.ParallelBlockers(sql, outputs));
-        Assert.Equal("v", view.View);
-        Assert.Equal(1, view.Blockers.Count(b => b == "recursive CTE"));
-        Assert.False(SqlProgram.TryCompileParallel(sql, outputs, 2, out _));
+        Assert.Empty(SqlProgram.ParallelBlockers(sql, outputs));
+        Assert.True(SqlProgram.TryCompileParallel(sql, outputs, 2, out var parallel));
+        parallel!.Dispose();
     }
 
     // A CTE read twice is one construct: its blockers are named once.
-    [Fact]
-    public void ParallelBlockers_WalkACteReadTwiceOnce()
-    {
-        string[] sql =
-        [
-            "CREATE TABLE t (x INT NOT NULL)",
-            "CREATE VIEW v AS WITH RECURSIVE c AS (SELECT x FROM t UNION ALL SELECT x + 1 FROM c WHERE x < 5) " +
-                "SELECT a.x FROM c AS a JOIN c AS b ON a.x = b.x",
-        ];
-        var view = Assert.Single(SqlProgram.ParallelBlockers(sql, new HashSet<string>(StringComparer.Ordinal) { "v" }));
-        Assert.Equal(["recursive CTE"], view.Blockers);
-    }
-
-    // ...also one that is no loop (which is walked once by itself).
     [Fact]
     public void ParallelBlockers_WalkAnOrdinaryCteReadTwiceOnce()
     {

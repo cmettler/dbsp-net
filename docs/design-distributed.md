@@ -387,7 +387,7 @@ Lean: (b) as the main correctness tool, (a) in CI, (c) for measurements.
 
 ### D15. Out of scope at first
 
-Recursive queries (the parallel compiler rejects recursive CTEs today; distributed
+The loop of a recursive query on several processes (it runs on worker 0 today; a distributed
 fixpoint needs a global completion test), elasticity (live state migration; `ParallelReshard`
 stays offline), and availability (D10(b)/(c)).
 

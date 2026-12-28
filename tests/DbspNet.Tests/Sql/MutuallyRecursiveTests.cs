@@ -422,24 +422,21 @@ public class MutuallyRecursiveTests
         }
     }
 
-    // ---- Why a program does not compile in parallel ----
+    // ---- On several workers ----
 
-    // The blockers walk went through a binding's scan back into its loop, round and round, until the
-    // stack overflowed (and took the process with it). Each loop is named once; a CTE read twice is
-    // looked at once (RecursiveCteTests.ParallelBlockers_WalkACteReadTwiceOnce).
+    // The walk for what keeps a program on one worker went through a binding's scan back into its loop,
+    // round and round, until the stack overflowed (and took the process with it).
     [Theory]
     [InlineData("WITH MUTUALLY RECURSIVE n (x INT) AS (SELECT x FROM t UNION SELECT x + 1 FROM n WHERE x < 3) SELECT x FROM n")]
     [InlineData("WITH MUTUALLY RECURSIVE a (x INT) AS (SELECT x FROM t UNION SELECT x FROM b), " +
                 "b (x INT) AS (SELECT x + 1 FROM a WHERE x < 3) SELECT x FROM a UNION ALL SELECT x FROM b")]
     [InlineData("WITH RECURSIVE n AS (SELECT x FROM t UNION SELECT x + 1 FROM n WHERE x < 3) SELECT x FROM n")]
-    public void ParallelBlockers_NameEachLoopOnce(string query)
+    public void ParallelBlockers_WalkALoopOnce(string query)
     {
         string[] sql = [.. Tables, "CREATE VIEW v AS " + query];
         var outputs = new HashSet<string>(StringComparer.Ordinal) { "v" };
-        var blockers = SqlProgram.ParallelBlockers(sql, outputs);
-        var view = Assert.Single(blockers);
-        Assert.Equal("v", view.View);
-        Assert.Equal(1, view.Blockers.Count(b => b == "recursive CTE"));
-        Assert.False(SqlProgram.TryCompileParallel(sql, outputs, 2, out _));
+        Assert.Empty(SqlProgram.ParallelBlockers(sql, outputs));
+        Assert.True(SqlProgram.TryCompileParallel(sql, outputs, 2, out var parallel));
+        parallel!.Dispose();
     }
 }

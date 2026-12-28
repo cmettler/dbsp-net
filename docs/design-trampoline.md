@@ -360,7 +360,7 @@ An idle step (no import changed) costs one test per import, no tick.
 
 The inner circuit is built with the outer circuit's `ParallelBuildContext`, so its joins and aggregates exchange rows by
 their keys like any others. **The dispatcher is the exchange**: a row in flight travels to the worker that holds the key
-its next branch looks up. This is what the nested circuit does not have: `WITH RECURSIVE` keeps a program on one worker.
+its next branch looks up. This is what the nested circuit does not have: the loop of a `WITH RECURSIVE` runs on one worker.
 
 **Agreement.** Every worker runs the same ticks in step. What comes next, one sequential program says for all of them
 (`TrampolineDriver.Control`): the least stage in flight at any worker, and those who have rows of it feed them. The worker

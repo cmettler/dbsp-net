@@ -7949,3 +7949,39 @@ find    = 'ctx.SnapshotCodecs?.CreateZSetTraceCodec(groupKeySchema), gcFrontier,
 replace = 'ctx.SnapshotCodecs?.CreateZSetTraceCodec(groupKeySchema), null, null, reshard));'
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.GroupByWithoutAggregatesTests"
 expect  = "killed"
+
+# On several workers a loop runs on worker 0, with all rows of what it imports,
+[[mutant]]
+id      = "parallel-loop-imports-not-gathered"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = 'imported = scope.Import(ctx.Workers > 1 && !ctx.GetPartition(outer).Gathered ? GatherToWorkerZero(builder, outer) : outer);'
+replace = 'imported = scope.Import(outer);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursionOnSeveralWorkersTests"
+expect  = "killed"
+
+# what reads it is spread over the workers again,
+[[mutant]]
+id      = "parallel-loop-result-claims-worker-0"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = '                ctx.SetPartition(export, new PartitionInfo(ShardDisjoint: false, PartitionKey: null, Settled: true));'
+replace = '                MarkGathered(ctx, [], export);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursionOnSeveralWorkersTests"
+expect  = "killed"
+
+# and a re-shard leaves its rows there:
+[[mutant]]
+id      = "parallel-loop-rows-resharded-by-hash"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = '_files[codec] = name => new ZSetReshardFile(name, ReshardPlacement.OnWorker0, stored);'
+replace = '_files[codec] = name => new ZSetReshardFile(name, ReshardPlacement.WholeRow(schema.Concat(new Schema([NestedSqlCodecs.IterationColumn]))), stored);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursionOnSeveralWorkersTests"
+expect  = "killed"
+
+# those of an aggregate's traces too.
+[[mutant]]
+id      = "parallel-loop-groups-resharded-by-hash"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = '_files[codec] = name => new IndexedReshardFile(name, ReshardPlacement.OnWorker0, stored);'
+replace = '_files[codec] = name => new IndexedReshardFile(name, ReshardPlacement.WholeRow(keySchema), stored);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursionOnSeveralWorkersTests"
+expect  = "killed"

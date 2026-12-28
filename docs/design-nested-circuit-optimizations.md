@@ -123,6 +123,30 @@ The last two have no such GROUP BY: only the update in place counts there. Outsi
 A query with such a GROUP BY and a loop that has one have other operators than before, so a checkpoint of one from before is refused, by
 its fingerprint. The trace's new form is not part of a checkpoint.
 
+**N9, a first step: only the loop on one worker** (2026-12-28). A program with a recursion anywhere in it ran on one worker as a whole, as
+the parallel compile refused it. Now what the loop imports is gathered on worker 0, as for a global rank, the loop runs there, and what
+stands in front of it and behind it is spread over the workers. The loops of the other workers are empty. A re-shard keeps the loop's
+state on worker 0.
+
+Medians of three processes each; 0 workers are the program compiled for one, as every such program was before. "around" sums facts to
+edges, follows the edges in a loop, joins the facts with what it finds and sums them again; "loop" is a loop over the table and nothing
+else.
+
+| program | workers | first step | one changed fact | 1,000 changed facts |
+|---|---|---|---|---|
+| around, 100,000 facts | 0 | 1,050 ms | 80 µs | 33 ms |
+| | 2 | 815 ms | 147 µs | 26 ms |
+| | 4 | 632 ms | 201 µs | 20 ms |
+| | 8 | 509 ms | 189 µs | 19 ms |
+| around, 1,000,000 facts | 0 | 5,776 ms | 69 µs | 33 ms |
+| | 2 | 4,788 ms | 138 µs | 30 ms |
+| | 4 | 3,931 ms | 117 µs | 22 ms |
+| | 8 | 3,446 ms | 164 µs | 25 ms |
+| loop, 300,000 facts | 0 | 855 ms | 33 µs | 19 ms |
+| | 8 | 928 ms | 78 µs | 31 ms |
+
+They hold the same. A program that is nearly all loop gains nothing and pays for the exchanges.
+
 ## Candidates
 
 In the order in which they should be taken up.
@@ -156,7 +180,7 @@ replaced in every iteration, where it is the difference between 0.38 s and 164 s
 Before it, and cheaper: **order the joins of a body** by the most variables any intermediate has (FlowLog §5), since here
 an intermediate is state.
 
-**N9. Several workers, one thread by default.** A loop is a chain of rounds, so parallelism is the work per round divided
+**N9. Several workers, one thread by default.** (Its first step is built, see above: this is the loop itself.) A loop is a chain of rounds, so parallelism is the work per round divided
 by the workers, and most rounds of an incremental step have a handful of rows. So a round runs on one thread over all
 shards, and the scheduler's job is to find the rare large one. The rule, the same for a tick of a trampoline
 (oracle scheduling, Acar et al., OOPSLA 2011; heartbeat scheduling, Westrick et al., POPL 2024), with τ the cost of a

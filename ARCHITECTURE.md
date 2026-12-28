@@ -203,8 +203,9 @@ The entry points are:
 - `SqlProgram.TryCompileParallel`, which returns a `ParallelCompiledProgram`.
 
 Each one returns `false` when the plan can't shard soundly, and the caller then
-compiles serially. `SqlProgram.ParallelBlockers` explains the refusal. Current
-blockers include recursive CTEs (not trampolines) and some semi-join or difference shapes. `LATENESS` runs on both structural parallel
+compiles serially. `SqlProgram.ParallelBlockers` explains the refusal. The structural compile refuses nothing the engine has today: the
+one reason left is a key of a type without a stable hash. What has no key to shard on runs on worker 0: a global window or TOP-K, and the
+loop of a recursive CTE (not a trampoline, which shards). `LATENESS` runs on both structural parallel
 paths. Design notes:
 [`design-structural-parallel.md`](docs/design-structural-parallel.md) and
 [`design-tpcdi-batch1.md`](docs/design-tpcdi-batch1.md).

@@ -223,8 +223,8 @@ public class FlummiDuckDbTests
     public void ForksOverRecursions_EveryStep_AreDuckDbs(string name, bool ofTheSibling, string program)
     {
         var plan = TrampolineHarness.Resolve(Compile(program, FlummiTarget.Trampoline));
-        Assert.True(PlanToCircuit.ParallelBlockers(plan).Distinct().SequenceEqual(["recursive CTE"]), name);
-        var ways = Ways.Where(w => w.Workers == 1 && !(ofTheSibling && (w.Options.TrampolinesAsRecursion || w.Target != FlummiTarget.Trampoline))).ToArray();
+        Assert.True(PlanToCircuit.ParallelBlockers(plan).Count == 0, name);
+        var ways = Ways.Where(w => !(ofTheSibling && (w.Options.TrampolinesAsRecursion || w.Target != FlummiTarget.Trampoline))).ToArray();
         Steps.Sample(steps => Check(program, steps, ways), iter: OracleDepth.Iterations(40));
     }
 

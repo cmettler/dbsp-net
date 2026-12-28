@@ -155,7 +155,7 @@ public class NestedCircuitSnapshotTests
     [Fact]
     public void SqlRowsThroughArrow_LinearClosure_RestoredThenStepped_EqualsUninterrupted()
     {
-        var rows = NestedSqlCodecs.Rows(ArrowSqlSnapshotCodecs.Instance, EdgeSchema);
+        var rows = NestedSqlCodecs.Rows(ArrowSqlSnapshotCodecs.Instance, EdgeSchema, out _);
         Check<StructuralRow, StructuralRow>(
             (b, e, _) => b.Nested(s =>
             {
@@ -172,9 +172,9 @@ public class NestedCircuitSnapshotTests
     [Fact]
     public void SqlRowsThroughArrow_ShortestPathsWithMin_RestoredThenStepped_EqualsUninterrupted()
     {
-        var distances = NestedSqlCodecs.Rows(ArrowSqlSnapshotCodecs.Instance, DistanceSchema);
-        var edgeRows = NestedSqlCodecs.Rows(ArrowSqlSnapshotCodecs.Instance, EdgeSchema);
-        var groups = NestedSqlCodecs.Keyed(ArrowSqlSnapshotCodecs.Instance, NodeSchema, DistanceSchema);
+        var distances = NestedSqlCodecs.Rows(ArrowSqlSnapshotCodecs.Instance, DistanceSchema, out _);
+        var edgeRows = NestedSqlCodecs.Rows(ArrowSqlSnapshotCodecs.Instance, EdgeSchema, out _);
+        var groups = NestedSqlCodecs.Keyed(ArrowSqlSnapshotCodecs.Instance, NodeSchema, DistanceSchema, out _);
         Check<StructuralRow, StructuralRow>(
             (b, e, sources) => b.Nested(s =>
             {

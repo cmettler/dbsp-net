@@ -122,6 +122,9 @@ internal interface INestedOperator
     /// </summary>
     string? MissingCodec => null;
 
+    /// <summary>The files of <see cref="SaveAsync"/>, each with the codec that writes it.</summary>
+    IEnumerable<(string Name, object Codec)> Files => [];
+
     /// <summary>The fingerprints of the operator's codecs, for the loop's schema fingerprint.</summary>
     string CodecFingerprint => string.Empty;
 

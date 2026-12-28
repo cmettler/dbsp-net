@@ -155,20 +155,17 @@ public sealed class DbspNetEngineTests : IDisposable
         Assert.Null(deploy.SerialFallback);
     }
 
-    /// <summary>A program with a view the parallel compile refuses (a recursive CTE) falls back to the
-    /// serial program, says which view and construct blocked it, and stays correct.</summary>
+    /// <summary>A program with a recursive view runs on all workers, but for the loop.</summary>
     [Fact]
-    public async Task Workers4_UnshardableProgram_FallsBackToSerial_AndMatchesBatch()
+    public async Task Workers4_WithARecursion_RunsParallel_AndMatchesBatch()
     {
         var sql = ProgramSql.Append(
             "CREATE VIEW chain AS WITH RECURSIVE r AS (SELECT company_id FROM company UNION ALL " +
             "SELECT company_id + 1 FROM r WHERE company_id < 5) SELECT company_id FROM r").ToArray();
         var deploy = await RunTwoBatches(
-            new DbspNetEngine(workers: 4), sql, "fallback", storedViews: new[] { "chain" });
-        Assert.Equal(1, deploy.Workers);
-        Assert.NotNull(deploy.SerialFallback);
-        Assert.Contains("chain", deploy.SerialFallback, StringComparison.Ordinal);
-        Assert.Contains("recursive CTE", deploy.SerialFallback, StringComparison.Ordinal);
+            new DbspNetEngine(workers: 4), sql, "recursion", storedViews: new[] { "chain" });
+        Assert.Equal(4, deploy.Workers);
+        Assert.Null(deploy.SerialFallback);
     }
 
     /// <summary>

@@ -431,6 +431,8 @@ internal sealed class NestedJoinOp<TKey, TLeft, TRight, TOut>(
     public string? MissingCodec =>
         leftCodec is null ? "a nested join's left trace" : rightCodec is null ? "a nested join's right trace" : null;
 
+    public IEnumerable<(string Name, object Codec)> Files => [("left.arrows", leftCodec!), ("right.arrows", rightCodec!)];
+
     public string CodecFingerprint => $"{leftCodec?.SchemaFingerprint},{rightCodec?.SchemaFingerprint}";
 
     public async ValueTask SaveAsync(ISnapshotWriter writer, string prefix, CancellationToken cancellationToken)

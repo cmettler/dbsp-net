@@ -37,6 +37,9 @@ public class RecursionAgainstIteratedDuckDbTests
         Structural,
         Spine,
         Optimized,
+
+        /// <summary>On three of them: the loop on one, what is around it on all.</summary>
+        Workers,
     }
 
     private sealed record Binding(string Name, string Columns, string Body);
@@ -231,8 +234,10 @@ public class RecursionAgainstIteratedDuckDbTests
         Gen.Select(Gen.OneOfConst(3, 4, 6, 8), genOp.Array[0, 6].Array[1, 8]).Sample((domain, steps) =>
         {
             using var oracle = new IteratedDuckDb(c);
-            var queries = Enum.GetValues<CompilePath>().ToDictionary(p => p, p => Compile(plan, p));
-            var accumulated = queries.Keys.ToDictionary(p => p, _ => ZSet<StructuralRow, Z64>.Empty);
+            var queries = Enum.GetValues<CompilePath>().Where(p => p != CompilePath.Workers).ToDictionary(p => p, p => Compile(plan, p));
+            Assert.True(PlanToCircuit.TryCompileParallel(PlanOptimizer.Optimize(plan), 3, out var parallel), name + " refused");
+            using var workers = parallel!;
+            var accumulated = Enum.GetValues<CompilePath>().ToDictionary(p => p, _ => ZSet<StructuralRow, Z64>.Empty);
             var contents = c.Tables.ToDictionary(t => t, _ => new Dictionary<string, (object?[] Row, long Count)>(), StringComparer.Ordinal);
             var history = new List<string>();
             for (var s = 0; s < steps.Length; s++)
@@ -251,6 +256,17 @@ public class RecursionAgainstIteratedDuckDbTests
                     q.Step();
                     accumulated[path] += q.Current;
                 }
+
+                foreach (var (table, delta) in deltas)
+                {
+                    if (delta.Count > 0)
+                    {
+                        workers.Table(table).Push(delta);
+                    }
+                }
+
+                workers.Step();
+                accumulated[CompilePath.Workers] += workers.Current;
 
                 var expected = oracle.Evaluate(contents);
                 foreach (var (path, rows) in accumulated)

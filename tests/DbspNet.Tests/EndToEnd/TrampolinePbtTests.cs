@@ -227,7 +227,7 @@ public class TrampolinePbtTests
         }
     }
 
-    private static List<Way> Ways(bool linear, bool asRecursion, bool parallel, bool runs)
+    private static List<Way> Ways(bool linear, bool asRecursion, bool runs)
     {
         LogicalPlan Own(string q) => TrampolineHarness.Resolve(q);
         LogicalPlan Optimized(string q) => PlanOptimizer.Optimize(Own(q));
@@ -237,18 +237,16 @@ public class TrampolinePbtTests
             new("own mode, structural", Own, new CompileOptions { ShareArrangements = true }),
             new("own mode, optimized", Optimized, new CompileOptions()),
             new("own mode, spine", Optimized, new CompileOptions { TraceFamily = TraceFamily.Spine }),
+            new("two workers", Own, new CompileOptions(), Workers: 2),
+            new("two workers, each at its part", Optimized, new CompileOptions { TrampolineTogether = null }, Workers: 2),
+            new("three workers, one for all now and then", Own, new CompileOptions(), Workers: 3, GoOnAfter: 7),
+            new("five workers", Optimized, new CompileOptions { TrampolineTickRows = 2 }, Workers: 5),
         ];
-        if (parallel)
-        {
-            ways.Add(new("two workers", Own, new CompileOptions(), Workers: 2));
-            ways.Add(new("two workers, each at its part", Optimized, new CompileOptions { TrampolineTogether = null }, Workers: 2));
-            ways.Add(new("three workers, one for all now and then", Own, new CompileOptions(), Workers: 3, GoOnAfter: 7));
-            ways.Add(new("five workers", Optimized, new CompileOptions { TrampolineTickRows = 2 }, Workers: 5));
-        }
 
         if (asRecursion)
         {
             ways.Add(new("recursion", Own, new CompileOptions { TrampolinesAsRecursion = true }));
+            ways.Add(new("recursion, two workers", Own, new CompileOptions { TrampolinesAsRecursion = true }, Workers: 2));
         }
 
         if (linear)
@@ -278,16 +276,6 @@ public class TrampolinePbtTests
         public void Dispose() => queries.ForEach(q => q.Dispose());
     }
 
-    /// <summary>The programs that do not run on several workers, and why.</summary>
-    private static readonly Dictionary<string, string> OnOneWorker = new(StringComparer.Ordinal)
-    {
-        ["recursion-in-a-branch"] = "recursive CTE",
-        ["recursion-that-counts"] = "recursive CTE",
-        ["mutual-recursion-in-a-branch"] = "recursive CTE",
-        ["recursion-for-each-row"] = "recursive CTE",
-        ["recursion-beside-the-round"] = "recursive CTE",
-    };
-
     private static readonly Gen<int?> Value = Gen.Int[0, 5].Select(n => n == 5 ? (int?)null : n);
 
     // A table, a row of it and whether it is added; a row that is not there is not taken away.
@@ -304,7 +292,7 @@ public class TrampolinePbtTests
     internal static void Check(string name, string query, bool linear, bool asRecursion = true, bool runs = false) =>
         Check(name, query, linear, asRecursion, runs, tables => TrampolineHarness.ByDefinition(query, tables, maxRounds: 30), iterations: 100);
 
-    /// <param name="name">Its name in <see cref="OnOneWorker"/>.</param>
+    /// <param name="name">Its name.</param>
     /// <param name="query">The query.</param>
     /// <param name="linear">Whether it runs in the linear mode.</param>
     /// <param name="asRecursion">Whether the nested circuit runs it too.</param>
@@ -315,11 +303,9 @@ public class TrampolinePbtTests
         string name, string query, bool linear, bool asRecursion, bool runs,
         Func<Dictionary<string, ZSet<StructuralRow, Z64>>, ZSet<StructuralRow, Z64>?> definition, int iterations)
     {
-        var blockers = PlanToCircuit.ParallelBlockers(TrampolineHarness.Resolve(query)).Distinct().Order(StringComparer.Ordinal);
-        var actual = string.Join("; ", blockers);
-        Assert.True(OnOneWorker.GetValueOrDefault(name, string.Empty) == actual, actual);
-        var parallel = !OnOneWorker.ContainsKey(name);
-        var ways = Ways(linear, asRecursion, parallel, runs);
+        var blockers = string.Join("; ", PlanToCircuit.ParallelBlockers(TrampolineHarness.Resolve(query)));
+        Assert.True(blockers.Length == 0, name + ": " + blockers);
+        var ways = Ways(linear, asRecursion, runs);
         var plans = ways.Select(w => w.Plan(query)).ToList();
         Gen.Select(Change.Array[0, 6].Array[1, 6], Gen.Bool).Sample(
             (steps, spilling) =>

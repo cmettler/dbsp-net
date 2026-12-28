@@ -142,6 +142,8 @@ internal sealed class NestedAggregateOp<TIn, TKey, TValue, TAgg, TOut>(
         : outputCodec is null ? "a nested aggregate's output trace"
         : null;
 
+    public IEnumerable<(string Name, object Codec)> Files => [("input.arrows", inputCodec!), ("output.arrows", outputCodec!)];
+
     public string CodecFingerprint => $"{inputCodec?.SchemaFingerprint},{outputCodec?.SchemaFingerprint}";
 
     public async ValueTask SaveAsync(ISnapshotWriter writer, string prefix, CancellationToken cancellationToken)

@@ -88,8 +88,8 @@ public static partial class PlanToCircuit
     /// <see cref="Compile(LogicalPlan, ISqlSnapshotCodecs, CompileOptions)"/> for
     /// every W (docs/design-structural-parallel.md). Returns <c>false</c> (and the
     /// caller should fall back to the serial compile) when the plan uses a
-    /// construct this pass does not shard soundly — a recursive CTE (a trampoline
-    /// shards), or a partition key outside the stable-hash surface.
+    /// construct this pass does not shard soundly: a partition key outside the
+    /// stable-hash surface. A recursive CTE's loop runs on worker 0.
     /// </summary>
     /// <remarks>
     /// At <paramref name="workers"/> == 1 the emitted graph is byte-identical to
@@ -1278,9 +1278,9 @@ public static partial class PlanToCircuit
     /// Whether every node in <paramref name="plan"/> is one the exchange-insertion
     /// pass can shard soundly. A key-sensitive node is admissible only when its
     /// shard key is hashable (<see cref="IsHashableType"/>); a node with no key at
-    /// all (a global window / top-K / rank, a cross join) gathers onto one worker.
-    /// Everything not explicitly handled — a recursive CTE, a trampoline aside — is
-    /// refused so the caller falls back to the serial single circuit.
+    /// all (a global window / top-K / rank, a cross join, the loop of a recursive CTE)
+    /// gathers onto one worker. Everything not explicitly handled is refused so the
+    /// caller falls back to the serial single circuit.
     /// </summary>
     private static bool CanCompileParallel(LogicalPlan plan, CompileOptions options) =>
         CollectParallelBlockers(plan, options, blockers: null, new Dictionary<object, bool>(ReferenceEqualityComparer.Instance));
@@ -1395,16 +1395,8 @@ public static partial class PlanToCircuit
                         return Then(true, [.. program.Imports.Select(i => i.Plan), .. program.Optimized()]);
                     }
 
-                    Block("recursive CTE");
-                    if (blockers is not null)
-                    {
-                        foreach (var relation in r.Loop.Relations)
-                        {
-                            Walk(relation.Body);
-                        }
-                    }
-
-                    return false;
+                    // A nested circuit runs on worker 0, and what it imports shards.
+                    return Then(true, [.. r.Loop.Relations.Select(relation => relation.Body)]);
                 });
 
             case JoinPlan j:
@@ -5766,11 +5758,6 @@ public static partial class PlanToCircuit
             return CompileTrampoline(builder, loop, ctx);
         }
 
-        if (ctx.Workers > 1)
-        {
-            throw new InvalidOperationException("internal: a nested circuit on several workers");
-        }
-
         var reads = new LoopReads(loop);
 
         // The bodies as they compile, and those of the ordinary CTEs that read the loop: optimized, each once. An
@@ -5798,7 +5785,24 @@ public static partial class PlanToCircuit
             Name = string.Join(", ", loop.Relations.Select(r => r.Ref.Name)),
         };
 
-        return builder.Nested(scope => new LoopBodyCompiler(builder, scope, loop, bodies, ctes, hoisted, ctx).Build(), options);
+        // On several workers the loop runs on one, as a global rank does: every import is gathered there, and the loops of
+        // the others are empty.
+        LoopBodyCompiler? compiler = null;
+        var mark = ReshardRecorder.Mark(builder);
+        var exports = builder.Nested(scope => (compiler = new LoopBodyCompiler(builder, scope, loop, bodies, ctes, hoisted, ctx)).Build(), options);
+        ctx.Reshard?.Record(builder, mark, compiler!.Files((NestedCircuitOperator)builder.OperatorAt(builder.OperatorCount - 1)));
+        if (ctx.Workers > 1)
+        {
+            // What it gives comes from worker 0. It does not say that it is partitioned so (MarkGathered): what groups it would
+            // elide its exchange then, and keep all its groups there.
+            foreach (var export in exports)
+            {
+                ctx.SetPartition(export, new PartitionInfo(ShardDisjoint: false, PartitionKey: null, Settled: true));
+                ctx.SetArrival(export, static _ => 0);
+            }
+        }
+
+        return exports;
 
         void Hoist(LogicalPlan p)
         {
@@ -6000,7 +6004,7 @@ public static partial class PlanToCircuit
             {
                 if (!_imports.TryGetValue(outer, out var imported))
                 {
-                    imported = scope.Import(outer);
+                    imported = scope.Import(ctx.Workers > 1 && !ctx.GetPartition(outer).Gathered ? GatherToWorkerZero(builder, outer) : outer);
                     _imports[outer] = imported;
                 }
 
@@ -6545,11 +6549,36 @@ public static partial class PlanToCircuit
             return scope.Plus(matched, nullKeyOuter);
         }
 
-        private INestedKeyedCodec<StructuralRow, StructuralRow>? KeyedCodec(Schema keySchema, Schema valueSchema) =>
-            ctx.SnapshotCodecs is { } codecs ? NestedSqlCodecs.Keyed(codecs, keySchema, valueSchema) : null;
+        // What each file of a snapshot is for a re-shard, by the codec that writes it.
+        private readonly Dictionary<object, Func<string, ReshardFile>> _files = new(ReferenceEqualityComparer.Instance);
 
-        private INestedRowCodec<StructuralRow>? RowCodec(Schema schema) =>
-            ctx.SnapshotCodecs is { } codecs ? NestedSqlCodecs.Rows(codecs, schema) : null;
+        /// <summary>Where the state of <paramref name="built"/>, this body's circuit, lies on several workers.</summary>
+        public ReshardFile[] Files(NestedCircuitOperator built) =>
+            ctx.Workers > 1 && ctx.SnapshotCodecs is not null ? [.. built.Files.Select(file => _files[file.Codec](file.Name))] : [];
+
+        private INestedKeyedCodec<StructuralRow, StructuralRow>? KeyedCodec(Schema keySchema, Schema valueSchema)
+        {
+            if (ctx.SnapshotCodecs is not { } codecs)
+            {
+                return null;
+            }
+
+            var codec = NestedSqlCodecs.Keyed(codecs, keySchema, valueSchema, out var stored);
+            _files[codec] = name => new IndexedReshardFile(name, ReshardPlacement.OnWorker0, stored);
+            return codec;
+        }
+
+        private INestedRowCodec<StructuralRow>? RowCodec(Schema schema)
+        {
+            if (ctx.SnapshotCodecs is not { } codecs)
+            {
+                return null;
+            }
+
+            var codec = NestedSqlCodecs.Rows(codecs, schema, out var stored);
+            _files[codec] = name => new ZSetReshardFile(name, ReshardPlacement.OnWorker0, stored);
+            return codec;
+        }
 
         private string Names() => string.Join("', '", loop.Relations.Select(r => r.Ref.Name));
     }

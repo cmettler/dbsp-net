@@ -178,8 +178,8 @@ that freezes the variables once the stop holds (they no longer change), and the 
 - Memory: each join keeps both sides, distinct its input, aggregate its input and output, each update with its
   iteration: the inner changes of the latest run, consolidated across steps. An import read by a join is held
   again in the join's trace (as in Feldera: the parent's trace is not shared).
-- The traces are dictionaries of lists in memory: no spine, no spill, single worker (a recursive CTE is not
-  compiled in parallel today either).
+- The traces are dictionaries of lists in memory: no spine, no spill, single worker (in a program on
+  several, the loop runs on worker 0: docs/design-nested-circuit-optimizations.md, N9).
 
 Transitive closure of a path `1 → … → n` through the Core API, `(int, int)` rows, Release, one machine: the whole
 path loaded in one step; one edge appended (median of 20 steps); a middle edge deleted and restored (median of 5
