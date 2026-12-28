@@ -37,8 +37,8 @@ public class TimedTraceTests
                     for (var key = 0; key < 3; key++)
                     {
                         // The current step's updates come last, in the order they were made.
-                        var held = trace.Get(key) ?? [];
-                        longest = Math.Max(longest, held.Count);
+                        var held = trace.Get(key).ToArray();
+                        longest = Math.Max(longest, held.Length);
                         Assert.Equal(held.OrderBy(e => e.Current).ThenBy(e => e.Iteration).Select(e => (e.Current, e.Iteration)), held.Select(e => (e.Current, e.Iteration)));
                     }
 
@@ -53,10 +53,10 @@ public class TimedTraceTests
                     Assert.Equal(expected, restored.Entries().Select(e => (e.Key, e.Value, e.Iteration, e.Weight.Value)).Order());
                     foreach (var (key, either) in Enumerable.Range(0, 3).SelectMany(key => new[] { (key, trace), (key, restored) }))
                     {
-                        var held = either.Get(key);
-                        Assert.Equal(sums.Any(s => s.Key.Key == key && s.Value != 0), held is not null);
-                        Assert.DoesNotContain(held ?? [], e => e.Current);
-                        Assert.Equal((held ?? []).Select(e => e.Iteration).Order(), (held ?? []).Select(e => e.Iteration));
+                        var held = either.Get(key).ToArray();
+                        Assert.Equal(sums.Any(s => s.Key.Key == key && s.Value != 0), held.Length > 0);
+                        Assert.DoesNotContain(held, e => e.Current);
+                        Assert.Equal(held.Select(e => e.Iteration).Order(), held.Select(e => e.Iteration));
                     }
                 }
             },

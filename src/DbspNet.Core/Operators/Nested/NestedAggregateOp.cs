@@ -180,15 +180,15 @@ internal sealed class NestedAggregateOp<TIn, TKey, TValue, TAgg, TOut>(
 
         /// <summary>The input's updates at or before <paramref name="iteration"/> not yet folded,
         /// now folded into <see cref="Group"/>.</summary>
-        public ZSet<TValue, Z64> AdvanceInput(List<TimedEntry<TValue>>? entries, int iteration)
+        public ZSet<TValue, Z64> AdvanceInput(ReadOnlySpan<TimedEntry<TValue>> entries, int iteration)
         {
-            if (entries is null)
+            if (entries.IsEmpty)
             {
                 return ZSet<TValue, Z64>.Empty;
             }
 
             var delta = new ZSetBuilder<TValue, Z64>();
-            while (_foldedInput < entries.Count && !entries[_foldedInput].Current && entries[_foldedInput].Iteration <= iteration)
+            while (_foldedInput < entries.Length && !entries[_foldedInput].Current && entries[_foldedInput].Iteration <= iteration)
             {
                 delta.Add(entries[_foldedInput].Value, entries[_foldedInput].Weight);
                 _foldedInput++;
@@ -199,13 +199,13 @@ internal sealed class NestedAggregateOp<TIn, TKey, TValue, TAgg, TOut>(
                 // The current step's updates begin after the earlier steps' (a list that only grows
                 // within the step): found once.
                 _currentInput = _foldedInput;
-                while (_currentInput < entries.Count && !entries[_currentInput].Current)
+                while (_currentInput < entries.Length && !entries[_currentInput].Current)
                 {
                     _currentInput++;
                 }
             }
 
-            for (; _currentInput < entries.Count; _currentInput++)
+            for (; _currentInput < entries.Length; _currentInput++)
             {
                 delta.Add(entries[_currentInput].Value, entries[_currentInput].Weight);
             }
@@ -221,21 +221,21 @@ internal sealed class NestedAggregateOp<TIn, TKey, TValue, TAgg, TOut>(
 
         /// <summary>The iteration of the next update not yet folded (one of an earlier step: the
         /// current step's are all folded), or <see cref="int.MaxValue"/>.</summary>
-        public int NextInput(List<TimedEntry<TValue>>? entries) =>
-            entries is not null && _foldedInput < entries.Count && !entries[_foldedInput].Current
+        public int NextInput(ReadOnlySpan<TimedEntry<TValue>> entries) =>
+            !entries.IsEmpty && _foldedInput < entries.Length && !entries[_foldedInput].Current
                 ? entries[_foldedInput].Iteration
                 : int.MaxValue;
 
         /// <summary>Adds to <see cref="Held"/> the output of earlier steps up to
         /// <paramref name="iteration"/>; the current step's is added as it is emitted.</summary>
-        public void AdvanceOutput(List<TimedEntry<TOut>>? entries, int iteration)
+        public void AdvanceOutput(ReadOnlySpan<TimedEntry<TOut>> entries, int iteration)
         {
-            if (entries is null)
+            if (entries.IsEmpty)
             {
                 return;
             }
 
-            while (_foldedOutput < entries.Count && !entries[_foldedOutput].Current && entries[_foldedOutput].Iteration <= iteration)
+            while (_foldedOutput < entries.Length && !entries[_foldedOutput].Current && entries[_foldedOutput].Iteration <= iteration)
             {
                 Hold(entries[_foldedOutput].Value, entries[_foldedOutput].Weight);
                 _foldedOutput++;

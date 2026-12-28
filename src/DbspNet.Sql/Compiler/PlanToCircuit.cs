@@ -6386,6 +6386,11 @@ public static partial class PlanToCircuit
                 return codec.AdoptRow(null, vs);
             }
 
+            if (KeepsOnlyItsKeys(plan))
+            {
+                return scope.Distinct(scope.Map(input, KeyRowOf), RowCodec(groupKeySchema));
+            }
+
             var outputSchema = new Schema([.. groupKeySchema.Columns, .. aggOnlySchema.Columns]);
             var aggregated = scope.Aggregate(
                 input,
@@ -7227,16 +7232,12 @@ public static partial class PlanToCircuit
         // CAST(ts AS DATE), a + b, …), compiled once to a delegate run per row —
         // the same model JOIN / IN-subquery use for composite equi-keys.
         var keyFns = new Func<IReadOnlyList<object?>, object?>[plan.GroupKeys.Count];
-        var groupKeyCols = new SchemaColumn[plan.GroupKeys.Count];
         for (var i = 0; i < plan.GroupKeys.Count; i++)
         {
             keyFns[i] = ExpressionCompiler.CompileScalar(plan.GroupKeys[i]);
-            // Synthetic key-row schema (the wrapping Project supplies the
-            // user-facing names from plan.Schema); only the types matter here.
-            groupKeyCols[i] = new SchemaColumn("$gk" + i, plan.GroupKeys[i].Type);
         }
 
-        var groupKeySchema = new Schema(groupKeyCols);
+        var groupKeySchema = GroupKeySchema(plan);
 
         // Build per-aggregate extractor/aggregator pairs in resolver order.
         var aggs = new SqlAggregator[plan.Aggregates.Count];
@@ -7302,6 +7303,33 @@ public static partial class PlanToCircuit
             var keyRowPartition = StablePartitionHash.WholeRow(groupKeySchema);
             keyPartition = row => keyRowPartition(KeyRowOf(row));
         }
+
+        // LATENESS GC: if a group-key column is monotone, drop groups below its
+        // frontier. The group-key row stores keys in GROUP BY order, so the
+        // monotone column sits at its group-key index.
+        var (gcFrontier, gcMonotoneKey) = ResolveGroupKeyFrontier(plan, ctx);
+        var reshard = ctx.Workers <= 1 ? null
+            : needsExchange ? ReshardPlacement.WholeRow(groupKeySchema)
+            : ElidedAggregatePlacement(inputPartition, bareGroupIndices!);
+        if (KeepsOnlyItsKeys(plan))
+        {
+            var keys = pre is null
+                ? builder.MapRows(input, keyRowOf)
+                : needsExchange
+                    ? input
+                    : builder.MapFilterRows(input, KeyStep(pre, keyRowOf));
+            if (needsExchange)
+            {
+                keys = pre is null
+                    ? builder.Exchange(keys, WholeRowPartition(groupKeySchema))
+                    : builder.ExchangeStep(keys, KeyStep(pre, keyRowOf), WholeRowPartition(groupKeySchema));
+            }
+
+            AttachDeltaFormat(keys, groupKeySchema);
+            return SetGroupPartition(ctx, plan, needsExchange, inputPartition, EmitDistinct(
+                builder, ctx, keys, groupKeySchema, ctx.SnapshotCodecs?.CreateZSetTraceCodec(groupKeySchema), gcFrontier, gcMonotoneKey, reshard));
+        }
+
         var indexed = needsExchange
             ? ExchangeIndexFused(
                 builder,
@@ -7319,14 +7347,6 @@ public static partial class PlanToCircuit
         // the trace itself is round-tripped.
         var aggCodec = ctx.SnapshotCodecs?.CreateIndexedZSetTraceCodec(
             groupKeySchema, plan.Input.Schema);
-
-        // LATENESS GC: if a group-key column is monotone, drop groups below its
-        // frontier. The group-key row stores keys in GROUP BY order, so the
-        // monotone column sits at its group-key index.
-        var (gcFrontier, gcMonotoneKey) = ResolveGroupKeyFrontier(plan, ctx);
-        var reshard = ctx.Workers <= 1 ? null
-            : needsExchange ? ReshardPlacement.WholeRow(groupKeySchema)
-            : ElidedAggregatePlacement(inputPartition, bareGroupIndices!);
 
         var groupCount = plan.GroupKeys.Count;
         var aggCount = plan.Aggregates.Count;
@@ -7365,23 +7385,49 @@ public static partial class PlanToCircuit
                     shape: (groupKeySchema, plan.Input.Schema)),
                 pair => Flatten(pair.Key, pair.Value));
 
-        // The output lays the group key out as the first groupCount columns and
-        // every group is co-located on one worker, so the result is partitioned by
-        // iota(groupCount) — record it for a downstream aggregate to elide on. The
-        // claim names the columns the placement was hashed from: an elided
-        // aggregate's are its input's, moved to their group-key positions. Iota
-        // would be true as co-location but false as a hash, so an aggregate elided
-        // below this one would re-shard its state by the wrong hash
-        // (docs/design-bounded-memory.md §5.57.6).
+        return SetGroupPartition(ctx, plan, needsExchange, inputPartition, mapped);
+    }
+
+    // Synthetic key-row schema (the wrapping Project supplies the
+    // user-facing names from plan.Schema); only the types matter here.
+    private static Schema GroupKeySchema(AggregatePlan plan) =>
+        new([.. plan.GroupKeys.Select((key, i) => new SchemaColumn("$gk" + i, key.Type))]);
+
+    // The output lays the group key out as the first groupCount columns and
+    // every group is co-located on one worker, so the result is partitioned by
+    // iota(groupCount) — record it for a downstream aggregate to elide on. The
+    // claim names the columns the placement was hashed from: an elided
+    // aggregate's are its input's, moved to their group-key positions. Iota
+    // would be true as co-location but false as a hash, so an aggregate elided
+    // below this one would re-shard its state by the wrong hash
+    // (docs/design-bounded-memory.md §5.57.6).
+    //
+    // Not a local function: the aggregate's delegates would hold what it captures, and through the
+    // context every stream compiled so far (StreamRelease.ScanReaders).
+    private static Stream<ZSet<StructuralRow, Z64>> SetGroupPartition(
+        CompileContext ctx, AggregatePlan plan, bool exchanged, PartitionInfo input, Stream<ZSet<StructuralRow, Z64>> output)
+    {
         if (ctx.Workers > 1)
         {
-            ctx.SetPartition(mapped, needsExchange
-                ? new PartitionInfo(ShardDisjoint: false, PartitionKey: Iota(groupCount), KeySchema: groupKeySchema)
-                : ElidedAggregatePartition(inputPartition, bareGroupIndices!));
+            ctx.SetPartition(output, exchanged
+                ? new PartitionInfo(ShardDisjoint: false, PartitionKey: Iota(plan.GroupKeys.Count), KeySchema: GroupKeySchema(plan))
+                : ElidedAggregatePartition(input, BareColumnIndices(plan.GroupKeys)!));
         }
 
-        return mapped;
+        return output;
     }
+
+    // The rows' filters and projections, then their key.
+    private static Func<StructuralRow, (bool, StructuralRow)> KeyStep(
+        Func<StructuralRow, StructuralRow?> pre, Func<StructuralRow, StructuralRow> keyRowOf) =>
+        row => pre(row) is { } mapped ? (true, keyRowOf(mapped)) : (false, null!);
+
+    /// <summary>
+    /// Whether <paramref name="plan"/> is a GROUP BY without aggregates. A group has a row while it has any, so what it gives are the
+    /// distinct values of its keys. It compiles to a DISTINCT over them, which keeps each once; the aggregate keeps every row of a
+    /// group and the row it gave for it.
+    /// </summary>
+    internal static bool KeepsOnlyItsKeys(AggregatePlan plan) => plan.Aggregates.Count == 0 && plan.GroupKeys.Count > 0;
 
     /// <summary>
     /// The RANGE-frame order value of a NULL window key: the end of the value space the NULL rows

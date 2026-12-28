@@ -1,6 +1,7 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using System.Diagnostics.CodeAnalysis;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using DbspNet.Core.Algebra;
 
@@ -17,6 +18,7 @@ namespace DbspNet.Core.Operators.Nested;
 /// still tells them apart — Feldera's compaction to the frontier <c>(t, 0)</c> at the end of each
 /// step, which keeps the inner coordinate and folds the outer one.
 /// </remarks>
+[StructLayout(LayoutKind.Auto)]
 internal readonly record struct TimedEntry<TValue>(TValue Value, int Iteration, bool Current, Z64 Weight);
 
 /// <summary>A value-less trace entry's value, for traces keyed by the whole row.</summary>
@@ -31,7 +33,9 @@ internal readonly record struct NoValue;
 /// its iteration is at most <c>i</c>, whatever its step; an update of an earlier step at a later
 /// iteration <c>j</c> lies ahead, and joins the current time at <c>(t, j)</c>. Updates of the current
 /// step never lie ahead: they were made at iterations up to <c>i</c>.</para>
-/// <para>A key's list holds its updates of earlier steps first, then those of the current step in
+/// <para>Most keys have one update (a distinct's all have, while rows are only added): it lies in the dictionary itself, and only
+/// a second one makes a list.</para>
+/// <para>A key's updates are those of earlier steps first, then those of the current step in
 /// the order they were made (so by iteration). An ordered trace keeps the first part sorted by
 /// iteration too, so a reader can walk a key's history forward with a cursor
 /// (<see cref="NestedAggregateOp{TIn,TKey,TValue,TAgg,TOut}"/>, <see cref="NestedJoinOp{TKey,TLeft,TRight,TOut}"/>)
@@ -46,9 +50,68 @@ internal sealed class TimedTrace<TKey, TValue>(bool ordered = false)
     /// <summary>Up to this many updates are added up by comparing each with those before it, not in a dictionary.</summary>
     internal const int Short = 8;
 
-    private readonly Dictionary<TKey, List<TimedEntry<TValue>>> _byKey = [];
+    private readonly Dictionary<TKey, History> _byKey = [];
 
-    // The keys updated in the current step, each once: a list ends with an update of the current step from its first one on.
+    /// <summary>The updates of one key: one in place, more in a list.</summary>
+    private struct History
+    {
+        private TimedEntry<TValue> _one;
+        private List<TimedEntry<TValue>>? _more;
+
+        public readonly bool IsEmpty => _more is null ? Z64.IsZero(_one.Weight) : _more.Count == 0;
+
+        [UnscopedRef]
+        public readonly ReadOnlySpan<TimedEntry<TValue>> Entries =>
+            _more is not null ? CollectionsMarshal.AsSpan(_more) : IsEmpty ? default : new ReadOnlySpan<TimedEntry<TValue>>(in _one);
+
+        public void Add(TimedEntry<TValue> entry)
+        {
+            if (_more is not null)
+            {
+                _more.Add(entry);
+            }
+            else if (IsEmpty)
+            {
+                _one = entry;
+            }
+            else
+            {
+                _more = [_one, entry];
+                _one = default;
+            }
+        }
+
+        /// <summary>Consolidate the updates as of earlier steps, and sort them by iteration if <paramref name="ordered"/>; how many
+        /// are left.</summary>
+        public int Fold(bool ordered)
+        {
+            if (_more is null)
+            {
+                _one = _one with { Current = false };
+                return 1;
+            }
+
+            Consolidate(_more);
+            if (_more.Count == 1)
+            {
+                _one = _more[0];
+                _more = null;
+                return 1;
+            }
+
+            if (ordered && _more.Count > 0)
+            {
+                SortByIteration(_more);
+            }
+
+            return _more.Count;
+        }
+
+        /// <summary>Sort the updates by iteration, in whatever order they came.</summary>
+        public readonly void Sort() => _more?.Sort(ByIteration);
+    }
+
+    // The keys updated in the current step, each once: a history ends with an update of the current step from its first one on.
     private readonly List<TKey> _touched = [];
     private long _count;
 
@@ -63,21 +126,23 @@ internal sealed class TimedTrace<TKey, TValue>(bool ordered = false)
             return;
         }
 
-        ref var list = ref CollectionsMarshal.GetValueRefOrAddDefault(_byKey, key, out _);
-
-        // Most keys have one update (a distinct's all have, while rows are only added).
-        list ??= new List<TimedEntry<TValue>>(1);
-        if (list.Count == 0 || !list[^1].Current)
+        ref var history = ref CollectionsMarshal.GetValueRefOrAddDefault(_byKey, key, out _);
+        var entries = history.Entries;
+        if (entries.IsEmpty || !entries[^1].Current)
         {
             _touched.Add(key);
         }
 
-        list.Add(new TimedEntry<TValue>(value, iteration, Current: true, weight));
+        history.Add(new TimedEntry<TValue>(value, iteration, Current: true, weight));
         _count++;
     }
 
-    /// <summary>The updates of <paramref name="key"/>, or null when it has none.</summary>
-    public List<TimedEntry<TValue>>? Get(TKey key) => _byKey.GetValueOrDefault(key);
+    /// <summary>The updates of <paramref name="key"/>, none when it has none; to be read before the trace changes.</summary>
+    public ReadOnlySpan<TimedEntry<TValue>> Get(TKey key)
+    {
+        ref var history = ref CollectionsMarshal.GetValueRefOrNullRef(_byKey, key);
+        return Unsafe.IsNullRef(ref history) ? default : history.Entries;
+    }
 
     /// <summary>
     /// End of the outer step: every key updated in it gets its updates consolidated by value and
@@ -87,17 +152,13 @@ internal sealed class TimedTrace<TKey, TValue>(bool ordered = false)
     {
         foreach (var key in _touched)
         {
-            var list = _byKey[key];
-            _count -= list.Count;
-            Consolidate(list);
-            _count += list.Count;
-            if (list.Count == 0)
+            ref var history = ref CollectionsMarshal.GetValueRefOrNullRef(_byKey, key);
+            _count -= history.Entries.Length;
+            var kept = history.Fold(ordered);
+            _count += kept;
+            if (kept == 0)
             {
                 _byKey.Remove(key);
-            }
-            else if (ordered)
-            {
-                SortByIteration(list);
             }
         }
 
@@ -198,9 +259,9 @@ internal sealed class TimedTrace<TKey, TValue>(bool ordered = false)
         }
 
         var entries = new List<(TKey, TValue, int, Z64)>(checked((int)_count));
-        foreach (var (key, list) in _byKey)
+        foreach (var (key, history) in _byKey)
         {
-            foreach (var e in list)
+            foreach (var e in history.Entries)
             {
                 entries.Add((key, e.Value, e.Iteration, e.Weight));
             }
@@ -227,17 +288,15 @@ internal sealed class TimedTrace<TKey, TValue>(bool ordered = false)
                 continue;
             }
 
-            ref var list = ref CollectionsMarshal.GetValueRefOrAddDefault(_byKey, key, out _);
-            list ??= new List<TimedEntry<TValue>>(1);
-            list.Add(new TimedEntry<TValue>(value, iteration, Current: false, weight));
+            CollectionsMarshal.GetValueRefOrAddDefault(_byKey, key, out _).Add(new TimedEntry<TValue>(value, iteration, Current: false, weight));
             _count++;
         }
 
         if (ordered)
         {
-            foreach (var list in _byKey.Values)
+            foreach (var history in _byKey.Values)
             {
-                list.Sort(ByIteration);
+                history.Sort();
             }
         }
     }
@@ -246,7 +305,7 @@ internal sealed class TimedTrace<TKey, TValue>(bool ordered = false)
     /// The earliest iteration after <paramref name="iteration"/> at which <paramref name="entries"/>
     /// hold an update, or <see cref="int.MaxValue"/>. Only updates of earlier steps can lie there.
     /// </summary>
-    public static int NextAfter(List<TimedEntry<TValue>> entries, int iteration)
+    public static int NextAfter(ReadOnlySpan<TimedEntry<TValue>> entries, int iteration)
     {
         var next = int.MaxValue;
         foreach (var e in entries)

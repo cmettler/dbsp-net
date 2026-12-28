@@ -227,7 +227,7 @@ public class TrampolineTests
     [Theory]
     [InlineData("SELECT 1, id FROM t WHERE x > 1", 0)]
     [InlineData("SELECT 1, t.id FROM t JOIN f ON t.x = f.k", 0)]
-    [InlineData("SELECT 1, src FROM e GROUP BY src", 0)]
+    [InlineData("SELECT 1, src FROM e GROUP BY src", 1)] // its own, as the DISTINCT's
     [InlineData("SELECT DISTINCT 1, src FROM e", 1)]
     [InlineData("SELECT 1, id FROM t WHERE EXISTS (SELECT 1 FROM f WHERE f.k = t.id)", 1)]
     [InlineData("SELECT 1, id FROM t WHERE NOT EXISTS (SELECT 1 FROM f WHERE f.k = t.id)", 2)]

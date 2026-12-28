@@ -62,7 +62,8 @@ internal sealed class NestedDistinctOp<T>(NestedStream<T> input, NestedStream<T>
 
     private void Evaluate(T row, int iteration, ref ZSetBuilder<T, Z64>? changes)
     {
-        if (_trace.Get(row) is not { } entries)
+        var entries = _trace.Get(row);
+        if (entries.IsEmpty)
         {
             return;
         }

@@ -110,7 +110,7 @@ internal sealed class NestedJoinOp<TKey, TLeft, TRight, TOut>(
             {
                 var leftEntries = _leftTrace.Get(k);
                 var rightEntries = _rightTrace.Get(k);
-                if (leftEntries is null || rightEntries is null)
+                if (leftEntries.IsEmpty || rightEntries.IsEmpty)
                 {
                     continue;
                 }
@@ -160,7 +160,13 @@ internal sealed class NestedJoinOp<TKey, TLeft, TRight, TOut>(
         // right's updates of earlier steps ahead (3).
         foreach (var (row, wl) in a)
         {
-            if (leftKey(row) is not { } k || _rightTrace.Get(k) is not { } entries)
+            if (leftKey(row) is not { } k)
+            {
+                continue;
+            }
+
+            var entries = _rightTrace.Get(k);
+            if (entries.IsEmpty)
             {
                 continue;
             }
@@ -185,7 +191,7 @@ internal sealed class NestedJoinOp<TKey, TLeft, TRight, TOut>(
                 }
             }
 
-            if (r.CurrentStart < entries.Count)
+            if (r.CurrentStart < entries.Length)
             {
                 if (r.CurrentSum(entries) is { } sum)
                 {
@@ -196,7 +202,7 @@ internal sealed class NestedJoinOp<TKey, TLeft, TRight, TOut>(
                 }
                 else
                 {
-                    for (var j = r.CurrentStart; j < entries.Count; j++)
+                    for (var j = r.CurrentStart; j < entries.Length; j++)
                     {
                         Emit(ref changes, iteration, row, entries[j].Value, wl, entries[j].Weight);
                     }
@@ -224,7 +230,13 @@ internal sealed class NestedJoinOp<TKey, TLeft, TRight, TOut>(
         // updates of earlier steps ahead (4).
         foreach (var (row, wr) in b)
         {
-            if (rightKey(row) is not { } k || _leftTrace.Get(k) is not { } entries)
+            if (rightKey(row) is not { } k)
+            {
+                continue;
+            }
+
+            var entries = _leftTrace.Get(k);
+            if (entries.IsEmpty)
             {
                 continue;
             }
@@ -249,7 +261,7 @@ internal sealed class NestedJoinOp<TKey, TLeft, TRight, TOut>(
                 }
             }
 
-            if (l.CurrentStart < entries.Count)
+            if (l.CurrentStart < entries.Length)
             {
                 if (l.CurrentSum(entries) is { } sum)
                 {
@@ -260,7 +272,7 @@ internal sealed class NestedJoinOp<TKey, TLeft, TRight, TOut>(
                 }
                 else
                 {
-                    for (var j = l.CurrentStart; j < entries.Count; j++)
+                    for (var j = l.CurrentStart; j < entries.Length; j++)
                     {
                         Emit(ref changes, iteration, entries[j].Value, row, entries[j].Weight, wr);
                     }
@@ -329,7 +341,7 @@ internal sealed class NestedJoinOp<TKey, TLeft, TRight, TOut>(
     {
         var leftEntries = _leftTrace.Get(k);
         var rightEntries = _rightTrace.Get(k);
-        if (leftEntries is null || rightEntries is null)
+        if (leftEntries.IsEmpty || rightEntries.IsEmpty)
         {
             return;
         }
@@ -457,14 +469,14 @@ internal sealed class NestedJoinOp<TKey, TLeft, TRight, TOut>(
 
         public int TouchedAt { get; set; } = -1;
 
-        public Cursor<TLeft> LeftAt(List<TimedEntry<TLeft>> entries, int iteration)
+        public Cursor<TLeft> LeftAt(ReadOnlySpan<TimedEntry<TLeft>> entries, int iteration)
         {
             _left ??= new Cursor<TLeft>();
             _left.Advance(entries, iteration);
             return _left;
         }
 
-        public Cursor<TRight> RightAt(List<TimedEntry<TRight>> entries, int iteration)
+        public Cursor<TRight> RightAt(ReadOnlySpan<TimedEntry<TRight>> entries, int iteration)
         {
             _right ??= new Cursor<TRight>();
             _right.Advance(entries, iteration);
@@ -523,7 +535,7 @@ internal sealed class NestedJoinOp<TKey, TLeft, TRight, TOut>(
 
         /// <summary>Move to <paramref name="iteration"/>: take in the updates of earlier steps at or before
         /// it.</summary>
-        public void Advance(List<TimedEntry<T>> entries, int iteration)
+        public void Advance(ReadOnlySpan<TimedEntry<T>> entries, int iteration)
         {
             if (CurrentStart >= 0)
             {
@@ -539,7 +551,7 @@ internal sealed class NestedJoinOp<TKey, TLeft, TRight, TOut>(
             // and this step's follow (a list that only grows within the step): both bounds are found
             // by bisection, so a key with a long history read once in a step does not pay a walk
             // through it on top of the read.
-            int lo = 0, hi = entries.Count;
+            int lo = 0, hi = entries.Length;
             while (lo < hi)
             {
                 var mid = (lo + hi) >>> 1;
@@ -579,7 +591,7 @@ internal sealed class NestedJoinOp<TKey, TLeft, TRight, TOut>(
         /// <summary>The updates of earlier steps up to the iteration summed by value, or null when they
         /// are read as they are (the first read, no retraction, or a sum that would not save reading):
         /// then the caller reads <c>[0, FoldedEarlier)</c> of the list.</summary>
-        public Dictionary<T, Z64>? EarlierSum(List<TimedEntry<T>> entries)
+        public Dictionary<T, Z64>? EarlierSum(ReadOnlySpan<TimedEntry<T>> entries)
         {
             if (_earlierSum is null)
             {
@@ -613,7 +625,7 @@ internal sealed class NestedJoinOp<TKey, TLeft, TRight, TOut>(
         /// <summary>This step's updates so far summed by value, or null when they are read as they are
         /// (as <see cref="EarlierSum"/>): then the caller reads <c>[CurrentStart, Count)</c> of the
         /// list.</summary>
-        public Dictionary<T, Z64>? CurrentSum(List<TimedEntry<T>> entries)
+        public Dictionary<T, Z64>? CurrentSum(ReadOnlySpan<TimedEntry<T>> entries)
         {
             if (_currentSum is null)
             {
@@ -623,7 +635,7 @@ internal sealed class NestedJoinOp<TKey, TLeft, TRight, TOut>(
                     return null;
                 }
 
-                for (; _scannedCurrent < entries.Count; _scannedCurrent++)
+                for (; _scannedCurrent < entries.Length; _scannedCurrent++)
                 {
                     _currentRetracts |= entries[_scannedCurrent].Weight.Value < 0;
                 }
@@ -636,24 +648,24 @@ internal sealed class NestedJoinOp<TKey, TLeft, TRight, TOut>(
                 _currentSum = [];
             }
 
-            for (; _summedCurrent < entries.Count; _summedCurrent++)
+            for (; _summedCurrent < entries.Length; _summedCurrent++)
             {
                 Add(_currentSum, entries[_summedCurrent]);
             }
 
-            return Worth(_currentSum, entries.Count - CurrentStart);
+            return Worth(_currentSum, entries.Length - CurrentStart);
         }
 
         /// <summary>This step's updates from iteration <paramref name="from"/> on, summed by value, or null
         /// when they cancel.</summary>
-        public Dictionary<T, Z64>? SummedSince(List<TimedEntry<T>> entries, int from)
+        public Dictionary<T, Z64>? SummedSince(ReadOnlySpan<TimedEntry<T>> entries, int from)
         {
             if (_summedSince < 0)
             {
                 _summedSince = CurrentStart;
             }
 
-            for (; _summedSince < entries.Count; _summedSince++)
+            for (; _summedSince < entries.Length; _summedSince++)
             {
                 if (entries[_summedSince].Iteration >= from)
                 {
@@ -667,7 +679,7 @@ internal sealed class NestedJoinOp<TKey, TLeft, TRight, TOut>(
         /// <summary>The index of the first update of an earlier step at exactly
         /// <paramref name="iteration"/>, the cursor moved there: they are the last ones taken in, up to
         /// <see cref="FoldedEarlier"/>.</summary>
-        public int EarlierAt(List<TimedEntry<T>> entries, int iteration)
+        public int EarlierAt(ReadOnlySpan<TimedEntry<T>> entries, int iteration)
         {
             var j = FoldedEarlier;
             while (j > 0 && entries[j - 1].Iteration == iteration)
@@ -680,7 +692,7 @@ internal sealed class NestedJoinOp<TKey, TLeft, TRight, TOut>(
 
         /// <summary>The iteration of the first update of an earlier step not yet taken in, or
         /// <see cref="int.MaxValue"/>.</summary>
-        public int NextEarlier(List<TimedEntry<T>> entries) =>
+        public int NextEarlier(ReadOnlySpan<TimedEntry<T>> entries) =>
             FoldedEarlier < CurrentStart ? entries[FoldedEarlier].Iteration : int.MaxValue;
 
         /// <summary>The sum, when it holds at most half as many values as the updates it sums: else the

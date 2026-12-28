@@ -2012,6 +2012,25 @@ public static partial class TypedPlanCompiler
         var needsExchange = ctx.Workers > 1
             && !(allColumns && inner.PartitionKey is { } p && IsKeySubset(p, groupIndices));
 
+        if (PlanToCircuit.KeepsOnlyItsKeys(plan) && TypedRowEmitter.EmitRowType(plan.Schema) == keyRowType)
+        {
+            var keys = InvokeMapRows(ctx.Builder, inner.RowType, keyRowType, Materialize(ctx.Builder, inner), keyExtractor);
+            if (needsExchange)
+            {
+                try
+                {
+                    keys = InvokeExchange(ctx.Builder, keyRowType, keys, BuildRowHashPartition(keyRowType));
+                }
+                catch (NotSupportedException)
+                {
+                    return null; // as below: a key type outside the stable hash
+                }
+            }
+
+            var distinct = EmitDistinct(ctx, keyRowType, keys, BuildAdaptedZSetCodec(ctx.SnapshotCodecs, keySchema, keyRowType));
+            return new TypedNode(keyRowType, plan.Schema, distinct, PartitionKey: ctx.Workers > 1 ? BuildIota(keySchema.Count) : null);
+        }
+
         object indexed;
         if (needsExchange)
         {

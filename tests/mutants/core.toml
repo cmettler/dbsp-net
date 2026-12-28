@@ -1172,8 +1172,35 @@ expect  = "killed"
 [[mutant]]
 id      = "nested-fold-only-new-keys"
 file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
-find    = 'if (list.Count == 0 || !list[^1].Current)'
-replace = 'if (list.Count == 0)'
+find    = 'if (entries.IsEmpty || !entries[^1].Current)'
+replace = 'if (entries.IsEmpty)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# A key's single update lies in the dictionary: it is of an earlier step after the step's end too,
+[[mutant]]
+id      = "nested-trace-one-update-stays-current"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = '                _one = _one with { Current = false };'
+replace = ''
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# it goes along when a second one makes a list,
+[[mutant]]
+id      = "nested-trace-second-update-loses-the-first"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = '                _more = [_one, entry];'
+replace = '                _more = [entry];'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# and what is left of a list when one update is left is that one.
+[[mutant]]
+id      = "nested-trace-last-of-a-list-lost"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = '                _one = _more[0];'
+replace = ''
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
 expect  = "killed"
 
@@ -1293,8 +1320,8 @@ expect  = "killed"
 [[mutant]]
 id      = "nested-snapshot-restores-as-current"
 file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
-find    = "list.Add(new TimedEntry<TValue>(value, iteration, Current: false, weight));"
-replace = "list.Add(new TimedEntry<TValue>(value, iteration, Current: true, weight));"
+find    = "out _).Add(new TimedEntry<TValue>(value, iteration, Current: false, weight));"
+replace = "out _).Add(new TimedEntry<TValue>(value, iteration, Current: true, weight));"
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitSnapshotTests"
 expect  = "killed"
 

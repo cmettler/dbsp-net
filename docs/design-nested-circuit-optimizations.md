@@ -96,6 +96,33 @@ Not done: the traces of a join still hold all columns of its sides, not only tho
 
 A loop has fewer operators than before, so a checkpoint of one from before is refused, by its fingerprint.
 
+**A relation that is a set, written with GROUP BY** (2026-12-27). Logicanet writes every `distinct` relation as a GROUP BY without
+aggregates, and that kept two tables: every derivation of every row in the group's trace, and the row given for each group. Such a
+GROUP BY is the DISTINCT of its keys and now compiles to one, in a loop and in the outer circuit, there also over typed rows. It keeps
+what a GROUP BY has over a DISTINCT: it exchanges nothing where its input is partitioned by some of its keys, and it takes a frontier
+through a function of a column (`date_trunc`).
+
+**N6, a first step: one update lies in the dictionary** (2026-12-27). Most keys of a loop's trace have one update, all of a distinct's as
+long as rows are only added. It stood in a list with an array of its own; now a key's entry in the dictionary holds it, and only a second
+update makes a list. `Fold` goes back to it when one is left.
+
+Both together, one worker (medians of the runs of one process each; "one" is the step for one changed edge):
+
+| program | first step | one | held |
+|---|---|---|---|
+| Logica's non-linear closure of a path, 200 nodes | 140 → 92 ms | 77 → 53 ms | 16 → 9 MB |
+| Logica's linear closure, 3,000 nodes | 208 → 126 ms | 0.21 → 0.24 ms | 34 → 14 MB |
+| Logica's linear closure of a path, 600 nodes | 46 → 18 ms | 0.88 → 0.79 ms | 11 → 4 MB |
+| the linear closure as `UNION`, of a path, 600 nodes | 187 → 155 ms | 67 → 63 ms | 55 → 46 MB |
+| shortest ways with `MIN`, 240 nodes | 46 → 45 ms | 0.43 → 0.48 ms | 7 → 7 MB |
+
+The last two have no such GROUP BY: only the update in place counts there. Outside a loop `SELECT a, b FROM t GROUP BY a, b` over
+200,000 rows in 20,851 groups takes 37 ms instead of 70 and holds 0.8 MB instead of 2.0 (as spines 44 instead of 110 ms, 0.4 instead of
+2.9 MB), which is what `SELECT DISTINCT a, b` takes.
+
+A query with such a GROUP BY and a loop that has one have other operators than before, so a checkpoint of one from before is refused, by
+its fingerprint. The trace's new form is not part of a checkpoint.
+
 ## Candidates
 
 In the order in which they should be taken up.

@@ -235,7 +235,7 @@ incrementalises against it. All of them implement `ISnapshotable`.
 
 | Operator | Role |
 |---|---|
-| `DistinctOp` | set semantics (`DISTINCT`, `UNION`, `INTERSECT`) |
+| `DistinctOp` | set semantics (`DISTINCT`, `UNION`, `INTERSECT`, a `GROUP BY` without aggregates) |
 | `IncrementalAggregateOp` | grouped aggregates; an `IAggregator` per call; a lazy before+delta group view (`LazyMergeMultiset`) |
 | `LinearAggregateOp` | trace-free path for linear aggregates (SUM/COUNT/AVG) |
 | `IncrementalJoinOp` | inner join, `ΔL⋈R + L⋈ΔR + ΔL⋈ΔR`; unit key for CROSS / non-equi |

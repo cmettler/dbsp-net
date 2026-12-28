@@ -7871,3 +7871,81 @@ find    = '                if (j.AllowNullKeys)'
 replace = '                if (j.AllowNullKeys || indices.Length > 0)'
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests"
 expect  = "killed"
+
+# A GROUP BY without aggregates compiles to a DISTINCT of its keys, which holds each once: in the outer circuit, typed or not,
+[[mutant]]
+id      = "group-by-without-aggregates-keeps-its-rows"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = 'plan.Aggregates.Count == 0 && plan.GroupKeys.Count > 0;'
+replace = 'false;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.GroupByWithoutAggregatesTests"
+expect  = "killed"
+
+# typed,
+[[mutant]]
+id      = "group-by-without-aggregates-typed-keeps-its-rows"
+file    = "src/DbspNet.Sql/Compiler/TypedPlanCompiler.cs"
+find    = 'if (PlanToCircuit.KeepsOnlyItsKeys(plan) && '
+replace = 'if (false && '
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.GroupByWithoutAggregatesTests"
+expect  = "killed"
+
+# and in a loop.
+[[mutant]]
+id      = "group-by-without-aggregates-in-a-loop-keeps-its-rows"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = '''
+            if (KeepsOnlyItsKeys(plan))
+            {
+                return scope.Distinct('''
+replace = '''
+            if (KeepsOnlyItsKeys(plan) && plan.GroupKeys.Count > 99)
+            {
+                return scope.Distinct('''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.GroupByWithoutAggregatesTests"
+expect  = "killed"
+
+# The rows of a group meet on one worker,
+[[mutant]]
+id      = "group-by-without-aggregates-unexchanged"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = '                    ? builder.Exchange(keys, WholeRowPartition(groupKeySchema))'
+replace = '                    ? keys'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.GroupByWithoutAggregatesTests"
+expect  = "killed"
+
+# with a filter in front too,
+[[mutant]]
+id      = "group-by-without-aggregates-filtered-unexchanged"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = '                    : builder.ExchangeStep(keys, KeyStep(pre, keyRowOf), WholeRowPartition(groupKeySchema));'
+replace = '                    : builder.MapFilterRows(keys, KeyStep(pre, keyRowOf));'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.GroupByWithoutAggregatesTests"
+expect  = "killed"
+
+# and typed;
+[[mutant]]
+id      = "group-by-without-aggregates-typed-unexchanged"
+file    = "src/DbspNet.Sql/Compiler/TypedPlanCompiler.cs"
+find    = '                    keys = InvokeExchange(ctx.Builder, keyRowType, keys, BuildRowHashPartition(keyRowType));'
+replace = '                    _ = keyRowType;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.GroupByWithoutAggregatesTests"
+expect  = "killed"
+
+# its state is told apart by the keys the rows lie by when the number of workers changes,
+[[mutant]]
+id      = "group-by-without-aggregates-no-placement"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = 'ctx.SnapshotCodecs?.CreateZSetTraceCodec(groupKeySchema), gcFrontier, gcMonotoneKey, reshard));'
+replace = 'ctx.SnapshotCodecs?.CreateZSetTraceCodec(groupKeySchema), gcFrontier, gcMonotoneKey, null));'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.GroupByWithoutAggregatesTests"
+expect  = "killed"
+
+# and the frontier of a key lets its groups go.
+[[mutant]]
+id      = "group-by-without-aggregates-no-frontier"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = 'ctx.SnapshotCodecs?.CreateZSetTraceCodec(groupKeySchema), gcFrontier, gcMonotoneKey, reshard));'
+replace = 'ctx.SnapshotCodecs?.CreateZSetTraceCodec(groupKeySchema), null, null, reshard));'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.GroupByWithoutAggregatesTests"
+expect  = "killed"
