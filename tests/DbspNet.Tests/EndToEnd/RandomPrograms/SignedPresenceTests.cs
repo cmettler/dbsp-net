@@ -120,6 +120,23 @@ public sealed class SignedPresenceTests
         AssertStateForms(program);
     }
 
+    /// <summary>A group of a GROUP BY without aggregates is there while its rows' weights do not add up to 0, as with a COUNT(*)
+    /// beside it: a DISTINCT, which such a GROUP BY is otherwise, would drop one with less than 0.</summary>
+    [Fact]
+    public void GroupsWithoutAggregates_AreThoseOfACount()
+    {
+        const string plain = "SELECT k FROM a GROUP BY k", projected = "SELECT k FROM (SELECT k, COUNT(*) AS n FROM a GROUP BY k) AS p";
+        var program = new RandomProgram(TypeFamily.ByName("int"), 0, Signed: true,
+            [new ProgramView("plain", plain, plain), new ProgramView("projected", projected, projected)],
+            [
+                [new("a", [([5, 1, 7L, 0], -1), ([6, 1, 7L, 0], 1), ([6, 1, 8L, 0], -1), ([7, 1, 7L, 0], 1)])],
+                [new("a", [([5, 1, 7L, 0], 1), ([6, 1, 7L, 0], -1)])],
+            ]);
+        AssertOracle(program, ["(n5)x1 (n7)x1", "(n6)x1 (n7)x1"]);
+        AssertEngines(program);
+        AssertStateForms(program);
+    }
+
     /// <summary>Several presence aggregates in one GROUP BY (the trace-backed typed composite, not the
     /// linear one), and a global aggregate.</summary>
     [Theory]

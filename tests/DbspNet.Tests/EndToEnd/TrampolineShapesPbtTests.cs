@@ -233,9 +233,6 @@ public class TrampolineShapesPbtTests
         .Select(r => $"({string.Join(",", Enumerable.Range(0, r.Key.Count).Select(i => r.Key[i] is double and 0.0 ? "0" : r.Key[i] ?? "NULL"))})*{r.Value.Value}")
         .Order(StringComparer.Ordinal));
 
-    // Only a recursion that is no trampoline may keep a program on one worker (docs/design-trampoline.md, Workers).
-    private static void MayBeRefused(string sql) => Assert.Contains("WITH RECURSIVE", sql, StringComparison.Ordinal);
-
     // ---- A program over steps, in several ways ----
 
     private sealed class Running : IDisposable
@@ -246,10 +243,7 @@ public class TrampolineShapesPbtTests
 
         public Running(string sql, LogicalPlan plan, CompileOptions options, int workers)
         {
-            if (workers > 1 && !PlanToCircuit.TryCompileParallel(plan, workers, out _many, options: options))
-            {
-                MayBeRefused(sql);
-            }
+            Assert.True(workers == 1 || PlanToCircuit.TryCompileParallel(plan, workers, out _many, options: options), sql);
 
             _one = _many is null ? PlanToCircuit.Compile(plan, options: options) : null;
         }
@@ -402,10 +396,7 @@ public class TrampolineShapesPbtTests
         {
             string[] all = [.. TrampolineHarness.Tables, TrampolineShape.G, "CREATE VIEW v AS " + sql];
             var views = new HashSet<string>(["v"], StringComparer.Ordinal);
-            if (workers > 1 && !SqlProgram.TryCompileParallel(all, views, workers, out _many, ArrowSqlSnapshotCodecs.Instance, options))
-            {
-                MayBeRefused(sql);
-            }
+            Assert.True(workers == 1 || SqlProgram.TryCompileParallel(all, views, workers, out _many, ArrowSqlSnapshotCodecs.Instance, options), sql);
 
             _one = _many is null ? SqlProgram.Compile(all, views, ArrowSqlSnapshotCodecs.Instance, options) : null;
         }

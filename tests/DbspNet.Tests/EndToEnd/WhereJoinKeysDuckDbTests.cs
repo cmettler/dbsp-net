@@ -71,7 +71,7 @@ public class WhereJoinKeysDuckDbTests
     [Theory]
     [MemberData(nameof(Queries))]
     public void EveryStep_EqualsDuckDb(string name, string sql) =>
-        OuterJoinFiltersDuckDbTests.EveryStep(name, sql, SqlDialect.DuckDb, onWorkers: !sql.Contains("RECURSIVE", StringComparison.Ordinal));
+        OuterJoinFiltersDuckDbTests.EveryStep(name, sql, SqlDialect.DuckDb);
 
     /// <summary>A pair of types and values of each, as SQL: NULL, equal values written in two ways, neighbours.</summary>
     public static TheoryData<string, string, string[], string[]> Types => new()

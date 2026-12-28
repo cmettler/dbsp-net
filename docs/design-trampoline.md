@@ -127,8 +127,8 @@ like any import. If it does, each round needs its own: `PerRound` puts the round
 an outer value there, and the loops of all rounds are one. An inner trampoline is fed until it is empty within one tick of the
 outer one; its own round is a second column.
 
-A program whose branch has a recursion (not a trampoline) runs on one worker, as recursions do. The nested circuit does not run
-loops in loops, so there it is an error.
+On several workers a recursion in a branch (not a trampoline) runs on worker 0, as recursions do, and the trampoline on all. The
+nested circuit does not run loops in loops, so there it is an error.
 
 One difference from DuckDB. What a branch reads beside the rows in flight, a recursion say that starts from the outer row, is
 computed for every outer row; DuckDB computes it for those whose runs reach the branch. The results are the same. But if it does

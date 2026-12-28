@@ -189,6 +189,7 @@ internal sealed class QueryGenerator(Random r, TypeFamily f)
         21 => $"SELECT k, CASE WHEN {Pred()} THEN x WHEN {Pred()} THEN {XLit()} END AS c1, CASE WHEN {Pred()} THEN y ELSE {Pick(f.YLiterals)} END AS c2 FROM a",
         22 => $"SELECT k, COALESCE(x, {XLit()}) AS c, NULLIF(x, {XLit()}) AS n, x IS DISTINCT FROM {XLit()} AS dd, x IS NULL AS isn FROM a",
         23 => f.Orderable ? $"SELECT k, x FROM a WHERE x {Pick(">", "<=", "=")} (SELECT {Pick("MIN", "MAX")}(x) FROM b)" : null,
+        24 when r.Next(3) == 0 => $"SELECT k, x FROM {Pick("a", "b", "d")} GROUP BY k, x",
         24 => $"SELECT k, COUNT(*) AS c FROM a GROUP BY k HAVING {Pick("COUNT(x) > 1", "COUNT(DISTINCT y) >= 1", f.Orderable ? $"MAX(x) > {XLit()}" : "COUNT(*) > 1")}",
         25 => $"SELECT k, x FROM c {Pick("UNION ALL", "UNION", "EXCEPT")} SELECT k, x FROM d",
         26 => f.Orderable

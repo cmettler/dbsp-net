@@ -1182,8 +1182,8 @@ expect  = "killed"
 [[mutant]]
 id      = "shared-lookup-cte-optimized-twice"
 file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
-find    = "return cte.IsOptimized ? cte.Plan : OptimizeCteBody(cte.Plan);"
-replace = "return cte.IsOptimized && cte.Plan is ScanPlan ? cte.Plan : OptimizeCteBody(cte.Plan);"
+find    = "return cte.IsOptimized ? cte.Plan : PlanCse.Eliminate(Fixpoint(cte.Plan, cte.IsInLoop));"
+replace = "return cte.IsOptimized && cte.Plan is ScanPlan ? cte.Plan : PlanCse.Eliminate(Fixpoint(cte.Plan, cte.IsInLoop));"
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.ManyLookupsInARow"
 timeout = 120 # it takes twice as long with every lookup
 expect  = "killed"

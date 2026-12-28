@@ -107,6 +107,8 @@ internal sealed class NestedCircuitOperator : IOperator, ISnapshotable, IIntrosp
             export.Start();
         }
 
+        // An operator of the loop is one of the circuit's, to the hang watch: it is no hang that there are many, and each many times.
+        var progress = WorkerProgress.Current;
         var computed = 0;
         var next = _imports.Any(i => i.HasChange) ? 0 : NextScheduled();
         while (next < _rounds && next != int.MaxValue)
@@ -119,8 +121,6 @@ internal sealed class NestedCircuitOperator : IOperator, ISnapshotable, IIntrosp
                         : $"recursive query '{_name}' did not converge after {_maxIterations} iterations");
             }
 
-            // One of many iterations is no hang.
-            WorkerProgress.Current?.Moved();
             var iteration = next;
             foreach (var import in _imports)
             {
@@ -134,6 +134,7 @@ internal sealed class NestedCircuitOperator : IOperator, ISnapshotable, IIntrosp
 
             foreach (var op in _operators)
             {
+                progress?.Moved();
                 op.Step(iteration);
             }
 
@@ -159,11 +160,13 @@ internal sealed class NestedCircuitOperator : IOperator, ISnapshotable, IIntrosp
 
         foreach (var op in _operators)
         {
+            progress?.Moved();
             op.EndStep();
         }
 
         foreach (var export in _exports)
         {
+            progress?.Moved();
             export.Publish();
         }
 

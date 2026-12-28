@@ -191,7 +191,7 @@ internal static class PlanFingerprint
         {
             if (!_bodies.TryGetValue(relation, out var body))
             {
-                _bodies[relation] = body = PlanOptimizer.OptimizeCteBody(relation.Body);
+                _bodies[relation] = body = PlanOptimizer.OptimizeLoopBody(relation);
             }
 
             return body;

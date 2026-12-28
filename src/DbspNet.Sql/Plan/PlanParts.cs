@@ -54,7 +54,7 @@ internal static class PlanParts
                     {
                         pending.Push(
                             value is RecursiveRelation relation && property.Name == nameof(RecursiveRelation.Body)
-                                ? PlanOptimizer.OptimizeCteBody(relation.Body)
+                                ? PlanOptimizer.OptimizeLoopBody(relation)
                                 : property.GetValue(value));
                     }
 

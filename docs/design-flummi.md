@@ -145,7 +145,7 @@ every round, as in the last program, it loses least. It is not the round column 
   random steps of the tables they read. After every step the result is what DuckDB 2.0.1 gives for the program as a
   `WorkingTable` query. Each program runs in seven ways: as a trampoline (as it is; optimized with ticks of two rows and
   bursts of three rounds; without runs over spines; on the nested circuit; on three workers) and as mutual recursion.
-  Four more fork over a recursion, on one worker. Where it reads the sibling that forks it is a loop in a loop, which the
+  Four more fork over a recursion, which runs on worker 0. Where it reads the sibling that forks it is a loop in a loop, which the
   trampoline runs and the nested circuit, and so mutual recursion, does not.
 - `FlummiByDefinition`: all of the above are queries of this one compiler, and a mistake in it would be in all of them. So
   the last step's result of every program, the random ones too, is compared with an interpreter as well. It takes the

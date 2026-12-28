@@ -540,6 +540,53 @@ public class NestedCircuitTests
 
     // ---- the harness ----
 
+    /// <summary>To the hang watch a worker is further on with every operator of a loop, in every iteration, at the step's end and
+    /// with everything the loop hands out: else an iteration that takes long would be a hang.</summary>
+    [Fact]
+    public void EveryOperator_IsProgress()
+    {
+        InputHandle<ZSet<(int, int), Z64>>? input = null;
+        var seen = new List<(char Operator, int Version)>();
+        WorkerProgress? progress = null;
+        Func<(int, int), (int, int)> Seen(char op) => p =>
+        {
+            seen.Add((op, progress!.Version));
+            return p;
+        };
+
+        var circuit = RootCircuit.Build(b =>
+        {
+            var (h, edges) = b.ZSetInput<(int, int), Z64>();
+            input = h;
+            b.Output(b.Nested(s =>
+            {
+                var e = s.Import(edges);
+                var r = s.Variable<(int, int)>();
+                r.Define(s.Distinct(s.Plus(e, s.Join(r.Stream, e, p => p.Item2, x => x.Item1, Compose))));
+                return s.Export(s.Map(s.Map(r.Stream, Seen('a')), Seen('b')));
+            }));
+        });
+        progress = new WorkerProgress(circuit, 0);
+        input!.Push(ZSet.FromEntries(new[] { ((1, 2), Z64.One), ((2, 3), Z64.One), ((3, 4), Z64.One) }));
+        WorkerProgress.Current = progress;
+        try
+        {
+            circuit.Step();
+        }
+        finally
+        {
+            WorkerProgress.Current = null;
+        }
+
+        var versions = seen.Select(x => x.Version).ToList();
+        Assert.Equal(versions.Order(), versions);
+        Assert.True(seen.DistinctBy(x => x.Version).Count() > 4, "more than one iteration");
+        Assert.All(seen.GroupBy(x => x.Version), g => Assert.Single(g.Select(x => x.Operator).Distinct()));
+
+        // Behind the last operator's last step: the five operators' ends and what the loop hands out.
+        Assert.Equal(2 * (5 + 1), progress.Version - versions[^1]);
+    }
+
     private static void Check<T>(Program<T> program, Oracle<T> oracle)
         where T : notnull
     {

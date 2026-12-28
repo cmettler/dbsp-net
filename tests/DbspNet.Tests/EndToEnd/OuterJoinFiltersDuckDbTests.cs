@@ -90,10 +90,10 @@ public class OuterJoinFiltersDuckDbTests
 
     /// <summary>The check of both theories for a query over <c>a</c> and <c>b</c> under <paramref name="dialect"/>: after every
     /// step, every compile path and the batch oracle equal DuckDB's rows (also <see cref="DialectDefaultsDuckDbTests"/> and
-    /// <see cref="WhereJoinKeysDuckDbTests"/>, whose recursions run on one worker only).</summary>
-    internal static void EveryStep(string name, string sql, SqlDialect dialect, bool onWorkers = true)
+    /// <see cref="WhereJoinKeysDuckDbTests"/>).</summary>
+    internal static void EveryStep(string name, string sql, SqlDialect dialect)
     {
-        var paths = Enum.GetValues<CompilePath>().Where(p => onWorkers || p != CompilePath.ParallelProgram).ToList();
+        var paths = Enum.GetValues<CompilePath>();
         string[] program = [TableA, TableB, "CREATE VIEW v AS " + sql];
         var plan = SqlProgram.Resolve(program, new HashSet<string>(["v"]), dialect: dialect).Views.Single(v => v.ViewName == "v").Query;
 

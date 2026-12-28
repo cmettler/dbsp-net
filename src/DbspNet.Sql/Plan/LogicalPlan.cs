@@ -63,6 +63,10 @@ public sealed class CteRef
     /// instances, which optimizing it once more would make two.</summary>
     internal bool IsOptimized { get; set; }
 
+    /// <summary>Whether <see cref="Plan"/> reads the loop in whose body the CTE is written, so that it is computed in every
+    /// iteration (<see cref="Optimizer.PlanOptimizer.OptimizeLoopBody"/>).</summary>
+    internal bool IsInLoop { get; set; }
+
     /// <summary>
     /// What the query that declares the CTE sees outside itself, which the correlation references in
     /// <see cref="Plan"/> index; null for a query at the top. They are that query's as if the CTE were written in its
@@ -101,6 +105,9 @@ public sealed class RecursiveRelation
 
     /// <summary>The relation's next value, computed from the current values of the loop's relations.</summary>
     public LogicalPlan Body { get; internal set; }
+
+    /// <summary>The loop this is a relation of.</summary>
+    internal RecursiveLoop? Loop { get; set; }
 }
 
 /// <summary>
@@ -144,6 +151,10 @@ public sealed class RecursiveLoop
         Rounds = rounds;
         ErrorLimit = errorLimit;
         Trampoline = trampoline;
+        foreach (var relation in relations)
+        {
+            relation.Loop = this;
+        }
     }
 
     /// <summary>What makes the loop a trampoline (docs/design-trampoline.md), so that it can run as one; null for a

@@ -62,6 +62,9 @@ change" is a step with one changed edge:
 Programs that had their keys, `JOIN … ON`, cost what they did. The optimizer keeps the order of FROM, so tables that nothing
 links stay all pairs.
 
+The body is optimized like a query, but for one rule (2026-12-28): a conjunct that may raise is not moved below a join. There it
+would be evaluated for every row of a table, also for those the loop never reaches, whose error no result shows.
+
 **N4. A join with the filters and projections behind it** (2026-12-27). The body of a loop made a row of all columns for each pair,
 a set of those rows, and from it, operator by operator, the next set. Now the filters and projections behind an inner join are
 evaluated in the join, on the two rows as they lie, and what they give is looked up by its cells: a row is made only if the

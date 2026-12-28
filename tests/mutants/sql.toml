@@ -7839,7 +7839,7 @@ expect  = "killed"
 [[mutant]]
 id      = "sql-loop-body-as-resolved"
 file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
-find    = 'loop.Relations.Select(relation => DbspNet.Sql.Optimizer.PlanOptimizer.OptimizeCteBody(relation.Body)).ToList();'
+find    = 'loop.Relations.Select(relation => DbspNet.Sql.Optimizer.PlanOptimizer.OptimizeLoopBody(relation)).ToList();'
 replace = 'loop.Relations.Select(relation => relation.Body).ToList();'
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.WhereJoinKeyTests"
 expect  = "killed"
@@ -7871,7 +7871,7 @@ expect  = "killed"
 [[mutant]]
 id      = "sql-fingerprint-of-a-loop-as-resolved"
 file    = "src/DbspNet.Sql/Plan/PlanFingerprint.cs"
-find    = '_bodies[relation] = body = PlanOptimizer.OptimizeCteBody(relation.Body);'
+find    = '_bodies[relation] = body = PlanOptimizer.OptimizeLoopBody(relation);'
 replace = '_bodies[relation] = body = relation.Body;'
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.WhereJoinKeyTests"
 expect  = "killed"
@@ -7926,7 +7926,7 @@ expect  = "killed"
 [[mutant]]
 id      = "group-by-without-aggregates-keeps-its-rows"
 file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
-find    = 'plan.Aggregates.Count == 0 && plan.GroupKeys.Count > 0;'
+find    = 'plan.Aggregates.Count == 0 && plan.GroupKeys.Count > 0 && !SignedInputsMode.Enabled;'
 replace = 'false;'
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.GroupByWithoutAggregatesTests"
 expect  = "killed"
@@ -7998,6 +7998,78 @@ file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
 find    = 'ctx.SnapshotCodecs?.CreateZSetTraceCodec(groupKeySchema), gcFrontier, gcMonotoneKey, reshard));'
 replace = 'ctx.SnapshotCodecs?.CreateZSetTraceCodec(groupKeySchema), null, null, reshard));'
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.GroupByWithoutAggregatesTests"
+expect  = "killed"
+
+# A group whose rows' weights add up to less than nothing is there, which a DISTINCT would not say.
+[[mutant]]
+id      = "group-by-without-aggregates-distinct-when-signed"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = 'plan.GroupKeys.Count > 0 && !SignedInputsMode.Enabled;'
+replace = 'plan.GroupKeys.Count > 0;'
+tests   = "FullyQualifiedName~SignedPresenceTests"
+expect  = "killed"
+
+# In a loop a condition that may raise is asked of the pairs that meet, not of a table's every row,
+[[mutant]]
+id      = "loop-raising-condition-below-the-join"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = '(memo is LoopPass && MayRaise(c))'
+replace = '(memo is LoopPass && refs.Count < 0)'
+tests   = "FullyQualifiedName~ErrorsInALoopTests"
+expect  = "killed"
+
+# others still go below;
+[[mutant]]
+id      = "loop-no-condition-below-the-join"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = '(memo is LoopPass && MayRaise(c))'
+replace = 'memo is LoopPass'
+tests   = "FullyQualifiedName~ErrorsInALoopTests"
+expect  = "killed"
+
+# so in an ordinary CTE of a body that reads the loop.
+[[mutant]]
+id      = "loop-cte-not-marked"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = '                    scan.Cte.IsInLoop = true;'
+replace = '                    scan.Cte.IsInLoop = false;'
+tests   = "FullyQualifiedName~ErrorsInALoopTests"
+expect  = "killed"
+
+# To the hang watch every operator of a loop is progress,
+[[mutant]]
+id      = "loop-operator-is-no-progress"
+file    = "src/DbspNet.Core/Operators/Nested/NestedCircuitOperator.cs"
+find    = '''
+                progress?.Moved();
+                op.Step(iteration);'''
+replace = '''
+                op.Step(iteration);'''
+tests   = "FullyQualifiedName~NestedCircuitTests"
+expect  = "killed"
+
+# at the step's end too,
+[[mutant]]
+id      = "loop-end-is-no-progress"
+file    = "src/DbspNet.Core/Operators/Nested/NestedCircuitOperator.cs"
+find    = '''
+            progress?.Moved();
+            op.EndStep();'''
+replace = '''
+            op.EndStep();'''
+tests   = "FullyQualifiedName~NestedCircuitTests"
+expect  = "killed"
+
+# and so is what it hands out.
+[[mutant]]
+id      = "loop-export-is-no-progress"
+file    = "src/DbspNet.Core/Operators/Nested/NestedCircuitOperator.cs"
+find    = '''
+            progress?.Moved();
+            export.Publish();'''
+replace = '''
+            export.Publish();'''
+tests   = "FullyQualifiedName~NestedCircuitTests"
 expect  = "killed"
 
 # On several workers a loop runs on worker 0, with all rows of what it imports,

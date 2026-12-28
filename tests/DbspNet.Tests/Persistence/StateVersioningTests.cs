@@ -351,7 +351,7 @@ public sealed class StateVersioningTests : IDisposable
         const string Body = "SELECT g FROM (SELECT g, v + 1 AS w FROM a) i WHERE w > 1";
         var plan = Plan($"WITH c AS ({Body}) SELECT x.g FROM c x JOIN c y ON x.g = y.g");
         var body = SqlProgram.Resolve([.. Tables, "CREATE VIEW o AS " + Body], Out).Views[0].Query;
-        var written = PlanFingerprint.Describe(PlanOptimizer.OptimizeCteBody(body));
+        var written = PlanFingerprint.Describe(PlanOptimizer.OptimizeCteBody(new CteRef("c", body)));
         Assert.NotEqual(written, PlanFingerprint.Describe(body));
         Assert.Contains("cte(" + written, PlanFingerprint.Describe(plan), StringComparison.Ordinal);
     }

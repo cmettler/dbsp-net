@@ -1264,7 +1264,12 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
   conjuncts below it, so a cast there meets rows the join would drop and can raise
   where DbspNet, which keeps the filter above the join, returns rows:
   `a LEFT JOIN b ON a.k = b.k WHERE a.s <> b.t AND CAST(b.t AS INTEGER) > 0` raises
-  `Could not convert string 'bad' to INT32` in DuckDB for an unmatched `b` row (2026-12-21)), projection
+  `Could not convert string 'bad' to INT32` in DuckDB for an unmatched `b` row (2026-12-21).
+  An equality of a join without keys becomes its key wherever it stands in the WHERE, so a conjunct
+  before it no longer meets the pairs that are not equal: `FROM s, e WHERE 10 / (s.y - e.b) > 1 AND
+  s.x = e.a` does not raise for them, as with `JOIN … ON` it never did (2026-12-28). In the body of a
+  recursion a conjunct that may raise stays at the join, so that a row the loop does not reach raises
+  nothing), projection
   composition, and aggregate-input column pruning (inserts a narrowing
   <c>ProjectPlan</c> between <c>AggregatePlan</c> and its input when
   the input carries more columns than the aggregate references). Still

@@ -241,9 +241,9 @@ one: IN and EXISTS outside a top-level AND, NOT IN over nullable operands, an un
 
 The subquery side of the correlated join is exchanged even though its aggregate groups by the same
 keys. The aggregate skips its own exchange when its input is already partitioned on some of them, and
-then its groups are not where the key tuple hashes to (`c_elided` in the tests). Only a recursive CTE,
-a non-hashable key and the join types with no parallel form still force the serial program.
-A checkpoint written by the serial fallback records one worker and keeps running serially.
+then its groups are not where the key tuple hashes to (`c_elided` in the tests). Only a key of a type
+without a hash and a join type with no parallel form still force the serial program, and SQL has neither
+today (a recursion does not since 2026-12-28: its loop runs on worker 0). A checkpoint written by the serial fallback records one worker and keeps running serially.
 Tests: `ParallelOuterSemiJoinTests`, `ReshardBroadcastJoinTests`, `InputContractTests`.
 
 #### Measured (2026-12-24, M4 Pro 10P+4E, native macOS, Server GC, DATAS off)
@@ -618,7 +618,8 @@ from the view fails every case; keeping only a batch's last tick fails every inc
 and parallel). `DbspNetEngineTests` covers the server: W=4 runs a shardable program in parallel; an
 `EXCEPT` view falls back to serial and names itself; a snapshot directory forces serial. All three
 stay equal to a batch re-computation over three Delta batches. (`EXCEPT` shards since 2026-12-23, with
-scalar subqueries and constant relations; the fallback test uses a recursion now.)
+scalar subqueries and constant relations, and recursions since 2026-12-28. No SQL falls back any more, so
+no test of the server's does; the blockers are tested with a type made for it, `RecursiveCteTests`.)
 
 **For a newly-shardable construct:** nothing in the runner changes. It needs only what every view
 already gets from `TryCompileProgramParallel`: a view whose gathered delta and summed integral equal
@@ -634,10 +635,10 @@ through the runner.
 The walk that collects every blocker went on into a refused node's children: into a loop's bodies, whose scans
 of the loop's bindings lead back to the loop, round and round. The walk now keeps the verdict of each CTE and
 each loop it has walked (`CollectParallelBlockers`' `seen`): a CTE read in several places is walked once, a scan
-that leads back into a loop being walked adds nothing, and a loop is named once ("recursive CTE"), however many
+that leads back into a loop being walked adds nothing, and a loop's bodies are walked once, however many
 of its bindings are read. `CanCompileParallel`, which stops at the first blocker, gives the same answers.
-`MutuallyRecursiveTests.ParallelBlockers_NameEachLoopOnce` holds it for a loop of one binding, of two that read
-each other, and for `WITH RECURSIVE`.
+`MutuallyRecursiveTests.ParallelBlockers_WalkALoopOnce` holds it for a loop of one binding, of two that read
+each other, and for `WITH RECURSIVE`. (A loop was itself a blocker then; since 2026-12-28 it runs on worker 0.)
 
 ### 11.2 Nested values: LIST and STRUCT keys
 

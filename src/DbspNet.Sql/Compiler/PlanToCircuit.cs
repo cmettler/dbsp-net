@@ -5762,7 +5762,7 @@ public static partial class PlanToCircuit
 
         // The bodies as they compile, and those of the ordinary CTEs that read the loop: optimized, each once. An
         // iteration evaluates a body as a query over the relations' values, so what holds for a query holds for it.
-        var bodies = loop.Relations.Select(relation => DbspNet.Sql.Optimizer.PlanOptimizer.OptimizeCteBody(relation.Body)).ToList();
+        var bodies = loop.Relations.Select(relation => DbspNet.Sql.Optimizer.PlanOptimizer.OptimizeLoopBody(relation)).ToList();
         var ctes = new Dictionary<CteRef, LogicalPlan>(ReferenceEqualityComparer.Instance);
         if (ctx.SharedPlans is { } known)
         {
@@ -5903,6 +5903,19 @@ public static partial class PlanToCircuit
             };
             _memo[plan] = result;
             return result;
+        }
+
+        /// <summary>Marks the ordinary CTEs under <paramref name="body"/>, a body of the loop, that read it (<see cref="CteRef.IsInLoop"/>).</summary>
+        public void MarkCtes(LogicalPlan body)
+        {
+            Reads(body);
+            foreach (var (plan, reads) in _memo)
+            {
+                if (reads && plan is CteScanPlan scan && loop.IndexOf(scan.Cte) < 0)
+                {
+                    scan.Cte.IsInLoop = true;
+                }
+            }
         }
 
         private bool AnyChild(LogicalPlan plan)
@@ -7454,9 +7467,11 @@ public static partial class PlanToCircuit
     /// <summary>
     /// Whether <paramref name="plan"/> is a GROUP BY without aggregates. A group has a row while it has any, so what it gives are the
     /// distinct values of its keys. It compiles to a DISTINCT over them, which keeps each once; the aggregate keeps every row of a
-    /// group and the row it gave for it.
+    /// group and the row it gave for it. Not under <see cref="SignedInputsMode"/>: a group whose rows' weights add up to less than
+    /// nothing is there, and a value of a DISTINCT is not.
     /// </summary>
-    internal static bool KeepsOnlyItsKeys(AggregatePlan plan) => plan.Aggregates.Count == 0 && plan.GroupKeys.Count > 0;
+    internal static bool KeepsOnlyItsKeys(AggregatePlan plan) =>
+        plan.Aggregates.Count == 0 && plan.GroupKeys.Count > 0 && !SignedInputsMode.Enabled;
 
     /// <summary>
     /// The RANGE-frame order value of a NULL window key: the end of the value space the NULL rows

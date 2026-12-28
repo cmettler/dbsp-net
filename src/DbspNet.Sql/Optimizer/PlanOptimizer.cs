@@ -74,25 +74,35 @@ public static class PlanOptimizer
     }
 
     /// <summary>
-    /// <see cref="Optimize"/> for the body of a CTE or of a recursive loop's relation, which the
-    /// compiler optimizes on its own. It skips the CTE-inlining pass, whose reference counts would
+    /// <see cref="Optimize"/> for the body of <paramref name="cte"/>, which the
+    /// compiler optimizes on its own, once. It skips the CTE-inlining pass, whose reference counts would
     /// see only this body; the optimize of the plan the body belongs to has already inlined what it
     /// should.
     /// </summary>
-    internal static LogicalPlan OptimizeCteBody(LogicalPlan plan)
-    {
-        ArgumentNullException.ThrowIfNull(plan);
-        return PlanCse.Eliminate(Fixpoint(plan));
-    }
-
-    /// <summary>The body of <paramref name="cte"/> as it is compiled: optimized, once.</summary>
     internal static LogicalPlan OptimizeCteBody(CteRef cte)
     {
         ArgumentNullException.ThrowIfNull(cte);
-        return cte.IsOptimized ? cte.Plan : OptimizeCteBody(cte.Plan);
+        return cte.IsOptimized ? cte.Plan : PlanCse.Eliminate(Fixpoint(cte.Plan, cte.IsInLoop));
     }
 
-    private static LogicalPlan Fixpoint(LogicalPlan plan)
+    /// <summary>
+    /// The same for the body of a loop's relation. What a loop does not reach is not in its result, so there a conjunct that may
+    /// raise stays with the join, which asks it of the pairs that meet: below, it would be asked of every row of the other side,
+    /// as of a table's in an ordinary query. That holds for the ordinary CTEs that read the loop as well, which are marked here.
+    /// </summary>
+    internal static LogicalPlan OptimizeLoopBody(RecursiveRelation relation)
+    {
+        ArgumentNullException.ThrowIfNull(relation);
+        new Compiler.PlanToCircuit.LoopReads(relation.Loop!).MarkCtes(relation.Body);
+        return PlanCse.Eliminate(Fixpoint(relation.Body, inLoop: true));
+    }
+
+    // One pass over a body of a loop: PushFilterPastJoin asks for it.
+    private sealed class LoopPass() : Dictionary<LogicalPlan, LogicalPlan>(ReferenceEqualityComparer.Instance);
+
+    private static LogicalPlan Fixpoint(LogicalPlan plan) => Fixpoint(plan, inLoop: false);
+
+    private static LogicalPlan Fixpoint(LogicalPlan plan, bool inLoop)
     {
         // Apply rules iteratively to a fixed point. Most queries converge in
         // 1–3 iterations; the guard prevents any accidental infinite rewrite
@@ -102,7 +112,7 @@ public static class PlanOptimizer
         {
             // This pass's result for each node, by reference: a node with two parents is optimized
             // once and stays shared, instead of once per path to it (issue #129).
-            var memo = new Dictionary<LogicalPlan, LogicalPlan>(ReferenceEqualityComparer.Instance);
+            var memo = inLoop ? new LoopPass() : new Dictionary<LogicalPlan, LogicalPlan>(ReferenceEqualityComparer.Instance);
             var next = OptimizeNode(current, memo);
             if (ReferenceEquals(next, current))
             {
@@ -339,7 +349,7 @@ public static class PlanOptimizer
             // No refs (a constant) goes left with the left-only ones: either side would do, where it
             // takes conjuncts at all. What stays above keeps its written order, so a guard written first
             // still keeps a conjunct after it from rows it removes.
-            if (usesLeft && usesRight)
+            if ((usesLeft && usesRight) || (memo is LoopPass && MayRaise(c)))
             {
                 keepAbove.Add(c);
             }

@@ -394,15 +394,6 @@ public sealed class StepFaultInjectionTests : IDisposable
     {
         var c = Named(name);
         using var mode = Mode(c);
-        if (workers > 1)
-        {
-            using var probe = Parallel(c, workers);
-            if (probe is null)
-            {
-                return; // a serial-only program (recursion): the serial run covers it
-            }
-        }
-
         var oracle = await OracleAsync(c);
         IReadOnlyList<(int In, int Op, string Kind, StepFaultPoint Point)> targets;
         await using (var shape = await Driver.CreateAsync(c, workers, "none"))

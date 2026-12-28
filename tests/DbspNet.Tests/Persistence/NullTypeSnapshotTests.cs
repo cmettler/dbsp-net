@@ -45,11 +45,7 @@ public sealed class NullTypeSnapshotTests
         {
             all.Add(q, false, 1);
             all.Add(q, true, 1);
-            if (q != "recursion")
-            {
-                // A recursion runs on one worker.
-                all.Add(q, true, 3);
-            }
+            all.Add(q, true, 3);
         }
 
         return all;
