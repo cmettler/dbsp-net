@@ -8094,8 +8094,10 @@ expect  = "killed"
 [[mutant]]
 id      = "parallel-loop-rows-resharded-by-hash"
 file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
-find    = '_files[codec] = name => new ZSetReshardFile(name, ReshardPlacement.OnWorker0, stored);'
-replace = '_files[codec] = name => new ZSetReshardFile(name, ReshardPlacement.WholeRow(schema.Concat(new Schema([NestedSqlCodecs.IterationColumn]))), stored);'
+find    = '''var codec = read(NestedSqlCodecs.Keys(codecs, keySchema, out var stored));
+            _files[codec] = name => new IndexedReshardFile(name, ReshardPlacement.OnWorker0, stored);'''
+replace = '''var codec = read(NestedSqlCodecs.Keys(codecs, keySchema, out var stored));
+            _files[codec] = name => new IndexedReshardFile(name, ReshardPlacement.WholeRow(keySchema), stored);'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursionOnSeveralWorkersTests"
 expect  = "killed"
 
@@ -8103,7 +8105,9 @@ expect  = "killed"
 [[mutant]]
 id      = "parallel-loop-groups-resharded-by-hash"
 file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
-find    = '_files[codec] = name => new IndexedReshardFile(name, ReshardPlacement.OnWorker0, stored);'
-replace = '_files[codec] = name => new IndexedReshardFile(name, ReshardPlacement.WholeRow(keySchema), stored);'
+find    = '''codec = NestedSqlCodecs.Keyed(codecs, keySchema, rowSchema, out var stored);
+                _files[codec] = name => new IndexedReshardFile(name, ReshardPlacement.OnWorker0, stored);'''
+replace = '''codec = NestedSqlCodecs.Keyed(codecs, keySchema, rowSchema, out var stored);
+                _files[codec] = name => new IndexedReshardFile(name, ReshardPlacement.WholeRow(keySchema), stored);'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursionOnSeveralWorkersTests"
 expect  = "killed"

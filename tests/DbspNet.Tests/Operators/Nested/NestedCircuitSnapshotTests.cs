@@ -44,8 +44,8 @@ public class NestedCircuitSnapshotTests
             {
                 var edges = s.Import(e);
                 var r = s.Variable<(int, int)>();
-                var step = s.Join(r.Stream, edges, p => p.Item2, x => x.Item1, Compose, Pairs, Pairs);
-                r.Define(s.Distinct(s.Plus(edges, step), Pairs));
+                var step = s.Join(r.Stream, edges, p => p.Item2, x => x.Item1, Compose, IntToPair, IntToPair);
+                r.Define(s.Distinct(s.Plus(edges, step), PairKeys));
                 return s.Export(r.Stream);
             }),
             Tuple);
@@ -59,8 +59,8 @@ public class NestedCircuitSnapshotTests
                 var odd = s.Variable<(int, int)>();
                 var even = s.Variable<(int, int)>();
                 odd.Define(s.Distinct(
-                    s.Plus(edges, s.Join(even.Stream, edges, p => p.Item2, x => x.Item1, Compose, Pairs, Pairs)), Pairs));
-                even.Define(s.Distinct(s.Join(odd.Stream, edges, p => p.Item2, x => x.Item1, Compose, Pairs, Pairs), Pairs));
+                    s.Plus(edges, s.Join(even.Stream, edges, p => p.Item2, x => x.Item1, Compose, IntToPair, IntToPair)), PairKeys));
+                even.Define(s.Distinct(s.Join(odd.Stream, edges, p => p.Item2, x => x.Item1, Compose, IntToPair, IntToPair), PairKeys));
                 return s.Export(s.Plus(
                     s.Map(odd.Stream, p => (1, p.Item1, p.Item2)), s.Map(even.Stream, p => (0, p.Item1, p.Item2))));
             }),
@@ -74,7 +74,7 @@ public class NestedCircuitSnapshotTests
                 var edges = s.Import(e);
                 var start = s.Map(s.Import(sources), p => (p.Item1, 0));
                 var dist = s.Variable<(int, int)>();
-                var step = s.Join(dist.Stream, edges, d => d.Item1, x => x.Item1, (d, x) => (x.Item2, d.Item2 + Length(x)), Pairs, Pairs);
+                var step = s.Join(dist.Stream, edges, d => d.Item1, x => x.Item1, (d, x) => (x.Item2, d.Item2 + Length(x)), IntToPair, IntToPair);
                 dist.Define(s.Aggregate(
                     s.Plus(start, step), r => r.Item1, r => r.Item2, MinMaxAggregator<int>.Min(), (n, m) => (n, m),
                     IntToInt, IntToPair));
@@ -90,9 +90,9 @@ public class NestedCircuitSnapshotTests
                 var edges = s.Import(e);
                 var second = s.Import(startsAndBlocks);
                 var reach = s.Variable<int>();
-                var next = s.Join(reach.Stream, edges, n => n, x => x.Item1, (_, x) => x.Item2, Ints, Pairs);
-                var allowed = s.AntiJoin(next, s.Map(second, p => p.Item2), n => n, n => n, Ints, Ints);
-                reach.Define(s.Distinct(s.Plus(s.Map(second, p => p.Item1), allowed), Ints));
+                var next = s.Join(reach.Stream, edges, n => n, x => x.Item1, (_, x) => x.Item2, IntToInt, IntToPair);
+                var allowed = s.AntiJoin(next, s.Map(second, p => p.Item2), n => n, n => n, IntToInt, IntKeys);
+                reach.Define(s.Distinct(s.Plus(s.Map(second, p => p.Item1), allowed), IntKeys));
                 return s.Export(reach.Stream);
             }),
             Tuple);
@@ -106,7 +106,7 @@ public class NestedCircuitSnapshotTests
                     var moves = s.Import(e);
                     var win = s.Variable<int>();
                     var definition = s.Distinct(
-                        s.Map(s.AntiJoin(moves, win.Stream, m => m.Item2, w => w, Pairs, Ints), m => m.Item1), Ints);
+                        s.Map(s.AntiJoin(moves, win.Stream, m => m.Item2, w => w, IntToPair, IntKeys), m => m.Item1), IntKeys);
                     win.Define(definition);
                     return s.Export(definition);
                 },
@@ -122,7 +122,7 @@ public class NestedCircuitSnapshotTests
                     var edges = s.Import(e);
                     var seed = s.Map(s.Import(seeds), p => (p.Item1, 1L));
                     var score = s.Variable<(int, long)>();
-                    var spread = s.Join(score.Stream, edges, v => v.Item1, x => x.Item1, (v, x) => (x.Item2, v.Item2), IntLongs, Pairs);
+                    var spread = s.Join(score.Stream, edges, v => v.Item1, x => x.Item1, (v, x) => (x.Item2, v.Item2), IntToIntLong, IntToPair);
                     var definition = s.Aggregate(
                         s.Plus(seed, spread), r => r.Item1, r => r.Item2, new SumAggregator<long>(), (n, sum) => (n, sum),
                         IntToLong, IntToIntLong);
@@ -155,13 +155,14 @@ public class NestedCircuitSnapshotTests
     [Fact]
     public void SqlRowsThroughArrow_LinearClosure_RestoredThenStepped_EqualsUninterrupted()
     {
-        var rows = NestedSqlCodecs.Rows(ArrowSqlSnapshotCodecs.Instance, EdgeSchema, out _);
+        var side = NestedSqlCodecs.Keyed(ArrowSqlSnapshotCodecs.Instance, NodeSchema, EdgeSchema, out _);
+        var rows = NestedSqlCodecs.Keys(ArrowSqlSnapshotCodecs.Instance, EdgeSchema, out _);
         Check<StructuralRow, StructuralRow>(
             (b, e, _) => b.Nested(s =>
             {
                 var edges = s.Import(e);
                 var r = s.Variable<StructuralRow>();
-                var step = s.Join(r.Stream, edges, p => (int)p[1]!, x => (int)x[0]!, (p, x) => new StructuralRow(p[0], x[1]), rows, rows);
+                var step = s.Join(r.Stream, edges, p => new StructuralRow(p[1]), x => new StructuralRow(x[0]), (p, x) => new StructuralRow(p[0], x[1]), side, side);
                 r.Define(s.Distinct(s.Plus(edges, step), rows));
                 return s.Export(r.Stream);
             }),
@@ -172,9 +173,8 @@ public class NestedCircuitSnapshotTests
     [Fact]
     public void SqlRowsThroughArrow_ShortestPathsWithMin_RestoredThenStepped_EqualsUninterrupted()
     {
-        var distances = NestedSqlCodecs.Rows(ArrowSqlSnapshotCodecs.Instance, DistanceSchema, out _);
-        var edgeRows = NestedSqlCodecs.Rows(ArrowSqlSnapshotCodecs.Instance, EdgeSchema, out _);
-        var groups = NestedSqlCodecs.Keyed(ArrowSqlSnapshotCodecs.Instance, NodeSchema, DistanceSchema, out _);
+        var distances = NestedSqlCodecs.Keyed(ArrowSqlSnapshotCodecs.Instance, NodeSchema, DistanceSchema, out _);
+        var edgeRows = NestedSqlCodecs.Keyed(ArrowSqlSnapshotCodecs.Instance, NodeSchema, EdgeSchema, out _);
         Check<StructuralRow, StructuralRow>(
             (b, e, sources) => b.Nested(s =>
             {
@@ -182,12 +182,12 @@ public class NestedCircuitSnapshotTests
                 var start = s.Map(s.Import(sources), p => new StructuralRow(p[0], 0));
                 var dist = s.Variable<StructuralRow>();
                 var step = s.Join(
-                    dist.Stream, edges, d => (int)d[0]!, x => (int)x[0]!,
+                    dist.Stream, edges, d => new StructuralRow(d[0]), x => new StructuralRow(x[0]),
                     (d, x) => new StructuralRow(x[1], (int)d[1]! + Length(((int)x[0]!, (int)x[1]!))),
                     distances, edgeRows);
                 dist.Define(s.Aggregate(
                     s.Plus(start, step), r => new StructuralRow(r[0]), r => r, new MinOfSecond(),
-                    (k, m) => new StructuralRow(k[0], m), groups, groups));
+                    (k, m) => new StructuralRow(k[0], m), distances, distances));
                 return s.Export(dist.Stream);
             }),
             Row,
@@ -210,9 +210,9 @@ public class NestedCircuitSnapshotTests
                     var edges = s.Import(e);
                     var r = s.Variable<(int, int)>();
                     var reach = change == "operator more" ? s.Filter(r.Stream, p => p.Item1 != p.Item2) : r.Stream;
-                    var step = s.Join(reach, edges, p => p.Item2, x => x.Item1, Compose, Pairs, Pairs);
+                    var step = s.Join(reach, edges, p => p.Item2, x => x.Item1, Compose, IntToPair, IntToPair);
                     var all = change == "other kind" ? s.Map(step, p => p) : s.Plus(edges, step);
-                    r.Define(s.Distinct(all, Pairs));
+                    r.Define(s.Distinct(all, PairKeys));
                     return s.Export(r.Stream);
                 },
                 change == "rounds" ? new NestedLoopOptions { Rounds = 5 } : NestedLoopOptions.Default));
@@ -238,7 +238,7 @@ public class NestedCircuitSnapshotTests
             {
                 var edges = s.Import(e);
                 var r = s.Variable<(int, int)>();
-                var step = s.Join(r.Stream, edges, p => p.Item2, x => x.Item1, Compose, Pairs, Pairs);
+                var step = s.Join(r.Stream, edges, p => p.Item2, x => x.Item1, Compose, IntToPair, IntToPair);
                 r.Define(s.Distinct(s.Plus(edges, step)));
                 return s.Export(r.Stream);
             }));
@@ -390,52 +390,48 @@ public class NestedCircuitSnapshotTests
         }
     }
 
-    // ---- a plain binary codec for tuple rows ----
+    // ---- a plain binary codec for tuples ----
 
-    private static readonly BinaryRows<(int, int)> Pairs = new BinaryRows<(int, int)>(
-        "pairs", (w, p) => { w.Write(p.Item1); w.Write(p.Item2); }, r => (r.ReadInt32(), r.ReadInt32()));
+    private static readonly BinaryForm<int> Ints = new("int", (w, n) => w.Write(n), r => r.ReadInt32());
 
-    private static readonly BinaryRows<int> Ints = new BinaryRows<int>("ints", (w, n) => w.Write(n), r => r.ReadInt32());
+    private static readonly BinaryForm<(int, int)> Pairs = new(
+        "pair", (w, p) => { w.Write(p.Item1); w.Write(p.Item2); }, r => (r.ReadInt32(), r.ReadInt32()));
 
-    private static readonly BinaryRows<(int, long)> IntLongs = new BinaryRows<(int, long)>(
-        "int-longs", (w, p) => { w.Write(p.Item1); w.Write(p.Item2); }, r => (r.ReadInt32(), r.ReadInt64()));
+    private static readonly BinaryForm<NoValue> Nothing = new("nothing", (_, _) => { }, _ => default);
 
-    private static readonly INestedKeyedCodec<int, int> IntToInt = Keyed(Ints);
+    private static readonly INestedKeyedCodec<int, NoValue> IntKeys = new Binary<int, NoValue>(Ints, Nothing);
 
-    private static readonly INestedKeyedCodec<int, (int, int)> IntToPair = Keyed(Pairs);
+    private static readonly INestedKeyedCodec<(int, int), NoValue> PairKeys = new Binary<(int, int), NoValue>(Pairs, Nothing);
+
+    private static readonly INestedKeyedCodec<int, int> IntToInt = new Binary<int, int>(Ints, Ints);
+
+    private static readonly INestedKeyedCodec<int, (int, int)> IntToPair = new Binary<int, (int, int)>(Ints, Pairs);
 
     private static readonly INestedKeyedCodec<int, long> IntToLong =
-        Keyed(new BinaryRows<long>("longs", (w, n) => w.Write(n), r => r.ReadInt64()));
+        new Binary<int, long>(Ints, new("long", (w, n) => w.Write(n), r => r.ReadInt64()));
 
-    private static readonly INestedKeyedCodec<int, (int, long)> IntToIntLong = Keyed(IntLongs);
+    private static readonly INestedKeyedCodec<int, (int, long)> IntToIntLong = new Binary<int, (int, long)>(
+        Ints, new("int-long", (w, p) => { w.Write(p.Item1); w.Write(p.Item2); }, r => (r.ReadInt32(), r.ReadInt64())));
 
-    /// <summary>Keyed entries stored as rows (key, value) of a row codec.</summary>
-    private static BinaryKeyed<TValue> Keyed<TValue>(BinaryRows<TValue> values)
-        where TValue : notnull =>
-        new BinaryKeyed<TValue>(new BinaryRows<(int, TValue)>(
-            "int-" + values.SchemaFingerprint,
-            (w, e) => { w.Write(e.Item1); values.Write(w, e.Item2); },
-            r => (r.ReadInt32(), values.Read(r))));
+    private sealed record BinaryForm<T>(string Name, Action<BinaryWriter, T> Write, Func<BinaryReader, T> Read);
 
-    private sealed class BinaryRows<T>(string name, Action<BinaryWriter, T> write, Func<BinaryReader, T> read) : INestedRowCodec<T>
-        where T : notnull
+    private sealed class Binary<TKey, TValue>(BinaryForm<TKey> keys, BinaryForm<TValue> values) : INestedKeyedCodec<TKey, TValue>
+        where TKey : notnull
+        where TValue : notnull
     {
-        public Action<BinaryWriter, T> Write => write;
-
-        public Func<BinaryReader, T> Read => read;
-
-        public string SchemaFingerprint => name;
+        public string SchemaFingerprint => $"{keys.Name}-{values.Name}";
 
         public async ValueTask SaveAsync(
-            ISnapshotWriter writer, string fileName, IReadOnlyList<NestedTimedRow<T>> rows, CancellationToken cancellationToken = default)
+            ISnapshotWriter writer, string fileName, IReadOnlyList<NestedTimedEntry<TKey, TValue>> entries, CancellationToken cancellationToken = default)
         {
             using var buffer = new MemoryStream();
             using (var w = new BinaryWriter(buffer, Encoding.UTF8, leaveOpen: true))
             {
-                w.Write(rows.Count);
-                foreach (var (row, iteration, weight) in rows)
+                w.Write(entries.Count);
+                foreach (var (key, value, iteration, weight) in entries)
                 {
-                    write(w, row);
+                    keys.Write(w, key);
+                    values.Write(w, value);
                     w.Write(iteration);
                     w.Write(weight.Value);
                 }
@@ -446,41 +442,20 @@ public class NestedCircuitSnapshotTests
             await file.FlushAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        public async ValueTask<IReadOnlyList<NestedTimedRow<T>>> LoadAsync(
+        public async ValueTask<IReadOnlyList<NestedTimedEntry<TKey, TValue>>> LoadAsync(
             ISnapshotReader reader, string fileName, CancellationToken cancellationToken = default)
         {
             await using var file = await reader.OpenReadAsync(fileName, cancellationToken).ConfigureAwait(false);
             var length = await file.GetLengthAsync(cancellationToken).ConfigureAwait(false);
             using var owner = await file.ReadAsync(new Core.IO.FileRange(0, length), cancellationToken).ConfigureAwait(false);
             using var r = new BinaryReader(new MemoryStream(owner.Memory[..(int)length].ToArray()));
-            var count = r.ReadInt32();
-            var rows = new List<NestedTimedRow<T>>(count);
-            for (var i = 0; i < count; i++)
+            var entries = new List<NestedTimedEntry<TKey, TValue>>();
+            for (var left = r.ReadInt32(); left > 0; left--)
             {
-                var row = read(r);
-                var iteration = r.ReadInt32();
-                rows.Add(new NestedTimedRow<T>(row, iteration, new Z64(r.ReadInt64())));
+                entries.Add(new(keys.Read(r), values.Read(r), r.ReadInt32(), new Z64(r.ReadInt64())));
             }
 
-            return rows;
-        }
-    }
-
-    private sealed class BinaryKeyed<TValue>(BinaryRows<(int, TValue)> rows) : INestedKeyedCodec<int, TValue>
-        where TValue : notnull
-    {
-        public string SchemaFingerprint => rows.SchemaFingerprint;
-
-        public ValueTask SaveAsync(
-            ISnapshotWriter writer, string fileName, IReadOnlyList<NestedTimedEntry<int, TValue>> entries, CancellationToken cancellationToken = default) =>
-            rows.SaveAsync(
-                writer, fileName, [.. entries.Select(e => new NestedTimedRow<(int, TValue)>((e.Key, e.Value), e.Iteration, e.Weight))], cancellationToken);
-
-        public async ValueTask<IReadOnlyList<NestedTimedEntry<int, TValue>>> LoadAsync(
-            ISnapshotReader reader, string fileName, CancellationToken cancellationToken = default)
-        {
-            var loaded = await rows.LoadAsync(reader, fileName, cancellationToken).ConfigureAwait(false);
-            return [.. loaded.Select(e => new NestedTimedEntry<int, TValue>(e.Row.Item1, e.Row.Item2, e.Iteration, e.Weight))];
+            return entries;
         }
     }
 }

@@ -4,6 +4,7 @@ using DbspNet.Core.Algebra;
 using DbspNet.Core.Circuit;
 using DbspNet.Core.Collections;
 using DbspNet.Core.Operators.Nested;
+using DbspNet.Core.Operators.Stateful.Blocks;
 using DbspNet.Persistence;
 using DbspNet.Persistence.IO;
 using DbspNet.Sql.Compiler;
@@ -16,13 +17,13 @@ namespace DbspNet.Tests.Sql;
 /// </summary>
 public class RecursionOnSeveralWorkersTests
 {
-    private static readonly string[] Tables =
+    internal static readonly string[] Tables =
     [
         "CREATE TABLE e (a INT NOT NULL, b INT NOT NULL, w INT)",
         "CREATE TABLE n (a INT NOT NULL, g VARCHAR)",
     ];
 
-    private static readonly Dictionary<string, string[]> Programs = new(StringComparer.Ordinal)
+    internal static readonly Dictionary<string, string[]> Programs = new(StringComparer.Ordinal)
     {
         ["reach"] = ["CREATE VIEW v AS WITH RECURSIVE r AS (SELECT a, b FROM e UNION SELECT r.a, e.b FROM r JOIN e ON r.b = e.a) SELECT a, b FROM r"],
 
@@ -106,6 +107,15 @@ public class RecursionOnSeveralWorkersTests
         .Where(e => e.Value.Value != 0)
         .Select(e => string.Join("|", Enumerable.Range(0, width).Select(i => FormattableString.Invariant($"{e.Key[i] ?? "NULL"}"))) + "#" + e.Value.Value)
         .Order(StringComparer.Ordinal));
+
+    /// <summary>As below, the loop's traces in blocks: they are saved and placed on another number of workers as they are.</summary>
+    [Theory]
+    [MemberData(nameof(Shapes))]
+    public async Task InBlocks_ItsRowsAreThoseOfOneWorker(string program, int from, int to)
+    {
+        using var loops = TraceBlocksMode.UseLoops(0);
+        await ItsRowsAreThoseOfOneWorker(program, from, to);
+    }
 
     [Theory]
     [MemberData(nameof(Shapes))]

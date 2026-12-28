@@ -6055,7 +6055,7 @@ public static partial class PlanToCircuit
                 }
 
                 case DistinctPlan d:
-                    return scope.Distinct(Compile(d.Input), RowCodec(d.Schema));
+                    return scope.Distinct(Compile(d.Input), KeyStorage(d.Schema));
 
                 case JoinPlan j:
                     return OuterJoin(j);
@@ -6180,20 +6180,22 @@ public static partial class PlanToCircuit
             var (leftIndices, rightIndices) = ExtractEquiKeyIndices(j);
             var codec = Codec;
             LinearStage[] steps = j.Residual is { } residual ? [FilterStage(residual), .. then] : [.. then];
+            var leftKeySchema = j.Left.Schema.SubsetByIndex(leftIndices);
+            var rightKeySchema = j.Right.Schema.SubsetByIndex(rightIndices);
 
             // A row with a NULL in its key matches nothing, unless a NULL is a key like any other.
             return scope.Join(
                 Compile(j.Left),
                 Compile(j.Right),
-                KeyOrNone(j.Left.Schema, leftIndices),
-                KeyOrNone(j.Right.Schema, rightIndices),
+                KeyOrNone(leftKeySchema, leftIndices),
+                KeyOrNone(rightKeySchema, rightIndices),
                 PairOf(j, steps, codec),
-                RowCodec(j.Left.Schema),
-                RowCodec(j.Right.Schema));
+                JoinStorage(leftKeySchema, j.Left.Schema),
+                JoinStorage(rightKeySchema, j.Right.Schema));
 
-            Func<StructuralRow, StructuralRow?> KeyOrNone(Schema schema, int[] indices)
+            Func<StructuralRow, StructuralRow?> KeyOrNone(Schema keySchema, int[] indices)
             {
-                var key = KeyOf(codec, schema.SubsetByIndex(indices), indices);
+                var key = KeyOf(codec, keySchema, indices);
                 if (j.AllowNullKeys)
                 {
                     return key;
@@ -6305,8 +6307,8 @@ public static partial class PlanToCircuit
             var codec = Codec;
             var width = sideSchema.Count;
             var present = scope.Plus(
-                scope.Distinct(matched, RowCodec(matchedSchema)),
-                scope.Distinct(scope.Negate(matched), RowCodec(matchedSchema)));
+                scope.Distinct(matched, KeyStorage(matchedSchema)),
+                scope.Distinct(scope.Negate(matched), KeyStorage(matchedSchema)));
             var projected = scope.Map(present, row =>
             {
                 var vs = new object?[width];
@@ -6317,7 +6319,8 @@ public static partial class PlanToCircuit
 
                 return codec.AdoptRow(sideSchema, vs);
             });
-            return scope.AntiJoin(side, projected, static row => row, static row => row, RowCodec(sideSchema), RowCodec(sideSchema));
+            return scope.AntiJoin(
+                side, projected, static row => row, static row => row, OwnKeyStorage(sideSchema), KeyStorage(sideSchema), OwnKeyStorage(sideSchema));
         }
 
         /// <summary>
@@ -6335,8 +6338,10 @@ public static partial class PlanToCircuit
             Schema innerSchema,
             Schema keySchema)
         {
-            var matched = scope.Join(outer, inner, outerKey, innerKey, combine, RowCodec(outerSchema), RowCodec(innerSchema));
-            var unmatched = scope.AntiJoin(outer, inner, outerKey, innerKey, RowCodec(outerSchema), RowCodec(keySchema));
+            var matched = scope.Join(
+                outer, inner, outerKey, innerKey, combine, JoinStorage(keySchema, outerSchema), JoinStorage(keySchema, innerSchema));
+            var unmatched = scope.AntiJoin(
+                outer, inner, outerKey, innerKey, JoinStorage(keySchema, outerSchema), KeyStorage(keySchema), OwnKeyStorage(keySchema));
             return scope.Plus(matched, scope.Map(unmatched, pad));
         }
 
@@ -6405,7 +6410,7 @@ public static partial class PlanToCircuit
 
             if (KeepsOnlyItsKeys(plan))
             {
-                return scope.Distinct(scope.Map(input, KeyRowOf), RowCodec(groupKeySchema));
+                return scope.Distinct(scope.Map(input, KeyRowOf), KeyStorage(groupKeySchema));
             }
 
             var outputSchema = new Schema([.. groupKeySchema.Columns, .. aggOnlySchema.Columns]);
@@ -6415,8 +6420,8 @@ public static partial class PlanToCircuit
                 static row => row,
                 composite,
                 Flatten,
-                KeyedCodec(groupKeySchema, plan.Input.Schema),
-                KeyedCodec(groupKeySchema, outputSchema));
+                GroupStorage(groupKeySchema, plan.Input.Schema),
+                GroupStorage(groupKeySchema, outputSchema));
 
             if (groupCount > 0 || aggCount == 0)
             {
@@ -6468,7 +6473,7 @@ public static partial class PlanToCircuit
 
                     return codec.AdoptRow(keySchema, vs);
                 }),
-                RowCodec(keySchema));
+                KeyStorage(keySchema));
 
             StructuralRow ProbeKeyOf(StructuralRow row)
             {
@@ -6488,8 +6493,8 @@ public static partial class PlanToCircuit
                 ProbeKeyOf,
                 static key => key,
                 static (outerRow, _) => outerRow,
-                RowCodec(plan.Input.Schema),
-                RowCodec(keySchema));
+                JoinStorage(keySchema, plan.Input.Schema),
+                OwnKeyStorage(keySchema));
 
             return plan.IsAnti ? scope.Minus(outer, matched) : matched;
         }
@@ -6569,27 +6574,48 @@ public static partial class PlanToCircuit
         public ReshardFile[] Files(NestedCircuitOperator built) =>
             ctx.Workers > 1 && ctx.SnapshotCodecs is not null ? [.. built.Files.Select(file => _files[file.Codec](file.Name))] : [];
 
-        private INestedKeyedCodec<StructuralRow, StructuralRow>? KeyedCodec(Schema keySchema, Schema valueSchema)
+        // Whether a trace may move to blocks once it is large: as the outer operator of its kind may use them.
+        private bool Blocks(bool ofItsKind) => ofItsKind && ctx.Options.TraceFamily != TraceFamily.Spine;
+
+        /// <summary>For a join's side: rows under the join's key.</summary>
+        private TimedTraceStorage<StructuralRow, StructuralRow> JoinStorage(Schema keySchema, Schema rowSchema) =>
+            RowStorage(keySchema, rowSchema, Blocks(TraceBlocksMode.Join));
+
+        /// <summary>For an aggregate's input or output: rows under the group's key.</summary>
+        private TimedTraceStorage<StructuralRow, StructuralRow> GroupStorage(Schema keySchema, Schema rowSchema) =>
+            RowStorage(keySchema, rowSchema, Blocks(TraceBlocksMode.Aggregate));
+
+        private TimedTraceStorage<StructuralRow, StructuralRow> RowStorage(Schema keySchema, Schema rowSchema, bool blocks)
         {
-            if (ctx.SnapshotCodecs is not { } codecs)
+            INestedKeyedCodec<StructuralRow, StructuralRow>? codec = null;
+            if (ctx.SnapshotCodecs is { } codecs)
             {
-                return null;
+                codec = NestedSqlCodecs.Keyed(codecs, keySchema, rowSchema, out var stored);
+                _files[codec] = name => new IndexedReshardFile(name, ReshardPlacement.OnWorker0, stored);
             }
 
-            var codec = NestedSqlCodecs.Keyed(codecs, keySchema, valueSchema, out var stored);
-            _files[codec] = name => new IndexedReshardFile(name, ReshardPlacement.OnWorker0, stored);
-            return codec;
+            return new(codec, blocks ? NestedSqlCodecs.RowBlocks(keySchema, rowSchema) : null);
         }
 
-        private INestedRowCodec<StructuralRow>? RowCodec(Schema schema)
+        /// <summary>For a trace of keys alone: a distinct's rows.</summary>
+        private TimedTraceStorage<StructuralRow, NoValue> KeyStorage(Schema keySchema) =>
+            new(KeyCodec(keySchema, static codec => codec), Blocks(TraceBlocksMode.Distinct) ? NestedSqlCodecs.KeyBlocks(keySchema) : null);
+
+        /// <summary>For a trace whose rows are their own keys: the keys that the right side of a semi-join has.</summary>
+        private TimedTraceStorage<StructuralRow, StructuralRow> OwnKeyStorage(Schema keySchema) =>
+            new(KeyCodec(keySchema, NestedCodecs.KeysAsValues), Blocks(TraceBlocksMode.Join) ? NestedSqlCodecs.OwnKeyBlocks(keySchema) : null);
+
+        private INestedKeyedCodec<StructuralRow, TValue>? KeyCodec<TValue>(
+            Schema keySchema, Func<INestedKeyedCodec<StructuralRow, NoValue>, INestedKeyedCodec<StructuralRow, TValue>> read)
+            where TValue : notnull
         {
             if (ctx.SnapshotCodecs is not { } codecs)
             {
                 return null;
             }
 
-            var codec = NestedSqlCodecs.Rows(codecs, schema, out var stored);
-            _files[codec] = name => new ZSetReshardFile(name, ReshardPlacement.OnWorker0, stored);
+            var codec = read(NestedSqlCodecs.Keys(codecs, keySchema, out var stored));
+            _files[codec] = name => new IndexedReshardFile(name, ReshardPlacement.OnWorker0, stored);
             return codec;
         }
 

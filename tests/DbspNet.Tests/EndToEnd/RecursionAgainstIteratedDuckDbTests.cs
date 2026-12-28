@@ -4,6 +4,8 @@ using System.Globalization;
 using CsCheck;
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Collections;
+using DbspNet.Core.Operators.Stateful.Blocks;
+using DbspNet.Persistence;
 using DbspNet.Sql.Compiler;
 using DbspNet.Sql.Optimizer;
 using DbspNet.Sql.Parser;
@@ -37,6 +39,9 @@ public class RecursionAgainstIteratedDuckDbTests
         Structural,
         Spine,
         Optimized,
+
+        /// <summary>The loop's traces in blocks from the first step on.</summary>
+        Blocks,
 
         /// <summary>On three of them: the loop on one, what is around it on all.</summary>
         Workers,
@@ -420,12 +425,20 @@ public class RecursionAgainstIteratedDuckDbTests
         return ((SelectPlan)resolver.Resolve(Parser.ParseStatement(c.Sql))).Query;
     }
 
+    private static CompiledQuery CompileInBlocks(LogicalPlan plan)
+    {
+        _ = ArrowSqlSnapshotCodecs.Instance; // blocks need what it lies in
+        using var loops = TraceBlocksMode.UseLoops(0);
+        return PlanToCircuit.Compile(plan);
+    }
+
     private static CompiledQuery Compile(LogicalPlan plan, CompilePath path) => path switch
     {
         CompilePath.Typed => PlanToCircuit.Compile(plan),
         CompilePath.Structural => PlanToCircuit.Compile(plan, options: new CompileOptions { ShareArrangements = true }),
         CompilePath.Spine => PlanToCircuit.Compile(plan, options: new CompileOptions { TraceFamily = TraceFamily.Spine }),
         CompilePath.Optimized => PlanToCircuit.Compile(PlanOptimizer.Optimize(plan)),
+        CompilePath.Blocks => CompileInBlocks(PlanOptimizer.Optimize(plan)),
         _ => throw new ArgumentOutOfRangeException(nameof(path)),
     };
 

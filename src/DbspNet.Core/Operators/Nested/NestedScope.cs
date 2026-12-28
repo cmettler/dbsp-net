@@ -30,8 +30,7 @@ namespace DbspNet.Core.Operators.Nested;
 /// negation or aggregation may never reach a fixpoint. <see cref="NestedLoopOptions.Rounds"/>
 /// bounds the loop by meaning; <see cref="NestedLoopOptions.MaxIterations"/> fails the step.</para>
 /// <para><b>Snapshots.</b> A circuit holding the scope can be saved when every join, distinct and
-/// aggregate of the body has its codecs (<see cref="INestedRowCodec{T}"/>,
-/// <see cref="INestedKeyedCodec{TKey,TValue}"/>, built with <see cref="NestedCodecs"/>): the snapshot
+/// aggregate of the body has its codecs (<see cref="INestedKeyedCodec{TKey,TValue}"/>, built with <see cref="NestedCodecs"/>): the snapshot
 /// holds their traces, each entry with its iteration. Without them a snapshot fails.</para>
 /// </remarks>
 public sealed class NestedScope
@@ -175,8 +174,23 @@ public sealed class NestedScope
         Func<TLeft, TKey> leftKey,
         Func<TRight, TKey> rightKey,
         Func<TLeft, TRight, TOut> combine,
-        INestedRowCodec<TLeft>? leftCodec = null,
-        INestedRowCodec<TRight>? rightCodec = null)
+        INestedKeyedCodec<TKey, TLeft>? leftCodec = null,
+        INestedKeyedCodec<TKey, TRight>? rightCodec = null)
+        where TKey : notnull
+        where TLeft : notnull
+        where TRight : notnull
+        where TOut : notnull =>
+        Join(left, right, leftKey, rightKey, combine, new(leftCodec, null), new TimedTraceStorage<TKey, TRight>(rightCodec, null));
+
+    /// <summary>As the join above, with where each side's trace is kept.</summary>
+    internal NestedStream<TOut> Join<TKey, TLeft, TRight, TOut>(
+        NestedStream<TLeft> left,
+        NestedStream<TRight> right,
+        Func<TLeft, TKey> leftKey,
+        Func<TRight, TKey> rightKey,
+        Func<TLeft, TRight, TOut> combine,
+        TimedTraceStorage<TKey, TLeft> leftStorage,
+        TimedTraceStorage<TKey, TRight> rightStorage)
         where TKey : notnull
         where TLeft : notnull
         where TRight : notnull
@@ -189,8 +203,8 @@ public sealed class NestedScope
             leftKey,
             rightKey,
             (l, r, wl, wr, changes) => changes.AddProduct(combine(l, r), wl, wr),
-            leftCodec,
-            rightCodec);
+            leftStorage,
+            rightStorage);
     }
 
     /// <summary>
@@ -210,8 +224,23 @@ public sealed class NestedScope
         Func<TLeft, TKey?> leftKey,
         Func<TRight, TKey?> rightKey,
         AddPair<TLeft, TRight, TOut> addPair,
-        INestedRowCodec<TLeft>? leftCodec = null,
-        INestedRowCodec<TRight>? rightCodec = null)
+        INestedKeyedCodec<TKey, TLeft>? leftCodec = null,
+        INestedKeyedCodec<TKey, TRight>? rightCodec = null)
+        where TKey : notnull
+        where TLeft : notnull
+        where TRight : notnull
+        where TOut : notnull =>
+        Join(left, right, leftKey, rightKey, addPair, new(leftCodec, null), new TimedTraceStorage<TKey, TRight>(rightCodec, null));
+
+    /// <summary>As the join above, with where each side's trace is kept.</summary>
+    internal NestedStream<TOut> Join<TKey, TLeft, TRight, TOut>(
+        NestedStream<TLeft> left,
+        NestedStream<TRight> right,
+        Func<TLeft, TKey?> leftKey,
+        Func<TRight, TKey?> rightKey,
+        AddPair<TLeft, TRight, TOut> addPair,
+        TimedTraceStorage<TKey, TLeft> leftStorage,
+        TimedTraceStorage<TKey, TRight> rightStorage)
         where TKey : notnull
         where TLeft : notnull
         where TRight : notnull
@@ -224,7 +253,7 @@ public sealed class NestedScope
         ArgumentNullException.ThrowIfNull(addPair);
         var output = new NestedStream<TOut>(this);
         _operators.Add(new NestedJoinOp<TKey, TLeft, TRight, TOut>(
-            left, right, output, leftKey, rightKey, addPair, leftCodec, rightCodec));
+            left, right, output, leftKey, rightKey, addPair, leftStorage, rightStorage));
         return output;
     }
 
@@ -240,15 +269,30 @@ public sealed class NestedScope
         NestedStream<TRight> right,
         Func<TLeft, TKey> leftKey,
         Func<TRight, TKey> rightKey,
-        INestedRowCodec<TLeft>? leftCodec = null,
-        INestedRowCodec<TKey>? keyCodec = null)
+        INestedKeyedCodec<TKey, TLeft>? leftCodec = null,
+        INestedKeyedCodec<TKey, NoValue>? keyCodec = null)
+        where TKey : notnull
+        where TLeft : notnull
+        where TRight : notnull =>
+        SemiJoin(left, right, leftKey, rightKey, new(leftCodec, null), new(keyCodec, null), new(keyCodec is null ? null : NestedCodecs.KeysAsValues(keyCodec), null));
+
+    /// <summary>As the semi-join above, with where its traces are kept: the left rows, the right keys as they come, and those a right
+    /// row has.</summary>
+    internal NestedStream<TLeft> SemiJoin<TKey, TLeft, TRight>(
+        NestedStream<TLeft> left,
+        NestedStream<TRight> right,
+        Func<TLeft, TKey> leftKey,
+        Func<TRight, TKey> rightKey,
+        TimedTraceStorage<TKey, TLeft> leftStorage,
+        TimedTraceStorage<TKey, NoValue> keyStorage,
+        TimedTraceStorage<TKey, TKey> presentStorage)
         where TKey : notnull
         where TLeft : notnull
         where TRight : notnull
     {
         ArgumentNullException.ThrowIfNull(rightKey);
-        var keys = Distinct(Map(right, rightKey), keyCodec);
-        return Join(left, keys, leftKey, static k => k, static (l, _) => l, leftCodec, keyCodec);
+        var keys = Distinct(Map(right, rightKey), keyStorage);
+        return Join(left, keys, leftKey, static k => k, static (l, _) => l, leftStorage, presentStorage);
     }
 
     /// <summary>
@@ -267,22 +311,41 @@ public sealed class NestedScope
         NestedStream<TRight> right,
         Func<TLeft, TKey> leftKey,
         Func<TRight, TKey> rightKey,
-        INestedRowCodec<TLeft>? leftCodec = null,
-        INestedRowCodec<TKey>? keyCodec = null)
+        INestedKeyedCodec<TKey, TLeft>? leftCodec = null,
+        INestedKeyedCodec<TKey, NoValue>? keyCodec = null)
         where TKey : notnull
         where TLeft : notnull
         where TRight : notnull =>
         Minus(left, SemiJoin(left, right, leftKey, rightKey, leftCodec, keyCodec));
 
+    /// <summary>As the anti-join above, with where its traces are kept (<see cref="SemiJoin"/>).</summary>
+    internal NestedStream<TLeft> AntiJoin<TKey, TLeft, TRight>(
+        NestedStream<TLeft> left,
+        NestedStream<TRight> right,
+        Func<TLeft, TKey> leftKey,
+        Func<TRight, TKey> rightKey,
+        TimedTraceStorage<TKey, TLeft> leftStorage,
+        TimedTraceStorage<TKey, NoValue> keyStorage,
+        TimedTraceStorage<TKey, TKey> presentStorage)
+        where TKey : notnull
+        where TLeft : notnull
+        where TRight : notnull =>
+        Minus(left, SemiJoin(left, right, leftKey, rightKey, leftStorage, keyStorage, presentStorage));
+
     /// <summary>Weight 1 for every row of positive weight; the rest dropped.</summary>
     /// <param name="input">The input.</param>
     /// <param name="codec">Saves the input rows the operator keeps; needed for a snapshot.</param>
-    public NestedStream<T> Distinct<T>(NestedStream<T> input, INestedRowCodec<T>? codec = null)
+    public NestedStream<T> Distinct<T>(NestedStream<T> input, INestedKeyedCodec<T, NoValue>? codec = null)
+        where T : notnull =>
+        Distinct(input, new TimedTraceStorage<T, NoValue>(codec, null));
+
+    /// <summary>As the distinct above, with where its trace is kept.</summary>
+    internal NestedStream<T> Distinct<T>(NestedStream<T> input, TimedTraceStorage<T, NoValue> storage)
         where T : notnull
     {
         Own(input);
         var output = new NestedStream<T>(this);
-        _operators.Add(new NestedDistinctOp<T>(input, output, codec));
+        _operators.Add(new NestedDistinctOp<T>(input, output, storage));
         return output;
     }
 
@@ -309,6 +372,22 @@ public sealed class NestedScope
         where TKey : notnull
         where TValue : notnull
         where TAgg : notnull
+        where TOut : notnull =>
+        Aggregate(input, key, value, aggregator, result, new(inputCodec, null), new TimedTraceStorage<TKey, TOut>(outputCodec, null));
+
+    /// <summary>As the aggregate above, with where its traces are kept.</summary>
+    internal NestedStream<TOut> Aggregate<TIn, TKey, TValue, TAgg, TOut>(
+        NestedStream<TIn> input,
+        Func<TIn, TKey> key,
+        Func<TIn, TValue> value,
+        IAggregator<TValue, TAgg> aggregator,
+        Func<TKey, TAgg, TOut> result,
+        TimedTraceStorage<TKey, TValue> inputStorage,
+        TimedTraceStorage<TKey, TOut> outputStorage)
+        where TIn : notnull
+        where TKey : notnull
+        where TValue : notnull
+        where TAgg : notnull
         where TOut : notnull
     {
         Own(input);
@@ -318,7 +397,7 @@ public sealed class NestedScope
         ArgumentNullException.ThrowIfNull(result);
         var output = new NestedStream<TOut>(this);
         _operators.Add(new NestedAggregateOp<TIn, TKey, TValue, TAgg, TOut>(
-            input, output, key, value, aggregator, result, inputCodec, outputCodec));
+            input, output, key, value, aggregator, result, inputStorage, outputStorage));
         return output;
     }
 

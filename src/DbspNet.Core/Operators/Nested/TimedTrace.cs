@@ -4,6 +4,8 @@ using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using DbspNet.Core.Algebra;
+using DbspNet.Core.Circuit;
+using DbspNet.Core.Operators.Stateful.Blocks;
 
 namespace DbspNet.Core.Operators.Nested;
 
@@ -21,9 +23,6 @@ namespace DbspNet.Core.Operators.Nested;
 [StructLayout(LayoutKind.Auto)]
 internal readonly record struct TimedEntry<TValue>(TValue Value, int Iteration, bool Current, Z64 Weight);
 
-/// <summary>A value-less trace entry's value, for traces keyed by the whole row.</summary>
-internal readonly record struct NoValue;
-
 /// <summary>
 /// The timed history of a nested operator's input or output: per key, every update of the current
 /// outer step and the consolidated updates of earlier steps, each with its inner iteration.
@@ -40,8 +39,14 @@ internal readonly record struct NoValue;
 /// iteration too, so a reader can walk a key's history forward with a cursor
 /// (<see cref="NestedAggregateOp{TIn,TKey,TValue,TAgg,TOut}"/>, <see cref="NestedJoinOp{TKey,TLeft,TRight,TOut}"/>)
 /// and find a bound in it by bisection.</para>
+/// <para>A trace that ends a step with more than <see cref="TraceBlocksMode.LoopEntries"/> entries moves to blocks, if it was given
+/// some: some 45 bytes an entry instead of 125 (docs/design-nested-circuit-optimizations.md). From then on the dictionary holds only
+/// the keys of the current step, each with what earlier steps left of it, read from the blocks when the step first asks for it; at
+/// the end of the step its own updates are written behind the others and the dictionary is empty again.</para>
 /// </remarks>
-internal sealed class TimedTrace<TKey, TValue>(bool ordered = false)
+/// <param name="ordered">Whether a key's updates of earlier steps are kept sorted by iteration.</param>
+/// <param name="blocks">What holds the trace once it is large, or null.</param>
+internal sealed class TimedTrace<TKey, TValue>(bool ordered = false, ITimedBlocks<TKey, TValue>? blocks = null)
     where TKey : notnull
     where TValue : notnull
 {
@@ -50,7 +55,14 @@ internal sealed class TimedTrace<TKey, TValue>(bool ordered = false)
     /// <summary>Up to this many updates are added up by comparing each with those before it, not in a dictionary.</summary>
     internal const int Short = 8;
 
-    private readonly Dictionary<TKey, History> _byKey = [];
+    /// <summary>Up to this many keys, the dictionary of a trace in blocks is cleared at the end of a step and used again.</summary>
+    private const int KeptKeys = 256;
+
+    private readonly long _limit = TraceBlocksMode.LoopEntries;
+    private Dictionary<TKey, History> _byKey = [];
+
+    // The earlier steps' updates are in blocks, and _byKey holds only what this step has asked for.
+    private bool _inBlocks;
 
     /// <summary>The updates of one key: one in place, more in a list.</summary>
     private struct History
@@ -63,6 +75,24 @@ internal sealed class TimedTrace<TKey, TValue>(bool ordered = false)
         [UnscopedRef]
         public readonly ReadOnlySpan<TimedEntry<TValue>> Entries =>
             _more is not null ? CollectionsMarshal.AsSpan(_more) : IsEmpty ? default : new ReadOnlySpan<TimedEntry<TValue>>(in _one);
+
+        /// <summary>Start with <paramref name="earlier"/>, the updates of earlier steps as the blocks gave them.</summary>
+        public void Start(List<TimedEntry<TValue>> earlier, bool ordered)
+        {
+            Consolidate(earlier);
+            if (earlier.Count > 1)
+            {
+                _more = [.. earlier];
+                if (ordered)
+                {
+                    Sort();
+                }
+            }
+            else if (earlier.Count == 1)
+            {
+                _one = earlier[0];
+            }
+        }
 
         public void Add(TimedEntry<TValue> entry)
         {
@@ -113,10 +143,19 @@ internal sealed class TimedTrace<TKey, TValue>(bool ordered = false)
 
     // The keys updated in the current step, each once: a history ends with an update of the current step from its first one on.
     private readonly List<TKey> _touched = [];
+    private readonly List<TimedEntry<TValue>> _read = [];
+
+    // Of the dictionary; in blocks, only those of the current step.
     private long _count;
 
     /// <summary>Entries held, current and earlier steps.</summary>
-    public long Count => _count;
+    public long Count => _count + (_inBlocks ? blocks!.Entries : 0);
+
+    /// <summary>The resident-bytes estimate of the entries held.</summary>
+    public MemoryEstimate Memory => MemoryEstimate.Managed(_count) + (_inBlocks ? blocks!.Memory : default);
+
+    /// <summary>Whether the updates of earlier steps are held in blocks.</summary>
+    internal bool InBlocks => _inBlocks;
 
     /// <summary>Record an update of the current step at <paramref name="iteration"/>.</summary>
     public void Add(TKey key, TValue value, int iteration, Z64 weight)
@@ -126,7 +165,7 @@ internal sealed class TimedTrace<TKey, TValue>(bool ordered = false)
             return;
         }
 
-        ref var history = ref CollectionsMarshal.GetValueRefOrAddDefault(_byKey, key, out _);
+        ref var history = ref At(key);
         var entries = history.Entries;
         if (entries.IsEmpty || !entries[^1].Current)
         {
@@ -140,8 +179,28 @@ internal sealed class TimedTrace<TKey, TValue>(bool ordered = false)
     /// <summary>The updates of <paramref name="key"/>, none when it has none; to be read before the trace changes.</summary>
     public ReadOnlySpan<TimedEntry<TValue>> Get(TKey key)
     {
+        if (_inBlocks)
+        {
+            return At(key).Entries;
+        }
+
         ref var history = ref CollectionsMarshal.GetValueRefOrNullRef(_byKey, key);
         return Unsafe.IsNullRef(ref history) ? default : history.Entries;
+    }
+
+    /// <summary>The updates of <paramref name="key"/>, begun if it has none here: with what the blocks hold of it, if they hold the
+    /// trace. So a key in the dictionary is one whose blocks were read.</summary>
+    private ref History At(TKey key)
+    {
+        ref var history = ref CollectionsMarshal.GetValueRefOrAddDefault(_byKey, key, out var known);
+        if (!known && _inBlocks)
+        {
+            _read.Clear();
+            blocks!.Read(key, _read);
+            history.Start(_read, ordered);
+        }
+
+        return ref history;
     }
 
     /// <summary>
@@ -150,6 +209,12 @@ internal sealed class TimedTrace<TKey, TValue>(bool ordered = false)
     /// </summary>
     public void Fold()
     {
+        if (_inBlocks)
+        {
+            WriteStep();
+            return;
+        }
+
         foreach (var key in _touched)
         {
             ref var history = ref CollectionsMarshal.GetValueRefOrNullRef(_byKey, key);
@@ -163,6 +228,60 @@ internal sealed class TimedTrace<TKey, TValue>(bool ordered = false)
         }
 
         _touched.Clear();
+        if (blocks is not null && _count > _limit)
+        {
+            blocks.Write(Entries());
+            _inBlocks = true;
+            Forget();
+        }
+    }
+
+    /// <summary>Write the current step's updates to the blocks.</summary>
+    private void WriteStep()
+    {
+        var step = new List<NestedTimedEntry<TKey, TValue>>(checked((int)_count));
+        foreach (var key in _touched)
+        {
+            var entries = CollectionsMarshal.GetValueRefOrNullRef(_byKey, key).Entries;
+            var first = entries.Length;
+            while (first > 0 && entries[first - 1].Current)
+            {
+                first--;
+            }
+
+            foreach (var e in entries[first..])
+            {
+                step.Add(new(key, e.Value, e.Iteration, e.Weight));
+            }
+        }
+
+        if (step.Count > 0)
+        {
+            blocks!.Write(step);
+        }
+
+        Forget();
+    }
+
+    /// <summary>Empty the dictionary; one that was large is given up, since clearing it costs its size at every step from then on.</summary>
+    private void Forget()
+    {
+        if (_byKey.Count > KeptKeys)
+        {
+            _byKey = [];
+        }
+        else
+        {
+            _byKey.Clear();
+        }
+
+        _touched.Clear();
+        if (_touched.Capacity > KeptKeys)
+        {
+            _touched.Capacity = 0;
+        }
+
+        _count = 0;
     }
 
     /// <summary>Add up the updates of <paramref name="list"/> with one value and iteration, in the order of the first of each, and mark
@@ -247,23 +366,58 @@ internal sealed class TimedTrace<TKey, TValue>(bool ordered = false)
         }
     }
 
+    /// <summary>Save the trace, between outer steps: its blocks as they are, else its entries.</summary>
+    public ValueTask SaveAsync(
+        INestedKeyedCodec<TKey, TValue> codec, ISnapshotWriter writer, string fileName, CancellationToken cancellationToken) =>
+        _inBlocks && (codec as INestedBlockCodec)?.Blocks is { } blockCodec
+            ? blocks!.SaveAsync(blockCodec, writer, fileName, cancellationToken)
+            : codec.SaveAsync(writer, fileName, Entries(), cancellationToken);
+
+    /// <summary>Replace the trace by what <see cref="SaveAsync"/> wrote, whichever way it was held then: it stays in the file's blocks
+    /// if it is large.</summary>
+    public async ValueTask LoadAsync(
+        INestedKeyedCodec<TKey, TValue> codec, ISnapshotReader reader, string fileName, CancellationToken cancellationToken)
+    {
+        if (blocks is null || (codec as INestedBlockCodec)?.Blocks is not { } blockCodec)
+        {
+            Restore(await codec.LoadAsync(reader, fileName, cancellationToken).ConfigureAwait(false));
+            return;
+        }
+
+        await blocks.LoadAsync(blockCodec, reader, fileName, cancellationToken).ConfigureAwait(false);
+        if (blocks.Entries <= _limit)
+        {
+            Restore(blocks.All());
+        }
+        else
+        {
+            Forget();
+            _inBlocks = true;
+        }
+    }
+
     /// <summary>
     /// Every entry, for a snapshot. Between outer steps all of them are of earlier steps and
     /// consolidated by value and iteration, so the list is the trace.
     /// </summary>
-    public List<(TKey Key, TValue Value, int Iteration, Z64 Weight)> Entries()
+    public List<NestedTimedEntry<TKey, TValue>> Entries()
     {
         if (_touched.Count != 0)
         {
             throw new InvalidOperationException("a nested trace is saved between outer steps only");
         }
 
-        var entries = new List<(TKey, TValue, int, Z64)>(checked((int)_count));
+        if (_inBlocks)
+        {
+            return blocks!.All();
+        }
+
+        var entries = new List<NestedTimedEntry<TKey, TValue>>(checked((int)_count));
         foreach (var (key, history) in _byKey)
         {
             foreach (var e in history.Entries)
             {
-                entries.Add((key, e.Value, e.Iteration, e.Weight));
+                entries.Add(new(key, e.Value, e.Iteration, e.Weight));
             }
         }
 
@@ -271,11 +425,11 @@ internal sealed class TimedTrace<TKey, TValue>(bool ordered = false)
     }
 
     /// <summary>Replace the trace by <paramref name="entries"/>, all of earlier steps (a restore).</summary>
-    public void Restore(IEnumerable<(TKey Key, TValue Value, int Iteration, Z64 Weight)> entries)
+    public void Restore(IEnumerable<NestedTimedEntry<TKey, TValue>> entries)
     {
-        _byKey.Clear();
-        _touched.Clear();
-        _count = 0;
+        Forget();
+        blocks?.Clear();
+        _inBlocks = false;
         foreach (var (key, value, iteration, weight) in entries)
         {
             if (iteration < 0)
@@ -374,25 +528,4 @@ internal static class SortedDictionaryExtensions
 
         return false;
     }
-}
-
-/// <summary>A nested operator's traces in the shape its codecs save them.</summary>
-internal static class NestedSnapshots
-{
-    /// <summary>The values of <paramref name="trace"/>: a join's side, whose key is computed from the row.</summary>
-    public static IReadOnlyList<NestedTimedRow<TValue>> Rows<TKey, TValue>(TimedTrace<TKey, TValue> trace)
-        where TKey : notnull
-        where TValue : notnull =>
-        trace.Entries().ConvertAll(e => new NestedTimedRow<TValue>(e.Value, e.Iteration, e.Weight));
-
-    /// <summary>The keys of a trace without values: a distinct's input.</summary>
-    public static IReadOnlyList<NestedTimedRow<T>> Keys<T>(TimedTrace<T, NoValue> trace)
-        where T : notnull =>
-        trace.Entries().ConvertAll(e => new NestedTimedRow<T>(e.Key, e.Iteration, e.Weight));
-
-    /// <summary>The entries of <paramref name="trace"/>: an aggregate's input or output.</summary>
-    public static IReadOnlyList<NestedTimedEntry<TKey, TValue>> Entries<TKey, TValue>(TimedTrace<TKey, TValue> trace)
-        where TKey : notnull
-        where TValue : notnull =>
-        trace.Entries().ConvertAll(e => new NestedTimedEntry<TKey, TValue>(e.Key, e.Value, e.Iteration, e.Weight));
 }

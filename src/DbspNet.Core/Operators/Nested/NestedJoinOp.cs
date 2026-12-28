@@ -64,8 +64,7 @@ public delegate void AddPair<in TLeft, in TRight, TOut>(
 /// then costs its earlier step's updates once each, not once per iteration before them.</para>
 /// <para>State: the two timed traces (kept across outer steps, folded at the end of each, the
 /// earlier steps' updates of a key sorted by iteration for the cursors). The cursors, the schedule
-/// and the rows computed ahead live for one step. A snapshot saves the traces' rows; their keys are
-/// computed again on load.</para>
+/// and the rows computed ahead live for one step. A snapshot saves the traces.</para>
 /// <para>A row whose key is null has none: it matches nothing and is not kept.</para>
 /// <para>The pairs of one iteration may cancel: a step that deletes a left row and inserts a right one with its key joins the two
 /// at 1 and at −1, though they never stood side by side. So an error of the data that a pair raises is held, and thrown at the end
@@ -78,15 +77,15 @@ internal sealed class NestedJoinOp<TKey, TLeft, TRight, TOut>(
     Func<TLeft, TKey?> leftKey,
     Func<TRight, TKey?> rightKey,
     AddPair<TLeft, TRight, TOut> addPair,
-    INestedRowCodec<TLeft>? leftCodec,
-    INestedRowCodec<TRight>? rightCodec) : INestedOperator
+    TimedTraceStorage<TKey, TLeft> leftStorage,
+    TimedTraceStorage<TKey, TRight> rightStorage) : INestedOperator
     where TKey : notnull
     where TLeft : notnull
     where TRight : notnull
     where TOut : notnull
 {
-    private readonly TimedTrace<TKey, TLeft> _leftTrace = new(ordered: true);
-    private readonly TimedTrace<TKey, TRight> _rightTrace = new(ordered: true);
+    private readonly TimedTrace<TKey, TLeft> _leftTrace = new(ordered: true, leftStorage.Blocks);
+    private readonly TimedTrace<TKey, TRight> _rightTrace = new(ordered: true, rightStorage.Blocks);
     private readonly Dictionary<TKey, KeyState> _keys = [];
     private readonly List<(TKey Key, KeyState State)> _touched = [];
     private readonly KeysOfInterest<TKey> _scheduled = new();
@@ -96,6 +95,8 @@ internal sealed class NestedJoinOp<TKey, TLeft, TRight, TOut>(
     public int NextScheduled => Math.Min(_scheduled.Next, _future.Count == 0 ? int.MaxValue : _future.Keys.First());
 
     public long RetainedEntries => _leftTrace.Count + _rightTrace.Count;
+
+    public MemoryEstimate Memory => _leftTrace.Memory + _rightTrace.Memory;
 
     public void Step(int iteration)
     {
@@ -429,30 +430,26 @@ internal sealed class NestedJoinOp<TKey, TLeft, TRight, TOut>(
     }
 
     public string? MissingCodec =>
-        leftCodec is null ? "a nested join's left trace" : rightCodec is null ? "a nested join's right trace" : null;
+        leftStorage.Codec is null ? "a nested join's left trace" : rightStorage.Codec is null ? "a nested join's right trace" : null;
 
-    public IEnumerable<(string Name, object Codec)> Files => [("left.arrows", leftCodec!), ("right.arrows", rightCodec!)];
+    public IEnumerable<(string Name, object Codec)> Files => [("left.arrows", leftStorage.Codec!), ("right.arrows", rightStorage.Codec!)];
 
-    public string CodecFingerprint => $"{leftCodec?.SchemaFingerprint},{rightCodec?.SchemaFingerprint}";
+    public string CodecFingerprint => $"{leftStorage.Codec?.SchemaFingerprint},{rightStorage.Codec?.SchemaFingerprint}";
 
     public async ValueTask SaveAsync(ISnapshotWriter writer, string prefix, CancellationToken cancellationToken)
     {
-        await leftCodec!.SaveAsync(writer, prefix + "left.arrows", NestedSnapshots.Rows(_leftTrace), cancellationToken)
-            .ConfigureAwait(false);
-        await rightCodec!.SaveAsync(writer, prefix + "right.arrows", NestedSnapshots.Rows(_rightTrace), cancellationToken)
-            .ConfigureAwait(false);
+        await _leftTrace.SaveAsync(leftStorage.Codec!, writer, prefix + "left.arrows", cancellationToken).ConfigureAwait(false);
+        await _rightTrace.SaveAsync(rightStorage.Codec!, writer, prefix + "right.arrows", cancellationToken).ConfigureAwait(false);
     }
 
     public async ValueTask LoadAsync(ISnapshotReader reader, string prefix, CancellationToken cancellationToken)
     {
-        var lefts = await leftCodec!.LoadAsync(reader, prefix + "left.arrows", cancellationToken).ConfigureAwait(false);
-        var rights = await rightCodec!.LoadAsync(reader, prefix + "right.arrows", cancellationToken).ConfigureAwait(false);
+        await _leftTrace.LoadAsync(leftStorage.Codec!, reader, prefix + "left.arrows", cancellationToken).ConfigureAwait(false);
+        await _rightTrace.LoadAsync(rightStorage.Codec!, reader, prefix + "right.arrows", cancellationToken).ConfigureAwait(false);
         _scheduled.Clear();
         _future.Clear();
         _errors.Clear();
         _keys.Clear();
-        _leftTrace.Restore(lefts.Select(r => (leftKey(r.Row)!, r.Row, r.Iteration, r.Weight)));
-        _rightTrace.Restore(rights.Select(r => (rightKey(r.Row)!, r.Row, r.Iteration, r.Weight)));
     }
 
     /// <summary>

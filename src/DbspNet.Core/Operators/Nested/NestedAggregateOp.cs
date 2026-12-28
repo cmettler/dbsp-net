@@ -36,16 +36,16 @@ internal sealed class NestedAggregateOp<TIn, TKey, TValue, TAgg, TOut>(
     Func<TIn, TValue> value,
     IAggregator<TValue, TAgg> aggregator,
     Func<TKey, TAgg, TOut> result,
-    INestedKeyedCodec<TKey, TValue>? inputCodec,
-    INestedKeyedCodec<TKey, TOut>? outputCodec) : INestedOperator
+    TimedTraceStorage<TKey, TValue> inputStorage,
+    TimedTraceStorage<TKey, TOut> outputStorage) : INestedOperator
     where TIn : notnull
     where TKey : notnull
     where TValue : notnull
     where TAgg : notnull
     where TOut : notnull
 {
-    private readonly TimedTrace<TKey, TValue> _inputTrace = new(ordered: true);
-    private readonly TimedTrace<TKey, TOut> _outputTrace = new(ordered: true);
+    private readonly TimedTrace<TKey, TValue> _inputTrace = new(ordered: true, inputStorage.Blocks);
+    private readonly TimedTrace<TKey, TOut> _outputTrace = new(ordered: true, outputStorage.Blocks);
     private readonly KeysOfInterest<TKey> _scheduled = new();
 
     // The groups evaluated in the current outer step, each at the last iteration it was evaluated.
@@ -54,6 +54,8 @@ internal sealed class NestedAggregateOp<TIn, TKey, TValue, TAgg, TOut>(
     public int NextScheduled => _scheduled.Next;
 
     public long RetainedEntries => _inputTrace.Count + _outputTrace.Count;
+
+    public MemoryEstimate Memory => _inputTrace.Memory + _outputTrace.Memory;
 
     public void Step(int iteration)
     {
@@ -138,30 +140,26 @@ internal sealed class NestedAggregateOp<TIn, TKey, TValue, TAgg, TOut>(
     }
 
     public string? MissingCodec =>
-        inputCodec is null ? "a nested aggregate's input trace"
-        : outputCodec is null ? "a nested aggregate's output trace"
+        inputStorage.Codec is null ? "a nested aggregate's input trace"
+        : outputStorage.Codec is null ? "a nested aggregate's output trace"
         : null;
 
-    public IEnumerable<(string Name, object Codec)> Files => [("input.arrows", inputCodec!), ("output.arrows", outputCodec!)];
+    public IEnumerable<(string Name, object Codec)> Files => [("input.arrows", inputStorage.Codec!), ("output.arrows", outputStorage.Codec!)];
 
-    public string CodecFingerprint => $"{inputCodec?.SchemaFingerprint},{outputCodec?.SchemaFingerprint}";
+    public string CodecFingerprint => $"{inputStorage.Codec?.SchemaFingerprint},{outputStorage.Codec?.SchemaFingerprint}";
 
     public async ValueTask SaveAsync(ISnapshotWriter writer, string prefix, CancellationToken cancellationToken)
     {
-        await inputCodec!.SaveAsync(writer, prefix + "input.arrows", NestedSnapshots.Entries(_inputTrace), cancellationToken)
-            .ConfigureAwait(false);
-        await outputCodec!.SaveAsync(writer, prefix + "output.arrows", NestedSnapshots.Entries(_outputTrace), cancellationToken)
-            .ConfigureAwait(false);
+        await _inputTrace.SaveAsync(inputStorage.Codec!, writer, prefix + "input.arrows", cancellationToken).ConfigureAwait(false);
+        await _outputTrace.SaveAsync(outputStorage.Codec!, writer, prefix + "output.arrows", cancellationToken).ConfigureAwait(false);
     }
 
     public async ValueTask LoadAsync(ISnapshotReader reader, string prefix, CancellationToken cancellationToken)
     {
-        var inputs = await inputCodec!.LoadAsync(reader, prefix + "input.arrows", cancellationToken).ConfigureAwait(false);
-        var outputs = await outputCodec!.LoadAsync(reader, prefix + "output.arrows", cancellationToken).ConfigureAwait(false);
+        await _inputTrace.LoadAsync(inputStorage.Codec!, reader, prefix + "input.arrows", cancellationToken).ConfigureAwait(false);
+        await _outputTrace.LoadAsync(outputStorage.Codec!, reader, prefix + "output.arrows", cancellationToken).ConfigureAwait(false);
         _scheduled.Clear();
         _cursors.Clear();
-        _inputTrace.Restore(inputs.Select(e => (e.Key, e.Value, e.Iteration, e.Weight)));
-        _outputTrace.Restore(outputs.Select(e => (e.Key, e.Value, e.Iteration, e.Weight)));
     }
 
     /// <summary>

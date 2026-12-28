@@ -13,7 +13,7 @@ which measurement decides which candidate.
    result of a join that feeds a join is held too, with iterations.
 3. `TimedTrace` is a dictionary of lists: about 190 bytes for a key with one update (*est.*), against 16 to 24 in a sorted
    run of the outer circuit's traces.
-4. One thread, no spilling.
+4. One thread.
 5. Every operator of the body is stepped in every iteration, with or without work.
 
 A trampoline has none of these costs, because its rows live for one hop, so the round can be a column. A relation that
@@ -126,6 +126,40 @@ The last two have no such GROUP BY: only the update in place counts there. Outsi
 A query with such a GROUP BY and a loop that has one have other operators than before, so a checkpoint of one from before is refused, by
 its fingerprint. The trace's new form is not part of a checkpoint.
 
+**N6, a second step: a large trace is held in blocks** (2026-12-28). A trace that ends a step with more than 131,072 entries
+(`TraceBlocksMode.LoopEntries`) moves to the blocks of the outer circuit's traces (`BlockedIndexedTrace`), with the iteration as
+one more column of the value. Its dictionary then holds the keys of the current step only: a key asked for in a step is read from
+the blocks once, its updates of earlier steps added up and sorted by iteration, and what the step changes is written behind the
+rest at its end. So a loop's traces spill under memory pressure, report their bytes to the memory limit, and are checkpointed by
+the runs that are new, as the outer ones are. A trace does not go back while it runs; after a restore its size decides again.
+
+One worker, medians of three processes each (of two for the changed edge: 300 edges taken out and put back):
+
+| program | rows | first step | one changed edge | held |
+|---|---:|---:|---:|---:|
+| shortest ways with `MIN`, 240 nodes | 3,925 | 82 → 99 ms | 0.39 → 0.44 ms | 6 → 6 MB |
+| the linear closure as `UNION`, 3,000 nodes | 57,668 | 162 → 171 ms | 0.08 → 0.09 ms | 14 → 14 MB |
+| the same of a path, 600 nodes | 180,300 | 186 → 244 ms | 84 → 195 ms | 42 → 14 MB |
+| the same, 30,000 nodes | 595,571 | 1,038 → 1,340 ms | 0.07 → 0.20 ms | 135 → 58 MB |
+| Logica's linear closure, 30,000 nodes | 595,571 | 1,211 → 1,446 ms | 0.08 → 0.19 ms | 139 → 58 MB |
+| the linear closure as `UNION`, 100,000 nodes | 1,953,539 | 4,410 → 4,706 ms | 0.08 → 0.19 ms | 467 → 169 MB |
+
+The first two stay below the limit; what differs there is noise. An edge in the middle of the path changes tens of thousands of rows.
+
+Below the limit nothing changes. Above it the loop holds a good third of what it held, and a changed row costs 0.1 ms more: its keys
+are searched in the runs and decoded, where the dictionary had them at hand. That is why the limit is there; at 125 bytes an entry, a
+trace below it takes 16 MB.
+
+The step that crosses the limit holds both forms for a moment. With a fixed heap the loop of 30,000 nodes gets through its first step
+from between 220 and 260 MB on, where the dictionaries alone needed between 190 and 220; without a limit the working set peaks at
+494 MB instead of 353, and at 1,306 instead of 986 for 100,000 nodes. Moving the entries in parts of 16,384 to 262,144 made the step up
+to 1.2 s slower, since the parts are runs to merge, and did not lower that peak.
+
+A write of 512 entries or more is encoded as a run at once; a smaller one goes through a delta of the outer trace, which sorts it
+faster (111 against 244 µs for a changed edge).
+
+A loop's checkpoint from before is refused: a join's side and a distinct's rows are stored under a key now.
+
 **N9, a first step: only the loop on one worker** (2026-12-28). A program with a recursion anywhere in it ran on one worker as a whole, as
 the parallel compile refused it. Now what the loop imports is gathered on worker 0, as for a global rank, the loop runs there, and what
 stands in front of it and behind it is spread over the workers. The loops of the other workers are empty. A re-shard keeps the loop's
@@ -157,11 +191,10 @@ In the order in which they should be taken up.
 **N5, the second half. Step only what has work.** An iteration should step the operators that have input or work scheduled, by a
 ready queue, not all of them: 41 for the chain of `EXCEPT`s in docs/design-nested-circuit.md.
 
-**N6. Timed traces as sorted runs** (LFTJ §3.1 for what the index must offer), the outer circuit's spine with an iteration
-column, a key's history contiguous and sorted by iteration. It gives about a factor of ten in memory for a distinct,
-whose key is the whole row (*est.*), spilling, snapshots that write only new runs, and `Fold` as a merge. Weights all 1
-need no column, and iterations are run-length encoded: this is what remains of FlowLog's Boolean weights once inputs can
-be deleted. N7 and N9 need it.
+**N6. Timed traces as sorted runs** (LFTJ §3.1 for what the index must offer). Its first two steps are built, see above. What
+is left: a key's history sorted by iteration within a run, so that a reader needs no list of its own; iterations run-length
+encoded and no column for weights that are all 1, which is what remains of FlowLog's Boolean weights once inputs can be
+deleted; and a join's key not stored twice where its columns are the row's.
 
 **N7. Share arrangements** (FlowLog §7, McSherry et al., PVLDB 2020). An import read in the loop needs no trace of its own:
 all its updates are at iteration 0, so the outer circuit's arrangement serves, given its version before and after the

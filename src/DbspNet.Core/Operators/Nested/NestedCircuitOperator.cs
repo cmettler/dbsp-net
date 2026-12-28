@@ -276,20 +276,20 @@ internal sealed class NestedCircuitOperator : IOperator, ISnapshotable, IIntrosp
     public long GcDroppedTotal => 0;
 
     /// <summary>
-    /// The resident-bytes estimate (docs/design-memory-limits.md, D4): the inner operators' timed entries,
-    /// managed, at the default bytes per entry. Counts the traces keep; allocates nothing.
+    /// The resident-bytes estimate (docs/design-memory-limits.md, D4): the inner operators' traces, in their
+    /// dictionaries at the default bytes per entry, in blocks at the blocks' bytes. Counts the traces keep.
     /// </summary>
     public MemoryEstimate Memory
     {
         get
         {
-            long entries = 0;
+            var sum = default(MemoryEstimate);
             foreach (var op in _operators)
             {
-                entries += op.RetainedEntries;
+                sum += op.Memory;
             }
 
-            return MemoryEstimate.Managed(entries);
+            return sum;
         }
     }
 }

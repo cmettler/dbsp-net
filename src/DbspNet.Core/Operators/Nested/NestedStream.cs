@@ -116,6 +116,9 @@ internal interface INestedOperator
     /// <summary>Timed entries the operator retains across outer steps.</summary>
     long RetainedEntries { get; }
 
+    /// <summary>The resident-bytes estimate of those entries.</summary>
+    MemoryEstimate Memory => MemoryEstimate.Managed(RetainedEntries);
+
     /// <summary>
     /// What the operator lacks to be saved (a trace without a codec), or null. An operator that
     /// keeps nothing across outer steps lacks nothing.

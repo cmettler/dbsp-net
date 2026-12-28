@@ -76,6 +76,23 @@ internal static class TraceBlocksMode
         return new Restore(() => (PromoteOverride.Value, ChunkOverride.Value) = (p, c));
     }
 
+    /// <summary>Entries from which a trace of a recursion's loop is held in blocks, at the end of the step that brings it over them
+    /// (docs/design-nested-circuit-optimizations.md): below, the dictionary is faster and takes some 16 MB at most.</summary>
+    public static int LoopEntries => LoopOverride.Value ?? DefaultLoopEntries;
+
+    /// <summary>The default of <see cref="LoopEntries"/>.</summary>
+    internal const int DefaultLoopEntries = 1 << 17;
+
+    private static readonly AsyncLocal<int?> LoopOverride = new();
+
+    /// <summary><see cref="LoopEntries"/> in the current async context until the result is disposed (tests).</summary>
+    public static IDisposable UseLoops(int entries)
+    {
+        var previous = LoopOverride.Value;
+        LoopOverride.Value = entries;
+        return new Restore(() => LoopOverride.Value = previous);
+    }
+
     /// <summary>Managed entries that make a blocked trace freeze.</summary>
     public static int FreezeEntries => Override.Value?.Freeze ?? DefaultFreeze;
 

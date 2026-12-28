@@ -262,11 +262,14 @@ nothing is computed ahead, nothing scheduled, and the variables are empty. A sna
 codec, every entry with its iteration; a restore puts the entries back as updates of earlier steps. The inner clock
 needs no saving, since every step starts at iteration 0.
 
-- **Codecs.** `INestedRowCodec<T>` saves the rows a join keeps of each side (the key is computed again on load) and
-  the rows a distinct keeps of its input; `INestedKeyedCodec<TKey, TValue>` saves an aggregate's input and output.
-  `NestedCodecs.Rows` and `NestedCodecs.Keyed` build them on the outer operators' trace codecs, the iteration inside
-  the stored row. Over SQL rows (`NestedSqlCodecs`) that is one more column, `$iteration INTEGER NOT NULL`, after the
-  row's own, so the files, their checks and the codec's schema fingerprint are the outer operators' own.
+- **Codecs.** `INestedKeyedCodec<TKey, TValue>` saves one trace: a side of a join under the join's key, the rows of a
+  distinct as keys without a value, the input and the output of an aggregate under the group's key. `NestedCodecs.Keyed`
+  builds it on an outer operator's trace codec, the iteration inside the stored value. Over SQL rows (`NestedSqlCodecs`)
+  that is one more column, `$iteration INTEGER NOT NULL`, after the value's own, so the files, their checks and the
+  codec's schema fingerprint are the outer operators' own.
+- **One format.** A large trace is held in blocks (docs/design-nested-circuit-optimizations.md, Built, N6). They are
+  written as they are, in the format in which the same codec writes the entries of a trace in a dictionary. So a
+  checkpoint is read whichever way a trace was held when it was written, and how it is held then depends on its size.
 - **Nothing left out.** A body whose join, distinct or aggregate has no codec cannot be saved: `SaveAsync` throws and
   names the operator, and the schema fingerprint is empty, as for an outer operator without a codec.
 - **Fingerprint.** The outer circuit's fingerprint sees one operator, the loop. The loop's schema fingerprint names
@@ -280,7 +283,8 @@ needs no saving, since every step starts at iteration 0.
   exact sum of the group, rounded once, so the bits do not depend on the order a step folds the group in, and a
   restored or a fresh circuit gives the same bits as the uninterrupted one (with a running double sum an independent
   review found 35 of 40 histories differing from a fresh run in the last bits).
-- **Cost.** A snapshot writes every entry once, one file per trace; a restore reads them back whole, as they are held.
+- **Cost.** One file per trace. A dictionary writes every entry once and is read back whole; of blocks a checkpoint writes
+  only the runs that are new since the last one. A join's key columns are stored beside the row that has them too.
 
 ## SQL
 
@@ -357,7 +361,7 @@ relation.
 - **Options.** `Rounds` and `ErrorLimit` become the loop's `NestedLoopOptions`, with the relations' names for the
   limit's message; without `ErrorLimit` the compile options' limit (`DBSPNET_RECURSION_LIMIT`) applies, raised to
   the rounds when they exceed it.
-- **Snapshots.** With snapshot codecs, every join and distinct of the recursive path gets `NestedSqlCodecs`.
+- **Snapshots.** With snapshot codecs, every join, distinct and aggregate of the recursive path gets `NestedSqlCodecs`.
 - **Typed path.** The typed compiler compiles a loop and what it reads structurally over the boundary's scans
   (`PlanToCircuit.BoundaryLoops`) and lifts its exports, so a query around a recursion stays typed. It compiles into
   the circuit being built, so when the attempt fails after a loop (a `ROW_NUMBER` beside the recursion), the

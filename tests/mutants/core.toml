@@ -1329,8 +1329,8 @@ expect  = "killed"
 [[mutant]]
 id      = "nested-snapshot-drops-iteration"
 file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
-find    = "entries.Add((key, e.Value, e.Iteration, e.Weight));"
-replace = "entries.Add((key, e.Value, 0, e.Weight));"
+find    = "entries.Add(new(key, e.Value, e.Iteration, e.Weight));"
+replace = "entries.Add(new(key, e.Value, 0, e.Weight));"
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitSnapshotTests"
 expect  = "killed"
 
@@ -1339,8 +1339,8 @@ expect  = "killed"
 [[mutant]]
 id      = "nested-snapshot-aggregate-output-lost"
 file    = "src/DbspNet.Core/Operators/Nested/NestedAggregateOp.cs"
-find    = "_outputTrace.Restore(outputs.Select(e => (e.Key, e.Value, e.Iteration, e.Weight)));"
-replace = "_outputTrace.Restore([]);"
+find    = 'await _outputTrace.LoadAsync(outputStorage.Codec!, reader, prefix + "output.arrows", cancellationToken).ConfigureAwait(false);'
+replace = 'await Task.CompletedTask.ConfigureAwait(false);'
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitSnapshotTests"
 expect  = "killed"
 
@@ -1348,9 +1348,143 @@ expect  = "killed"
 [[mutant]]
 id      = "nested-snapshot-sql-iteration-lost"
 file    = "src/DbspNet.Sql/Compiler/NestedSqlCodecs.cs"
-find    = "return (new StructuralRow(values), Convert.ToInt32(stored[count], System.Globalization.CultureInfo.InvariantCulture));"
+find    = "return (new StructuralRow(values), Iteration(stored));"
 replace = "return (new StructuralRow(values), 0);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitSnapshotTests"
+expect  = "killed"
+
+# A loop's traces in blocks once they are large (TimedTraceTests, LoopInBlocksTests).
+
+# A trace moves at the end of the step that brings it over the limit.
+[[mutant]]
+id      = "loop-trace-never-in-blocks"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'if (blocks is not null && _count > _limit)'
+replace = 'if (blocks is not null && _count > _limit && _limit < 0)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LoopInBlocksTests"
+expect  = "killed"
+
+# A key's first use in a step reads what earlier steps left of it.
+[[mutant]]
+id      = "loop-trace-blocks-unread"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'if (!known && _inBlocks)'
+replace = 'if (!known && _inBlocks && !ordered)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# Only the step's own updates are written: the others are in the blocks already.
+[[mutant]]
+id      = "loop-trace-writes-earlier-updates-again"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'while (first > 0 && entries[first - 1].Current)'
+replace = 'while (first > 0)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# What two runs hold of one value and iteration is one update.
+[[mutant]]
+id      = "loop-trace-earlier-updates-not-added-up"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = '''            Consolidate(earlier);
+            if (earlier.Count > 1)'''
+replace = '            if (earlier.Count > 1)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# The runs hold a key's values in no order of their iterations, and a reader walks them by iteration.
+[[mutant]]
+id      = "loop-trace-earlier-updates-unsorted"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = '''                if (ordered)
+                {
+                    Sort();'''
+replace = '''                if (ordered && _more.Count < 0)
+                {
+                    Sort();'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# The estimate counts what is in blocks.
+[[mutant]]
+id      = "loop-trace-forgets-its-blocks-in-memory"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'MemoryEstimate.Managed(_count) + (_inBlocks ? blocks!.Memory : default)'
+replace = 'MemoryEstimate.Managed(_count)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# A trace given its entries back holds nothing else.
+[[mutant]]
+id      = "loop-trace-restored-beside-its-blocks"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = '''        blocks?.Clear();
+        _inBlocks = false;'''
+replace = '        _inBlocks = false;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# A large trace stays in the blocks of its file.
+[[mutant]]
+id      = "loop-trace-loaded-into-its-dictionary"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'if (blocks.Entries <= _limit)'
+replace = 'if (blocks.Entries <= _limit || _limit >= 0)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LoopInBlocksTests"
+expect  = "killed"
+
+# Saved as they are, blocks that an earlier checkpoint has are not written again.
+[[mutant]]
+id      = "loop-trace-saved-by-entries"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = '_inBlocks && (codec as INestedBlockCodec)?.Blocks is { } blockCodec'
+replace = '_inBlocks && _limit < 0 && (codec as INestedBlockCodec)?.Blocks is { } blockCodec'
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LoopInBlocksTests"
+expect  = "killed"
+
+# Iterations past the boxed ones are kept.
+[[mutant]]
+id      = "loop-blocks-large-iteration-cut"
+file    = "src/DbspNet.Core/Operators/Nested/TimedBlocks.cs"
+find    = 'entry.Iteration < Iterations.Length ? Iterations[entry.Iteration] : entry.Iteration;'
+replace = 'Iterations[Math.Min(entry.Iteration, Iterations.Length - 1)];'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# A large write goes another way, with the weights.
+[[mutant]]
+id      = "loop-blocks-large-write-without-weights"
+file    = "src/DbspNet.Core/Operators/Nested/TimedBlocks.cs"
+find    = 'i => entries[i].Weight.Value);'
+replace = 'i => 1L);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# Under a key that is its own value nothing but the iteration is stored.
+[[mutant]]
+id      = "loop-blocks-key-is-not-its-value"
+file    = "src/DbspNet.Core/Operators/Nested/TimedBlocks.cs"
+find    = '=> key;'
+replace = '=> new([]);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# A circuit that asks for spines gets no blocks in its loops.
+[[mutant]]
+id      = "loop-blocks-beside-spines"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = 'ofItsKind && ctx.Options.TraceFamily != TraceFamily.Spine;'
+replace = 'ofItsKind;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LoopInBlocksTests"
+expect  = "killed"
+
+# Nor one whose traces have their blocks switched off.
+[[mutant]]
+id      = "loop-blocks-switched-off-ignored"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = 'ofItsKind && ctx.Options.TraceFamily != TraceFamily.Spine;'
+replace = '(ofItsKind || !ofItsKind) && ctx.Options.TraceFamily != TraceFamily.Spine;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LoopInBlocksTests"
 expect  = "killed"
 
 # The traces of a bounded loop hold the iterations of its rounds: other rounds are another body.

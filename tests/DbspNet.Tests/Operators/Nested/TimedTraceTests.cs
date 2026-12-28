@@ -2,7 +2,13 @@
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using CsCheck;
 using DbspNet.Core.Algebra;
+using DbspNet.Core.Collections;
 using DbspNet.Core.Operators.Nested;
+using DbspNet.Core.Operators.Stateful.Blocks;
+using DbspNet.Persistence;
+using DbspNet.Sql.Compiler;
+using DbspNet.Sql.Plan;
+using DbspNet.Sql.TypeSystem;
 
 namespace DbspNet.Tests.Operators.Nested;
 
@@ -63,5 +69,106 @@ public class TimedTraceTests
             iter: 300,
             threads: 1);
         Assert.True(updates < 60 || longest > 2 * TimedTrace<int, int>.Short);
+    }
+
+    private static readonly Schema KeySchema = new([new SchemaColumn("k", new SqlIntegerType(Nullable: true))]);
+
+    private static readonly Schema ValueSchema = new([new SchemaColumn("v", new SqlVarcharType(null, Nullable: true)), new SchemaColumn("n", new SqlBigintType(Nullable: false))]);
+
+    /// <summary>A trace that moves to blocks reads as one that stays in its dictionary, within a step and after it: rows under a key
+    /// in blocks.</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(40)]
+    public void InBlocks_RowsUnderAKey_AreTheSame(int freezeEntries) =>
+        SameInBlocks(
+            () => NestedSqlCodecs.RowBlocks(KeySchema, ValueSchema)!,
+            (_, random) => random.Next(3) == 0 ? new StructuralRow(null, 1L) : new StructuralRow(Utf8String.Of("v" + random.Next(3)), (long)random.Next(2)),
+            freezeEntries);
+
+    [Fact]
+    public void InBlocks_KeysAlone_AreTheSame() =>
+        SameInBlocks(() => NestedSqlCodecs.KeyBlocks(KeySchema)!, (_, _) => default(NoValue), freezeEntries: 1);
+
+    [Fact]
+    public void InBlocks_KeysThatAreTheirOwnValues_AreTheSame() =>
+        SameInBlocks(() => NestedSqlCodecs.OwnKeyBlocks(KeySchema)!, (key, _) => key, freezeEntries: 1);
+
+    private static void SameInBlocks<TValue>(Func<ITimedBlocks<StructuralRow, TValue>> blocks, Func<StructuralRow, Random, TValue> value, int freezeEntries)
+        where TValue : notnull
+    {
+        _ = ArrowSqlSnapshotCodecs.Instance; // blocks need what it lies in
+        var (moved, stayed, writes) = (0, 0, 0);
+        Gen.Int.Sample(
+            seed =>
+            {
+                var random = new Random(seed);
+                var limit = random.Next(12);
+                using var small = TraceBlocksMode.UseLoops(limit);
+                using var mode = TraceBlocksMode.Use(join: true, freezeEntries: freezeEntries, blockEntries: 4);
+                var managed = new TimedTrace<StructuralRow, TValue>(ordered: true);
+                var blocked = new TimedTrace<StructuralRow, TValue>(ordered: true, blocks());
+                for (var step = 0; step < 8; step++)
+                {
+                    // Up to 800 updates in a step: a small write and a large one take different ways into the blocks.
+                    var updates = random.Next(16) == 0 ? 800 : random.Next(10);
+                    writes += blocked.InBlocks && updates >= 800 ? 1 : 0;
+                    foreach (var iteration in Enumerable.Range(0, updates).Select(_ => random.Next(6) * 300).Order().ToList())
+                    {
+                        var key = new StructuralRow(random.Next(6) is 0 ? null : random.Next(updates > 10 ? 200 : 5));
+                        if (random.Next(3) == 0)
+                        {
+                            Same(managed.Get(key), blocked.Get(key));
+                        }
+
+                        var (v, weight) = (value(key, random), new Z64(random.Next(-1, 3)));
+                        managed.Add(key, v, iteration, weight);
+                        blocked.Add(key, v, iteration, weight);
+                        if (updates < 10 || random.Next(20) == 0)
+                        {
+                            Same(managed.Get(key), blocked.Get(key));
+                        }
+                    }
+
+                    var before = blocked.InBlocks;
+                    managed.Fold();
+                    blocked.Fold();
+                    Assert.Equal(before || managed.Count > limit, blocked.InBlocks);
+                    Assert.True(blocked.Count >= managed.Count);
+                    Assert.Equal(blocked.Count, blocked.Memory.Entries);
+                    Assert.True(freezeEntries > 1 || blocked.Memory.ManagedEntries == (blocked.InBlocks ? 0 : blocked.Count));
+                    Assert.Equal(Entries(managed), Entries(blocked));
+                    for (var k = -1; k < 6; k++)
+                    {
+                        var key = new StructuralRow(k < 0 ? null : k);
+                        Same(managed.Get(key), blocked.Get(key));
+                    }
+
+                    if (random.Next(4) == 0)
+                    {
+                        // Entries given back, in any order, are held in the dictionary until the next step ends.
+                        blocked.Fold();
+                        blocked.Restore(blocked.Entries().OrderBy(_ => random.Next()).ToList());
+                        Assert.False(blocked.InBlocks);
+                        Assert.Equal(Entries(managed), Entries(blocked));
+                    }
+                }
+
+                _ = blocked.InBlocks ? Interlocked.Increment(ref moved) : Interlocked.Increment(ref stayed);
+            },
+            iter: 150,
+            threads: 1);
+        Assert.True(moved > 0 && stayed > 0 && writes > 0, $"{moved} in blocks, {stayed} not, {writes} large writes");
+
+        static List<string> Entries(TimedTrace<StructuralRow, TValue> trace) =>
+            [.. trace.Entries().Select(e => $"{e.Key} {e.Value} {e.Iteration} {e.Weight}").Order(StringComparer.Ordinal)];
+
+        static void Same(ReadOnlySpan<TimedEntry<TValue>> expected, ReadOnlySpan<TimedEntry<TValue>> actual)
+        {
+            var held = actual.ToArray();
+            Assert.Equal(held.OrderBy(e => e.Current).ThenBy(e => e.Iteration).Select(e => (e.Current, e.Iteration)), held.Select(e => (e.Current, e.Iteration)));
+            Assert.Equal(
+                expected.ToArray().Select(e => e.ToString()).Order(StringComparer.Ordinal), held.Select(e => e.ToString()).Order(StringComparer.Ordinal));
+        }
     }
 }

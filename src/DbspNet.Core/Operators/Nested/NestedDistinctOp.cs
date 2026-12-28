@@ -21,16 +21,18 @@ namespace DbspNet.Core.Operators.Nested;
 /// (their upper bound is <c>(t, j)</c>). So each evaluated row is scheduled again at the first later
 /// iteration its history holds, and the chain follows the row through its history.</para>
 /// </remarks>
-internal sealed class NestedDistinctOp<T>(NestedStream<T> input, NestedStream<T> output, INestedRowCodec<T>? codec)
+internal sealed class NestedDistinctOp<T>(NestedStream<T> input, NestedStream<T> output, TimedTraceStorage<T, NoValue> storage)
     : INestedOperator
     where T : notnull
 {
-    private readonly TimedTrace<T, NoValue> _trace = new();
+    private readonly TimedTrace<T, NoValue> _trace = new(ordered: false, storage.Blocks);
     private readonly KeysOfInterest<T> _scheduled = new();
 
     public int NextScheduled => _scheduled.Next;
 
     public long RetainedEntries => _trace.Count;
+
+    public MemoryEstimate Memory => _trace.Memory;
 
     public void Step(int iteration)
     {
@@ -108,19 +110,18 @@ internal sealed class NestedDistinctOp<T>(NestedStream<T> input, NestedStream<T>
         _trace.Fold();
     }
 
-    public string? MissingCodec => codec is null ? "a nested distinct's trace" : null;
+    public string? MissingCodec => storage.Codec is null ? "a nested distinct's trace" : null;
 
-    public IEnumerable<(string Name, object Codec)> Files => [("trace.arrows", codec!)];
+    public IEnumerable<(string Name, object Codec)> Files => [("trace.arrows", storage.Codec!)];
 
-    public string CodecFingerprint => codec?.SchemaFingerprint ?? string.Empty;
+    public string CodecFingerprint => storage.Codec?.SchemaFingerprint ?? string.Empty;
 
     public ValueTask SaveAsync(ISnapshotWriter writer, string prefix, CancellationToken cancellationToken) =>
-        codec!.SaveAsync(writer, prefix + "trace.arrows", NestedSnapshots.Keys(_trace), cancellationToken);
+        _trace.SaveAsync(storage.Codec!, writer, prefix + "trace.arrows", cancellationToken);
 
     public async ValueTask LoadAsync(ISnapshotReader reader, string prefix, CancellationToken cancellationToken)
     {
-        var rows = await codec!.LoadAsync(reader, prefix + "trace.arrows", cancellationToken).ConfigureAwait(false);
+        await _trace.LoadAsync(storage.Codec!, reader, prefix + "trace.arrows", cancellationToken).ConfigureAwait(false);
         _scheduled.Clear();
-        _trace.Restore(rows.Select(r => (r.Row, default(NoValue), r.Iteration, r.Weight)));
     }
 }
