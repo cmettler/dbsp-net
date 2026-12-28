@@ -84,7 +84,31 @@ internal static class ExpressionRewriter
     /// the columns that read it, an expression is computed as often as it is read. For a small one that is cheaper than a row in
     /// between, but layers of them (x + x over x + x) double with each, in the time to compile them and in that of every row.
     /// </summary>
-    public static bool IsBetterApart(IEnumerable<ResolvedExpression> outer, IReadOnlyList<ProjectionItem> inner)
+    public static bool IsBetterApart(IEnumerable<ResolvedExpression> outer, IReadOnlyList<ProjectionItem> inner) =>
+        Repeated(outer, inner).Values.Sum() > MostRepeated;
+
+    /// <summary>
+    /// The columns of <paramref name="inner"/> that the conjuncts of a filter above it had better read as they are; none where
+    /// the whole filter can go below. Small ones do not count as long as they do not add up to too much, so that a conjunct
+    /// that reads only those goes below. What stays above reads the others as often as before, so when the optimizer comes by
+    /// again and asks for that alone, it does not move bit by bit after all.
+    /// </summary>
+    public static HashSet<int> BetterReadAsTheyAre(ResolvedExpression filter, IReadOnlyList<ProjectionItem> inner)
+    {
+        var repeated = Repeated([filter], inner);
+        if (repeated.Values.Sum() <= MostRepeated)
+        {
+            return [];
+        }
+
+        var small = repeated.Values.Where(IsSmall).Sum() <= MostRepeated;
+        return [.. repeated.Where(r => !small || !IsSmall(r.Value)).Select(r => r.Key)];
+
+        static bool IsSmall(long nodes) => nodes <= MostRepeated / 10;
+    }
+
+    // The nodes that are computed for each column that is read more than once, if it is put in. Columns and literals are free.
+    private static Dictionary<int, long> Repeated(IEnumerable<ResolvedExpression> outer, IReadOnlyList<ProjectionItem> inner)
     {
         var uses = new Dictionary<int, int>();
         foreach (var e in outer)
@@ -92,16 +116,8 @@ internal static class ExpressionRewriter
             CountColumnReferences(e, uses);
         }
 
-        long repeated = 0;
-        foreach (var (column, count) in uses)
-        {
-            if (count > 1 && inner[column].Expression is not (ResolvedColumn or ResolvedLiteral) and var e)
-            {
-                repeated += (long)count * Size(e);
-            }
-        }
-
-        return repeated > MostRepeated;
+        return uses.Where(u => u.Value > 1 && inner[u.Key].Expression is not (ResolvedColumn or ResolvedLiteral))
+            .ToDictionary(u => u.Key, u => (long)u.Value * Size(inner[u.Key].Expression));
     }
 
     // Far beyond what a query has that nobody generated, so that those keep their plans, and what is saved of them.
@@ -110,72 +126,73 @@ internal static class ExpressionRewriter
     /// <summary>How many nodes <paramref name="expr"/> has.</summary>
     internal static int Size(ResolvedExpression expr)
     {
-        var size = 1;
-        MapChildren(expr, child =>
-        {
-            size += Size(child);
-            return child;
-        });
+        var size = 0;
+        Visit(expr, (_, _) => size++, inLambda: false);
         return size;
     }
 
     // Calls `visit` once per ResolvedColumn occurrence (not correlation refs, which index
     // into the OUTER schema; the decorrelator walks those via CollectCorrelationIndices),
     // with whether it is in a lambda's body. A lambda's parameter is never a column.
-    private static void VisitColumns(ResolvedExpression e, Action<int, bool> visit, bool inLambda)
+    private static void VisitColumns(ResolvedExpression e, Action<int, bool> visit, bool inLambda) =>
+        Visit(e, (node, inBody) =>
+        {
+            if (node is ResolvedColumn c)
+            {
+                visit(c.Index, inBody);
+            }
+        }, inLambda);
+
+    // Calls `visit` for each node, a parent before its children and those in evaluation order.
+    private static void Visit(ResolvedExpression e, Action<ResolvedExpression, bool> visit, bool inLambda)
     {
+        visit(e, inLambda);
         switch (e)
         {
-            case ResolvedColumn c:
-                visit(c.Index, inLambda);
-                break;
             case ResolvedLambda l:
-                VisitColumns(l.Body, visit, inLambda: true);
+                Visit(l.Body, visit, inLambda: true);
                 break;
             case ResolvedBinary b:
-                VisitColumns(b.Left, visit, inLambda);
-                VisitColumns(b.Right, visit, inLambda);
+                Visit(b.Left, visit, inLambda);
+                Visit(b.Right, visit, inLambda);
                 break;
             case ResolvedUnary u:
-                VisitColumns(u.Operand, visit, inLambda);
+                Visit(u.Operand, visit, inLambda);
                 break;
             case ResolvedIsNull isn:
-                VisitColumns(isn.Operand, visit, inLambda);
+                Visit(isn.Operand, visit, inLambda);
                 break;
             case ResolvedCast cast:
-                VisitColumns(cast.Operand, visit, inLambda);
+                Visit(cast.Operand, visit, inLambda);
                 break;
             case ResolvedFunctionCall fn:
                 foreach (var a in fn.Arguments)
                 {
-                    VisitColumns(a, visit, inLambda);
+                    Visit(a, visit, inLambda);
                 }
 
                 break;
             case ResolvedInList il:
-                VisitColumns(il.Probe, visit, inLambda);
+                Visit(il.Probe, visit, inLambda);
                 foreach (var v in il.Values)
                 {
-                    VisitColumns(v, visit, inLambda);
+                    Visit(v, visit, inLambda);
                 }
 
                 break;
             case ResolvedCaseWhen ce:
                 foreach (var w in ce.Whens)
                 {
-                    VisitColumns(w.Condition, visit, inLambda);
-                    VisitColumns(w.Result, visit, inLambda);
+                    Visit(w.Condition, visit, inLambda);
+                    Visit(w.Result, visit, inLambda);
                 }
 
                 if (ce.ElseResult is not null)
                 {
-                    VisitColumns(ce.ElseResult, visit, inLambda);
+                    Visit(ce.ElseResult, visit, inLambda);
                 }
 
                 break;
-            case ResolvedCorrelationRef:
-                break;
-            // ResolvedLiteral, ResolvedLambdaParameter: no columns.
         }
     }
 
