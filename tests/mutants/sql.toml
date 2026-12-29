@@ -2577,8 +2577,8 @@ expect  = "killed"
 [[mutant]]
 id      = "cot-is-tan"
 file    = "src/DbspNet.Sql/Expressions/MathFunctions.cs"
-find    = "public static double Cot(double x) => 1.0 / Math.Tan(x);"
-replace = "public static double Cot(double x) => Math.Tan(x);"
+find    = "public static double Cot(double x) => 1.0 / Math.Tan(SqlCasts.CanonicalZero(x));"
+replace = "public static double Cot(double x) => Math.Tan(SqlCasts.CanonicalZero(x));"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbSemanticsTests"
 expect  = "killed"
 
@@ -2589,6 +2589,50 @@ file    = "src/DbspNet.Sql/Expressions/MathFunctions.cs"
 find    = "(y, x) => Expression.Call(method, y, x));"
 replace = "(y, x) => Expression.Call(method, x, y));"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DuckDbSemanticsTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.DuckDbSemanticsDuckDbTests"
+expect  = "killed"
+
+# ...a function that would tell the two zeros apart takes them as one: COT...
+[[mutant]]
+id      = "cot-of-minus-zero"
+file    = "src/DbspNet.Sql/Expressions/MathFunctions.cs"
+find    = '1.0 / Math.Tan(SqlCasts.CanonicalZero(x))'
+replace = '1.0 / Math.Tan(x)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ZeroSignTests"
+expect  = "killed"
+
+# ...ATAN2, in either argument...
+[[mutant]]
+id      = "atan2-of-minus-zero"
+file    = "src/DbspNet.Sql/Expressions/MathFunctions.cs"
+find    = 'Math.Atan2(SqlCasts.CanonicalZero(y), '
+replace = 'Math.Atan2(y, '
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ZeroSignTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "atan2-beside-minus-zero"
+file    = "src/DbspNet.Sql/Expressions/MathFunctions.cs"
+find    = ', SqlCasts.CanonicalZero(x));'
+replace = ', x);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ZeroSignTests"
+expect  = "killed"
+
+# ...POWER...
+[[mutant]]
+id      = "power-of-minus-zero"
+file    = "src/DbspNet.Sql/Expressions/MathFunctions.cs"
+find    = 'Math.Pow(SqlCasts.CanonicalZero(x), y)'
+replace = 'Math.Pow(x, y)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ZeroSignTests"
+expect  = "killed"
+
+# ...and PRINTF...
+[[mutant]]
+id      = "printf-of-minus-zero"
+file    = "src/DbspNet.Sql/Expressions/PrintfFunction.cs"
+find    = '        v = SqlCasts.CanonicalZero(v);'
+replace = '        _ = v;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ZeroSignTests"
 expect  = "killed"
 
 # ...PRINTF rounds a double's exact value, ties to even...

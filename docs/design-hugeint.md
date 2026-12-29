@@ -353,7 +353,8 @@ What still differs, and why:
   in them (a multiple of a minute), so only an interval whose days and time have opposite signs, which DbspNet cannot
   write, would differ.
 - **-0.0** is written `0.0` (DuckDB: `-0.0`), and NaN never `-nan`: equal rows give equal text (`FloatText`), so a
-  `Fingerprint` of the text of a DOUBLE or REAL -0.0 differs. A hash of the number is DuckDB's.
+  `Fingerprint` of the text of a DOUBLE or REAL -0.0 differs. A hash of the number is DuckDB's. `printf`, `atan2`,
+  `cot` and `power` take -0.0 as 0.0 for the same reason: which of the two a trace holds depends on what it met first.
 - **COUNT of an argument that may raise** is evaluated on every path, as DuckDB evaluates it unless its statistics
   prove the argument never NULL: then DuckDB counts rows without evaluating it, so `COUNT(CAST(i * 1000000000 AS
   INTEGER))` is a count in DuckDB and the overflow here (docs/design-data-errors.md).

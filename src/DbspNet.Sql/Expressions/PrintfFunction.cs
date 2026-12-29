@@ -630,6 +630,7 @@ internal static class Printf
             throw TypeError(type, v);
         }
 
+        v = SqlCasts.CanonicalZero(v);
         var upper = char.IsUpper(type);
         var sign = double.IsNegative(v) && !double.IsNaN(v) ? "-" : spec.Sign == '\0' ? "" : spec.Sign.ToString();
         if (!double.IsFinite(v))

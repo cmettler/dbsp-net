@@ -30,7 +30,7 @@ internal sealed class DoubleMathFunction(string name, MethodInfo method) : IScal
         new DoubleMathFunction("asin", Of(nameof(Math.Asin))),
         new DoubleMathFunction("acos", Of(nameof(Math.Acos))),
         new DoubleMathFunction("atan", Of(nameof(Math.Atan))),
-        new DoubleMathFunction("atan2", Of(nameof(Math.Atan2))),
+        new DoubleMathFunction("atan2", typeof(MathRuntime).GetMethod(nameof(MathRuntime.Atan2))!),
         new DoubleMathFunction("cot", typeof(MathRuntime).GetMethod(nameof(MathRuntime.Cot))!),
         new DoubleMathFunction("degrees", typeof(MathRuntime).GetMethod(nameof(MathRuntime.Degrees))!),
         new DoubleMathFunction("radians", typeof(MathRuntime).GetMethod(nameof(MathRuntime.Radians))!),
@@ -38,7 +38,7 @@ internal sealed class DoubleMathFunction(string name, MethodInfo method) : IScal
     ];
 
     private static MethodInfo Of(string math) =>
-        typeof(Math).GetMethod(math, Enumerable.Repeat(typeof(double), math == nameof(Math.Atan2) ? 2 : 1).ToArray())!;
+        typeof(Math).GetMethod(math, [typeof(double)])!;
 
     private int Arity => method.GetParameters().Length;
 
@@ -93,11 +93,19 @@ internal sealed class PiFunction : IScalarFunction
         Expression.Constant(Math.PI);
 }
 
-/// <summary>The functions <see cref="Math"/> lacks, computed as DuckDB computes them.</summary>
+/// <summary>The functions <see cref="Math"/> lacks, computed as DuckDB computes them, and those that would tell -0.0 from 0.0, which
+/// are one value (<see cref="SqlCasts.CanonicalZero(double)"/>).</summary>
 internal static class MathRuntime
 {
     /// <summary>The cotangent, <c>1 / tan(x)</c>.</summary>
-    public static double Cot(double x) => 1.0 / Math.Tan(x);
+    public static double Cot(double x) => 1.0 / Math.Tan(SqlCasts.CanonicalZero(x));
+
+    /// <summary>The angle of the point (<paramref name="x"/>, <paramref name="y"/>).</summary>
+    public static double Atan2(double y, double x) => Math.Atan2(SqlCasts.CanonicalZero(y), SqlCasts.CanonicalZero(x));
+
+    /// <summary><paramref name="x"/> to the power <paramref name="y"/>. A negative odd one takes the two zeros to the two
+    /// infinities.</summary>
+    public static double Pow(double x, double y) => Math.Pow(SqlCasts.CanonicalZero(x), y);
 
     /// <summary>Radians to degrees, <c>x · (180 / π)</c>.</summary>
     public static double Degrees(double x) => x * (180 / Math.PI);

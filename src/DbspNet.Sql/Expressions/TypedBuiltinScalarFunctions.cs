@@ -474,7 +474,7 @@ internal static class TypedBuiltinScalarFunctions
         {
             var xd = xv.Type == typeof(double) ? xv : Expression.Convert(xv, typeof(double));
             var yd = yv.Type == typeof(double) ? yv : Expression.Convert(yv, typeof(double));
-            return Expression.Call(typeof(Math).GetMethod(nameof(Math.Pow))!, xd, yd);
+            return Expression.Call(typeof(MathRuntime).GetMethod(nameof(MathRuntime.Pow))!, xd, yd);
         });
     }
 
