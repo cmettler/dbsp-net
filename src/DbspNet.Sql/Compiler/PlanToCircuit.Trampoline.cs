@@ -65,6 +65,7 @@ public static partial class PlanToCircuit
 
                 var whole = new UnionAllPlan(bodies, Schema.Empty); // for what is counted over the program
                 var context = new CompileContext(
+                    ctx.Workers,
                     streams,
                     schemas,
                     ctx.Codec,
@@ -72,8 +73,7 @@ public static partial class PlanToCircuit
                     ctx.Options,
                     MonotonicityAnalyzer.Analyze(whole),
                     ImmutableDictionary<LatenessSource, IFrontier>.Empty,
-                    ctx.Options.ShareArrangements && ctx.Workers == 1 ? CollectShareableArrangements(whole) : ImmutableHashSet<ArrangementKey>.Empty,
-                    ctx.Workers)
+                    ctx.Options.ShareArrangements && ctx.Workers == 1 ? CollectShareableArrangements(whole) : ImmutableHashSet<ArrangementKey>.Empty)
                 {
                     SingleUseCtes = SingleUseCtes(whole, eachNodeOnce: program.SharesLookups),
                     SharedPlans = SharedPlanNodes(whole),

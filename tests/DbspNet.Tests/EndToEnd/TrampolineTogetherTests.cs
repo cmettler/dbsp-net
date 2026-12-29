@@ -209,7 +209,7 @@ public class TrampolineTogetherTests
     {
         using var p = Compile(name, 2, With(Until(() => false)));
         var trampoline = Trampoline(p);
-        var said = trampoline.Circuit.Operators.OfType<Core.Circuit.Operators.IMeetingOperator>().Sum(o => o.Coordinators);
+        var said = trampoline.Circuit.Operators.OfType<Core.Circuit.Operators.IMeetingOperator>().Sum(o => o.Exchanges);
         Assert.True(said > 0);
         Assert.False(trampoline.CanTickTogether);
         Push(p, Steps[0]);

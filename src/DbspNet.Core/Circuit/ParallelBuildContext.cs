@@ -6,41 +6,41 @@ namespace DbspNet.Core.Circuit;
 /// Per-replica context threaded through a <see cref="ParallelCircuit"/> build so
 /// the (otherwise identical) constructor closure can wire each replica's
 /// exchange operators to the right worker identity and the right shared
-/// coordinator. A plain <see cref="RootCircuit.Build(Action{CircuitBuilder})"/>
+/// exchange. A plain <see cref="RootCircuit.Build(Action{CircuitBuilder})"/>
 /// passes none, in which case <c>exchange</c> degrades to the identity.
 /// </summary>
 /// <remarks>
-/// Every replica gets its own context (distinct <see cref="WorkerId"/>) but they
-/// all share one <c>coordinators</c> registry. Replicas are built sequentially,
-/// so the first replica's <see cref="NextCoordinator"/> calls create the
-/// coordinators and later replicas reuse them by position: the i-th exchange in
-/// every replica's identical operator sequence maps to <c>coordinators[i]</c>.
+/// Every replica gets its own context (distinct <see cref="Identity"/>) but they
+/// all share one <c>exchanges</c> registry. Replicas are built sequentially,
+/// so the first replica's <see cref="OpenExchange{TBatch}"/> calls create the
+/// exchanges and later replicas reuse them by position: the i-th exchange in
+/// every replica's identical operator sequence maps to <c>exchanges[i]</c>.
 /// </remarks>
 internal sealed class ParallelBuildContext
 {
-    private readonly List<IExchangeCoordinator> _coordinators;
+    private readonly List<IExchange> _exchanges;
     private int _nextExchange;
 
     private readonly List<IStepBoundaryReduction> _reductions;
     private int _nextReduction;
 
     internal ParallelBuildContext(
-        int workerId,
-        int workers,
-        List<IExchangeCoordinator> coordinators,
+        ExecutionShape shape,
+        int localIndex,
+        List<IExchange> exchanges,
         CancellationToken abort,
         List<IStepBoundaryReduction>? reductions = null)
     {
-        WorkerId = workerId;
-        Workers = workers;
-        _coordinators = coordinators;
+        Shape = shape;
+        Identity = shape.Identity(localIndex);
+        _exchanges = exchanges;
         Abort = abort;
         _reductions = reductions ?? [];
     }
 
     /// <summary>
     /// The step-boundary reduction at the current position in the build, by the same positional
-    /// rule as <see cref="NextCoordinator{T}"/>: the i-th call in every replica's identical build
+    /// rule as <see cref="OpenExchange{TBatch}"/>: the i-th call in every replica's identical build
     /// maps to <c>reductions[i]</c>. Not thread-safe — replicas are built sequentially.
     /// </summary>
     internal TReduction NextReduction<TReduction>(Func<TReduction> factory)
@@ -55,38 +55,47 @@ internal sealed class ParallelBuildContext
         return (TReduction)_reductions[index];
     }
 
-    /// <summary>The coordinators this replica's build has asked for so far: what a part of it adds is its exchanges.</summary>
+    /// <summary>The exchanges this replica's build has asked for so far: what a part of it adds is its own.</summary>
     internal int Exchanges => _nextExchange;
 
-    /// <summary>This replica's worker index in <c>[0, Workers)</c>.</summary>
-    internal int WorkerId { get; }
+    /// <summary>The circuit's workers, and which of them this process hosts.</summary>
+    internal ExecutionShape Shape { get; }
 
-    /// <summary>Total replica count <c>W</c>.</summary>
-    internal int Workers { get; }
+    /// <summary>This replica's worker: its global id and its local index.</summary>
+    internal WorkerIdentity Identity { get; }
+
+    /// <summary>The global worker count <c>W</c>: whether there is an exchange, and how many ways it splits.</summary>
+    internal int Workers => Shape.Workers;
 
     /// <summary>
     /// Cancelled when any worker faults mid-tick, to release peers parked on an
-    /// exchange barrier. Shared by all coordinators of this circuit.
+    /// exchange barrier. Shared by all exchanges of this circuit.
     /// </summary>
     internal CancellationToken Abort { get; }
 
     /// <summary>
-    /// The coordinator for the exchange at the current position in the build.
-    /// The first replica to reach this position creates it via
-    /// <paramref name="factory"/>; subsequent replicas reuse it. Not
-    /// thread-safe — replicas are built sequentially.
+    /// This replica's port of the exchange at the current position in the build. The first replica to
+    /// reach this position creates the exchange; subsequent replicas reuse it. Not thread-safe — replicas
+    /// are built sequentially.
     /// </summary>
-    internal TCoordinator NextCoordinator<TCoordinator>(Func<TCoordinator> factory)
-        where TCoordinator : class, IExchangeCoordinator
+    internal ExchangePort<TBatch> OpenExchange<TBatch>(string label) =>
+        Shared<IExchangeBackend<TBatch>>(() => new LocalExchange<TBatch>(Shape, label)).OpenPort(Identity, Abort);
+
+    /// <summary>
+    /// What all replicas share at the current position in the build: made by the first replica to reach it, and disposed
+    /// with the circuit. Not thread-safe — replicas are built sequentially.
+    /// </summary>
+    internal TExchange Shared<TExchange>(Func<TExchange> create)
+        where TExchange : class, IExchange
     {
         var index = _nextExchange++;
-        if (index == _coordinators.Count)
+        if (index == _exchanges.Count)
         {
-            var created = factory();
-            created.Id = index;
-            _coordinators.Add(created);
+            var exchange = create();
+            exchange.Id = index;
+            _exchanges.Add(exchange);
         }
 
-        return (TCoordinator)_coordinators[index];
+        return (TExchange)_exchanges[index];
     }
 }

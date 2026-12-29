@@ -62,9 +62,10 @@ public sealed partial class Resolver
     }
 
     /// <summary><c>ASOF JOIN … USING (c1, …, t)</c>: each column but the last an equality, the last <c>&gt;=</c>
-    /// (DuckDB's <c>bind_joinref.cpp</c>), merged as a plain USING merges (the left copy). The right copies stay
-    /// readable by a qualified name: <c>r.t</c> is the matched right row's time.</summary>
-    private static LogicalPlan ResolveAsofUsingJoin(JoinClause join, LogicalPlan left, LogicalPlan right, int leftCount)
+    /// (DuckDB's <c>bind_joinref.cpp</c>), merged as a plain USING merges (the left copy). The right side has a time of
+    /// its own, <c>r.t</c>, the matched row's; and a key of its own where the join pads it or compares it cast
+    /// (<see cref="NameUsing"/>).</summary>
+    private LogicalPlan ResolveAsofUsingJoin(JoinClause join, LogicalPlan left, LogicalPlan right, int leftCount)
     {
         // The parser refuses it (Calcite's grammar takes ON after a MATCH_CONDITION); a tree built otherwise must not
         // lose the condition.
@@ -102,9 +103,16 @@ public sealed partial class Resolver
             mergedTypes.Add(lt);
         }
 
+        var (merged, ownKeys) = NameUsing(
+            left.Schema, right.Schema, [.. usingLeftIdx.Zip(usingRightCombinedIdx, (l, r) => (l, r - leftCount))],
+            (isLeft, k) => isLeft
+                || (k < columns.Count - 1 && join.Type == JoinType.Inner
+                    && SameTypeIgnoringNullable(mergedTypes[k], right.Schema[usingRightCombinedIdx[k] - leftCount].Type)));
         var joinPlan = BuildAsofJoin(left, right, join.Type, ExpressionRewriter.AndAll(conjuncts), match: null);
         return ProjectUsing(
-            join.Type, joinPlan, columns, usingLeftIdx, usingRightCombinedIdx, mergedTypes, leftCount, hideRightCopies: true);
+            join.Type, joinPlan, columns, usingLeftIdx, usingRightCombinedIdx, mergedTypes, merged,
+            [.. ownKeys.Select(o => ((o.Left ? 0 : leftCount) + o.Index, o.Name, o.Tables))],
+            leftCount, leftCount, right.Schema.Count);
     }
 
     /// <summary>

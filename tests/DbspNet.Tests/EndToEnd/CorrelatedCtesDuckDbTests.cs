@@ -3,7 +3,7 @@
 namespace DbspNet.Tests.EndToEnd;
 
 /// <summary>
-/// <see cref="CorrelatedSubqueriesDuckDbTests"/> for subqueries that read an outer column in a CTE, in a recursion or on
+/// <see cref="SubqueryDomainsDuckDbTests"/> for subqueries that read an outer column in a CTE, in a recursion or on
 /// the padded side of an outer join (docs/design-decorrelation.md): over the same tables, compared the same way.
 /// </summary>
 [Trait("Category", OracleDepth.Category)]
@@ -71,5 +71,5 @@ public class CorrelatedCtesDuckDbTests
 
     [Theory]
     [MemberData(nameof(Queries))]
-    public void EveryStep_EqualsDuckDb(string name, string sql, string? duckDbSql) => CorrelatedSubqueriesDuckDbTests.Check(name, sql, duckDbSql);
+    public void EveryStep_EqualsDuckDb(string name, string sql, string? duckDbSql) => SubqueryDomainsDuckDbTests.Check(name, sql, duckDbSql);
 }

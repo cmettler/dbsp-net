@@ -315,7 +315,7 @@ public class AsofJoinTests
         var e = Assert.Throws<ResolveException>(() => Resolve(
             "SELECT l.lid, (SELECT max(r.v) FROM (SELECT * FROM l AS x WHERE x.k = l.k) AS y " +
             "ASOF JOIN r ON y.k = r.k AND y.t >= r.t) FROM l"));
-        Assert.Contains("below an ASOF join is not supported", e.Message, StringComparison.Ordinal);
+        Assert.Contains("the outer column 'l.k' below an ASOF join, which is not supported", e.Message, StringComparison.Ordinal);
 
         Assert.Equal(2, Resolve(
             "SELECT l.lid, (SELECT max(r.v) FROM l AS x ASOF JOIN r ON x.k = r.k AND x.t >= r.t WHERE x.lid = l.lid) FROM l")

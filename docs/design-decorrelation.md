@@ -4,7 +4,7 @@ A correlated subquery reads columns of a query it is nested in: `(SELECT COUNT(*
 query over `a`. SQL evaluates it once for each outer row; an incremental engine cannot, so the resolver rewrites
 every correlated subquery into a plan of ordinary nodes that reads no column outside itself, and joins its result
 back to the outer rows. This note says how, what it means, and what it costs. The meaning is DuckDB 2.0.1's
-(`EndToEnd/CorrelatedSubqueriesDuckDbTests` checks it), which here is also PostgreSQL's and SQLite's.
+(`EndToEnd/SubqueryDomainsDuckDbTests` checks it), which here is also PostgreSQL's and SQLite's.
 
 ## Scopes
 
@@ -22,9 +22,8 @@ which the next decorrelation, one level out, takes. Nesting has no limit.
 
 The scope reaches every place a subquery's columns are read: WHERE, the select list, an aggregate's arguments and
 `ORDER BY`, `GROUP BY`, `HAVING`, `JOIN … ON`, the list of an `UNNEST` (in FROM, DuckDB's `(SELECT unnest(x)) AS t`,
-and in a select list), a derived table, the branches of a set operation, the rows of `VALUES`. It does not reach a
-CTE declared inside the subquery, a window function's arguments or a temporal filter: a name there that only an
-enclosing query binds is unknown.
+and in a select list), a derived table, the branches of a set operation, the rows of `VALUES`, a CTE, a comparison with
+`NOW()`. It does not reach a window function's arguments: a name there that only an enclosing query binds is unknown.
 
 ## Two ways
 
@@ -33,7 +32,9 @@ outermost WHERE (a widening cast aside), and nothing else reads an outer value (
 an aggregate or a GROUP BY of its own), the equality is taken out of the filter and the inner column becomes a key:
 projected in front of the subquery's columns for `IN` and `EXISTS`, added to the aggregate's `GROUP BY` for a scalar
 subquery over `Project(Aggregate(Filter(…)))`. The outer row is joined to the subquery's rows on it. A NULL outer
-value matches nothing, which is the subquery's own answer (`inner = NULL` holds for no row).
+value matches nothing, which is the subquery's own answer (`inner = NULL` holds for no row). What a scalar subquery
+computes from its aggregates is computed at the join (`CorrelatedScalarSubqueryJoinPlan.Value`) if it may raise: for every
+outer row, also one whose `CASE` does not read it, and for no key that no outer row has.
 
 **The domain of the outer values, everything else.** (Neumann and Kemper, "Unnesting Arbitrary Queries", BTW 2015;
 DuckDB's and Calcite's decorrelation are built on it.) Let `D` be the distinct combinations of the outer values the
@@ -49,7 +50,7 @@ subquery's rows for that value, every correlation reference reading `D`'s column
 | node | pushed |
 |---|---|
 | reads no outer value anywhere below | `D` × the node (a cross join) |
-| `Filter` over what reads none | `D` joined to its input on the predicate: an equality of an outer value and an expression of the input keys the join, the conjuncts that read no outer value filter the input first, the rest is the residual |
+| `Filter` over what reads none | `D` joined to its input on the predicate: an equality of an outer value and an expression of the input keys the join, the conjuncts that read no outer value filter the input first, the rest is the residual. The tables of a cross join (`FROM b, c`) are joined one after the other (`Domain.Join`): first to `D` those that an equality links to it, with those that equalities link to them; the others then to what is there, each on the conjuncts between the two, so that no pair of rows is held that a conjunct drops. A conjunct that may raise waits until those written in front of it have been evaluated |
 | `Filter`, `Project`, `Unnest`, `Distinct` | the same node over the pushed input, `D`'s columns passed through |
 | `Aggregate` | grouped by `D`'s columns too; a global aggregate (no `GROUP BY`) has a row over no rows (COUNT 0, the rest NULL), which a group by `D` lacks for a value with no rows: those values (`D` less the values that have a group) get that row |
 | `UNION ALL`, `EXCEPT` (a difference) | each branch pushed |
@@ -59,7 +60,10 @@ subquery's rows for that value, every correlation reference reading `D`'s column
 | `ORDER BY … LIMIT / OFFSET`, a window function | partitioned by `D`'s columns too: an order, a rank or a frame is one of the value's rows (a LIMIT becomes a per-partition top-k, with an OFFSET a rank and a filter on it) |
 | a CTE, a recursion, a trampoline | below |
 
-The result is joined back on `D`'s columns, `SemiJoinEqui.NullSafe`: NULL matches NULL, since SQL evaluates the
+The rows whose values `D` holds are read twice, for `D` and for the join back. If they take state to compute, a CTE
+computes them once for both (`ReadTwice`).
+
+The result is joined back on `D`'s columns, a `NullSafeSemiJoinEqui` each: NULL matches NULL, since SQL evaluates the
 subquery for a NULL outer value as for any other (`(SELECT COUNT(*) FROM b WHERE a.x IS NULL)` counts all of `b` for
 a NULL `x`). The semi-join, the anti-join and the scalar join honour the flag in the circuit, in the loop's own
 compiler and in the batch oracle. A scalar subquery that is a global aggregate under a projection reading no outer
@@ -67,9 +71,17 @@ value is grouped by `D` and no more: an outer value with no group gets the proje
 join back (`EmptyValue`), as on the fast path. A scalar subquery may return at most one row for an outer row:
 `SingleRowGuard` counts its rows per value of `D`, and a second fails the step with DuckDB's error (a subquery with a
 `GROUP BY` of its own therefore takes the domain path: on the fast path the guard counted every inner key's rows,
-also a key no outer row has). WHERE's conjuncts that hold no subquery filter the rows before any subquery is
-evaluated, as DuckDB pushes such a filter below its joins: a subquery is not evaluated, and raises nothing, for a row
-the filter drops.
+also a key no outer row has).
+
+WHERE's conjuncts that hold no subquery filter the rows before any subquery is evaluated (`FilterFirst`), as DuckDB pushes
+such a filter below its joins: a subquery is not evaluated, and raises nothing, for a row the filter drops. Two kinds stay
+above the subqueries:
+
+- one that may raise, or reads a column computed by what may raise: another conjunct may keep a row from it. Not in DuckDB's
+  dialect, where both go first, as DuckDB has it (its decision on an average's digits reads that plan too);
+- one that reads a column of a query further out, where no subquery needs it: the equality is found there when this query is
+  decorrelated itself. Where a subquery is evaluated over `D`, or reads further out, it goes first, and links the rows of
+  `D` to that query.
 
 ## CTEs and recursions
 
@@ -120,8 +132,9 @@ columns, it is an ordinary left join on that condition. Else it is the join, and
 Before: WHERE, the select list, HAVING. Now also: an aggregate's arguments and a `GROUP BY` key (evaluated for each
 row before the aggregation, as hidden columns of the pre-aggregate plan, which the aggregate reads; those elsewhere in
 the select list and HAVING are evaluated for each group, after it), the list of an `UNNEST` in FROM or in a select
-list (hidden columns of the FROM items before it, dropped after the unnest). `GROUP BY 1` over a subquery item makes
-the item the key, evaluated for each row, an `EXISTS` or `IN` in it too. Not recognized: a select item that repeats, spelled out, a `GROUP BY` key
+list (hidden columns of the FROM items before it, dropped after the unnest). `GROUP BY 1` over a subquery item: an item
+that reads no column but the other keys is the same for every row of a group, so it is no key and is evaluated for each
+group; any other is the key, evaluated for each row, an `EXISTS` or `IN` in it too. Not recognized: a select item that repeats, spelled out, a `GROUP BY` key
 holding a subquery (`SELECT (SELECT …) … GROUP BY (SELECT …)`, which DuckDB reads as the key; here the item is
 evaluated per group, where the row's columns are gone: "unknown column").
 
@@ -145,13 +158,16 @@ unnest(t.list) …)`) `D` is the distinct lists and the leaves are their own ele
 
 ## How it is checked
 
-- `EndToEnd/CorrelatedSubqueriesDuckDbTests`: 91 queries, 34 of them with `LATERAL`, over two tables with nullable columns and a list, after
+- `EndToEnd/SubqueryDomainsDuckDbTests`: 97 queries, 34 of them with `LATERAL`, over two tables with nullable columns and a list, after
   every step of random inserts and deletes into both, every compile path's accumulated output (typed, structural,
   spine, optimized) and the batch oracle over the tables as they stand against DuckDB 2.0.1's rows. Each place an
   outer value is read, each form that reads the result, NULL outer values, two levels, the nearest name, a field of
   an outer STRUCT, the preserved side of an outer join, Logica's combines as Logicanet prints them (nested over an
   outer struct's list too), recursive CTEs whose body holds a correlated subquery, `GROUP BY 1` over a subquery item,
   `SELECT *` beside `NOT IN`.
+- `EndToEnd/CorrelatedSubqueriesDuckDbTests` and `Sql/CorrelatedSubqueryDomainTests`: upstream's own tests of the same (#194):
+  the places a subquery can read an outer row, joined tables, the plans, and which errors a filter in front keeps away.
+- `Sql/CorrelationRefusalTests`: the refusals' messages.
 - `EndToEnd/CorrelatedCtesDuckDbTests`: 37 more, checked the same way: both sides of every kind of outer join, CTEs (read twice,
   one inside another, declared two levels out), recursions in every place a subquery may stand, mutual recursion.
 - `EndToEnd/TrampolineCorrelatedPbtTests`: every trampoline of the other tests, its tables filtered by an outer row's values,

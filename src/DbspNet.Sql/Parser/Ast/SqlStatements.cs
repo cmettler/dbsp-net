@@ -272,13 +272,18 @@ public sealed record RecursionLimitOption(RecursionLimitAction Action, int Limit
 
 public abstract record SelectItem;
 
-public sealed record ExpressionSelectItem(Expression Expression, string? Alias) : SelectItem;
+public record ExpressionSelectItem(Expression Expression, string? Alias) : SelectItem;
 
 /// <summary>
 /// <c>*</c> (unqualified) when <see cref="TableQualifier"/> is null, or
 /// <c>t.*</c> when set.
 /// </summary>
-public sealed record StarSelectItem(string? TableQualifier) : SelectItem;
+public sealed record StarSelectItem(string? TableQualifier) : SelectItem
+{
+    /// <summary>Also the columns a bare <c>*</c> leaves out, each side's own column of a <c>USING</c> key: for a star the
+    /// resolver makes, over which the query's names are looked up.</summary>
+    internal bool WithOwnKeys { get; init; }
+}
 
 public abstract record FromClause;
 

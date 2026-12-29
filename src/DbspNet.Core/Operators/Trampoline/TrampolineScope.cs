@@ -111,7 +111,7 @@ internal sealed class TrampolineScope
     }
 
     /// <param name="circuit">The inner circuit.</param>
-    /// <param name="exchanges">The coordinators its operators share with the other workers' replicas.</param>
+    /// <param name="exchanges">The exchanges its operators share with the other workers' replicas.</param>
     /// <param name="builder">The outer circuit's builder.</param>
     internal TrampolineOp Seal(RootCircuit circuit, int exchanges, CircuitBuilder builder)
     {
@@ -121,8 +121,8 @@ internal sealed class TrampolineScope
         }
 
         // A trampoline whose rows all stay where they are runs its ticks alone.
-        var (driver, worker, _) = (exchanges > 0 ? builder.Shared((workers, abort) => new TrampolineDriver(workers, _options, abort)) : null)
-            ?? (new TrampolineDriver(1, _options, builder.Abort), 0, default);
+        var (driver, worker) = (exchanges > 0 ? builder.Shared((workers, abort) => new TrampolineDriver(workers, _options, abort)) : null)
+            ?? (new TrampolineDriver(1, _options, builder.Abort), 0);
         return new TrampolineOp(circuit, [.. _imports], [.. _variables], [.. _exports], _staged!.Value, Phase, driver, worker, exchanges) { Held = Inner.Held };
     }
 

@@ -126,9 +126,10 @@ and stripped above. Refusals, with DuckDB's text where DuckDB has one:
 In a trampoline's branch (design-trampoline.md) either side may read the rows in flight: the round is one more key.
 
 `USING (k1, …, t)` is ON with `=` on each column but the last and `>=` on the last, merged by the shared
-`ProjectUsing`: `*` and an unqualified `t` give the left copy. The right copies stay in their places under a hidden
-name (`Schema.HiddenUsingName`), so `r.t` is the matched right row's time and `r.*` gives the right side's columns,
-copies included, as in DuckDB, in every dialect. A plain join's USING still drops them (see the differences below).
+`ProjectUsing`: `*` and an unqualified `t` give the left copy. `r.t` is the matched right row's time and `r.*` gives the
+right side's columns, its keys and time included, as in DuckDB, in every dialect and as for a plain join's USING: the
+right side has columns of its own for them (`ColumnQualifier`, `Resolver.NameUsing`), which the join carries only if the
+statement reads them.
 
 The other plan walkers:
 - The optimizer treats the node as a barrier on both sides.
@@ -262,17 +263,13 @@ released, so a large tick leaves no buffer behind. The state neither spills nor 
 - **INTERVAL times.** DbspNet orders intervals by (months, micros); DuckDB compares them normalised (a month as 30
   days), so `INTERVAL 1 MONTH` and `INTERVAL 30 DAYS` are one time to DuckDB and two to DbspNet, and the match of a left
   row can differ.
-- **A plain join's USING.** `r.k` of a plain `JOIN … USING (k)` is still `unknown column 'r.k'`, and `r.*` leaves the
-  USING columns out, where DuckDB and PostgreSQL read the right copy. Under FULL, `l.*` gives the merged COALESCE
-  where DuckDB gives the left copy, NULL in a row only the right side has. Giving plain joins the ASOF join's hidden
-  copies would change `r.*` in every dialect and leave FULL's `l.*` to fix as well: that is its own change.
 
 ## Tests
 
 | Test | What it checks | Time (Windows, Release) |
 |---|---|---|
 | `AsofJoinOpTests` | hand cases (ties and deleting the winner, backfills, each comparison, duplicates, NULL times, the residual, both sides in one tick, a key across chunks, blocks of right rows turned absent and present in one tick in a scrambled order), then every comparison × INNER/LEFT × residual against a recomputation after every tick of random histories; the work a block takes (time comparisons) and a residual takes (residual tests); `OrderedRunTests` against a sorted list | < 1 s |
-| `AsofJoinTests` | DuckDB's rows for its probe data in every spelling, the plan the resolver builds, each refusal and its text, `asof` as a name and the alias hints, recursion and correlated subqueries; USING's right copies (`r.t`, `r.*`, GROUP BY) in the DuckDB, default and Feldera dialects; a written-out IS NOT DISTINCT FROM; LATENESS below a GROUP BY (the review's lat2) | < 1 s |
+| `AsofJoinTests` | DuckDB's rows for its probe data in every spelling, the plan the resolver builds, each refusal and its text, `asof` as a name and the alias hints, recursion and correlated subqueries; USING's columns of the right side (`r.t`, `r.*`, GROUP BY) in the DuckDB, default and Feldera dialects; a written-out IS NOT DISTINCT FROM; LATENESS below a GROUP BY (the review's lat2) | < 1 s |
 | `MonotonicityAnalyzerTests` | the ASOF join's monotone columns: the keys, the left time under `>=` and `>` only and with both times' sources, nothing else | < 1 s |
 | `AsofJoinDuckDbTests` | after every step of random multiset histories with ties, duplicates and NULLs, DuckDB 2.0.1's rows on every path: as written, structural, spine, optimized, typed rows, parallel structural and parallel typed (W=2), program, parallel program, and the batch oracle. Each covers the four comparisons × INNER/LEFT over INTEGER, DOUBLE (NaN, -0.0, ±inf), DATE against TIMESTAMP, two DECIMALs and VARCHAR, with keys (nullable, NOT NULL, null-safe), without a key, with a residual and with one-side conjuncts. The tie-insensitive columns must equal DuckDB's ASOF; the whole rows must equal DuckDB's LATERAL statement of DbspNet's tie rule. Also USING, Feldera's spelling, expressions, an aggregate over the join, a chain over a CTE, and a join on the join's output | about 40 s |
 | `RandomQueryPbtTests` | one more template: an ASOF join, either kind, any comparison, keyed or not, over the nullable table | — |
@@ -284,7 +281,7 @@ Mutants (`tests/mutants/core.toml`, `tests/mutants/sql.toml`) undo the semantic 
   NULL left time's padding;
 - the sweep over the flipped times (their order, a walk that goes back), the residual's re-match of a row whose
   match turned absent, its strictness and its order among the rows turned present;
-- the resolver's LEFT gate, the operand flip, USING's inequality and its right copies, IS NOT DISTINCT FROM's
+- the resolver's LEFT gate, the operand flip, USING's inequality and the right side's own columns, IS NOT DISTINCT FROM's
   operands, and MATCH_CONDITION with USING;
 - the monotone columns under LATENESS (the right side's, the left time under `<=`, the left time's sources);
 - the NullSafe keys of the lowering, and the residual of the pair.

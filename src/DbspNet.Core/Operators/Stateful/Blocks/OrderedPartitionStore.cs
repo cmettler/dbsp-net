@@ -56,9 +56,11 @@ internal sealed class OrderedPartitionStore
     // Per cached row besides the row itself: its SortedDictionary node and its queued (row, weight).
     private const int CachedRowOverhead = 48 + 24;
 
-    // Per cached partition besides its key: the cache's and the queue's dictionary entries, the
-    // SortedDictionary and the queue's list.
-    private const int CachedPartitionOverhead = 48 + 64 + 48 + 40;
+    // Per cached partition besides its key: the dictionary entry and the SortedDictionary.
+    private const int CachedPartitionOverhead = 48 + 64;
+
+    // Per partition with queued changes: the dictionary entry and the list.
+    private const int QueuedPartitionOverhead = 48 + 40;
 
     // Every live cold-backed store, weakly: the shared total sums them (a store is never disposed, so
     // a running counter would keep a dropped program's bytes).
@@ -500,28 +502,37 @@ internal sealed class OrderedPartitionStore
         {
             // Into the cache (loaded once: nothing for a key the filter has never seen), and
             // queued for the record.
-            if (!_small.ContainsKey(key))
+            if (!_small.TryGetValue(key, out var cached))
             {
-                Load(key);
-                added += CachedPartitionOverhead + ManagedSize.Row(key) + (_small[key].Count * perRow);
+                added += Cache(key, Load(key), perRow);
+                cached = _small[key];
             }
 
             ApplySmall(key, change);
-            if (!_pending.TryGetValue(key, out var queued))
+            if (_pending.TryGetValue(key, out var queued))
+            {
+                added -= queued.Bytes;
+            }
+            else
             {
                 _pending[key] = queued = new();
             }
 
-            added += queued.Add(change, perRow);
-            if (queued.Rows.Count == 0)
+            // One that emptied is cached no more, so the next change to it reads the whole queue.
+            var emptied = cached.Count == 0;
+            queued.Add(change, perRow, sum: emptied);
+            if (queued.Rows.Count > 0)
+            {
+                added += queued.Bytes;
+            }
+            else
             {
                 _pending.Remove(key);
             }
 
-            if (!_small.ContainsKey(key))
+            if (emptied)
             {
-                // It emptied, and is cached no more.
-                added -= CachedPartitionOverhead + ManagedSize.Row(key);
+                added -= ((CachedRows)cached).Bytes;
             }
 
             _keys.Add(key);
@@ -562,39 +573,63 @@ internal sealed class OrderedPartitionStore
         return raw;
     }
 
+    /// <summary>A small partition in the cache, with what it is counted for in <see cref="_cacheBytes"/>.</summary>
+    private sealed class CachedRows(IComparer<StructuralRow> order) : SortedDictionary<StructuralRow, long>(order)
+    {
+        public long Bytes { get; set; }
+    }
+
+    // A partition into the cache; returns what it is counted for. Rows that change from here on are counted in the queue.
+    private long Cache(StructuralRow key, CachedRows rows, long perRow)
+    {
+        _small[key] = rows;
+        return rows.Bytes = CachedPartitionOverhead + ManagedSize.Row(key) + (rows.Count * perRow);
+    }
+
+    // A partition leaves the cache for the chunks.
+    private SortedDictionary<StructuralRow, long>? Uncache(StructuralRow key)
+    {
+        if (_small.Remove(key, out var rows) && rows is CachedRows cached)
+        {
+            Interlocked.Add(ref _cacheBytes, -cached.Bytes);
+        }
+
+        return rows;
+    }
+
     /// <summary>
-    /// What a small partition's rows changed by since the record was last written. Whenever there are twice as many entries
-    /// as were left the last time, equal rows are summed: a row that comes and goes again and again leaves nothing, so the
-    /// queue is as long as the difference to the record, not as the ticks since then, and a partition that emptied is
-    /// loaded from no more.
+    /// What a small partition's rows changed by since the record was last written. Equal rows are summed whenever there are
+    /// twice as many entries as were left the last time, and when the partition empties: a row that comes and goes again and
+    /// again leaves nothing, so the queue is as long as the difference to the record, not as the ticks since then.
     /// </summary>
     private sealed class QueuedChanges
     {
-        /// <summary>How many entries are never summed.</summary>
+        /// <summary>So many entries are summed only when the partition empties.</summary>
         internal const int Few = 64;
 
         private int _sumAt = Few;
-        private long _bytes;
 
         public List<(StructuralRow Row, long Weight)> Rows { get; } = [];
 
-        /// <summary>Queue <paramref name="change"/>; returns by how much that changes the bytes held, at
-        /// <paramref name="perRow"/> a row.</summary>
-        public long Add(List<(StructuralRow Row, long Weight, long Value)> change, long perRow)
+        private long _rowBytes;
+
+        /// <summary>What the queue is counted for in <see cref="_cacheBytes"/>.</summary>
+        public long Bytes => QueuedPartitionOverhead + _rowBytes;
+
+        /// <summary>Queue <paramref name="change"/>, at <paramref name="perRow"/> bytes a row, and <paramref name="sum"/> the queue
+        /// in any case.</summary>
+        public void Add(List<(StructuralRow Row, long Weight, long Value)> change, long perRow, bool sum)
         {
-            var before = _bytes;
             foreach (var (row, weight, _) in change)
             {
                 Rows.Add((row, weight));
             }
 
-            _bytes += change.Count * perRow;
-            if (Rows.Count > _sumAt)
+            _rowBytes += change.Count * perRow;
+            if (sum || Rows.Count > _sumAt)
             {
                 Sum();
             }
-
-            return _bytes - before;
         }
 
         private void Sum()
@@ -605,8 +640,8 @@ internal sealed class OrderedPartitionStore
                 CollectionsMarshal.GetValueRefOrAddDefault(sums, row, out _) += weight;
             }
 
-            var count = Rows.Count;
             Rows.Clear();
+            _rowBytes = 0;
             foreach (var (row, sum) in sums)
             {
                 // Past a long it stays in parts, as it came (#55).
@@ -614,11 +649,11 @@ internal sealed class OrderedPartitionStore
                 {
                     var part = (long)Int128.Clamp(rest, -long.MaxValue, long.MaxValue);
                     Rows.Add((row, part));
+                    _rowBytes += ManagedSize.Row(row) + CachedRowOverhead; // not a mean: a wide row may be among those left
                     rest -= part;
                 }
             }
 
-            _bytes = (long)((Int128)_bytes * Rows.Count / count);
             _sumAt = Math.Max(Few, 2 * Rows.Count);
             if (Rows.Capacity > 2 * _sumAt)
             {
@@ -627,10 +662,10 @@ internal sealed class OrderedPartitionStore
         }
     }
 
-    // A partition's content into the cache.
-    private void Load(StructuralRow key)
+    // A partition's content, for the cache.
+    private CachedRows Load(StructuralRow key)
     {
-        var rows = new SortedDictionary<StructuralRow, long>(_rowOrder);
+        var rows = new CachedRows(_rowOrder);
         {
             // The record's runs and the queued ticks can each hold the row (#55): an add whose partial
             // sum doesn't fit waits, and the waiting adds are settled exactly.
@@ -652,7 +687,7 @@ internal sealed class OrderedPartitionStore
             }
         }
 
-        _small[key] = rows;
+        return rows;
     }
 
     // The queued changes into the record, as one run.
@@ -1248,15 +1283,13 @@ internal sealed class OrderedPartitionStore
             Done(_raw);
             if (all.Count > 0 && all.Count <= _promoteAt)
             {
-                var cached = new SortedDictionary<StructuralRow, long>(_rowOrder);
+                var cached = new CachedRows(_rowOrder);
                 foreach (var (row, weight, _) in all)
                 {
                     cached[row] = weight;
                 }
 
-                _small[key] = cached;
-                Interlocked.Add(ref _cacheBytes, CachedPartitionOverhead + ManagedSize.Row(key)
-                    + (all.Count * (ManagedSize.MeanRow(all.Count, i => all[i].Row, sample: 4) + 48)));
+                Interlocked.Add(ref _cacheBytes, Cache(key, cached, ManagedSize.MeanRow(all.Count, i => all[i].Row, sample: 4) + 48));
             }
         }
 
@@ -1277,7 +1310,7 @@ internal sealed class OrderedPartitionStore
                 _smallRows -= all.Count;
             }
 
-            _small.Remove(key);
+            Uncache(key);
             _large[key] = Cut(all);
             if (BlockTraceProfile.Enabled)
             {
@@ -1342,7 +1375,11 @@ internal sealed class OrderedPartitionStore
     // negated), and drop its queued changes (the chunks hold its whole content).
     private void RetractColdKey(StructuralRow key)
     {
-        _pending.Remove(key);
+        if (_pending.Remove(key, out var queued))
+        {
+            Interlocked.Add(ref _cacheBytes, -queued.Bytes);
+        }
+
         if (!_keys.MayContain(key))
         {
             return;
@@ -1405,7 +1442,7 @@ internal sealed class OrderedPartitionStore
         {
             // The partition's rows so far (the cache's, which include queued changes, or else the
             // record's) join the change, and leave the record.
-            if (_small.Remove(key, out var cached))
+            if (Uncache(key) is { } cached)
             {
                 foreach (var (row, weight) in cached)
                 {

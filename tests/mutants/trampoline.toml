@@ -265,8 +265,8 @@ expect  = "killed"
 [[mutant]]
 id      = "together-with-a-meeting-unsaid"
 file    = "src/DbspNet.Core/Circuit/RootCircuit.cs"
-find    = '.Coordinators) == coordinators ? meetings : [-1];'
-replace = '.Coordinators) <= coordinators ? meetings : [-1];'
+find    = '.Exchanges) == exchanges ? meetings : [-1];'
+replace = '.Exchanges) <= exchanges ? meetings : [-1];'
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineTogetherTests"
 expect  = "killed"
 
@@ -281,9 +281,15 @@ expect  = "killed"
 
 [[mutant]]
 id      = "exchange-of-nothing-asks-one-worker"
-file    = "src/DbspNet.Core/Circuit/Operators/ExchangingOperator.cs"
-find    = 'for (var from = 0; from < coordinator.Workers; from++)'
-replace = 'for (var from = 0; from < 1; from++)'
+file    = "src/DbspNet.Core/Circuit/LocalExchange.cs"
+find    = '''
+            for (var src = 0; src < Workers; src++)
+            {
+                if (exchange._cells[src, Worker.GlobalId].Full)'''
+replace = '''
+            for (var src = 0; src < 1; src++)
+            {
+                if (exchange._cells[src, Worker.GlobalId].Full)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineTogetherTests"
 expect  = "killed"
 

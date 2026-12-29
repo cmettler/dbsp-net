@@ -49,14 +49,35 @@ public sealed class ParallelCircuit : IDisposable
     private readonly RootCircuit[] _replicas;
     private readonly WorkerProgress[] _progress;
     private readonly int[] _status;
-    private readonly IReadOnlyList<IExchangeCoordinator> _coordinators;
+
+    // The hang watch's records, the driver's alone, allocated with the circuit: a look runs while the workers do,
+    // so it must not need memory (issue #144). Each worker's version when last seen to move, and when that was; the
+    // deadlock rule's versions; and whether the worker, abandoned, has left the barrier.
+    private readonly int[] _seen;
+    private readonly long[] _since;
+    private readonly int[] _versions;
+    private readonly bool[] _left;
+
+    // For a hang whose workers hold the heap: the workers a look gives up on, and the exception to fail with when
+    // the dump, or its exception, cannot be allocated. Blocked workers free nothing, so a retry might never succeed.
+    private readonly List<int> _leaving;
+    private readonly DbspHangException _hangWithoutDump;
+    private readonly IReadOnlyList<IExchange> _exchanges;
 
     /// <summary>The build's exchanges, by id (tests).</summary>
-    internal IReadOnlyList<IExchangeCoordinator> Coordinators => _coordinators;
-    private readonly IStepBoundaryReduction[] _reductions;
+    internal IReadOnlyList<IExchange> Exchanges => _exchanges;
+
+    // The step boundary's two sides (docs/design-distributed.md, D8(c)): this process's collectives, and the control
+    // plane's combine over every process, of which there is one.
+    private readonly BoundaryCombiner _combiner;
+
+    /// <summary>This process's step-boundary collectives (tests, benchmarks).</summary>
+    internal StepBoundary Boundary { get; }
+
     private readonly CancellationTokenSource _abort;
     private readonly Thread[]? _threads;
     private readonly Barrier? _barrier;
+    private readonly BarrierWait? _doneWait; // _barrier, as a worker waits at it
     private readonly Barrier? _workerBarrier;
     private readonly IPhaseSync? _phaseSync;
     private readonly Action<int> _stepJob;
@@ -66,6 +87,10 @@ public sealed class ParallelCircuit : IDisposable
     private volatile Action<int>? _job;
     private volatile bool _stopping;
     private Exception? _fault;
+
+    // Why something outside this circuit aborted it; null while nothing has. The lock is against Dispose.
+    private Exception? _aborted;
+    private readonly Lock _abortLock = new();
     private DbspHangException? _hang;
 
     // The memory-budget report's slots, allocated with the circuit (docs/design-memory-limits.md, D4).
@@ -89,19 +114,28 @@ public sealed class ParallelCircuit : IDisposable
     private static long s_abandonedAlive;
 
     private ParallelCircuit(
+        ExecutionShape shape,
         RootCircuit[] replicas,
-        IReadOnlyList<IExchangeCoordinator> coordinators,
-        IStepBoundaryReduction[] reductions,
+        IReadOnlyList<IExchange> exchanges,
+        StepBoundary boundary,
         CancellationTokenSource abort)
     {
+        Shape = shape;
         _replicas = replicas;
-        _coordinators = coordinators;
-        _reductions = reductions;
+        _exchanges = exchanges;
+        Boundary = boundary;
+        _combiner = new BoundaryCombiner(boundary.Kinds, processes: 1);
         _abort = abort;
         _stepErrors = new Exception?[replicas.Length];
         _budgetReport = new MemoryBudgetReport(replicas.Length);
         _progress = replicas.Select(r => r.Progress).ToArray();
         _status = new int[replicas.Length];
+        _seen = new int[replicas.Length];
+        _since = new long[replicas.Length];
+        _versions = new int[replicas.Length];
+        _left = new bool[replicas.Length];
+        _leaving = new List<int>(replicas.Length);
+        _hangWithoutDump = new DbspHangException(HangWatch.OutOfMemoryMessage, [], [], replicas.Length);
         foreach (var progress in _progress)
         {
             progress.Status = _status; // a worker in pressure relief at "done" can be abandoned
@@ -112,13 +146,15 @@ public sealed class ParallelCircuit : IDisposable
         if (ExchangeCensus.Enabled)
         {
             _census = ExchangeCensus.NextCircuit();
-            ExchangeCensus.BeginCircuit(_census, replicas.Length, coordinators, replicas[0].Operators);
+            ExchangeCensus.BeginCircuit(_census, shape.Workers, exchanges, replicas[0].Operators);
         }
 
-        if (replicas.Length == 1)
+        if (replicas.Length == 1 && shape.IsWhole)
         {
             // Single worker: no thread, no barrier — Step runs inline so the
-            // hot path is identical to a plain RootCircuit.
+            // hot path is identical to a plain RootCircuit. (One worker of a larger
+            // circuit has a thread like any other: it waits for the other processes, so
+            // it needs the hang watch, the pressure relief and the abort.)
             _threads = null;
             _barrier = null;
             return;
@@ -128,6 +164,7 @@ public sealed class ParallelCircuit : IDisposable
         // calls Step. Each tick is two rendezvous — "go" then "done" — so the
         // controller and workers stay in lockstep with no scheduler.
         _barrier = new Barrier(replicas.Length + 1);
+        _doneWait = new BarrierWait(_barrier);
 
         // A workers-only barrier (the controller is not a participant) lets a
         // RunDataParallel job rendezvous its W workers between phases — e.g. the
@@ -167,26 +204,36 @@ public sealed class ParallelCircuit : IDisposable
     public static ParallelCircuit Build(int workers, Action<CircuitBuilder> configure)
     {
         ArgumentNullException.ThrowIfNull(configure);
-        ArgumentOutOfRangeException.ThrowIfLessThan(workers, 1);
-
-        // One coordinator registry and one abort signal shared across replicas;
-        // the per-replica context carries the worker id. Replicas are built
-        // sequentially so the registry fills without locking.
-        var coordinators = new List<IExchangeCoordinator>();
-        var reductions = new List<IStepBoundaryReduction>();
-        var abort = new CancellationTokenSource();
-        var replicas = new RootCircuit[workers];
-        for (var w = 0; w < workers; w++)
-        {
-            var context = new ParallelBuildContext(w, workers, coordinators, abort.Token, reductions);
-            replicas[w] = RootCircuit.Build(configure, context);
-        }
-
-        return new ParallelCircuit(replicas, coordinators, reductions.ToArray(), abort);
+        return Build(ExecutionShape.SingleProcess(workers), configure);
     }
 
-    /// <summary>Number of replicas (the <c>W</c> the driver coordinates).</summary>
-    public int Workers => _replicas.Length;
+    /// <summary>Build the replicas <paramref name="shape"/> places in this process.</summary>
+    internal static ParallelCircuit Build(ExecutionShape shape, Action<CircuitBuilder> configure)
+    {
+        ArgumentNullException.ThrowIfNull(shape);
+        ArgumentNullException.ThrowIfNull(configure);
+
+        // One exchange registry and one abort signal shared across replicas;
+        // the per-replica context carries the worker id. Replicas are built
+        // sequentially so the registry fills without locking.
+        var exchanges = new List<IExchange>();
+        var reductions = new List<IStepBoundaryReduction>();
+        var abort = new CancellationTokenSource();
+        var replicas = new RootCircuit[shape.LocalWorkers];
+        for (var i = 0; i < replicas.Length; i++)
+        {
+            var context = new ParallelBuildContext(shape, i, exchanges, abort.Token, reductions);
+            replicas[i] = RootCircuit.Build(configure, context);
+        }
+
+        return new ParallelCircuit(shape, replicas, exchanges, new StepBoundary(shape, reductions), abort);
+    }
+
+    /// <summary>The number of workers <c>W</c> the circuit's rows are partitioned over.</summary>
+    public int Workers => Shape.Workers;
+
+    /// <summary>The circuit's workers, and which of them this process hosts.</summary>
+    internal ExecutionShape Shape { get; }
 
     /// <summary>
     /// Identifies the partition function the circuit's sharded inputs and exchanges place keys
@@ -210,7 +257,7 @@ public sealed class ParallelCircuit : IDisposable
     }
 
     /// <summary>
-    /// The <c>W</c> replica circuits, in worker order. Exposed to the persistence
+    /// The replica circuits this process hosts, in worker order (all <c>W</c> in a single process). Exposed to the persistence
     /// layer so it can snapshot/restore each replica's operator state into a
     /// per-worker subtree. Only safe to read between <see cref="Step"/>s, when the
     /// worker threads are parked on the barrier and no replica is mutating.
@@ -337,8 +384,9 @@ public sealed class ParallelCircuit : IDisposable
 
     /// <summary>
     /// Advance every replica's logical clock to <paramref name="microsSinceEpoch"/>
-    /// before a <see cref="Step"/>. Fans the value out to all workers (which are
-    /// parked, so this is race-free). See <see cref="RootCircuit.AdvanceTime"/>.
+    /// before a <see cref="Step"/>. Fans the value out to this process's workers at once (they are
+    /// parked, so this is race-free); the step's "go" carries it to any other process. See
+    /// <see cref="RootCircuit.AdvanceTime"/>.
     /// </summary>
     public void AdvanceTime(long microsSinceEpoch)
     {
@@ -363,6 +411,29 @@ public sealed class ParallelCircuit : IDisposable
     }
 
     /// <summary>
+    /// Fail this circuit because of something outside it (another process of the cluster failed the tick,
+    /// docs/design-distributed.md, D10): poison it, and release every worker that waits. A tick that <see cref="RunTick"/> has
+    /// not yet reported done, or a data-parallel job in progress, throws <paramref name="reason"/>, even if its workers all
+    /// finish. The first reason stands. From any thread; nothing after
+    /// <see cref="Dispose"/>.
+    /// </summary>
+    internal void Abort(Exception reason)
+    {
+        ArgumentNullException.ThrowIfNull(reason);
+        lock (_abortLock)
+        {
+            if (_disposed || _aborted is not null)
+            {
+                return;
+            }
+
+            Volatile.Write(ref _aborted, reason);
+            Interlocked.CompareExchange(ref _fault, reason, null);
+            _abort.Cancel();
+        }
+    }
+
+    /// <summary>
     /// Advance every replica by one logical tick: a small one on this thread, one replica after the other
     /// (docs/design-trampoline.md, Small steps on one thread), any other concurrently, each on its worker.
     /// Returns once all replicas have finished the tick. If one's step throws, the others stop where they
@@ -373,7 +444,90 @@ public sealed class ParallelCircuit : IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ThrowIfPoisoned();
+        Shape.RequireWhole("step"); // the combiner below has this process's partial alone
 
+        var done = RunTick(new TickGo(TickCount + 1, LogicalTime, _combiner.Last));
+
+        // Combine and apply here, before anything can read the circuit: a checkpoint must save the combined values. Only a
+        // tick that every worker finished gets here.
+        try
+        {
+            Boundary.Apply(_combiner.Combine(new ReadOnlySpan<TickDone>(in done)));
+        }
+        catch (Exception e)
+        {
+            // The tick ran, but the replicas may hold different values now.
+            _fault = e;
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// This process's part of a tick: from "go" to "done". A tick that faults or is aborted throws, poisons the circuit,
+    /// and reports nothing: the collectives keep the last completed tick's result, and nothing reads the operators again.
+    /// </summary>
+    /// <remarks>What a control plane over several processes calls instead of <see cref="Step"/>: a partial circuit can run
+    /// it, up to its first exchange, which refuses until it has a transport.</remarks>
+    internal TickDone RunTick(in TickGo go)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ThrowIfPoisoned();
+        try
+        {
+            Begin(go);
+        }
+        catch (Exception e)
+        {
+            _fault = e;
+            throw;
+        }
+
+        StepReplicas();
+
+        TickDone done;
+        try
+        {
+            done = Boundary.Fold(go.Tick);
+        }
+        catch (Exception e)
+        {
+            _fault = e;
+            throw;
+        }
+
+        // Every worker got through, but the tick failed elsewhere: it must not be reported done. Read last, so that an
+        // abort during the fold counts too.
+        ThrowIfAborted("The parallel circuit was aborted from outside during a step.");
+        return done;
+    }
+
+    // For the end of whatever an abort must not let succeed. A worker's own fault has been thrown by then.
+    private void ThrowIfAborted(string message)
+    {
+        if (Volatile.Read(ref _aborted) is { } reason)
+        {
+            throw new AggregateException(message, reason);
+        }
+    }
+
+    /// <summary>Bring this process's replicas to the start of <paramref name="go"/>'s tick: the last boundary's result, if
+    /// they do not hold it yet, and the clock. In one process both are there already.</summary>
+    private void Begin(in TickGo go)
+    {
+        if (go.Tick != TickCount + 1)
+        {
+            throw new InvalidOperationException($"told to run tick {go.Tick} after tick {TickCount}");
+        }
+
+        Boundary.Apply(go.Previous);
+        if (go.Clock != LogicalTime)
+        {
+            AdvanceTime(go.Clock);
+        }
+    }
+
+    private void StepReplicas()
+    {
         if (_barrier is null)
         {
             // W == 1: run inline, no handoff. A throw poisons the run as at W > 1: the replica is
@@ -405,7 +559,7 @@ public sealed class ParallelCircuit : IDisposable
             return;
         }
 
-        StepReplicas();
+        RunReplicas();
 
         // A mid-tick fault means the replicas have diverged (some operators ran,
         // some did not); the run is unrecoverable.
@@ -413,15 +567,7 @@ public sealed class ParallelCircuit : IDisposable
 
         if (ExchangeCensus.Enabled)
         {
-            ExchangeCensus.EndTick(_census, _replicas[0].TickCount, _coordinators);
-        }
-
-        // Every worker is parked between "done" and the next "go": combine the replicas' step-boundary
-        // scalars (a LATENESS column's global max) here, on the driver, with no extra rendezvous. Empty
-        // unless the program declares something that needs one (docs/design-parallel-frontier.md).
-        foreach (var reduction in _reductions)
-        {
-            reduction.Reduce();
+            ExchangeCensus.EndTick(_census, _replicas[0].TickCount, _exchanges);
         }
 
         if (StepProfiler.Enabled)
@@ -440,7 +586,7 @@ public sealed class ParallelCircuit : IDisposable
     internal (long Done, long Begun) StepsHere { get; private set; }
 
     // One tick: a small one here, or as much of one as is found not to be small, and the rest by every worker.
-    private void StepReplicas()
+    private void RunReplicas()
     {
         if (!CanStepHere)
         {
@@ -493,7 +639,7 @@ public sealed class ParallelCircuit : IDisposable
     // the step reads.
     private bool CanStepHere =>
         _smallSteps is not null && !StepProfiler.Enabled && HangWatch.StallTimeout is null && TaskScheduler.Current == TaskScheduler.Default
-        && MemoryPressure.Current == PressureLevel.Low && _replicas[0].CanStepTogether(_coordinators.Count);
+        && MemoryPressure.Current == PressureLevel.Low && Shape.IsWhole && _replicas[0].CanStepTogether(_exchanges.Count);
 
     /// <summary>
     /// Run a data-parallel job across the workers: each worker <c>w</c> runs
@@ -538,12 +684,15 @@ public sealed class ParallelCircuit : IDisposable
                 _fault = e;
                 throw;
             }
-
-            return;
+        }
+        else
+        {
+            Dispatch(worker => job(worker, _phaseSync!));
+            ThrowOnFailures("One or more workers threw while running a data-parallel job.", MemoryBudgetPhase.DataParallelJob);
         }
 
-        Dispatch(worker => job(worker, _phaseSync!));
-        ThrowOnFailures("One or more workers threw while running a data-parallel job.", MemoryBudgetPhase.DataParallelJob);
+        // A job that never waits does not see the abort.
+        ThrowIfAborted("The parallel circuit was aborted from outside during a data-parallel job.");
     }
 
     /// <summary>
@@ -587,99 +736,144 @@ public sealed class ParallelCircuit : IDisposable
             return;
         }
 
-        var workers = _replicas.Length;
-        var seen = new int[workers];
-        var since = new long[workers];
         var now = HangWatch.Now();
-        for (var w = 0; w < workers; w++)
+        for (var w = 0; w < _replicas.Length; w++)
         {
-            seen[w] = _progress[w].Version;
-            since[w] = now;
+            _seen[w] = _progress[w].Version;
+            _since[w] = now;
         }
 
         while (!barrier.SignalAndWait(HangWatch.SliceMs))
         {
             Interlocked.Increment(ref HangWatch.Looks);
-
-            // Once a hang is detected the released workers are on their way to "done", but one still
-            // running may yet block in an operator, which the abort cannot release: keep looking for stalls.
-            if (_hang is null && HangWatch.Deadlock(_progress) is { } deadlock)
+            try
             {
-                Hang(deadlock, []);
-                continue;
+                Look();
             }
-
-            if (HangWatch.StallTimeout is not { } limit)
+            catch (OutOfMemoryException)
             {
-                continue;
-            }
-
-            now = HangWatch.Now();
-            // Saturating: the setting is at most a year, but the test override is any TimeSpan.
-            var limitTicks = (long)Math.Min(limit.TotalSeconds * System.Diagnostics.Stopwatch.Frequency, long.MaxValue / 2.0);
-            List<int>? stalled = null;
-            for (var w = 0; w < workers; w++)
-            {
-                var version = _progress[w].Version;
-                if (version != seen[w])
-                {
-                    seen[w] = version;
-                    since[w] = now;
-                }
-                else if (Volatile.Read(ref _status[w]) == Running
-                         && _progress[w].LiveWait() is null
-                         && now - since[w] >= limitTicks)
-                {
-                    (stalled ??= []).Add(w);
-                }
-            }
-
-            if (stalled is null)
-            {
-                continue;
-            }
-
-            // Give up on each stalled worker that has not finished in the meantime. The scan above is not
-            // atomic with this claim, and need not be: the status CAS is the claim. A worker that moved
-            // just after the scan (it had made no progress for the whole timeout) is abandoned all the
-            // same, and cannot signal "done", which it reaches only by moving its status off Running
-            // first; it meets the cancelled abort at its next exchange or phase sync (barriers it never
-            // left), or a failed CAS at the end of its job, and exits. A worker relieving at "done" is
-            // Running only while it relieves, and claims Finished back before it waits again.
-            var abandoned = stalled.Where(w => Interlocked.CompareExchange(ref _status[w], Abandoned, Running) == Running).ToList();
-            if (abandoned.Count > 0)
-            {
-                Hang(
-                    string.Create(System.Globalization.CultureInfo.InvariantCulture,
-                        $"worker(s) {string.Join(", ", abandoned)} made no progress for {limit.TotalSeconds:F0} s (DBSPNET_STALL_TIMEOUT_SECS) and were abandoned"),
-                    abandoned);
+                // The workers are still running, and may hold the whole heap: this look is lost, and the next one
+                // tries again. Leaving instead would report over (and drop the streams of) replicas in use, and put
+                // the driver one rendezvous off its workers, so that Dispose never returned (issue #144). A step
+                // that is out of memory fails on its own, in a worker.
             }
         }
     }
+
+    // One look between slices of WaitDone. It needs no memory, even to fail a hang and release its workers: only the
+    // hang's dump allocates, and Hang does without it if it must.
+    private void Look()
+    {
+        // Once a hang is detected the released workers are on their way to "done", but one still
+        // running may yet block in an operator, which the abort cannot release: keep looking for stalls.
+        // After an abort from outside there is no deadlock: every wait is released, though a worker's record says so
+        // only once its thread runs again. Read after the rule's passes: an abort during them may have released what they read.
+        if (_hang is null && HangWatch.Deadlock(_progress, _versions) is { } deadlock && Volatile.Read(ref _aborted) is null)
+        {
+            _leaving.Clear();
+            Hang(deadlock, default, _leaving);
+            return;
+        }
+
+        if (HangWatch.StallTimeout is not { } limit)
+        {
+            return;
+        }
+
+        var now = HangWatch.Now();
+        // Saturating: the setting is at most a year, but the test override is any TimeSpan.
+        var limitTicks = (long)Math.Min(limit.TotalSeconds * System.Diagnostics.Stopwatch.Frequency, long.MaxValue / 2.0);
+
+        // Give up on each stalled worker that has not finished in the meantime. The check is not
+        // atomic with this claim, and need not be: the status CAS is the claim. A worker that moved
+        // just after the check (it had made no progress for the whole timeout) is abandoned all the
+        // same, and cannot signal "done", which it reaches only by moving its status off Running
+        // first; it meets the cancelled abort at its next exchange or phase sync (barriers it never
+        // left), or a failed CAS at the end of its job, and exits. A worker relieving at "done" is
+        // Running only while it relieves, and claims Finished back before it waits again.
+        for (var w = 0; w < _replicas.Length; w++)
+        {
+            var version = _progress[w].Version;
+            if (version != _seen[w])
+            {
+                _seen[w] = version;
+                _since[w] = now;
+            }
+            else if (Volatile.Read(ref _status[w]) == Running
+                     && _progress[w].LiveWait() is null
+                     && now - _since[w] >= limitTicks)
+            {
+                Interlocked.CompareExchange(ref _status[w], Abandoned, Running);
+            }
+        }
+
+        // Every worker claimed and still among the barrier's participants.
+        _leaving.Clear();
+        for (var w = 0; w < _replicas.Length; w++)
+        {
+            if (!_left[w] && Volatile.Read(ref _status[w]) == Abandoned)
+            {
+                _leaving.Add(w);
+            }
+        }
+
+        if (_leaving.Count > 0)
+        {
+            Hang(null, limit, _leaving);
+        }
+    }
+
+    private string HangDump(string? deadlock, TimeSpan limit, List<int> abandoned) => HangWatch.Dump(
+        deadlock ?? string.Create(System.Globalization.CultureInfo.InvariantCulture,
+            $"worker(s) {string.Join(", ", abandoned)} made no progress for {limit.TotalSeconds:F0} s (DBSPNET_STALL_TIMEOUT_SECS) and were abandoned"),
+        _progress);
 
     /// <summary>
     /// Fail the dispatch with a hang: record the dump, release every worker waiting at a rendezvous (the
     /// abort), and stop waiting for the abandoned ones (they leave the "done" barrier's participants).
     /// </summary>
-    private void Hang(string verdict, List<int> abandoned)
+    /// <remarks><paramref name="deadlock"/> is the verdict of a deadlock; null for a stall of <paramref name="limit"/>.
+    /// The hung workers may hold the whole heap, so releasing them must not wait on an allocation: without memory for
+    /// the dump, the step fails with the exception allocated up front.</remarks>
+    private void Hang(string? deadlock, TimeSpan limit, List<int> abandoned)
     {
         if (_hang is { } first)
         {
             // A later stall in the same dispatch: the step has failed already; stop waiting for these too.
-            var more = HangWatch.Dump(verdict, _progress);
-            Console.Error.WriteLine("dbspnet: " + more);
+            string more;
+            try
+            {
+                more = HangDump(deadlock, limit, abandoned);
+            }
+            catch (OutOfMemoryException)
+            {
+                more = HangWatch.OutOfMemoryMessage;
+            }
+
             first.AlsoAbandoned(abandoned);
             Abandon(abandoned);
+            Console.Error.WriteLine("dbspnet: " + more);
             return;
         }
 
-        var dump = HangWatch.Dump(verdict, _progress);
-        var hang = new DbspHangException(dump, _progress.Select(p => p.Position()).ToArray(), abandoned);
+        DbspHangException hang;
+        try
+        {
+            var dump = HangDump(deadlock, limit, abandoned);
+            hang = new DbspHangException(dump, _progress.Select(p => p.Position()).ToArray(), abandoned, _replicas.Length);
+        }
+        catch (OutOfMemoryException)
+        {
+            hang = _hangWithoutDump;
+            hang.AlsoAbandoned(abandoned);
+        }
+
+        // Release the workers before reporting: a report that runs out of memory must not leave them waiting.
         _hang = hang;
-        Console.Error.WriteLine("dbspnet: " + dump);
-        HangWatch.Detected?.Invoke(hang);
         Abandon(abandoned);
         _abort.Cancel();
+        Console.Error.WriteLine("dbspnet: " + hang.Message);
+        HangWatch.Detected?.Invoke(hang);
     }
 
     // Stop waiting at "done" for workers the watch gave up on (their status is Abandoned already).
@@ -690,6 +884,10 @@ public sealed class ParallelCircuit : IDisposable
             _abandoned += abandoned.Count;
             Interlocked.Add(ref s_abandonedAlive, abandoned.Count);
             _barrier!.RemoveParticipants(abandoned.Count);
+            foreach (var w in abandoned)
+            {
+                _left[w] = true;
+            }
         }
     }
 
@@ -725,13 +923,31 @@ public sealed class ParallelCircuit : IDisposable
             System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(oom).Throw();
         }
 
-        var failures = CollectFailures();
+        List<Exception>? failures;
         if (_hang is { } hang)
         {
-            // The hang is the root; the cancellations it caused are not.
-            failures = [hang, .. failures?.Where(e => e is not OperationCanceledException) ?? []];
+            AggregateException hung;
+            try
+            {
+                HangWatch.Aggregating?.Invoke();
+
+                // The hang is the root; the cancellations it caused are not.
+                failures = CollectFailures();
+                failures = [hang, .. failures?.Where(e => e is not OperationCanceledException) ?? []];
+                hung = new AggregateException(message, failures);
+            }
+            catch (OutOfMemoryException)
+            {
+                // An abandoned worker may still hold the heap: the hang alone, which needs no memory and has poisoned
+                // the circuit already, rather than an out-of-memory that hides it.
+                throw hang;
+            }
+
+            _fault = hung;
+            throw hung;
         }
 
+        failures = CollectFailures();
         if (failures is not null)
         {
             var fault = new AggregateException(message, failures);
@@ -836,7 +1052,8 @@ public sealed class ParallelCircuit : IDisposable
             }
         }
 
-        return roots ?? cancellations;
+        // Aborted from outside: the reason, not the waits it ended.
+        return roots ?? (cancellations is not null && Volatile.Read(ref _aborted) is { } reason ? [reason] : cancellations);
     }
 
     /// <summary>
@@ -872,10 +1089,10 @@ public sealed class ParallelCircuit : IDisposable
         var shards = new InputHandle<ZSet<TKey, TWeight>>[_replicas.Length];
         for (var w = 0; w < _replicas.Length; w++)
         {
-            shards[w] = WorkerInput<ZSet<TKey, TWeight>>(name, w);
+            shards[w] = WorkerInput<ZSet<TKey, TWeight>>(name, Shape.GlobalId(w));
         }
 
-        return new ShardedInputHandle<TKey, TWeight>(shards, partition);
+        return new ShardedInputHandle<TKey, TWeight>(Shape, shards, partition);
     }
 
     /// <summary>
@@ -890,23 +1107,29 @@ public sealed class ParallelCircuit : IDisposable
         var shards = new OutputHandle<ZSet<TKey, TWeight>>[_replicas.Length];
         for (var w = 0; w < _replicas.Length; w++)
         {
-            shards[w] = WorkerOutput<ZSet<TKey, TWeight>>(name, w);
+            shards[w] = WorkerOutput<ZSet<TKey, TWeight>>(name, Shape.GlobalId(w));
         }
 
-        return new ShardedOutputHandle<TKey, TWeight>(shards);
+        return new ShardedOutputHandle<TKey, TWeight>(Shape, shards);
     }
 
     private TPort Port<TPort>(string name, int worker)
         where TPort : class
     {
         ArgumentNullException.ThrowIfNull(name);
-        if ((uint)worker >= (uint)_replicas.Length)
+        if ((uint)worker >= (uint)Workers)
         {
             throw new ArgumentOutOfRangeException(
-                nameof(worker), worker, $"worker must be in [0, {_replicas.Length}).");
+                nameof(worker), worker, $"worker must be in [0, {Workers}).");
         }
 
-        var port = _replicas[worker].FindNamedPort(name)
+        var local = Shape.LocalIndexOf(worker);
+        if (local < 0)
+        {
+            throw new NotSupportedException($"worker {worker} is not hosted by this process");
+        }
+
+        var port = _replicas[local].FindNamedPort(name)
             ?? throw new KeyNotFoundException(
                 $"No circuit port named '{name}'. Pass a name to Input/Output when building.");
 
@@ -969,10 +1192,10 @@ public sealed class ParallelCircuit : IDisposable
 
             // "done". A worker that finished first waits relieving its traces under pressure (§5.28). Once it is let
             // through it does not touch its progress again: that is the dispatching thread's until the next "go".
-            progress.EnterWait(WorkerState.AtDone, barrier);
+            progress.EnterWait(WorkerState.AtDone, _doneWait!);
             try
             {
-                PressureRelief.WaitRelieving(barrier, relief, CancellationToken.None, progress);
+                PressureRelief.WaitRelieving(_doneWait!, relief, CancellationToken.None, progress);
             }
             catch (OperationCanceledException)
             {
@@ -994,17 +1217,21 @@ public sealed class ParallelCircuit : IDisposable
     }
 
     /// <summary>
-    /// Stop the worker threads and release resources. Idempotent. Do not call
+    /// Stop the worker threads and release resources. Idempotent, from any thread: the first call does the work, and
+    /// another returns without waiting for it. Do not call
     /// <see cref="Step"/> concurrently with <see cref="Dispose"/>.
     /// </summary>
     public void Dispose()
     {
-        if (_disposed)
+        lock (_abortLock)
         {
-            return;
-        }
+            if (_disposed)
+            {
+                return;
+            }
 
-        _disposed = true;
+            _disposed = true;
+        }
 
         if (ExchangeCensus.Enabled)
         {
@@ -1030,11 +1257,11 @@ public sealed class ParallelCircuit : IDisposable
         }
 
         // Threads are joined (or never started, for W == 1), so no worker but an abandoned one can be
-        // inside an exchange; safe to release the coordinators and abort signal (an abandoned worker's
+        // inside an exchange; safe to release the exchanges and abort signal (an abandoned worker's
         // next wait throws, and it exits).
-        foreach (var coordinator in _coordinators)
+        foreach (var exchange in _exchanges)
         {
-            coordinator.Dispose();
+            exchange.Dispose();
         }
 
         _abort.Dispose();
@@ -1059,7 +1286,7 @@ public sealed class ParallelCircuit : IDisposable
 
             Array.Clear(_replicas);
             Array.Clear(_progress); // each holds its replica
-            Array.Clear(_reductions);
+            Boundary.Clear();
             _job = null;
         }
     }
@@ -1100,13 +1327,13 @@ internal sealed class NoopPhaseSync : IPhaseSync
 /// </summary>
 internal sealed class WorkerPhaseSync : IPhaseSync
 {
-    private readonly Barrier _barrier;
+    private readonly BarrierWait _point;
     private readonly CancellationToken _abort;
     private readonly RootCircuit[] _replicas;
 
     internal WorkerPhaseSync(Barrier barrier, RootCircuit[] replicas, CancellationToken abort)
     {
-        _barrier = barrier;
+        _point = new BarrierWait(barrier);
         _abort = abort;
         _replicas = replicas;
     }
@@ -1117,13 +1344,13 @@ internal sealed class WorkerPhaseSync : IPhaseSync
         var progress = WorkerProgress.Current;
         if (progress is not null)
         {
-            StepFaults.InPhaseSync(_replicas[progress.Worker]);
+            StepFaults.InPhaseSync(_replicas[progress.LocalIndex]);
         }
 
-        progress?.EnterWait(WorkerState.AtPhaseSync, _barrier);
+        progress?.EnterWait(WorkerState.AtPhaseSync, _point);
         try
         {
-            _barrier.SignalAndWait(_abort);
+            _point.Wait(_abort);
         }
         finally
         {

@@ -59,7 +59,8 @@ public class TrampolineShapesPbtTests
     public void WithErrors()
     {
         var counts = Sample(400, r => new TrampolineShape(r, errors: true, cyclic: false).Build(), errors: true);
-        Assert.True(counts.Failing * 40 > counts.Steps, $"{counts.Failing} steps fail, {counts.Steps} do not");
+        // One step in twenty fails; of the 40 programs of a quick run it may be one in fifty.
+        Assert.True(counts.Failing * 100 > counts.Steps, $"{counts.Failing} steps fail, {counts.Steps} do not");
     }
 
     /// <summary>Rows go round until a lookup ends it, also by cycles of what is taken away.</summary>

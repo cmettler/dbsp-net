@@ -35,6 +35,7 @@ public static partial class PlanToCircuit
     /// <param name="Schema">Their types.</param>
     /// <param name="Residual">What a pair has to satisfy besides, over the result's columns.</param>
     /// <param name="IfNone">The value of the table's columns where nothing is found; null for NULL.</param>
+    /// <param name="Value">What the result has for the table's column that it names, of the row that is found; null: the column itself.</param>
     private sealed record Lookup(
         LogicalPlan Rows,
         LogicalPlan Table,
@@ -46,7 +47,8 @@ public static partial class PlanToCircuit
         int[] Layout,
         Schema Schema,
         ResolvedExpression? Residual,
-        Func<object?>? IfNone)
+        Func<object?>? IfNone,
+        Func<StructuralRow, object?>? Value = null)
     {
         /// <summary><paramref name="plan"/> as one; null if it is none.</summary>
         public static Lookup? Of(LogicalPlan plan) => plan switch
@@ -94,7 +96,8 @@ public static partial class PlanToCircuit
                 [.. Enumerable.Range(0, s.Input.Schema.Count), ~s.ScalarColumnIndex],
                 s.Schema,
                 null,
-                s.EmptyValue is null ? null : EmptyScalar(s));
+                s.EmptyValue is null ? null : EmptyScalar(s),
+                s.Value is null ? null : ScalarOf(s));
         }
     }
 
@@ -223,13 +226,14 @@ public static partial class PlanToCircuit
         private readonly Schema _schema;
         private readonly Func<IReadOnlyList<object?>, bool>? _residual;
         private readonly Func<object?>? _ifNone;
+        private readonly Func<StructuralRow, object?>? _value;
         private readonly List<LinearStage[]> _after = [];
         private readonly RowWays _ways = new();
         private readonly IRowCodec<StructuralRow> _codec;
         private int _numbers = -1;
         private StructuralRow _row = null!;
         private StructuralRow? _entry;
-        private object? _none;
+        private object? _scalar; // what is computed for the row, or stands for an entry where there is none
 
         public RowLookup(Lookup plan, IRowCodec<StructuralRow> codec)
         {
@@ -237,6 +241,7 @@ public static partial class PlanToCircuit
             _schema = plan.Schema;
             _residual = plan.Residual is null ? null : ExpressionCompiler.CompilePredicate(plan.Residual);
             _ifNone = plan.IfNone;
+            _value = plan.Value;
             _codec = codec;
         }
 
@@ -267,7 +272,9 @@ public static partial class PlanToCircuit
         public int Count => _layout.Length;
 
         public object? this[int index] =>
-            _layout[index] is >= 0 and var column ? _row[column] : _entry is { } entry ? entry[~_layout[index]] : _none;
+            _layout[index] is >= 0 and var column ? _row[column]
+            : _entry is { } entry && _value is null ? entry[~_layout[index]]
+            : _scalar;
 
         public bool Matches(StructuralRow row, StructuralRow entry)
         {
@@ -282,13 +289,14 @@ public static partial class PlanToCircuit
 
         public StructuralRow? Found(int way, StructuralRow row, StructuralRow entry)
         {
-            (_row, _entry) = (row, entry);
+            // Computed for every row, as a join does it, also where a CASE above does not read it.
+            (_row, _entry, _scalar) = (row, entry, _value?.Invoke(entry));
             return Give(way);
         }
 
         public StructuralRow? NotFound(int way, StructuralRow row)
         {
-            (_row, _entry, _none) = (row, null, _ifNone?.Invoke());
+            (_row, _entry, _scalar) = (row, null, _ifNone?.Invoke());
             return Give(way);
         }
 

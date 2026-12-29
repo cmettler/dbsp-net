@@ -276,13 +276,15 @@ public class SmallStepsTests
     {
         public long Latest { get; private set; }
 
-        public int Coordinators => 1;
+        public int Exchanges => 1;
 
         public void Step() => throw new NotSupportedException();
 
         public void Send() => throw new NotSupportedException();
 
         public void Meet() => throw new NotSupportedException();
+
+        public void HasMet() => throw new NotSupportedException();
 
         public void Receive() => throw new NotSupportedException();
 

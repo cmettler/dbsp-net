@@ -509,18 +509,12 @@ public sealed record ScalarSubqueryJoinPlan(
     IReadOnlyList<LogicalPlan> Subqueries,
     Schema Schema) : LogicalPlan(Schema);
 
-public sealed record ProjectionItem(ResolvedExpression Expression, string Name, string? Qualifier = null);
+public sealed record ProjectionItem(ResolvedExpression Expression, string Name, ColumnQualifier? Qualifier = null);
 
 public sealed record ProjectPlan(
     LogicalPlan Input,
     IReadOnlyList<ProjectionItem> Projections,
-    Schema Schema) : LogicalPlan(Schema)
-{
-    /// <summary>Whether its expressions are evaluated for every row, whatever reads them: nothing fuses it with a projection
-    /// above, whose <c>CASE</c> could skip one that raises. Not public, so no part of the
-    /// <see cref="PlanFingerprint"/>: in an optimized plan the projection itself says it.</summary>
-    internal bool ForEveryRow { get; init; }
-}
+    Schema Schema) : LogicalPlan(Schema);
 
 public sealed record JoinPlan(
     LogicalPlan Left,
@@ -533,14 +527,20 @@ public sealed record JoinPlan(
 
 /// <summary>One equi-join key for a <see cref="SemiJoinPlan"/> or a <see cref="CorrelatedScalarSubqueryJoinPlan"/>:
 /// an outer-side expression matched against a fixed inner-side column index. A key is SQL's equality, where NULL
-/// matches nothing, unless it is <see cref="NullSafe"/>: then it is <c>IS NOT DISTINCT FROM</c>, NULL matching NULL.
-/// The decorrelator's keys over the outer values a subquery reads are null-safe, since a subquery is evaluated
-/// for a NULL outer value as for any other.</summary>
-public sealed record SemiJoinEqui(
+/// matches nothing, unless it is a <see cref="NullSafeSemiJoinEqui"/>.</summary>
+public record SemiJoinEqui(
     ResolvedExpression OuterKey,
     int InnerColumnIndex,
-    SqlType Type,
-    bool NullSafe = false);
+    SqlType Type);
+
+/// <summary>A key that is <c>IS NOT DISTINCT FROM</c>: NULL matches NULL. The decorrelator's keys over the outer
+/// values a subquery reads are, since a subquery is evaluated for a NULL as for any other value.</summary>
+/// <remarks>A record of its own and not a property of the other, so that the <see cref="PlanFingerprint"/> of a plan
+/// without one is what it was.</remarks>
+public sealed record NullSafeSemiJoinEqui(
+    ResolvedExpression OuterKey,
+    int InnerColumnIndex,
+    SqlType Type) : SemiJoinEqui(OuterKey, InnerColumnIndex, Type);
 
 /// <summary>
 /// Semi-join (equi-keyed): keep every row of <see cref="Input"/> whose
@@ -627,6 +627,11 @@ public enum DuckDbDelim
 /// outer row with no match, also one whose key is NULL; null pads NULL (the subquery has no row,
 /// or a lifted count read through <c>COALESCE</c>). Without it <c>(SELECT COUNT(*) …)</c> read
 /// NULL instead of 0 (the decorrelation "COUNT bug").</para>
+/// <para><b>A value that may raise:</b> the subquery has a group for every key of its own table, also for
+/// one no outer row has, and <c>6 / COUNT(e.d)</c> must not fail the step for such a key (issue #183).
+/// <see cref="Value"/> is then the scalar as an expression over the subquery's columns, which are its keys
+/// and aggregates, and the join computes it, for a key that an outer row has. A key's outer rows still
+/// change only when their value does.</para>
 /// </remarks>
 public sealed record CorrelatedScalarSubqueryJoinPlan(
     LogicalPlan Input,
@@ -634,7 +639,8 @@ public sealed record CorrelatedScalarSubqueryJoinPlan(
     IReadOnlyList<SemiJoinEqui> CorrelationKeys,
     int ScalarColumnIndex,
     Schema Schema,
-    ResolvedExpression? EmptyValue = null) : LogicalPlan(Schema)
+    ResolvedExpression? EmptyValue = null,
+    [property: FingerprintedWhenSet] ResolvedExpression? Value = null) : LogicalPlan(Schema)
 {
     /// <summary>How DuckDB plans this join of a correlated scalar subquery (<see cref="DuckDbDelim"/>), which the
     /// resolver's mirror of DuckDB's AVG decision reads; <see cref="DuckDbDelim.None"/> for a join DbspNet adds (the

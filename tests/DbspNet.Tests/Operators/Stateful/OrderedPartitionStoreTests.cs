@@ -241,32 +241,119 @@ public class OrderedPartitionStoreTests
 
     private static StructuralRow Row(long v, int p) => new(v, null, p);
 
-    /// <summary>What a partition's rows changed by waits for a checkpoint to write it, and without one for ever: rows that come and
-    /// go were a change each time, and a partition read again added them all up.</summary>
-    [Fact]
-    public void RowsThatComeAndGo_LeaveNothingQueued()
+    // Rows v < `rows` of partition p, with this weight, as a step.
+    private static void Tick(OrderedPartitionStore store, int p, int rows, long weight)
     {
+        store.Integrate([.. Enumerable.Range(0, rows).Select(v => (new StructuralRow(p), Row(v, p), weight))]);
+        store.EndTick();
+    }
+
+    /// <summary>What a partition's rows changed by waits for a checkpoint to write it, and without one for ever. Rows that come and
+    /// go are nothing once the partition is empty, however few they are, and nothing is counted for them.</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(8)]
+    [InlineData(100)]
+    public void APartitionThatEmpties_LeavesNothing(int rows)
+    {
+        using var pressure = MemoryPressure.Use(PressureLevel.Low); // the cache these assert stays
         using var blocks = TraceBlocksMode.Use(join: true);
         var store = Cold();
-        var stays = Row(100, 0);
-        store.Integrate([(new StructuralRow(0), stays, 1)]);
-        store.EndTick();
-        var most = (Entries: 0L, Bytes: 0L);
-        for (var i = 0; i < 4000; i++)
+        for (var cycle = 0; cycle < 50; cycle++)
         {
-            foreach (var weight in new[] { 1L, -1L })
+            Tick(store, cycle, rows, 1);
+            Assert.Equal(rows, store.Entries);
+            Assert.True(store.CacheBytes > 0);
+            Tick(store, cycle, rows, -1);
+            Assert.Equal((0, 0), (store.Entries, store.CacheBytes));
+        }
+    }
+
+    /// <summary>One that keeps a row holds at most twice what is left, or a few.</summary>
+    [Fact]
+    public void APartitionThatKeepsARow_HoldsFewChanges()
+    {
+        using var pressure = MemoryPressure.Use(PressureLevel.Low); // the cache these assert stays
+        using var blocks = TraceBlocksMode.Use(join: true);
+        var store = Cold();
+        store.Integrate([(new StructuralRow(0), Row(100, 0), 1)]);
+        long most = 0, bytes = 0;
+        for (var cycle = 0; cycle < 500; cycle++)
+        {
+            foreach (var weight in new[] { 1, -1 })
             {
-                store.Integrate([.. Enumerable.Range(0, 9).Select(v => (new StructuralRow(v % 3), Row(v, v % 3), weight))]);
-                store.EndTick();
-                most = (Math.Max(most.Entries, store.Entries), Math.Max(most.Bytes, store.Memory.TotalBytes));
+                Tick(store, 0, 8, weight);
+                most = Math.Max(most, store.Entries);
+                bytes = Math.Max(bytes, store.CacheBytes);
             }
         }
 
-        Assert.InRange(most.Entries, 1, 3 * 70);
-        Assert.InRange(most.Bytes, 1, 200_000);
+        Assert.InRange(most, 9, 64);
+        Assert.InRange(bytes, 1, 20_000);
         store.DropCache();
-        Assert.Equal([(stays, 1L, 100L)], store.Read(new StructuralRow(0), long.MinValue, long.MaxValue, false, out _));
-        Assert.Empty(store.Read(new StructuralRow(1), long.MinValue, long.MaxValue, false, out _));
+        Assert.Equal((1, 0), (store.Entries, store.CacheBytes));
+        Assert.Equal([(Row(100, 0), 1L, 100L)], store.Read(new StructuralRow(0), long.MinValue, long.MaxValue, false, out _));
+    }
+
+    /// <summary>The rows left are counted by their own sizes: one wide row among narrow ones that come and go stays counted.</summary>
+    [Fact]
+    public void AWideRowThatStays_IsCountedAsWide()
+    {
+        using var pressure = MemoryPressure.Use(PressureLevel.Low); // the cache these assert stays
+        using var blocks = TraceBlocksMode.Use(join: true);
+        var store = Cold();
+        store.Integrate([(new StructuralRow(0), new StructuralRow(100L, new string('x', 50_000), 0), 1)]);
+        store.EndTick();
+        var alone = store.CacheBytes;
+        for (var cycle = 0; cycle < 50; cycle++)
+        {
+            foreach (var weight in new[] { 1, -1 })
+            {
+                Tick(store, 0, 8, weight);
+                Assert.InRange(store.CacheBytes, alone, alone + 20_000);
+            }
+        }
+    }
+
+    /// <summary>Once the record has the rows, the queue is the difference to it: a deletion for each while they are gone.</summary>
+    [Fact]
+    public void AfterAFlush_TheQueueIsTheDifferenceToTheRecord()
+    {
+        using var pressure = MemoryPressure.Use(PressureLevel.Low); // the cache these assert stays
+        using var blocks = TraceBlocksMode.Use(join: true);
+        var store = Cold();
+        Tick(store, 0, 8, 1);
+        store.DropCache();
+        Assert.Equal((8, 0), (store.Entries, store.CacheBytes));
+        for (var cycle = 0; cycle < 50; cycle++)
+        {
+            Tick(store, 0, 8, -1);
+            Assert.Equal(16, store.Entries);
+            Assert.Empty(store.Read(new StructuralRow(0), long.MinValue, long.MaxValue, false, out _));
+            Tick(store, 0, 8, 1);
+            Assert.InRange(store.Entries, 8, 8 + 64);
+            Assert.InRange(store.CacheBytes, 1, 20_000);
+        }
+
+        store.DropCache();
+        Assert.Equal(0, store.CacheBytes);
+        Assert.Equal(8, store.Read(new StructuralRow(0), long.MinValue, long.MaxValue, false, out _).Count);
+    }
+
+    /// <summary>A partition that grows into chunks is counted in the cache no more.</summary>
+    [Fact]
+    public void APartitionThatLeavesForChunks_IsCountedNoMore()
+    {
+        using var blocks = TraceBlocksMode.Use(join: true);
+        var store = Cold();
+        for (var v = 0; v < 40; v++)
+        {
+            store.Integrate([.. Enumerable.Range(0, 500).Select(i => (new StructuralRow(0), Row((v * 500) + i, 0), 1L))]);
+            store.Read(new StructuralRow(0), 0, 1, false, out _);
+        }
+
+        Assert.Equal((0, 0L), (store.SmallManaged.Partitions, store.CacheBytes));
+        Assert.Equal(20_000, store.Entries);
     }
 
     /// <summary>A partition loaded from its record and a queue that was summed on the way has the model's rows.</summary>

@@ -1305,14 +1305,14 @@ internal static class BatchPlanEvaluator
             var hasNull = false;
             for (var i = 0; i < probeFns.Length; i++)
             {
-                var value = probeFns[i](row);
-                if (value is null && !nullSafe[i])
+                var v = probeFns[i](row);
+                if (v is null && !nullSafe[i])
                 {
                     hasNull = true;
                     break;
                 }
 
-                probeVals[i] = value;
+                probeVals[i] = v;
             }
 
             if (hasNull)
@@ -1344,13 +1344,13 @@ internal static class BatchPlanEvaluator
         var vs = new object?[indices.Length];
         for (var i = 0; i < indices.Length; i++)
         {
-            var cell = row[indices[i]];
-            if (cell is null && !nullSafe[i])
+            var v = row[indices[i]];
+            if (v is null && !nullSafe[i])
             {
                 return null;
             }
 
-            vs[i] = cell;
+            vs[i] = v;
         }
 
         return new TupleKey(vs);
@@ -1402,16 +1402,16 @@ internal static class BatchPlanEvaluator
             innerIndices[i] = plan.CorrelationKeys[i].InnerColumnIndex;
         }
 
-        // Map composite correlation tuple → scalar value. Inner rows with
+        // Map composite correlation tuple → the row that has the scalar. Inner rows with
         // any NULL component drop out (no outer can match a NULL key), a null-safe one aside.
         var nullSafe = PlanToCircuit.NullSafeKeys(plan.CorrelationKeys);
-        var lookup = new Dictionary<TupleKey, object?>();
+        var lookup = new Dictionary<TupleKey, StructuralRow>();
         foreach (var (row, w) in subquery)
         {
             if (!Z64.IsPositive(w)) { continue; }
             var key = BuildTupleKey(row, innerIndices, nullSafe);
             if (key is null) { continue; }
-            lookup[key.Value] = row[plan.ScalarColumnIndex];
+            lookup[key.Value] = row;
         }
 
         var probeFns = new Func<IReadOnlyList<object?>, object?>[plan.CorrelationKeys.Count];
@@ -1420,6 +1420,7 @@ internal static class BatchPlanEvaluator
             probeFns[i] = CompileScalar(plan.CorrelationKeys[i].OuterKey);
         }
 
+        var scalarOf = PlanToCircuit.ScalarOf(plan);
         var empty = PlanToCircuit.EmptyScalar(plan);
         var builder = new ZSetBuilder<StructuralRow, Z64>();
         var schema = plan.Schema;
@@ -1435,7 +1436,7 @@ internal static class BatchPlanEvaluator
             }
 
             var scalar = !hasNull && lookup.TryGetValue(new TupleKey(probeVals), out var found)
-                ? found
+                ? scalarOf(found)
                 : empty();
 
             // Append the scalar column to the outer row (the subquery's value over no rows on a miss).

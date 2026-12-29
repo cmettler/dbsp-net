@@ -1,0 +1,97 @@
+// Copyright (c) clast-project. All rights reserved.
+// Licensed under the MIT License. See LICENSE in the project root for license information.
+using System;
+using System.Collections.Generic;
+using DbspNet.Sql.Compiler;
+using DbspNet.Sql.Parser;
+using DbspNet.Sql.Plan;
+using Xunit;
+
+namespace DbspNet.Tests.Sql;
+
+/// <summary>
+/// A correlated subquery is evaluated for the values the outer rows have, all at once. Where a clause would have to work
+/// for each outer row apart, it is refused, by the name of the outer column.
+/// </summary>
+public class CorrelationRefusalTests
+{
+    private static readonly string[] Tables =
+    [
+        "CREATE TABLE a (k INT NOT NULL, v INT)",
+        "CREATE TABLE b (k INT NOT NULL, v INT)",
+        "CREATE TABLE c (k INT NOT NULL, v INT)",
+    ];
+
+    private static void Compile(string sql) => SqlProgram.Compile(
+        [.. Tables, "CREATE VIEW o AS " + sql], new HashSet<string>(["o"], StringComparer.Ordinal));
+
+    private static string Fingerprint(string sql)
+    {
+        var resolver = new Resolver(new Catalog());
+        foreach (var table in Tables)
+        {
+            resolver.Resolve(Parser.ParseStatement(table));
+        }
+
+        return PlanFingerprint.OfQuery(((SelectPlan)resolver.Resolve(Parser.ParseStatement(sql))).Query);
+    }
+
+    [Theory]
+    [InlineData("a.v", "in the argument of an aggregate that reads no column of its own query", "SELECT (SELECT MAX(a.v) FROM b WHERE b.k = a.k) FROM a")]
+    [InlineData("a.v", "in the argument of an aggregate that reads no column of its own query", "SELECT (SELECT MEDIAN(a.v) FROM b WHERE b.k = a.k) FROM a")]
+    // A subquery beside the column, or the only one to read it, makes the aggregate no other query's.
+    [InlineData("a.v", "in the argument of an aggregate that reads no column of its own query", "SELECT k, EXISTS (SELECT MAX(a.v + (SELECT COUNT(*) FROM b AS c)) FROM b WHERE b.k = a.k) FROM a GROUP BY k, v")]
+    [InlineData("a.v", "in the argument of an aggregate that reads no column of its own query", "SELECT (SELECT MAX((SELECT COUNT(*) FROM c WHERE c.k = a.v)) FROM b WHERE b.k = a.k) FROM a")]
+    [InlineData("a.v", "in the argument of an aggregate that reads no column of its own query", "SELECT (SELECT SUM(CASE WHEN EXISTS (SELECT 1 FROM c WHERE c.k = a.v) THEN 1 ELSE 0 END) FROM b WHERE b.k = a.k) FROM a")]
+    [InlineData("a.v", "in the argument of an aggregate that reads no column of its own query", "SELECT (SELECT SUM(CASE WHEN a.v IN (SELECT v FROM c) THEN 1 ELSE 0 END) FROM b WHERE b.k = a.k) FROM a")]
+    [InlineData("a.k", "in the argument of an aggregate that reads no column of its own query", "SELECT (SELECT SUM(CASE WHEN a.k IN (SELECT k FROM c) THEN 1 ELSE 0 END) FROM b WHERE b.k = a.k) FROM a")]
+    [InlineData("a.v", "in the argument of an aggregate that reads no column of its own query", "SELECT (SELECT MEDIAN((SELECT MAX(v) FROM c) + a.v) FROM b WHERE b.k = a.k) FROM a")]
+    [InlineData("a.v", "in the argument of an aggregate that reads no column of its own query", "SELECT k FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.k = a.k GROUP BY b.v HAVING MIN(a.v + (SELECT COUNT(*) FROM c)) > 1)")]
+    [InlineData("a.k", "in a window function", "SELECT k FROM a WHERE v IN (SELECT SUM(v) OVER (PARTITION BY a.k ORDER BY v) FROM b WHERE b.k = a.k)")]
+    public void AReadTheDomainDoesNotReach_NamesTheColumnAndTheClause(string column, string where, string sql)
+    {
+        var e = Assert.Throws<ResolveException>(() => Compile(sql));
+        Assert.Contains($"the outer column '{column}' {where}, which is not supported", e.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>Where no subquery can stand yet, the message says where one can.</summary>
+    [Theory]
+    [InlineData("a scalar subquery is not supported here", "SELECT k, SUM(v) OVER (PARTITION BY k ORDER BY v) AS s, (SELECT MAX(v) FROM b) AS m FROM a")]
+    [InlineData("a scalar subquery is not supported here", "SELECT a.k FROM a JOIN b ON a.k = b.k AND a.v = (SELECT MAX(v) FROM b)")]
+    [InlineData("IN (subquery) is not supported here", "SELECT k, SUM(v) OVER (PARTITION BY k ORDER BY v) AS s, v IN (SELECT v FROM b) AS i FROM a")]
+    public void ASubqueryWhereNoneCanStand_IsRefused(string what, string sql)
+    {
+        var e = Assert.Throws<ResolveException>(() => Compile(sql));
+        Assert.Contains(what + "; it may stand in WHERE, SELECT, HAVING, a GROUP BY key and an aggregate's argument", e.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>A name is looked up level by level, the nearest first, so a nearer one hides one further out.</summary>
+    [Fact]
+    public void ANearerName_HidesOneFurtherOut()
+    {
+        // x has no v; b, one level out, has, and so has a, two levels out.
+        string Read(string v) => Fingerprint("SELECT k FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.k = a.k AND EXISTS "
+            + $"(SELECT 1 FROM (SELECT k AS j FROM c) AS x WHERE x.j = {v}))");
+        Assert.Equal(Read("b.v"), Read("v"));
+        Assert.NotEqual(Read("a.v"), Read("v"));
+
+        Assert.Contains("unknown column 'nope'", Assert.Throws<ResolveException>(() => Compile(
+            "SELECT k FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.k = nope)")).Message, StringComparison.Ordinal);
+        Assert.Contains("unknown column 'a.nope'", Assert.Throws<ResolveException>(() => Compile(
+            "SELECT (SELECT MAX(b.v + a.nope) FROM b WHERE b.k = a.k) AS m, COUNT(*) FROM a GROUP BY 1")).Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>A column a grouped query has before its groups is still that query's name: it is refused there and
+    /// does not reach the query further out that has one of the same name.</summary>
+    [Theory]
+    [InlineData("EXISTS (SELECT 1 FROM b WHERE b.k = w)")]
+    [InlineData("w IN (SELECT v FROM b)")]
+    [InlineData("w = 1")]
+    public void AColumnOutsideTheGroups_DoesNotReachFurtherOut(string having)
+    {
+        var e = Assert.Throws<ResolveException>(() => Compile(
+            "SELECT k FROM (SELECT k, v AS w FROM a) AS a WHERE a.k IN "
+            + $"(SELECT k FROM (SELECT k, v AS w FROM c) AS c GROUP BY k HAVING {having})"));
+        Assert.Contains("column 'w' must appear in GROUP BY or in an aggregate", e.Message, StringComparison.Ordinal);
+    }
+}

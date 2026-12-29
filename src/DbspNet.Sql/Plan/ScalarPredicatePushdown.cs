@@ -28,8 +28,6 @@ namespace DbspNet.Sql.Plan;
 /// only add a second join, with a second copy of the outer side;</item>
 /// <item>an empty subquery still gives the predicate's value over NULL, see below;</item>
 /// <item>its scalars are all uncorrelated, or it reads a single correlated one;</item>
-/// <item>the scalar is the subquery's: a correlated one that may raise is computed above its join, for the outer rows
-/// only (<see cref="Resolver.ComputeLast"/>), and what reads it stays above it;</item>
 /// <item>with <c>DBSPNET_SIGNED_INPUTS</c>, no row of the subquery can have a negative weight. The predicate maps
 /// different scalar rows to one boolean, and weights that cancel there would look like an empty subquery.</item>
 /// </list>
@@ -39,7 +37,8 @@ namespace DbspNet.Sql.Plan;
 /// predicate typed NOT NULL (<c>IS NULL</c>, <c>COALESCE(s, 0) &gt; 0</c>) is never NULL itself, so NULL can
 /// only mean an empty subquery and the reader replaces it. A nullable predicate that is not NULL over NULL
 /// (<c>s IS NULL OR s &gt; 5</c>) moves only into a subquery that always has a row. A correlated join has
-/// <see cref="CorrelatedScalarSubqueryJoinPlan.EmptyValue"/> for this, and takes any predicate.</para>
+/// <see cref="CorrelatedScalarSubqueryJoinPlan.EmptyValue"/> for this, and takes any predicate. Where the join computes
+/// the scalar (<see cref="CorrelatedScalarSubqueryJoinPlan.Value"/>), it computes the predicate over it instead.</para>
 ///
 /// <para><b>Several scalars.</b> <c>(SELECT COUNT(*) FROM i) &gt; (SELECT COUNT(*) FROM j)</c> joins the
 /// scalars to each other first, onto one that always has a row.</para>
@@ -139,7 +138,6 @@ internal static class ScalarPredicatePushdown
         if (columns.Count == 0
             || columns.Any(c => !layers.IsScalar(c) || blocked.Contains(c))
             || (columns.Count > 1 && columns.Any(layers.IsCorrelated))
-            || columns.Any(layers.IsComputedAbove)
             || !CannotRaise(e)
             || (columns.Count == 1 && layers.ScalarMayRaise(columns.First()) && !AlwaysReadsTheScalar(e))
             || (SignedInputsMode.Enabled && !columns.All(c => PlanWeightPositivity.IsNonNegative(layers.Subquery(c)))))
@@ -249,19 +247,17 @@ internal static class ScalarPredicatePushdown
         }
     }
 
-    /// <summary>The joins <see cref="Resolver"/> layered on an input: the correlated ones from the bottom
-    /// up, one column each, which a projection may compute from what was joined, then one join for all the uncorrelated.</summary>
+    /// <summary>The joins <see cref="Resolver"/> layered on an input, or on a CTE of it: the correlated ones from the
+    /// bottom up, one column each, then one join for all the uncorrelated.</summary>
     private sealed class Layers
     {
         private readonly LogicalPlan _input;
         private readonly List<CorrelatedScalarSubqueryJoinPlan> _correlated = [];
-        private readonly List<ResolvedExpression?> _above = [];
         private readonly IReadOnlyList<LogicalPlan> _uncorrelated = [];
         private readonly Schema _schema;
 
         private Layers(LogicalPlan input, LogicalPlan joined)
         {
-            _input = input;
             _schema = joined.Schema;
             var plan = joined;
             if (!ReferenceEquals(plan, input) && plan is ScalarSubqueryJoinPlan s)
@@ -270,20 +266,13 @@ internal static class ScalarPredicatePushdown
                 plan = s.Input;
             }
 
-            while (!ReferenceEquals(plan, input))
+            while (!ReferenceEquals(plan, input) && plan is CorrelatedScalarSubqueryJoinPlan layer)
             {
-                ResolvedExpression? above = null;
-                if (plan is ProjectPlan computed)
-                {
-                    above = computed.Projections[^1].Expression;
-                    plan = computed.Input;
-                }
-
-                var layer = (CorrelatedScalarSubqueryJoinPlan)plan;
                 _correlated.Insert(0, layer);
-                _above.Insert(0, above);
                 plan = layer.Input;
             }
+
+            _input = plan;
         }
 
         public static Layers Of(LogicalPlan input, LogicalPlan joined) => new(input, joined);
@@ -298,15 +287,14 @@ internal static class ScalarPredicatePushdown
 
         public bool IsCorrelated(int column) => column >= FirstScalar && column < FirstUncorrelated;
 
-        public bool IsComputedAbove(int column) => IsCorrelated(column) && _above[column - FirstScalar] is not null;
-
         public LogicalPlan Subquery(int column) =>
             IsCorrelated(column) ? _correlated[column - FirstScalar].Subquery : _uncorrelated[column - FirstUncorrelated];
 
         /// <summary>Whether a projection the predicate would fuse with may raise. That covers a correlated
         /// scalar's EmptyValue too: it is the subquery's top projection over constants.</summary>
         public bool ScalarMayRaise(int column) =>
-            ProjectionMayRaise(Subquery(column), [IsCorrelated(column) ? _correlated[column - FirstScalar].ScalarColumnIndex : 0]);
+            (IsCorrelated(column) && _correlated[column - FirstScalar].Value is not null)
+            || ProjectionMayRaise(Subquery(column), [IsCorrelated(column) ? _correlated[column - FirstScalar].ScalarColumnIndex : 0]);
 
         // Follows the columns down to what computes them. The optimizer moves a filter below a projection, so
         // the projections on both sides of it fuse. Nothing fuses across another node; a CTE or view
@@ -351,16 +339,15 @@ internal static class ScalarPredicatePushdown
                 var type = layer.Schema[column].Type;
                 if (byScalar.TryGetValue(column, out var predicate))
                 {
-                    layer = layer with { Subquery = Project(layer, predicate), EmptyValue = EmptyValue(layer, predicate) };
+                    var empty = EmptyValue(layer, predicate);
+                    layer = layer.Value is { } value
+                        ? layer with { Value = Substitute(predicate, _ => value), EmptyValue = empty }
+                        : layer with { Subquery = Project(layer, predicate), EmptyValue = empty };
                     type = predicate.Type.WithNullable(true);
                     replacements[predicate] = Reader(predicate, column);
                 }
 
                 plan = layer with { Input = plan, Schema = plan.Schema.Concat(HiddenColumn(column, type)) };
-                if (_above[i] is { } above)
-                {
-                    plan = Resolver.ComputeLast(plan, above);
-                }
             }
 
             if (_uncorrelated.Count == 0)

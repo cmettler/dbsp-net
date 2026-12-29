@@ -292,11 +292,13 @@ internal sealed class CrashHarness : IDisposable
 
         var sw = Stopwatch.StartNew();
         using var process = Process.Start(psi) ?? throw new InvalidOperationException("could not start a crash-loop child");
-        var stdout = process.StandardOutput.ReadToEndAsync();
-        var stderr = process.StandardError.ReadToEndAsync();
+        var (outText, errText) = (new StringBuilder(), new StringBuilder());
+        var stdout = PumpAsync(process.StandardOutput, outText, ChildWrote);
+        var stderr = PumpAsync(process.StandardError, errText, null);
         var killedByParent = false;
-        using (var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3)))
+        using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(GiveUp))
         {
+            timeout.CancelAfter(TimeSpan.FromMinutes(3));
             if (killAfter is { } delay)
             {
                 var exited = process.WaitForExitAsync(timeout.Token);
@@ -320,15 +322,38 @@ internal sealed class CrashHarness : IDisposable
             }
             catch (OperationCanceledException)
             {
-                process.Kill(entireProcessTree: true);
-                throw new TimeoutException($"a crash-loop child ran for 3 minutes\n{Log}");
+                // What it was doing, for a failure nobody can rerun: the processes while they live, then all it wrote.
+                var pid = process.Id;
+                var processes = await ProcessesAsync();
+                var kill = string.Empty;
+                try
+                {
+                    process.Kill(entireProcessTree: true);
+                }
+                catch (Exception e) when (e is AggregateException or System.ComponentModel.Win32Exception or InvalidOperationException)
+                {
+                    // A child under sudo is root's, and may not be ours to kill: still report what there is.
+                    kill = $"  the kill failed: {e.Message}\n";
+                }
+
+                try
+                {
+                    await Task.WhenAll(stdout, stderr).WaitAsync(TimeSpan.FromSeconds(10));
+                }
+                catch (TimeoutException)
+                {
+                    // A process that outlived the kill holds the pipes: what was read so far will do.
+                }
+
+                _log.Append(CultureInfo.InvariantCulture, $"  pid {pid} killed after {sw.Elapsed.TotalSeconds:F0} s, having written:\n{Text(outText)}\n  stderr: {Text(errText)}\n{kill}{processes}");
+                throw new TimeoutException($"a crash-loop child ran for {sw.Elapsed.TotalSeconds:F0} s without ending\n{Log}");
             }
         }
 
         var launch = new Launch(
             process.ExitCode,
-            (await stdout).Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
-            await stderr,
+            (await Finished(stdout, outText)).Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
+            await Finished(stderr, errText),
             sw.Elapsed,
             killedByParent);
         _log.Append(CultureInfo.InvariantCulture, $"  exit {launch.ExitCode} after {launch.Elapsed.TotalMilliseconds:F0} ms: {string.Join(" | ", launch.Lines.Where(l => !l.StartsWith("count ", StringComparison.Ordinal) && !l.StartsWith("drained ", StringComparison.Ordinal)))}\n");
@@ -347,6 +372,81 @@ internal sealed class CrashHarness : IDisposable
 
         Check(launch, spec);
         return launch;
+    }
+
+    /// <summary>Tests: ends a launch as its 3-minute limit would.</summary>
+    internal CancellationToken GiveUp { get; set; }
+
+    /// <summary>Tests: called with all a child has written to stdout so far, each time it writes; null: nothing.</summary>
+    internal Action<string>? ChildWrote { get; set; }
+
+    // Read a child's pipe to its end into text, so that what it wrote is there even if it never ends.
+    private static async Task PumpAsync(StreamReader from, StringBuilder text, Action<string>? wrote)
+    {
+        var buffer = new char[4096];
+        int n;
+        while ((n = await from.ReadAsync(buffer)) > 0)
+        {
+            lock (text)
+            {
+                text.Append(buffer, 0, n);
+            }
+
+            wrote?.Invoke(Text(text));
+        }
+    }
+
+    private static string Text(StringBuilder text)
+    {
+        lock (text)
+        {
+            return text.ToString();
+        }
+    }
+
+    private static async Task<string> Finished(Task pump, StringBuilder text)
+    {
+        await pump;
+        return Text(text);
+    }
+
+    // Every process that may be the child's: its state and its CPU time tell one that is stuck from one that is slow,
+    // and from a wrapper (sudo, systemd-run) that never started it. Unix only; best effort, and bounded: the child is
+    // not killed until this returns.
+    private static async Task<string> ProcessesAsync()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return string.Empty;
+        }
+
+        try
+        {
+            var lines = (await OutputAsync(TimeSpan.FromSeconds(10), "ps", "-eo", "pid,ppid,stat,etime,time,rss,comm")).Split('\n')
+                .Where((l, i) => i == 0 || l.Contains("dotnet", StringComparison.Ordinal) || l.Contains("sudo", StringComparison.Ordinal)
+                    || l.Contains("systemd-run", StringComparison.Ordinal) || l.Contains("bash", StringComparison.Ordinal));
+            return "  processes when it was killed:\n" + string.Join('\n', lines) + "\n";
+        }
+        catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException or IOException or TimeoutException)
+        {
+            return $"  processes: ps failed ({e.Message})\n";
+        }
+    }
+
+    /// <summary>All a command writes to stdout; one that has not closed it within <paramref name="limit"/> is killed,
+    /// and a <see cref="TimeoutException"/> thrown.</summary>
+    internal static async Task<string> OutputAsync(TimeSpan limit, string command, params string[] args)
+    {
+        using var process = Process.Start(new ProcessStartInfo(command, args) { RedirectStandardOutput = true, UseShellExecute = false })!;
+        try
+        {
+            return await process.StandardOutput.ReadToEndAsync().WaitAsync(limit);
+        }
+        catch (TimeoutException)
+        {
+            process.Kill();
+            throw;
+        }
     }
 
     /// <summary>
@@ -625,7 +725,8 @@ internal sealed class CrashHarness : IDisposable
                 var report = await CheckpointVerifier.VerifyAsync(store);
                 if (report.Problems.Count > 0)
                 {
-                    Fail($"the finished store {Path.GetFileName(store)} does not verify: " + string.Join("; ", report.Problems));
+                    var state = await StoreStateAsync(store);
+                    Fail($"the finished store {Path.GetFileName(store)} does not verify: {string.Join("; ", report.Problems)}\n{state}");
                 }
             }
         }
@@ -636,6 +737,38 @@ internal sealed class CrashHarness : IDisposable
         {
             Fail("spill directories left behind: " + string.Join(", ", left.Select(Path.GetFileName)));
         }
+    }
+
+    /// <summary>A store that did not verify, looked at again: <c>verify</c> sees only what one listing of the directory
+    /// returned, so a file it calls missing may be gone, or only left out of that listing (issue #185).</summary>
+    private static async Task<string> StoreStateAsync(string store)
+    {
+        var sb = new StringBuilder();
+        try
+        {
+            // By name before anything lists the directory again.
+            var pointer = Path.Combine(store, "current.txt");
+            sb.Append(CultureInfo.InvariantCulture, $"  current.txt by name: {(File.Exists(pointer) ? "exists" : "does not exist")}\n");
+            var top = new DirectoryInfo(store).EnumerateFileSystemInfos().OrderBy(f => f.Name, StringComparer.Ordinal).ToList();
+            sb.Append(CultureInfo.InvariantCulture, $"  listed again: {(top.Any(f => f.Name == "current.txt") ? "current.txt is there" : "no current.txt")}; ");
+            sb.AppendJoin(", ", top.Select(f => string.Create(
+                CultureInfo.InvariantCulture, $"{f.Name}{(f is FileInfo file ? $" ({file.Length} bytes)" : "/")} {f.LastWriteTimeUtc:HH:mm:ss.fff}")));
+            sb.Append(CultureInfo.InvariantCulture, $" (now {DateTime.UtcNow:HH:mm:ss.fff})\n");
+            var again = await CheckpointVerifier.VerifyAsync(store);
+            sb.Append("  verified again: ").Append(again.Ok ? "ok" : string.Join("; ", again.Problems)).Append('\n');
+            if (File.Exists(pointer))
+            {
+                sb.Append("  current.txt holds: ").Append(Convert.ToHexString(await File.ReadAllBytesAsync(pointer))).Append('\n');
+            }
+
+            sb.Append(CultureInfo.InvariantCulture, $"  on {new DriveInfo(store).DriveFormat}, {System.Runtime.InteropServices.RuntimeInformation.OSDescription}\n");
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            sb.Append(CultureInfo.InvariantCulture, $"  could not look further: {e.GetType().Name}: {e.Message}\n");
+        }
+
+        return sb.ToString();
     }
 
     /// <summary>A fresh store (and spill directory), as before the first launch.</summary>

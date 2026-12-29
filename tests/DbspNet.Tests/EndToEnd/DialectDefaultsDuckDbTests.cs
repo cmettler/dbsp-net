@@ -6,8 +6,8 @@ namespace DbspNet.Tests.EndToEnd;
 
 /// <summary>
 /// Defaults of <see cref="SqlDialect.DuckDb"/> that the places DuckDB 2.0.1 differs from upstream's (issue #116) found
-/// left at the other dialects' (2026-12-22), against DuckDB 2.0.1 through <see cref="OuterJoinFiltersDuckDbTests"/>'
-/// check: after every step of random multiset inserts and deletes into <c>a(g, v)</c> and <c>b(g, v)</c>, every
+/// left at the other dialects' (2026-12-22), against DuckDB 2.0.1 through <see cref="DuckDbStepOracle"/>:
+/// after every step of random multiset inserts and deletes into <c>a(g, v)</c> and <c>b(g, v)</c>, every
 /// compile path and the batch oracle equal DuckDB's rows. The NULL order: DuckDB sorts a NULL last in both
 /// directions, so its dialect's collation is <see cref="NullCollation.Last"/> (it was <see cref="NullCollation.High"/>,
 /// a NULL first under DESC), in an <c>ORDER BY … LIMIT</c>, a window's ranks, offsets and frames, a <c>ROW_NUMBER</c>
@@ -58,15 +58,15 @@ public class DialectDefaultsDuckDbTests
     [Theory]
     [MemberData(nameof(NullOrderQueries))]
     public void NullOrder_EveryStep_EqualsDuckDb(string name, string sql) =>
-        OuterJoinFiltersDuckDbTests.EveryStep(name, sql, SqlDialect.DuckDb);
+        DuckDbStepOracle.EveryStep_EqualsDuckDb(name, sql, dialect: SqlDialect.DuckDb);
 
     [Theory]
     [MemberData(nameof(TextBesideANumberQueries))]
     public void TextBesideANumber_EveryStep_EqualsDuckDb(string name, string sql) =>
-        OuterJoinFiltersDuckDbTests.EveryStep(name, sql, SqlDialect.DuckDb);
+        DuckDbStepOracle.EveryStep_EqualsDuckDb(name, sql, dialect: SqlDialect.DuckDb);
 
     [Theory]
     [MemberData(nameof(FloatQueries))]
     public void Float_EveryStep_EqualsDuckDb(string name, string sql) =>
-        OuterJoinFiltersDuckDbTests.EveryStep(name, sql, SqlDialect.DuckDb);
+        DuckDbStepOracle.EveryStep_EqualsDuckDb(name, sql, dialect: SqlDialect.DuckDb);
 }

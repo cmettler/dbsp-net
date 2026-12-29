@@ -103,10 +103,6 @@ internal static class MathRuntime
     /// <summary>The angle of the point (<paramref name="x"/>, <paramref name="y"/>).</summary>
     public static double Atan2(double y, double x) => Math.Atan2(SqlCasts.CanonicalZero(y), SqlCasts.CanonicalZero(x));
 
-    /// <summary><paramref name="x"/> to the power <paramref name="y"/>. A negative odd one takes the two zeros to the two
-    /// infinities.</summary>
-    public static double Pow(double x, double y) => Math.Pow(SqlCasts.CanonicalZero(x), y);
-
     /// <summary>Radians to degrees, <c>x · (180 / π)</c>.</summary>
     public static double Degrees(double x) => x * (180 / Math.PI);
 

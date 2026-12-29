@@ -286,6 +286,23 @@ internal static class ExpressionRewriter
             _ => expr,
         };
 
+    /// <summary><paramref name="expr"/> with each column replaced by <paramref name="column"/>'s result and each
+    /// correlation reference by <paramref name="correlation"/>'s.</summary>
+    public static ResolvedExpression Rewrite(
+        ResolvedExpression expr,
+        Func<ResolvedColumn, ResolvedExpression> column,
+        Func<ResolvedCorrelationRef, ResolvedExpression> correlation)
+    {
+        return Map(expr);
+
+        ResolvedExpression Map(ResolvedExpression e) => e switch
+        {
+            ResolvedColumn c => column(c),
+            ResolvedCorrelationRef r => correlation(r),
+            _ => MapChildren(e, Map),
+        };
+    }
+
     /// <summary>
     /// Shift every column index in the expression by <paramref name="delta"/>.
     /// Used when pushing a predicate past a join into the right-side input:
@@ -417,40 +434,6 @@ internal static class ExpressionRewriter
 
             return list;
         }
-    }
-
-    /// <summary>
-    /// <paramref name="expr"/> with each <see cref="ResolvedColumn"/> replaced by <paramref name="column"/>'s result
-    /// and each <see cref="ResolvedCorrelationRef"/> by <paramref name="correlation"/>'s. The decorrelator uses it
-    /// to read an expression over a plan that carries the outer values in front of its own columns.
-    /// </summary>
-    public static ResolvedExpression Rewrite(
-        ResolvedExpression expr,
-        Func<ResolvedColumn, ResolvedExpression> column,
-        Func<ResolvedCorrelationRef, ResolvedExpression> correlation)
-    {
-        return Map(expr);
-
-        ResolvedExpression Map(ResolvedExpression e) => e switch
-        {
-            ResolvedColumn c => column(c),
-            ResolvedCorrelationRef r => correlation(r),
-            // `with`, not a fresh node: keeps the dialect flags stamped at resolve time.
-            ResolvedBinary b => b with { Left = Map(b.Left), Right = Map(b.Right) },
-            ResolvedUnary u => u with { Operand = Map(u.Operand) },
-            ResolvedIsNull isn => isn with { Operand = Map(isn.Operand) },
-            ResolvedCast cast => cast with { Operand = Map(cast.Operand) },
-            ResolvedFunctionCall fn => fn with { Arguments = fn.Arguments.Select(Map).ToList() },
-            ResolvedInList il => il with { Probe = Map(il.Probe), Values = il.Values.Select(Map).ToList() },
-            ResolvedCaseWhen ce => ce with
-            {
-                Whens = ce.Whens.Select(w => new ResolvedCaseClause(Map(w.Condition), Map(w.Result))).ToList(),
-                ElseResult = ce.ElseResult is null ? null : Map(ce.ElseResult),
-            },
-            ResolvedLambda l => l with { Body = Map(l.Body) },
-            ResolvedLiteral or ResolvedLambdaParameter => e,
-            _ => throw Unknown(e),
-        };
     }
 
     /// <summary>

@@ -12,10 +12,9 @@ namespace DbspNet.Sql.Plan;
 /// </summary>
 /// <remarks>
 /// A <see cref="ResolvedCorrelationRef"/> indexes <see cref="Columns"/>: all levels laid end to end, the nearest
-/// first. To the query that made the scope, an index below <see cref="Local"/>'s count is a column of its own and
-/// any other index one of its own correlation references (<see cref="Value"/>). So a subquery reads any level out,
-/// and decorrelating it against the query that made the scope leaves each read of a farther level as a
-/// correlation reference of that query, one level nearer the top, where the next decorrelation takes it.
+/// first. An index below <see cref="Local"/>'s count is a column of the query around the subquery, which the
+/// subquery's rows are joined to; any other belongs to a query further out, and is a read of the query around
+/// (<see cref="Value"/>).
 /// </remarks>
 internal sealed class OuterScope
 {
@@ -43,6 +42,27 @@ internal sealed class OuterScope
     /// <summary>Every level's columns end to end, the nearest first: what a correlation reference indexes.</summary>
     public Schema Columns { get; }
 
+    /// <summary>Whether every name means the same column in this scope and in <paramref name="other"/>, so that a plan
+    /// resolved in one is that of the other too.</summary>
+    public bool HasColumnsOf(OuterScope other)
+    {
+        if (!ReferenceEquals(Parent, other.Parent) || !ReferenceEquals(Ungrouped, other.Ungrouped)
+            || Local.Count != other.Local.Count)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < other.Local.Count; i++)
+        {
+            if (Local[i] != other.Local[i])
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     /// <summary>The levels, the nearest first, each with the index its first column has in <see cref="Columns"/>.</summary>
     public IEnumerable<(int Start, OuterScope Level)> Levels()
     {
@@ -54,10 +74,8 @@ internal sealed class OuterScope
         }
     }
 
-    /// <summary>
-    /// The column of <see cref="Columns"/> at <paramref name="index"/> as the query that made the scope reads it:
-    /// a column of its own, or a correlation reference to what it sees outside itself.
-    /// </summary>
+    /// <summary>The column of <see cref="Columns"/> at <paramref name="index"/> as the query around the subquery reads
+    /// it: a column of its own, or a correlation reference to what it sees outside itself.</summary>
     public ResolvedExpression Value(int index) => index < Local.Count
         ? new ResolvedColumn(index, Local[index].Type)
         : new ResolvedCorrelationRef(index - Local.Count, Columns[index].Type);

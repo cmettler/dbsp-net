@@ -12,7 +12,7 @@ namespace DbspNet.Tests.Sql;
 
 /// <summary>
 /// The decorrelation over the outer values (docs/design-decorrelation.md) beyond its results, which
-/// <c>EndToEnd/CorrelatedSubqueriesDuckDbTests</c> checks: what it costs (the circuit grows linearly with the
+/// <c>EndToEnd/SubqueryDomainsDuckDbTests</c> checks: what it costs (the circuit grows linearly with the
 /// subqueries of one query, an equality with an outer value keys a join), and the answers where the order of
 /// evaluation shows (a filter before a subquery, a subquery's own GROUP BY), each DuckDB 2.0.1's.
 /// </summary>

@@ -99,8 +99,8 @@ public class CorrelatedInSubqueryTests
             "SELECT id FROM t WHERE id IN (SELECT uid FROM u WHERE u.k > t.k)");
         var semi = Assert.IsType<SemiJoinPlan>(Assert.IsType<ProjectPlan>(plan).Input);
         Assert.Equal(2, semi.EquiKeys.Count);
-        Assert.False(semi.EquiKeys[0].NullSafe); // the probe
-        Assert.True(semi.EquiKeys[1].NullSafe); // t.k
+        Assert.IsNotType<NullSafeSemiJoinEqui>(semi.EquiKeys[0]); // the probe
+        Assert.IsType<NullSafeSemiJoinEqui>(semi.EquiKeys[1]); // t.k
         Assert.Equal(2, semi.Subquery.Schema.Count);
     }
 

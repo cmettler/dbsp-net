@@ -123,15 +123,17 @@ public sealed partial class Resolver
                 case ScalarSubqueryJoinPlan s when !s.Subqueries.Any(Correlated):
                     return Where(new ScalarSubqueryJoinPlan(With(s.Input, null), s.Subqueries, Widen(s.Schema)), on);
 
-                case CorrelatedScalarSubqueryJoinPlan cs when cs.EmptyValue is not { } empty || !Correlated(empty):
+                case CorrelatedScalarSubqueryJoinPlan cs when !Correlated(cs.EmptyValue) && !Correlated(cs.Value):
                     var (scalar, correlation) = Subquery(cs.Subquery, cs.CorrelationKeys.Select(k => k with { OuterKey = Shift(k.OuterKey) }));
+                    var before = scalar.Schema.Count - cs.Subquery.Schema.Count;
                     return Where(
                         cs with
                         {
                             Input = With(cs.Input, null),
                             Subquery = scalar,
                             CorrelationKeys = correlation,
-                            ScalarColumnIndex = cs.ScalarColumnIndex + scalar.Schema.Count - cs.Subquery.Schema.Count,
+                            ScalarColumnIndex = cs.ScalarColumnIndex + before,
+                            Value = cs.Value is null ? null : ExpressionRewriter.ShiftColumnIndices(cs.Value, before),
                             Schema = Widen(cs.Schema),
                         },
                         on);
@@ -170,7 +172,7 @@ public sealed partial class Resolver
             var others = new SemiJoinPlan(
                 rows,
                 matched,
-                [.. rows.Schema.Columns.Select((c, i) => new SemiJoinEqui(new ResolvedColumn(i, c.Type), i, c.Type, NullSafe: true))],
+                [.. rows.Schema.Columns.Select((c, i) => new NullSafeSemiJoinEqui(new ResolvedColumn(i, c.Type), i, c.Type))],
                 IsAnti: true);
             var padded = new ProjectPlan(
                 others,
@@ -304,7 +306,7 @@ public sealed partial class Resolver
         private bool ReadsThroughCte(LogicalPlan p) =>
             p is CteScanPlan ? Correlated(p) : PlanColumnLiveness.Children(p).Any(ReadsThroughCte);
 
-        private static bool Correlated(ResolvedExpression e) => ExpressionRewriter.CollectCorrelationIndices(e).Count > 0;
+        private static bool Correlated(ResolvedExpression? e) => e is not null && ExpressionRewriter.CollectCorrelationIndices(e).Count > 0;
 
         // An expression over p, over [rows, p].
         private ResolvedExpression Shift(ResolvedExpression e) => ExpressionRewriter.Rewrite(

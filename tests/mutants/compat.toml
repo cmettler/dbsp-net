@@ -285,7 +285,7 @@ replace = '''
                     }
                 }
             });
-            circuit.PlanFingerprint = PlanFingerprint.OfProgram(tables, prepared, errorViewOutput) + workers;'''
+            circuit.PlanFingerprint = PlanFingerprint.OfProgram(tables, prepared, errorViewOutput) + shape.Workers;'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.StateVersioningTests"
 expect  = "killed"
 

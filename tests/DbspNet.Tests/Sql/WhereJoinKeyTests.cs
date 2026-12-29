@@ -20,6 +20,8 @@ public class WhereJoinKeyTests
         "CREATE TABLE a (g INT, v INT, s VARCHAR)",
         "CREATE TABLE b (g INT, v INT, s VARCHAR)",
         "CREATE TABLE c (g INT, v INT, s VARCHAR)",
+        "CREATE TABLE n (g INT NOT NULL, v INT NOT NULL, s VARCHAR NOT NULL)",
+        "CREATE TABLE m (g INT NOT NULL, v INT NOT NULL, s VARCHAR NOT NULL)",
     ];
 
     /// <summary>A query and its joins from the top: the number of keys, and whether a residual is left.</summary>
@@ -69,6 +71,10 @@ public class WhereJoinKeyTests
         { "WITH j AS (SELECT a.g, b.v FROM a, b WHERE a.g = b.g) SELECT p.v FROM j p, j q WHERE p.v = q.g", "1 1" },
         { "SELECT a.v FROM a WHERE EXISTS (SELECT 1 FROM b, c WHERE b.g = c.g AND b.v < c.v AND b.v = a.v)", "1+" },
         { "SELECT a.v FROM a WHERE EXISTS (SELECT 1 FROM b, c WHERE b.g = c.g AND b.v = a.v)", "" },
+
+        // The step of a recursion, and its base.
+        { "WITH RECURSIVE r AS (SELECT g, v FROM a UNION ALL SELECT r.g, b.v FROM r, b WHERE r.v = b.g) SELECT v FROM r", "1" },
+        { "WITH RECURSIVE r AS (SELECT a.g, b.v FROM a, b WHERE a.g = b.g UNION ALL SELECT r.g, b.v FROM r, b, c WHERE r.v = b.g AND b.v = c.g) SELECT v FROM r", "1 1 1" },
     };
 
     [Theory]
@@ -97,6 +103,9 @@ public class WhereJoinKeyTests
     [InlineData(
         "WITH RECURSIVE r(b, x, y) USING TRAMPOLINE (b) AS (SELECT 1, g, v FROM a BRANCH 1: SELECT 0, r.x, b.v FROM r, b WHERE r.y = b.g) SELECT x, y FROM r",
         "WITH RECURSIVE r(b, x, y) USING TRAMPOLINE (b) AS (SELECT 1, g, v FROM a BRANCH 1: SELECT 0, r.x, b.v FROM r JOIN b ON r.y = b.g) SELECT x, y FROM r")]
+    [InlineData(
+        "WITH RECURSIVE r AS (SELECT g, v FROM a UNION ALL SELECT r.g, b.v FROM r, b WHERE r.v = b.g) SELECT g, v FROM r",
+        "WITH RECURSIVE r AS (SELECT g, v FROM a UNION ALL SELECT r.g, b.v FROM r JOIN b ON r.v = b.g) SELECT g, v FROM r")]
     public void WithAComma_AndWithOn_AreOnePlan(string comma, string on)
     {
         Assert.Equal(
@@ -155,7 +164,7 @@ public class WhereJoinKeyTests
     }
 
     /// <summary>A cast that may fail is computed only for the rows it was: those that another key, or a conjunct before it,
-    /// lets through.</summary>
+    /// lets through. Without NULLs, where AND stops at the first that is false.</summary>
     [Theory]
     [InlineData("a.g = b.g AND CAST(a.s AS INT) = b.v")]
     [InlineData("CAST(a.s AS INT) = b.v AND a.g = b.g")]
@@ -163,11 +172,11 @@ public class WhereJoinKeyTests
     [InlineData("a.g < 5 AND CAST(a.s AS INT) = b.v")]
     public void ACastThatMayFail_IsNotComputed_ForARowThatHasNoPartner(string where)
     {
-        var q = PlanToCircuit.Compile(PlanOptimizer.Optimize(Resolve($"SELECT a.g FROM a, b WHERE {where}")));
-        q.Table("a").Insert(1, 1, "7");
-        q.Table("a").Insert(9, 9, "seven"); // 9 is not below 5, and no b has it
-        q.Table("b").Insert(1, 7, "");
-        q.Table("b").Insert(12, 7, "");
+        var q = PlanToCircuit.Compile(PlanOptimizer.Optimize(Resolve($"SELECT a.g FROM n AS a, m AS b WHERE {where}")));
+        q.Table("n").Insert(1, 1, "7");
+        q.Table("n").Insert(9, 9, "seven"); // 9 is not below 5, and no b has it
+        q.Table("m").Insert(1, 7, "");
+        q.Table("m").Insert(12, 7, "");
         q.Step();
         Assert.Equal("1", string.Join(' ', q.Current.Select(r => r.Key[0])));
     }
@@ -254,6 +263,16 @@ public class WhereJoinKeyTests
             if (p is CteScanPlan scan && seen.Add(scan.Cte))
             {
                 Walk(PlanToCircuit.OptimizedBody(scan.Cte));
+            }
+
+            if (p is RecursivePlan recursion)
+            {
+                foreach (var relation in recursion.Loop.Relations.Where(seen.Add))
+                {
+                    Walk(PlanOptimizer.OptimizeLoopBody(relation));
+                }
+
+                return;
             }
 
             PlanToCircuit.ForEachChild(p, Walk);

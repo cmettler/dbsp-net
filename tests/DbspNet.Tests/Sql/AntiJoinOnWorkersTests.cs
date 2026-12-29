@@ -1,7 +1,9 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
+using DbspNet.Core.Algebra;
 using DbspNet.Core.Collections;
 using DbspNet.Sql.Compiler;
+using DbspNet.Sql.Plan;
 using DbspNet.Sql.TypeSystem;
 
 namespace DbspNet.Tests.Sql;
@@ -23,6 +25,8 @@ public class AntiJoinOnWorkersTests
         [
             "CREATE TABLE e (k INT, d DATE NOT NULL, z VARCHAR)",
             "CREATE TABLE h (k INT)",
+            "CREATE TABLE f (k INT NOT NULL, v INT NOT NULL)",
+            "CREATE TABLE n (k INT, v INT NOT NULL)",
             "CREATE VIEW v AS " + view,
         ];
         Assert.True(SqlProgram.TryCompileParallel(program, new HashSet<string>(["v"], StringComparer.Ordinal), workers, out var compiled));
@@ -41,11 +45,16 @@ public class AntiJoinOnWorkersTests
             }
 
             p.Step();
-            result.Add(TrampolineHarness.Show(p.Outputs["v"].CurrentView));
+            result.Add(Show(p.Outputs["v"].CurrentView, p.Outputs["v"].Schema.Count));
         }
 
         return string.Join(" then ", result);
     }
+
+    private static string Show(ZSet<StructuralRow, Z64> rows, int width) => string.Join(" ", rows
+        .Where(r => r.Value.Value != 0)
+        .Select(r => $"({string.Join(",", Enumerable.Range(0, width).Select(i => r.Key[i] ?? "NULL"))})*{r.Value.Value}")
+        .Order(StringComparer.Ordinal));
 
     private static (string, object?[], long)[] E(params int[] keys) => [.. keys.Select(k => ("e", new object?[] { k, new Date32(1), "7" }, 1L))];
 
@@ -53,10 +62,10 @@ public class AntiJoinOnWorkersTests
 
     /// <summary>With what <c>h</c> holds no row passes, also not one that a filter on the clock has seen.</summary>
     [Theory]
+    [InlineData("SELECT k FROM e WHERE k NOT IN (SELECT h.k FROM h WHERE h.k IS NULL OR h.k = e.k) AND d <= CURRENT_DATE")]
     [InlineData("SELECT k FROM e WHERE k NOT IN (SELECT k FROM h) AND d <= CURRENT_DATE")]
     [InlineData("SELECT k FROM e WHERE d <= CURRENT_DATE AND k NOT IN (SELECT k FROM h)")]
     [InlineData("SELECT x.k FROM (SELECT k, d FROM e WHERE k NOT IN (SELECT k FROM h)) x WHERE x.d <= CURRENT_DATE")]
-    [InlineData("SELECT k FROM e WHERE k NOT IN (SELECT h.k FROM h WHERE h.k IS NULL OR h.k = e.k) AND d <= CURRENT_DATE")]
     [InlineData("SELECT k FROM e WHERE k NOT IN (SELECT k FROM h)")]
     public void NoRowPassesThatIsTakenOut(string view)
     {
@@ -93,6 +102,54 @@ public class AntiJoinOnWorkersTests
             var result = Run(view, workers, [.. E(1, 2), ("e", [null, new Date32(1), "7"], 1), .. H(2, null)]);
             Assert.Equal((workers, rows), (workers, result.Split(' ').Length));
             Assert.Contains(",NULL)*1", result, StringComparison.Ordinal);
+        }
+    }
+
+    /// <summary>The merged key of a FULL JOIN is NULL in a row whose own key is.</summary>
+    [Theory]
+    [InlineData("SELECT x.k, x.v FROM (SELECT k, n.v AS v FROM n FULL JOIN f USING (k)) x WHERE NOT EXISTS (SELECT 1 FROM h WHERE h.k = x.k)", "(1,8)*1 (4,NULL)*1 (NULL,6)*1 (NULL,7)*1")]
+    [InlineData("SELECT x.k, COUNT(*) AS c FROM (SELECT k FROM n FULL JOIN f USING (k)) x WHERE NOT EXISTS (SELECT 1 FROM h WHERE h.k = x.k) GROUP BY x.k", "(1,1)*1 (4,1)*1 (NULL,2)*1")]
+    public void ANullInAMergedKey_Stays(string view, string expected)
+    {
+        foreach (var workers in new[] { 1, 2, 3, 5 })
+        {
+            Assert.Equal((workers, expected), (workers, Run(
+                view, workers, [("n", [null, 7], 1), ("n", [null, 6], 1), ("n", [1, 8], 1), ("n", [2, 9], 1), ("f", [4, 5], 1), .. H(2)])));
+        }
+    }
+
+    /// <summary>The key's type says there is no NULL, and there is one: the row is no other than on one worker.</summary>
+    [Fact]
+    public void ANullKeyItsTypeDoesNotTellOf_Stays()
+    {
+        var plan = Assert.IsType<ProjectPlan>(OuterJoinLatenessTests.Plan(
+            ["CREATE TABLE n (k INT, v INT NOT NULL)", "CREATE TABLE h (k INT)"], "SELECT k, v FROM n WHERE NOT EXISTS (SELECT 1 FROM h WHERE h.k = n.k)"));
+        var anti = Assert.IsType<SemiJoinPlan>(plan.Input);
+        var key = Assert.IsType<ResolvedColumn>(Assert.Single(anti.EquiKeys).OuterKey);
+        Assert.True(anti.IsAnti && key.Type.Nullable);
+        plan = plan with { Input = anti with { EquiKeys = [anti.EquiKeys[0] with { OuterKey = key with { Type = key.Type.WithNullable(false) } }] } };
+        foreach (var workers in new[] { 1, 2, 3, 5 })
+        {
+            Assert.True(PlanToCircuit.TryCompileParallel(plan, workers, out var compiled));
+            using var p = compiled!;
+            p.Table("n").Push([([null, 7], 1), ([null, 6], 1), ([1, 8], 1), ([2, 9], 1)]);
+            p.Table("h").Push([([2], 1)]);
+            p.Step();
+            Assert.Equal((workers, "(1,8)*1 (NULL,6)*1 (NULL,7)*1"), (workers, Show(p.Current, 2)));
+        }
+    }
+
+    /// <summary>Without NULL keys every row is on its key's worker, and an aggregate by the key takes it there.</summary>
+    [Fact]
+    public void AnAggregateByTheKey_IsTheSameOnEveryNumberOfWorkers()
+    {
+        const string View = "SELECT k, COUNT(*) AS n, SUM(v) AS s FROM f WHERE NOT EXISTS (SELECT 1 FROM h WHERE h.k = f.k) GROUP BY k";
+        (string, object?[], long)[] first = [.. Enumerable.Range(0, 12).Select(i => ("f", new object?[] { i % 4, i }, 1L)), .. H(1, 9)];
+        foreach (var workers in new[] { 1, 2, 3, 5 })
+        {
+            Assert.Equal(
+                (workers, "(0,3,12)*1 (2,3,18)*1 (3,3,21)*1 then (0,2,8)*1 (1,3,15)*1 (3,3,21)*1"),
+                (workers, Run(View, workers, first, [("h", [1], -1), ("f", [0, 4], -1), .. H(2)])));
         }
     }
 

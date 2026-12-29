@@ -313,7 +313,7 @@ public sealed class RootCircuit
     {
         ArgumentNullException.ThrowIfNull(configure);
         var circuit = new RootCircuit { _owner = this, _relief = _relief, IsReplica = true };
-        circuit.Progress = new WorkerProgress(circuit, parallel?.WorkerId ?? 0);
+        circuit.Progress = new WorkerProgress(circuit, parallel?.Identity ?? default);
         circuit._self = [circuit];
         configure(new CircuitBuilder(circuit, parallel));
         return circuit;
@@ -330,7 +330,7 @@ public sealed class RootCircuit
     {
         ArgumentNullException.ThrowIfNull(configure);
         var circuit = new RootCircuit();
-        circuit.Progress = new WorkerProgress(circuit, parallel?.WorkerId ?? 0);
+        circuit.Progress = new WorkerProgress(circuit, parallel?.Identity ?? default);
         circuit.IsReplica = parallel is not null;
         circuit._self = [circuit];
         configure(new CircuitBuilder(circuit, parallel));
@@ -702,7 +702,7 @@ public sealed class RootCircuit
     }
 
     /// <summary>How often the replicas meet in a tick.</summary>
-    internal int Meetings => _operators.Count(o => o is IMeetingOperator { Coordinators: > 0 });
+    internal int Meetings => _operators.Count(o => o is IMeetingOperator { Exchanges: > 0 });
 
     /// <summary>About how many rows the next tick begins with: those of every value pushed. Counted by the inputs, under
     /// <see cref="SyncRoot"/>.</summary>
@@ -713,15 +713,15 @@ public sealed class RootCircuit
     /// <summary>
     /// Whether <see cref="StepTogether"/> can step this circuit's replicas now. Not on the first tick, which learns the
     /// release plan on each replica's own; not while its operators are timed; and not if its build has made other
-    /// <paramref name="coordinators"/> than its operators own up to, since some operator would then wait for the other
+    /// <paramref name="exchanges"/> than its operators own up to, since some operator would then wait for the other
     /// replicas in the middle of its step, and for ever.
     /// </summary>
-    internal bool CanStepTogether(int coordinators)
+    internal bool CanStepTogether(int exchanges)
     {
         if (_meetings is null)
         {
-            var meetings = Enumerable.Range(0, _operators.Count).Where(i => _operators[i] is IMeetingOperator { Coordinators: > 0 }).ToArray();
-            _meetings = meetings.Sum(i => ((IMeetingOperator)_operators[i]).Coordinators) == coordinators ? meetings : [-1];
+            var meetings = Enumerable.Range(0, _operators.Count).Where(i => _operators[i] is IMeetingOperator { Exchanges: > 0 }).ToArray();
+            _meetings = meetings.Sum(i => ((IMeetingOperator)_operators[i]).Exchanges) == exchanges ? meetings : [-1];
         }
 
         return _meetings is not [-1] && !IsFirstTick && !IsTimed;
@@ -783,6 +783,7 @@ public sealed class RootCircuit
 
                     foreach (var replica in replicas)
                     {
+                        ((IMeetingOperator)replica._operators[until]).HasMet();
                         replica._meeting = Meeting.Met;
                         replica.Progress.Turn(here: false);
                     }

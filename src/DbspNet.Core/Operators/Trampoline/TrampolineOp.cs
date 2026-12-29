@@ -39,7 +39,7 @@ internal sealed class TrampolineOp : IMeetingOperator, ISnapshotable, ISnapshotO
     /// <param name="phase">Where its operators read which part of the change they were fed.</param>
     /// <param name="driver">Its control.</param>
     /// <param name="worker">Which of the driver's replicas this is.</param>
-    /// <param name="exchanges">The coordinators that the inner circuit's operators share with their replicas; 0 when no row
+    /// <param name="exchanges">The exchanges that the inner circuit's operators share with their replicas; 0 when no row
     /// moves between workers.</param>
     internal TrampolineOp(
         RootCircuit circuit,
@@ -101,7 +101,7 @@ internal sealed class TrampolineOp : IMeetingOperator, ISnapshotable, ISnapshotO
     // ---- Its step in halves: a trampoline in a branch of one whose replicas one thread steps. ----
 
     // The inner circuit's and the driver.
-    int IMeetingOperator.Coordinators => _exchanges == 0 ? 0 : _exchanges + 1;
+    int IMeetingOperator.Exchanges => _exchanges == 0 ? 0 : _exchanges + 1;
 
     public void Send()
     {
@@ -149,6 +149,10 @@ internal sealed class TrampolineOp : IMeetingOperator, ISnapshotable, ISnapshotO
     }
 
     bool IMeetingOperator.MeetHere(long latest) => _driver.GoOnHere(latest);
+
+    void IMeetingOperator.HasMet()
+    {
+    }
 
     public void Receive()
     {

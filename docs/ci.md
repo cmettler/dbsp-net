@@ -116,7 +116,8 @@ parallel, run and stream layouts, uncompressed runs, restore and re-shard) and f
 file. Offline verify must flag every flip; the restore and the ticks after it must either fail with a
 `CorruptStateException` naming the flipped file or (a block no later tick read) match the
 uncorrupted run. Any other exception or a different answer fails the test. The same class flips
-every byte of a tick journal, sampled bytes of a WAL, and spill files under forced spilling.
+every byte of a tick journal, sampled bytes of a WAL, and spill files under forced spilling. `BatchCodecTests` flips bits in
+the frames of exchange batches under the same setting.
 
 - **PR CI** runs 150 flips per configuration in `build-test`, as part of the full suite (about
   5 seconds).
@@ -286,11 +287,13 @@ with no `results.json` at all (killed outright, or its job never uploaded) is ca
 other shard's results name the shard count. Either is reported as an error, and `file-issues` fails
 after filing the other shards' findings.
 
-**Shards.** The full run (weekly, or a dispatch without `only`) is a matrix of three jobs
+**Shards.** The full run (weekly, or a dispatch without `only`) is a matrix of four jobs
 (`fail-fast: false`): shard *I* of *N* (`run_mutants.py --shard I/N`) runs the mutants whose index in
 the lists is *I* mod *N*. Every shard also runs the canaries and pays for its own clean build and
-pristine test run, so a fourth shard saves less than a third did. A PR or an `only` dispatch is one
-shard. Each shard has the 130-minute step limit (150 for the job).
+pristine test run, so each further shard saves less than the one before. A PR is two shards, an `only`
+dispatch is one. Each shard has the 130-minute step limit (150 for the job). A mutant takes 26–28 s on the
+runners: with three shards the slowest of the full run took 130 minutes on 2026-12-27, and one shard no
+longer held `sql.toml` (264 of its 269 mutants in 130 minutes, on 2026-12-28).
 
 **Accepting a survivor.** Only after checking that the path is reachable (example: `IncrementalAggregateOp`
 keeps no cached state for groups of 8 rows or fewer, so a checkpoint mutant survives every test

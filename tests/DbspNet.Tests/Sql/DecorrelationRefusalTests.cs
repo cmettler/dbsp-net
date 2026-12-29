@@ -44,7 +44,7 @@ public class DecorrelationRefusalTests
         // SQL makes it an aggregate of the enclosing query: (SELECT SUM(a.x) FROM b) over a is one row, the sum over
         // a, in DuckDB. Grouped by the outer values it was each row's own value, silently (review of 5b3).
         var e = Assert.Throws<ResolveException>(() => Resolve(query));
-        Assert.Contains("aggregate of that query", e.Message, StringComparison.Ordinal);
+        Assert.Contains("the outer column 'a.x' in the argument of an aggregate that reads no column of its own query, which is not supported", e.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -76,7 +76,7 @@ public class DecorrelationRefusalTests
     {
         // The preserved side, or the ON condition alone, reads it: the domain goes on that side, and the other is joined
         // to each value's rows, padded where none match. Else each side has it, and they are joined on it too, NULL to
-        // NULL. (That the rows are right: CorrelatedSubqueriesDuckDbTests, CorrelatedCtesDuckDbTests.)
+        // NULL. (That the rows are right: SubqueryDomainsDuckDbTests, CorrelatedCtesDuckDbTests.)
         var join = Assert.Single(OuterJoins(Resolve($"SELECT a.k, (SELECT COUNT(*) FROM {from}) AS n FROM a")));
         Assert.Equal(sides == 2, join.AllowNullKeys);
         Assert.Equal(sides, join.EquiKeys.Count);

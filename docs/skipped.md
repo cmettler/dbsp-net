@@ -65,15 +65,15 @@ reflect that shape, not a backlog.
   the same machinery.
 - Correlated subqueries — **implemented** in general (2026-12-18,
   `docs/design-decorrelation.md`): a subquery may read the columns of every
-  query it is nested in, anywhere in its body, and is decorrelated over the
-  domain of the outer values it reads when its correlations are not all
-  equalities in its WHERE. The four shapes: `IN (subquery)`,
-  `EXISTS (subquery)`, scalar subquery, and the anti-semi-join forms
-  `NOT IN (subquery)` + correlated `NOT EXISTS`. When the subquery's
-  body equi-references an outer column (`outer.col = inner.col`),
-  the resolver decorrelates by lifting the correlation predicate out
-  of the inner WHERE, projecting the inner correlation column into
-  the subquery schema, and emitting one of:
+  query it is nested in, anywhere in its body. The four shapes: `IN
+  (subquery)`, `EXISTS (subquery)`, scalar subquery, and the
+  anti-semi-join forms `NOT IN (subquery)` + correlated `NOT EXISTS`.
+  When every outer column the subquery reads is equated with one of its
+  own in its WHERE (`outer.col = inner.col`), the resolver decorrelates
+  by lifting the correlation predicate out of the inner WHERE, projecting
+  the inner correlation column into the subquery schema, and emitting one
+  of (any other subquery takes the same joins, but is evaluated for the
+  outer rows' values: next bullet):
     - `SemiJoinPlan(IsAnti=false)` for `IN` / `EXISTS` (multi-key
       with probe + correlation columns for `IN`; correlation-only
       for `EXISTS`).
@@ -92,19 +92,23 @@ reflect that shape, not a backlog.
       rows it should keep, the decorrelation "COUNT bug"; the batch
       oracle did the same, and `RecursionAgainstIteratedDuckDbTests`
       found it).
-      The value is computed for every outer row, matched or not, even
-      when a `CASE` around the subquery never reads it, and for no other
-      key: the aggregates are joined, and what the subquery computes from
-      them is computed above the join if it may raise (until 2026-12-26
-      below it, so a key that no outer row has failed the step). Below the
-      aggregates, its arguments and filters are still computed for every
-      inner row. `CASE WHEN a.k = 1 THEN (SELECT 100 / COUNT(*) FROM b
+      The value is a joined column, so it is computed for every outer
+      row, matched or not, even when a `CASE` around the subquery never
+      reads it. `CASE WHEN a.k = 1 THEN (SELECT 100 / COUNT(*) FROM b
       WHERE b.k = a.k) END` therefore fails the step on an unmatched row
       the `CASE` excludes; guard inside the subquery instead:
-      `100 / NULLIF(COUNT(*), 0)`.
-  All shapes share the same `OuterScope` plumbing,
+      `100 / NULLIF(COUNT(*), 0)`. It is not computed for a key no outer
+      row has: the subquery has a group for every key of `b`, and until
+      2026-12-28 such a group's `100 / COUNT(b.x)` failed the step (#183).
+      An error in the aggregate itself still does, wherever the group is:
+      in its argument (`SUM(6 / b.x)`), or a SUM past its range.
+  All shapes share the `OuterScope` a subquery is resolved in, the
   `ResolvedCorrelationRef` expression node, and
-  `TryMatchEquiCorrelation` / `FindAllCorrelations` helpers. `NOT IN`
+  `TryMatchEquiCorrelation` / `FindAllCorrelations` helpers. The scope
+  holds the columns of every enclosing query, the nearest first, so a
+  name is looked up level by level and a nearer one hides one further
+  out; the join is with the rows of the query around the subquery, for
+  which a read further out is one of its own. `NOT IN`
   covers the full SQL three-valued logic: over a (per-correlation-group)
   subquery with no rows every outer row stays; otherwise a NULL probe
   drops the row, and a NULL in the subquery drops the outer rows that
@@ -115,8 +119,9 @@ reflect that shape, not a backlog.
   (`LayerStatusAndFilter`).
 
   Non-WHERE positions (`IN` / `EXISTS` / `NOT IN` / `NOT EXISTS` in
-  SELECT / HAVING / nested boolean, and an `IN` below WHERE's top-level
-  AND, under OR / NOT / CASE) ship as a separate per-row
+  SELECT / HAVING / nested boolean, and an `IN` or a correlated `EXISTS`
+  below WHERE's top-level AND, under OR / NOT / CASE; an uncorrelated
+  `EXISTS` there stays the scalar `COUNT` above) ship as a separate per-row
   boolean shape: the resolver runs a pre-pass that lifts each such
   expression into a hidden per-correlation-group `COUNT(*)` column
   layered via `CorrelatedScalarSubqueryJoinPlan` (or
@@ -137,14 +142,30 @@ reflect that shape, not a backlog.
   `CASE`: `match>0 → TRUE`, empty
   group → `FALSE`, NULL probe (vs a non-empty group) or a NULL subquery
   value with no match → `NULL`, else `FALSE`; `NOT IN` is the three-valued
-  negation. Done 2026-12-18 (`docs/design-decorrelation.md`), all once
-  deferred: a correlated scalar subquery without an aggregate (guarded to
-  one row per outer value), correlation inside an aggregate's arguments,
-  nested correlation (any depth), non-equi correlation and correlation in
-  JOIN ON / HAVING / GROUP BY / a select list / a derived table / an
-  UNNEST; a scalar subquery in an aggregate's arguments, a GROUP BY key or
-  an UNNEST's list. An outer value read on the NULL-padded side of an
-  outer join, in a CTE or in a recursion — **implemented** (2026-12-23). Still refused, by name:
+  negation.
+
+- Correlated subqueries that read the outer row anywhere else — **implemented**
+  (2026-12-18, CTEs, recursions, both sides of every join and `LATERAL` 2026-12-23;
+  `docs/design-decorrelation.md`): in any comparison or expression of the WHERE, the
+  select list, an aggregate's arguments, GROUP BY, HAVING, the ON of a join, a derived
+  table, a branch of a set operation, an UNNEST, the left of an IN, a CTE, the body of a
+  recursion, under a LIMIT or a window function, and in a subquery of its own, which may
+  read any query around it. It is evaluated for the values the outer rows have: their
+  distinct combinations, the *domain*, are joined to the subquery's rows where it reads
+  them, and the result is joined back to the outer rows on them, NULL to NULL (Neumann and
+  Kemper, "Unnesting Arbitrary Queries").
+    - An equality between an expression of the subquery's rows and one with an outer column
+      keys the join with the domain. Without one (`outer.col > inner.col` alone) every
+      combination of the outer values and the subquery's rows is computed and held.
+    - The outer rows are read twice, for the join and for their values. A plan with
+      state is computed once for both (a CTE named `$outer`); filters and
+      projections over a table are done twice.
+    - The conjuncts of the WHERE without a subquery go first, so the domain
+      holds no value of a row they drop.
+    - Only values that an outer row has are asked for: a scalar with a GROUP
+      BY of a column that is not equated, or without an aggregate, fails the step when one of
+      them has two rows, not when another has.
+  Still refused, by name:
     - **[P3]** An aggregate whose arguments read only columns of an
       enclosing query (`SELECT (SELECT SUM(a.x) FROM b) FROM a`): SQL makes
       it an aggregate of that query, which would have to be hoisted there.
@@ -183,6 +204,9 @@ reflect that shape, not a backlog.
   the steps are resolved again (what they give may depend on it) until no
   column changes. Before 2026-12-21 the base alone decided, and the typed path
   failed on the first NULL in a column it held NOT NULL.
+  <br/>
+  Every body is optimized like any query, as the loop compiles it (before 2026-12-26 they compiled as
+  written, so a step `FROM r, e WHERE r.y = e.x` built all pairs in every round).
   <br/>
   The body may read the self-reference more than once (non-linear, `tc ⋈ tc`)
   and a table more than once (`e1 ⋈ e2`, `edges a JOIN edges b`).
@@ -231,7 +255,7 @@ reflect that shape, not a backlog.
   compose correctly to `F(new) − F(old)` per key. NULL-keyed rows on either side
   bypass the operator to their respective NULL-padded branch. The resolver makes
   both sides nullable; `FULL JOIN ... USING (c)` merges each shared column via
-  `COALESCE(left, right)` (no non-null side). Supported on both compiler paths
+  `COALESCE(left, right)`, NULL only for a row without a key. Supported on both compiler paths
   (typed bails on nullable equi-keys → structural fallback handles the bypass).
   Deferred:
     - **[P1]** `NATURAL JOIN`.
@@ -481,19 +505,17 @@ reflect that shape, not a backlog.
   directly (one `JoinEquality` per shared column, resolved against each
   side) and wraps the `JoinPlan` in a `ProjectPlan` that merges each shared
   column to a single copy (taken from the preserved side for outer joins;
-  `COALESCE(left, right)` for FULL). The merged column carries the **source
-  side's qualifier** (not null), so a qualified star `t1.*` includes the USING
-  key — matching PostgreSQL, and required by the TPC-DI SCD2 models that project
-  `select s1.* … using (symbol)` (a null qualifier was silently dropped by
-  `t1.*`). Bare-name access is unaffected (an unqualified reference ignores the
-  qualifier). Output order is SQL-standard: merged USING columns, then remaining
-  left, then remaining right. Supported for INNER / LEFT / RIGHT / FULL. Under
-  `SqlDialect.DuckDb` the order is DuckDB's (2026-12-21): the left side's columns in
+  `COALESCE(left, right)` for FULL). The bare name and `*` have the merged column;
+  `t1.k` and `t1.*` have t1's, as in PostgreSQL and DuckDB (2026-12-28, issue #180). That is the
+  merged column where it is a copy of t1's: the join pads no row of t1's side and does not cast
+  its key. Otherwise it is a column of its own, NULL in the rows the join pads and of the type from
+  before the cast, which the join gives only to a statement that reads it, a correlated subquery of
+  it included, so others have the plans they had (`ColumnQualifier`). The output order of `*` is
+  SQL-standard: merged USING columns, then remaining
+  left, then remaining right; `t1.*` has t1's columns in t1's order. Supported for INNER / LEFT / RIGHT / FULL.
+  Under `SqlDialect.DuckDb` the order of `*` is DuckDB's (2026-12-21): the left side's columns in
   their order, each USING column merged where the left side has it, then the right
-  side's others (`a(x, k, y) JOIN b(j, k, w) USING (k)` is `x, k, y, j, w`). Not
-  followed: DuckDB keeps both sides' own copies of a USING column for a qualified
-  star and name (`b.*` is `j, k, w`, `a.k` of an unmatched right row NULL), where
-  DbspNet has only the merged one, under the qualifier of the side it is taken from.
+  side's others (`a(x, k, y) JOIN b(j, k, w) USING (k)` is `x, k, y, j, w`).
 - `VALUES (...), (...)` — **implemented** as a query (a statement, a view's
   body, a set operation's branch) and as `(VALUES ...) [AS] t[(a, b)]` in
   FROM: a constant relation (`ValuesPlan`), each column of the rows' common
@@ -1057,12 +1079,22 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
   in PostgreSQL and Calcite; one past the list, or naming an aggregate, is
   refused. As in `ORDER BY`, any other expression (`-1`, `1 + 0`) is a key;
   under `SqlDialect.DuckDb`, `-1` is a position out of range.
-  A position naming a select item with a subquery (scalar, `EXISTS`, `IN`) groups
-  by the item's value, evaluated for each row before the grouping, whatever
-  columns it reads: `GROUP BY 1` under
-  `SELECT k + (SELECT MAX(k) FROM t), COUNT(*) FROM t`. A select item that
-  repeats, spelled out, a key with a subquery is not recognized as the key
-  (design-decorrelation.md, "Where a scalar subquery may stand").
+  A key, and an aggregate's argument, may hold a subquery (scalar, `EXISTS`,
+  `IN`): it is a hidden column of the aggregate's input, evaluated for each row
+  before the rows are grouped. The select list reads such a key where the item is
+  the key's, by position; the same subquery written out again, in GROUP BY or
+  HAVING, is not recognised as the item (see the subquery CSE entry below).
+  A position naming an item with a subquery stays the constant n when the item
+  reads no column but column keys, its subqueries' correlations included. Its
+  value is then the same for every row of a group, the constant groups as the
+  item would, and a change of the value moves the groups instead of every row:
+  `SELECT (SELECT MAX(k) FROM t), COUNT(*) FROM t GROUP BY 1` has one group, and
+  `GROUP BY 1, 2` under
+  `SELECT k, (SELECT MAX(u.v) FROM t AS u WHERE u.k = t.k), COUNT(*) FROM t`
+  groups by `k`. An item that reads another column is a key like any other, e.g.
+  `GROUP BY 1` under `SELECT k + (SELECT MAX(k) FROM t), COUNT(*) FROM t`.
+  Under `SqlDialect.DuckDb` so is an item with the average of a DECIMAL in a correlated subquery:
+  which of its two DOUBLEs DuckDB gives hangs on the plan around it, another one for a group.
 - ~~Outer joins require an equi-key~~ — **lifted.** `LEFT` / `RIGHT` / `FULL`
   joins accept a non-equi residual and need no equi-key at all (see the
   `[DONE]` outer-join entry under SQL surface → Query constructs).
@@ -1148,8 +1180,9 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
   dedups by structural AST equality, but C# record equality on
   `SelectStatement` (which embeds `IReadOnlyList` fields by reference)
   means two separate parses of the same subquery text do NOT compare
-  equal. Workaround: use a CTE for guaranteed sharing. Fix would require
-  a custom equality/hash on the parser AST.
+  equal. Workaround: use a CTE for guaranteed sharing, and a position for a
+  `GROUP BY` key (`SELECT (SELECT …), COUNT(*) FROM t GROUP BY 1`). Fix would
+  require a custom equality/hash on the parser AST.
 
 ## Runtime
 
@@ -1253,12 +1286,13 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
 
 - **[P1]** Logical-plan optimizer — partial. <c>DbspNet.Sql.Optimizer.PlanOptimizer</c>
   does predicate pushdown (through Project, InnerJoin + outer-join-safe,
-  UnionAll, Distinct, Difference; adjacent-filter merging; since 2026-12-20 a
-  conjunct on a NULL-padded side stays above the join, which for a FULL join is
-  every side-only conjunct: FULL took them below it, and the optimized path, so
-  every program, returned the other side's unmatched rows padded; the join is not
-  reduced to an inner or one-sided one under a conjunct that rejects its padded
-  rows, as a fuller optimizer would, and kept-above conjuncts keep their written
+  UnionAll, Distinct, Difference, and, for a conjunct that cannot raise, the
+  scalar subquery joins; adjacent-filter merging; a conjunct on a
+  side the join pads with NULLs stays above the join, which for a FULL join is
+  every side-only conjunct: before 2026-12-21 a FULL join took them below it,
+  and the optimized path, so every program, returned the other side's unmatched
+  rows padded; the join is not reduced to an inner or one-sided one under a
+  conjunct that rejects its padded rows, as a fuller optimizer would, and kept-above conjuncts keep their written
   order, so a guard still comes first. DuckDB does reduce a LEFT join under a WHERE
   that rejects its padded rows to an inner one, and then pushes the WHERE's
   conjuncts below it, so a cast there meets rows the join would drop and can raise
@@ -1282,7 +1316,8 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
   joins of up to 23 tables are linked only by later predicates). The optimizer is not invoked automatically from
   <c>PlanToCircuit.Compile</c> — callers opt in with
   <c>Compile(Optimize(plan))</c>.
-- **[P1]** Subquery decorrelation.
+- **[P1]** Subquery decorrelation — **done** in the resolver (Query constructs,
+  correlated subqueries), but for a correlation without an equality.
 - **[P2]** Common subexpression elimination — **intra-view done**
   (`Optimizer/PlanCse.cs`, hash-consing to a DAG + per-reference compile
   memo on both compile paths; Calcite's `CommonRelSubExprRegisterRule`).
@@ -1340,9 +1375,9 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
 - **[P2]** Floating-point edge cases: NaN, ±Inf, subnormals. Done: NaN is one value, equal to
   itself and above every other value in comparisons, MIN / MAX, ORDER BY, TOP-K and GREATEST /
   LEAST (`SqlValueOrder`, Feldera's `OrderedFloat` order); DOUBLE / REAL text is Feldera's ryu
-  format. `SIGN(NaN)` is NaN (#24). A -0.0 divisor divides as +0.0, so `1 / x` is +Infinity for
-  both zeros (#23): equal values give equal results, at the cost of IEEE's signed infinity, where
-  Feldera's `fp_div` and DuckDB return -Infinity.
+  format. `SIGN(NaN)` is NaN (#24). A -0.0 divisor divides as +0.0, so `1 / x` and
+  `POWER(x, -1)` are +Infinity for both zeros (#23): equal values give equal results, at the
+  cost of IEEE's signed infinity, where Feldera's `fp_div` and DuckDB return -Infinity.
 - Decimal precision/scale overflow — **implemented** for arithmetic, casts, SUM (checked
   on the group's result, as Feldera's final cast) and ROUND / FLOOR / CEIL (a carry past the
   precision); docs/design-data-errors.md. The result type is still not widened as Calcite does

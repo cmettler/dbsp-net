@@ -1,5 +1,6 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
+using Clast.DatabaseDecimal.Values;
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Collections;
 using DbspNet.Sql.Compiler;
@@ -298,6 +299,9 @@ public class CorrelatedExistsTests
             ],
             $"SELECT cust FROM orders WHERE {(negated ? "NOT " : "")}EXISTS (SELECT 1 FROM evts WHERE CAST(evts.ts AS DATE) = orders.d)");
 
+        // An equality like any other: the one join is with the outer rows, none is with the values they have.
+        Assert.Single(q.Circuit.Operators, o => o.GetType().Name.StartsWith("BlockedJoinOp", StringComparison.Ordinal));
+
         const long MicrosPerDay = 86_400_000_000L;
         const long OneAm = 3_600_000_000L;
         q.Table("orders").Insert(1, new Date32(10));
@@ -341,33 +345,27 @@ public class CorrelatedExistsTests
         Assert.Equal(1, WeightOf(q.Current, 2));
     }
 
+    /// <summary>A key of the join on the bare columns is compared at their common type. Where the predicate casts one to
+    /// another type, that is no such key, and the values are compared as written.</summary>
     [Fact]
-    public void AnOuterCorrelationKeyUnderALossyCast_DecorrelatesOverTheDomain_OneAtTheComparisonTypeIsAKey()
+    public void AnOuterCorrelationKeyUnderACast_IsComparedAsWritten()
     {
-        // The outer key is the bare column, cast only to the comparison type: CAST(e.b AS REAL) compared
-        // at DOUBLE can't be that, so the domain of the outer values decorrelates it, the cast computed for
-        // each (it rounds 16777217 to 16777216); CAST(e.b AS DOUBLE) is exactly that, a key.
         string[] ddl =
         [
             "CREATE TABLE orders (cust INT NOT NULL, d DOUBLE NOT NULL)",
             "CREATE TABLE evts (id INT NOT NULL, b BIGINT NOT NULL)",
         ];
-        var lossy = Compile(ddl,
-            "SELECT id FROM evts WHERE EXISTS (SELECT 1 FROM orders WHERE CAST(evts.b AS REAL) = orders.d)");
-        lossy.Table("orders").Insert(1, 16777216.0);
-        lossy.Table("evts").Insert(7, 16777217L);
-        lossy.Table("evts").Insert(8, 5L);
-        lossy.Step();
-        Assert.Equal(1, WeightOf(lossy.Current, 7));
-        Assert.Equal(0, WeightOf(lossy.Current, 8));
-
-        var q = Compile(ddl, "SELECT id FROM evts WHERE EXISTS (SELECT 1 FROM orders WHERE CAST(evts.b AS DOUBLE) = orders.d)");
-        q.Table("orders").Insert(1, 9007199254740992.0); // 2^53
-        q.Table("evts").Insert(7, 9007199254740993L);    // 2^53 + 1: DOUBLE rounds it to 2^53
-        q.Table("evts").Insert(8, 16777217L);
-        q.Step();
-        Assert.Equal(1, WeightOf(q.Current, 7));
-        Assert.Equal(0, WeightOf(q.Current, 8));
+        foreach (var (type, matches) in new[] { ("DOUBLE", 0), ("REAL", 1) })
+        {
+            var q = Compile(ddl, $"SELECT id FROM evts WHERE EXISTS (SELECT 1 FROM orders WHERE CAST(evts.b AS {type}) = orders.d)");
+            q.Table("orders").Insert(1, 9007199254740992.0); // 2^53
+            q.Table("orders").Insert(2, 16777216.0);         // 2^24
+            q.Table("evts").Insert(7, 9007199254740993L);    // 2^53 + 1: both types round it to 2^53
+            q.Table("evts").Insert(8, 16777217L);            // 2^24 + 1: only REAL rounds it to 2^24
+            q.Step();
+            Assert.Equal(1, WeightOf(q.Current, 7));
+            Assert.Equal(matches, WeightOf(q.Current, 8));
+        }
     }
 
     private static readonly string[] CastKeyTables =
@@ -376,18 +374,30 @@ public class CorrelatedExistsTests
         "CREATE TABLE evts (id INT NOT NULL, s VARCHAR NOT NULL, b BIGINT NOT NULL, m DECIMAL(9,2) NOT NULL)",
     ];
 
+    /// <summary>A cast that can raise (text to a number, a decimal with fewer integer digits than its operand) is no key
+    /// of the join on the bare columns, which would skip a malformed row silently (#48 review): it is computed as
+    /// written, for the rows the rest of the WHERE leaves.</summary>
     [Theory]
     [InlineData("CAST(evts.s AS INT) = orders.k")]
     [InlineData("CAST(CAST(evts.b AS DECIMAL(38,37)) AS DOUBLE) = orders.d")] // BIGINT 10 overflows (#63 review)
     [InlineData("CAST(CAST(evts.m AS DECIMAL(10,5)) AS DOUBLE) = orders.d")] // 7 integer digits into 5
-    public void ACorrelationKeyUnderARaisingCast_DecorrelatesOverTheDomain(string predicate)
+    public void ACorrelationKeyUnderARaisingCast_IsComputedAsWritten(string predicate)
     {
-        // A cast that can raise (text to a number, a decimal with fewer integer digits than its operand)
-        // is no key: as a projected key it would raise for an inner row the predicate never reaches, and
-        // stripped it would skip a malformed row silently (#48 review). The domain of the outer values
-        // decorrelates it instead, the cast computed for each pair the nested query would compute it for
-        // (docs/design-decorrelation.md).
-        Compile(CastKeyTables, $"SELECT cust FROM orders WHERE EXISTS (SELECT 1 FROM evts WHERE {predicate})");
+        CompiledQuery Start(string where)
+        {
+            var q = Compile(CastKeyTables, $"SELECT cust FROM orders WHERE EXISTS (SELECT 1 FROM evts WHERE {where})");
+            q.Table("orders").Insert(1, 7, 7.0);
+            q.Table("orders").Insert(2, 8, 8.0);
+            q.Table("evts").Insert(1, "7", 7L, new Decimal128(700));
+            q.Step();
+            Assert.Equal(1, WeightOf(q.Current, 1));
+            Assert.Equal(0, WeightOf(q.Current, 2));
+            q.Table("evts").Insert(0, "x", 10L, new Decimal128(123_456_700));
+            return q;
+        }
+
+        Assert.ThrowsAny<Exception>(() => Start(predicate).Step());
+        Start("evts.id > 0 AND " + predicate).Step();
     }
 
     [Theory]
@@ -400,24 +410,22 @@ public class CorrelatedExistsTests
     }
 
     [Fact]
-    public void ACorrelationKeyCastPastTheColumnsCommonType_IsRefused()
+    public void ACorrelationKeyCastPastTheColumnsCommonType_IsComparedAtThatType()
     {
         // CAST(o.k AS DOUBLE) = e.r compares a BIGINT and a REAL at DOUBLE; a bare-column key would
-        // compare at the columns' common type, so 16777217 and REAL 16777216 could match (#48 review).
+        // compare at the columns' common type, REAL, so 16777217 and REAL 16777216 would match (#48 review).
         var ddl = new[]
         {
             "CREATE TABLE o (k BIGINT NOT NULL)",
             "CREATE TABLE e (r REAL NOT NULL)",
         };
-        // (BIGINT and REAL meet at REAL.) The predicate is kept as written: compared at DOUBLE, 16777217 is
-        // not REAL 16777216, and 16777216 is.
         var cast = Compile(ddl, "SELECT k FROM o WHERE EXISTS (SELECT 1 FROM e WHERE CAST(o.k AS DOUBLE) = e.r)");
-        cast.Table("o").Insert(16_777_217L);
         cast.Table("o").Insert(16_777_216L);
+        cast.Table("o").Insert(16_777_217L);
         cast.Table("e").Insert(16_777_216f);
         cast.Step();
         Assert.Equal(1, WeightOf(cast.Current, 16_777_216L));
-        Assert.Equal(1, cast.Current.Count);
+        Assert.Equal(0, WeightOf(cast.Current, 16_777_217L));
 
         // The resolver's own widening (to the common type) still decorrelates.
         var q = Compile(ddl, "SELECT k FROM o WHERE EXISTS (SELECT 1 FROM e WHERE o.k = e.r)");

@@ -430,18 +430,17 @@ public sealed class DataErrorTests
             + "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS s FROM a", rows);
     }
 
-    /// <summary>A correlated key compares the converted value, and a join key can't raise: a cast that can
-    /// fail is not stripped to make one, where it used to compare the raw text and skip a malformed row
-    /// silently (#48 review). The subquery is decorrelated over the outer values instead
-    /// (docs/design-decorrelation.md): the cast is computed for each inner row, and a malformed one raises.</summary>
+    /// <summary>A correlated key compares the converted value: a cast that can fail is not stripped to
+    /// make a key of the raw text, which skipped a malformed row silently (#48 review), but computed as
+    /// it is written, for every row.</summary>
     [Theory]
     [InlineData("edge-text")]
     [InlineData("edge-text-feldera")]
     public void ACorrelatedKeysFailingCast_IsNotStripped(string family)
     {
-        const string sql = "SELECT k FROM a AS o WHERE o.z IN (SELECT i.z FROM a AS i WHERE CAST(i.x AS INT) = o.k)";
-        ExpectFallback("(n1)x1", family, sql, Tick("a", A(1, "1", 0L)));
-        ExpectFallback("error FormatException: invalid integer input", family, sql, Tick("a", A(1, "abc", 0L)));
+        const string Sql = "SELECT k FROM a AS o WHERE o.z IN (SELECT i.z FROM a AS i WHERE CAST(i.x AS INT) = o.k)";
+        ExpectFallback("(n1)x1", family, Sql, Tick("a", A(1, " 1", 0L, z: 5), A(2, "3", 0L, z: 5)));
+        ExpectFallback("error FormatException: invalid integer input", family, Sql, Tick("a", A(1, "1", 0L, z: 5), A(2, "a", 0L, z: 5)));
 
         // A widening cast is still stripped: the INT outer key against the BIGINT inner column decorrelates.
         ExpectFallback("(n1)x1", family, "SELECT k FROM a AS o WHERE o.z IN (SELECT i.z FROM a AS i WHERE i.y = o.k)",

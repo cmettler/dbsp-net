@@ -246,7 +246,7 @@ internal sealed class SharedLookups
             init
             {
                 _gives = value;
-                Found = [.. value.Read().Where(c => c >= Rows.Schema.Count).Select(c => c - Rows.Schema.Count).Concat(NamedBy(this)).Concat(Keys.Select(k => k.Column)).Distinct().Order()];
+                Found = [.. value.Read().Where(c => c >= Rows.Schema.Count).Select(c => c - Rows.Schema.Count).Concat(NamedBy(this)).Concat(ValueReads(this)).Concat(Keys.Select(k => k.Column)).Distinct().Order()];
             }
         }
 
@@ -264,7 +264,9 @@ internal sealed class SharedLookups
                 (JoinPlan a, JoinPlan b) => (a.JoinType == JoinType.Inner) == (b.JoinType == JoinType.Inner),
                 (SemiJoinPlan a, SemiJoinPlan b) => a.IsAnti == b.IsAnti,
                 (CorrelatedScalarSubqueryJoinPlan a, CorrelatedScalarSubqueryJoinPlan b) =>
-                    Columns[a.ScalarColumnIndex] == other.Columns[b.ScalarColumnIndex] && PlanCse.ExprEqual(a.EmptyValue, b.EmptyValue),
+                    Columns[a.ScalarColumnIndex] == other.Columns[b.ScalarColumnIndex]
+                    && PlanCse.ExprEqual(a.EmptyValue, b.EmptyValue)
+                    && PlanCse.ExprEqual(ValueOver(this, c => c), ValueOver(other, c => c)),
                 _ => false,
             };
     }
@@ -310,7 +312,7 @@ internal sealed class SharedLookups
             rows,
             whole,
             columns,
-            Ordered(equi.Select(k => new Key(k.OuterKey, k.InnerColumnIndex, k.Type, k.NullSafe)), columns),
+            Ordered(equi.Select(k => new Key(k.OuterKey, k.InnerColumnIndex, k.Type, k is NullSafeSemiJoinEqui)), columns),
             null,
             [
                 .. rows.Schema.Columns.Select((c, i) => new ResolvedColumn(i, c.Type)),
@@ -467,6 +469,16 @@ internal sealed class SharedLookups
 
     // The column of the table that a scalar subquery names, whether its result is read or not.
     private static int[] NamedBy(Use use) => use.Node is CorrelatedScalarSubqueryJoinPlan s ? [use.Columns[s.ScalarColumnIndex]] : [];
+
+    // Those that the value of a scalar subquery reads, where the join computes it.
+    private static IEnumerable<int> ValueReads(Use use) => use.Node is CorrelatedScalarSubqueryJoinPlan { Value: { } value }
+        ? ExpressionRewriter.CollectColumnIndices(value).Select(c => use.Columns[c])
+        : [];
+
+    // That value over the table's columns, or over where <paramref name="to"/> says that these are; null where there is none.
+    private static ResolvedExpression? ValueOver(Use use, Func<int, int> to) => use.Node is CorrelatedScalarSubqueryJoinPlan { Value: { } value }
+        ? ExpressionRewriter.Rewrite(value, c => new ResolvedColumn(to(use.Columns[c.Index]), c.Type), static r => r)
+        : null;
 
     private static ResolvedLiteral Number(int use) => new(LiteralKind.Integer, use, UseType);
 
@@ -627,7 +639,7 @@ internal sealed class SharedLookups
         Use use, LogicalPlan rows, List<ResolvedExpression> probes, LogicalPlan table, int[] columns, ResolvedExpression? residual)
     {
         int At(Key k) => Array.IndexOf(columns, k.Column);
-        List<SemiJoinEqui> Equi() => [.. use.Keys.Select((k, i) => new SemiJoinEqui(probes[i], At(k), k.Type, k.NullSafe))];
+        List<SemiJoinEqui> Equi() => [.. use.Keys.Select((k, i) => k.NullSafe ? new NullSafeSemiJoinEqui(probes[i], At(k), k.Type) : new SemiJoinEqui(probes[i], At(k), k.Type))];
         switch (use.Node)
         {
             case JoinPlan j:
@@ -644,7 +656,8 @@ internal sealed class SharedLookups
                 return new SemiJoinPlan(rows, table, Equi(), sj.IsAnti);
             case CorrelatedScalarSubqueryJoinPlan s:
                 return new CorrelatedScalarSubqueryJoinPlan(
-                    rows, table, Equi(), Array.IndexOf(columns, NamedBy(use)[0]), rows.Schema.Concat(new Schema([s.Schema[^1]])), s.EmptyValue);
+                    rows, table, Equi(), Array.IndexOf(columns, NamedBy(use)[0]), rows.Schema.Concat(new Schema([s.Schema[^1]])), s.EmptyValue,
+                    ValueOver(use, c => Array.IndexOf(columns, c)));
             default:
                 throw new InvalidOperationException($"internal: no lookup {use.Node.GetType().Name}");
         }

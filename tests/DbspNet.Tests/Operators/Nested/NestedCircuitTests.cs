@@ -566,7 +566,7 @@ public class NestedCircuitTests
                 return s.Export(s.Map(s.Map(r.Stream, Seen('a')), Seen('b')));
             }));
         });
-        progress = new WorkerProgress(circuit, 0);
+        progress = new WorkerProgress(circuit, new WorkerIdentity(0, 0));
         input!.Push(ZSet.FromEntries(new[] { ((1, 2), Z64.One), ((2, 3), Z64.One), ((3, 4), Z64.One) }));
         WorkerProgress.Current = progress;
         try

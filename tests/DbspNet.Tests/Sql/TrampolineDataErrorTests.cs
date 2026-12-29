@@ -253,7 +253,7 @@ public class TrampolineDataErrorTests
         static bool IsOrHasExpression(Type type) =>
             type.IsAssignableTo(typeof(ResolvedExpression))
             || type.GetGenericArguments().Any(IsOrHasExpression)
-            || (type.Namespace == typeof(LogicalPlan).Namespace && !type.IsAssignableTo(typeof(LogicalPlan)) && type.IsSealed && !type.IsEnum
+            || (type.Namespace == typeof(LogicalPlan).Namespace && !type.IsAssignableTo(typeof(LogicalPlan)) && (type.IsSealed || type == typeof(SemiJoinEqui)) && !type.IsEnum
                 && type != typeof(Schema) && type != typeof(CteRef) && type != typeof(RecursiveLoop) && HasExpression(type));
     }
 }

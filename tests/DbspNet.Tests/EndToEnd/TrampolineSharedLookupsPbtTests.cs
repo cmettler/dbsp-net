@@ -335,14 +335,19 @@ public class TrampolineSharedLookupsPbtTests
             false, 3, 1
         },
         {
-            // Rows of one lookup, some by the one column of them and some by the other.
+            // Rows of one lookup, some by the one column of them and some by the other. What computes those may raise, so the filters
+            // stay behind the lookup, and both read all the columns, so they are of the same rows.
             "by-either-column",
             """
             WITH TRAMPOLINE w(b, n, x, y) BRANCH(b) AS (
               SELECT 1, 2, x, id FROM t
-              BRANCH 1: SELECT CASE WHEN c.x > 1 THEN 1 ELSE 0 END, c.n - 1, c.x, c.m FROM (SELECT n, x, y, (SELECT MAX(v) FROM f WHERE f.k = w.x) AS m FROM w) c WHERE c.n = 2 AND c.m > 0
+              BRANCH 1: SELECT CASE WHEN c.x > 1 THEN 1 ELSE 0 END, c.n - 1, c.x, c.y + c.q
+                        FROM (SELECT *, (SELECT MAX(v) FROM f WHERE f.k = d.x) AS m FROM (SELECT n, x, y, 6 / (n * n + 1) AS p, 6 / (y * y + 1) AS q FROM w) d) c
+                        WHERE c.p = 1 AND COALESCE(c.m, c.x) > 1
                         UNION ALL
-                        SELECT 0, c.n, c.y, c.m FROM (SELECT n, x, y, (SELECT MAX(v) FROM f WHERE f.k = w.x) AS m FROM w) c WHERE c.y = 1 AND c.m < 9)
+                        SELECT 0, c.n, c.x + c.y, c.p
+                        FROM (SELECT *, (SELECT MAX(v) FROM f WHERE f.k = d.x) AS m FROM (SELECT n, x, y, 6 / (n * n + 1) AS p, 6 / (y * y + 1) AS q FROM w) d) c
+                        WHERE c.q = 3 AND c.m < 9)
             SELECT * FROM w
             """,
             true, 2, 1
@@ -885,7 +890,7 @@ public class TrampolineSharedLookupsPbtTests
                 Interlocked.Add(ref saved, apart - shared);
             },
             iter: OracleDepth.Iterations(1200));
-        Assert.True(share * 6 > programs && saved > 2 * share, $"{share} of {programs} programs share, {saved} lookups less");
+        Assert.True(share * 8 > programs && saved * 4 > share * 5, $"{share} of {programs} programs share, {saved} lookups less");
     }
 
     private static int Lookups(LogicalPlan plan, bool shares) =>

@@ -251,20 +251,21 @@ public class InputContractTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void CorrelatedScalarSubquery_WithoutAnAggregate_GuardsEachKey(bool structural)
+    public void CorrelatedScalarSubquery_WithoutAnAggregate_FailsTheStepOnASecondRow(bool structural)
     {
-        // Without an aggregate a correlated scalar subquery may return several rows for an outer row:
-        // guarded per correlation key, one row is the value, none is NULL, a second fails the step.
-        var q = CompileSub("SELECT o.k, (SELECT p.v FROM p WHERE p.k = o.k) AS v FROM o", structural);
-        q.Table("o").Push([([1], 1), ([2], 1)]);
-        q.Table("p").Push([([1, 10], 1)]);
-        q.Step();
-        Assert.Equal(1L, q.WeightOf(1, 10).Value);
-        Assert.Equal(1L, q.WeightOf(2, null).Value);
+        // It is guarded for each value an outer row has; two equal rows are two rows here too.
+        foreach (var second in new[] { 12, 10 })
+        {
+            var q = CompileSub("SELECT o.k, (SELECT p.v FROM p WHERE p.k = o.k) AS v FROM o", structural);
+            q.Table("o").Push([([1], 1), ([2], 1)]);
+            q.Table("p").Push([([1, 10], 1), ([3, 7], 2)]);
+            q.Step();
+            Assert.Equal(1L, q.WeightOf(1, 10).Value);
+            Assert.Equal(1L, q.WeightOf(2, null).Value);
 
-        q.Table("p").Push([([1, 11], 1)]);
-        var e = Assert.Throws<InputContractException>(q.Step);
-        Assert.Contains("more than one row", e.Message);
+            q.Table("p").Push([([1, second], 1)]);
+            Assert.Contains("more than one row", Assert.Throws<InputContractException>(q.Step).Message);
+        }
     }
 
     [Fact]

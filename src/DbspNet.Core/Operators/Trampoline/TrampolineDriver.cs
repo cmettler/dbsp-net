@@ -42,15 +42,16 @@ internal readonly record struct TrampolineTurn(TrampolineWork Work, TrampolineFe
 /// </summary>
 /// <remarks>
 /// The meeting is the end of a tick too: none starts before every worker has read what the last one's exchanges sent it
-/// (<see cref="ExchangeCoordinator{T}"/>). A trampoline alone in its circuit, or in which no row moves between workers,
+/// (<see cref="LocalExchange{TBatch}"/>). A trampoline alone in its circuit, or in which no row moves between workers,
 /// has a driver of its own on every worker, which meets nobody.
 /// </remarks>
-internal sealed class TrampolineDriver : IExchangeCoordinator, IHoldsNoStream
+internal sealed class TrampolineDriver : IExchange, IHoldsNoStream
 {
     private readonly TrampolineOp[] _replicas;
     private readonly RootCircuit[] _circuits;
     private readonly TrampolineOptions _options;
     private readonly Barrier? _barrier;
+    private readonly BarrierWait? _wait; // _barrier, as a worker waits at it
     private readonly CancellationToken _abort;
     private readonly IEnumerator<TrampolineTurn> _control;
     private readonly TogetherClock? _clock;
@@ -70,7 +71,12 @@ internal sealed class TrampolineDriver : IExchangeCoordinator, IHoldsNoStream
         _hasTurn = new bool[workers];
         _options = options;
         _abort = abort;
-        _barrier = workers > 1 ? new Barrier(workers) : null;
+        if (workers > 1)
+        {
+            _barrier = new Barrier(workers);
+            _wait = new BarrierWait(_barrier);
+        }
+
         _control = Control();
         _clock = options.Together is { } together ? new TogetherClock(together) : null;
     }
@@ -99,7 +105,7 @@ internal sealed class TrampolineDriver : IExchangeCoordinator, IHoldsNoStream
             return _turn;
         }
 
-        if (_barrier is null)
+        if (_wait is null)
         {
             return Decide();
         }
@@ -113,10 +119,10 @@ internal sealed class TrampolineDriver : IExchangeCoordinator, IHoldsNoStream
 
         var start = StepProfiler.Active ? Stopwatch.GetTimestamp() : 0;
         var progress = WorkerProgress.Current;
-        progress?.EnterWait(WorkerState.AtExchange, _barrier);
+        progress?.EnterWait(WorkerState.AtExchange, _wait);
         try
         {
-            PressureRelief.WaitRelieving(_barrier, PressureRelief.Current, _abort, progress);
+            PressureRelief.WaitRelieving(_wait, PressureRelief.Current, _abort, progress);
         }
         finally
         {

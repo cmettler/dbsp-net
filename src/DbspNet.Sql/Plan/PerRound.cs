@@ -357,6 +357,7 @@ internal sealed class PerRound
                 Subquery = Lift(cs.Subquery),
                 CorrelationKeys = [.. SameRound(), .. keys.Select(Behind)],
                 ScalarColumnIndex = cs.ScalarColumnIndex + _width,
+                Value = cs.Value is null ? null : Shift(cs.Value),
                 Schema = Widen(cs.Schema),
             }
             : cs with { Input = Lift(cs.Input), CorrelationKeys = [.. keys], Schema = Widen(cs.Schema) };

@@ -9,9 +9,9 @@ namespace DbspNet.Core.Circuit.Operators;
 /// </summary>
 internal interface IMeetingOperator : IOperator
 {
-    /// <summary>How many of the build's coordinators it accounts for, its own and those of a circuit in it. A circuit
+    /// <summary>How many of the build's exchanges it accounts for, its own and those of a circuit in it. A circuit
     /// in which that is not all of them has an operator that meets others unsaid, and cannot be stepped so.</summary>
-    int Coordinators { get; }
+    int Exchanges { get; }
 
     /// <summary>What comes before the meeting.</summary>
     void Send();
@@ -24,15 +24,18 @@ internal interface IMeetingOperator : IOperator
     /// every replica then has to <see cref="Meet"/> on its own.</summary>
     bool MeetHere(long latest);
 
+    /// <summary>This replica has met the others through one's <see cref="MeetHere"/>, and is to <see cref="Receive"/> without
+    /// a <see cref="Meet"/> of its own.</summary>
+    void HasMet();
+
     /// <summary>What comes after it.</summary>
     void Receive();
 }
 
 /// <summary>An exchange: send a bucket to every worker, wait, receive one from each.</summary>
-internal abstract class ExchangingOperator<T>(ExchangeCoordinator<T> coordinator, int worker, CancellationToken abort)
-    : IMeetingOperator
+internal abstract class ExchangingOperator<T>(ExchangePort<T> port) : IMeetingOperator
 {
-    public int Coordinators => 1;
+    public int Exchanges => 1;
 
     public void Step()
     {
@@ -47,14 +50,14 @@ internal abstract class ExchangingOperator<T>(ExchangeCoordinator<T> coordinator
     {
         if (!StepProfiler.Active)
         {
-            coordinator.Wait(abort);
+            port.Await();
             return;
         }
 
         var start = System.Diagnostics.Stopwatch.GetTimestamp();
         var mark = StepProfiler.PhaseMark.Now();
-        coordinator.Wait(abort);
-        StepProfiler.RecordWait(worker, System.Diagnostics.Stopwatch.GetTimestamp() - start);
+        port.Await();
+        StepProfiler.RecordWait(port.Worker.LocalIndex, System.Diagnostics.Stopwatch.GetTimestamp() - start);
         if (HasPhases)
         {
             StepProfiler.RecordPhase(StepProfiler.XPhase.Wait, ref mark);
@@ -63,31 +66,26 @@ internal abstract class ExchangingOperator<T>(ExchangeCoordinator<T> coordinator
 
     public bool MeetHere(long latest) => true;
 
+    public void HasMet() => port.AwaitedHere();
+
     public abstract void Receive();
 
-    /// <summary>Whether there is nothing to send to anybody, given that the input is <paramref name="empty"/>: most ticks of
-    /// a trampoline bring most workers nothing, and then there is nothing to allocate either. Nor to publish: whoever read
-    /// the last tick's buckets took them (<see cref="ExchangeCoordinator{T}.Take"/>).</summary>
-    protected static bool SendsNothing(bool empty) => empty && !StepProfiler.Active && !ExchangeCensus.Enabled;
-
-    /// <summary>Whether nobody has sent this worker anything.</summary>
-    protected bool ReceivesNothing()
+    /// <summary>Whether there is nothing to send to anybody, given that the input is <paramref name="empty"/>, and then the
+    /// sending is done: most ticks of a trampoline bring most workers nothing, and there is nothing to allocate for them
+    /// either.</summary>
+    protected bool SendsNothing(bool empty)
     {
-        if (StepProfiler.Active)
+        if (!empty || StepProfiler.Active || ExchangeCensus.Enabled)
         {
             return false;
         }
 
-        for (var from = 0; from < coordinator.Workers; from++)
-        {
-            if (!EqualityComparer<T>.Default.Equals(coordinator.Read(from, worker), default))
-            {
-                return false;
-            }
-        }
-
+        port.Complete();
         return true;
     }
+
+    /// <summary>Whether nobody has sent this worker anything, and then the receiving is done.</summary>
+    protected bool ReceivesNothing() => !StepProfiler.Active && port.ReceivesNothing();
 
     /// <summary>Whether the profile shows the parts of its step.</summary>
     protected virtual bool HasPhases => true;
