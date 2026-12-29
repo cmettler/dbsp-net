@@ -164,6 +164,89 @@ public class TimedTraceTests
         IEnumerable<string> Values() => trace.Get(1).ToArray().Select(e => e.Value);
     }
 
+    /// <summary>Few updates are put into the history and many are added up with all of it: either way what was there stays in its order,
+    /// and new ones come behind those of their iteration in the order they were made. So does a trace restored from a saved one, which
+    /// goes on with the same steps.</summary>
+    [Theory]
+    [InlineData(0, 30, true)]
+    [InlineData(5, 30, true)]
+    [InlineData(8, 30, false)]
+    [InlineData(5, 3_000, true)]
+    [InlineData(300, 32, false)]
+    [InlineData(300, 33, true)]
+    [InlineData(20_000, 78, true)]
+    [InlineData(20_000, 79, false)]
+    [InlineData(20_000, 20_000, true)]
+    public void AStepOfAnySize_KeepsTheOrder(int before, int updates, bool ordered)
+    {
+        // The earlier ones lie at later iterations too, so that the new ones go between them.
+        const int Iterations = 7;
+        var random = new Random(before + updates);
+        var (trace, restored) = (new TimedTrace<int, Shared>(ordered), new TimedTrace<int, Shared>(ordered));
+        var model = new List<(int Iteration, int Number, long Weight)>();
+        var next = 0;
+        Step(before, trace);
+        for (var step = 0; step < 4; step++)
+        {
+            restored.Restore(trace.Entries());
+            Assert.Equal(Held(trace), Held(restored));
+            Step(updates, trace, restored);
+            Assert.Equal(model, Held(trace));
+            Assert.Equal(model, Held(restored));
+        }
+
+        void Step(int count, params TimedTrace<int, Shared>[] traces)
+        {
+            // A third takes out one that is there or adds to it, the others are new; none is met twice.
+            var there = model.Count == 0 ? [] : Enumerable.Range(0, count / 3).Select(_ => random.Next(model.Count)).Distinct().ToList();
+            var step = there.Select(at => (model[at].Iteration, model[at].Number, Weight: random.Next(2) == 0 ? -model[at].Weight : 2L))
+                .Concat(Enumerable.Range(0, count - there.Count).Select(_ => (Iteration: random.Next(Iterations), Number: next++, Weight: 1L)))
+                .OrderBy(u => u.Iteration)
+                .ToList();
+            foreach (var (iteration, number, weight) in step)
+            {
+                foreach (var one in traces)
+                {
+                    one.Add(1, new Shared(number, 1_000_000), iteration, new Z64(weight));
+                }
+            }
+
+            foreach (var one in traces)
+            {
+                one.Fold();
+            }
+
+            var added = step.ToDictionary(u => u.Number, u => u.Weight);
+            model = [.. model.Select(e => e with { Weight = e.Weight + (added.Remove(e.Number, out var w) ? w : 0) }).Where(e => e.Weight != 0)
+                .Concat(step.Where(u => added.ContainsKey(u.Number)))];
+            if (ordered || model.Count > TimedTrace<int, Shared>.Short)
+            {
+                model = [.. model.OrderBy(e => e.Iteration)];
+            }
+        }
+
+        static List<(int Iteration, int Number, long Weight)> Held(TimedTrace<int, Shared> trace) =>
+            [.. trace.Get(1).ToArray().Select(e => (e.Iteration, e.Value.Number, e.Weight.Value))];
+    }
+
+    /// <summary>One update more does not add up a long history again: that would take memory for all of it.</summary>
+    [Fact]
+    public void ASmallStep_IsPutIntoALongHistory()
+    {
+        var trace = new TimedTrace<int, Shared>(ordered: true);
+        for (var i = 0; i < 20_000; i++)
+        {
+            trace.Add(1, new Shared(i, 1_000_000), 3, new Z64(1));
+        }
+
+        trace.Fold();
+        trace.Add(1, new Shared(5, 1_000_000), 3, new Z64(-1));
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        trace.Fold();
+        Assert.InRange(GC.GetAllocatedBytesForCurrentThread() - before, 0, 10_000);
+        Assert.Equal(19_999, trace.Get(1).Length);
+    }
+
     private static readonly Schema KeySchema = new([new SchemaColumn("k", new SqlIntegerType(Nullable: true))]);
 
     private static readonly Schema ValueSchema = new([new SchemaColumn("v", new SqlVarcharType(null, Nullable: true)), new SchemaColumn("n", new SqlBigintType(Nullable: false))]);
@@ -257,7 +340,8 @@ public class TimedTraceTests
     [InlineData(true, 0)]
     [InlineData(false, 20)]
     [InlineData(true, 20)]
-    public void ASumPastALong_FailsOnlyIfItIsAskedFor(bool inBlocks, int others)
+    [InlineData(false, 20, 100)]
+    public void ASumPastALong_FailsOnlyIfItIsAskedFor(bool inBlocks, int others, int more = 0)
     {
         using var small = TraceBlocksMode.UseLoops(inBlocks ? 0 : int.MaxValue);
         var trace = new TimedTrace<int, object>(ordered: true, new Held());
@@ -275,6 +359,11 @@ public class TimedTraceTests
         trace.Fold();
 
         trace.Add(1, "a", 0, new Z64(1));
+        for (var i = 0; i < more; i++)
+        {
+            trace.Add(1, "one more " + i, 0, new Z64(1));
+        }
+
         if (!inBlocks)
         {
             Assert.Throws<OverflowException>(trace.Fold);
@@ -294,6 +383,39 @@ public class TimedTraceTests
         Assert.Equal(long.MaxValue - 2, Weight());
 
         long Weight() => trace.Get(1).ToArray().Single(e => e.Value is "a").Weight.Value;
+    }
+
+    /// <summary>So does the sum of updates that are new to a long history, whether they are put into it or added up with it.</summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(100)]
+    public void ANewSumPastALong_Fails(int more)
+    {
+        Assert.Equal(long.MaxValue, Folded(long.MaxValue, 1, -1));
+        Assert.Throws<OverflowException>(() => Folded(long.MaxValue, 1));
+
+        long Folded(params long[] weights)
+        {
+            var trace = new TimedTrace<int, string>(ordered: true);
+            for (var i = 0; i < 20; i++)
+            {
+                trace.Add(1, "there " + i, 0, new Z64(1));
+            }
+
+            trace.Fold();
+            foreach (var weight in weights)
+            {
+                trace.Add(1, "new", 0, new Z64(weight));
+            }
+
+            for (var i = 0; i < more; i++)
+            {
+                trace.Add(1, "one more " + i, 0, new Z64(1));
+            }
+
+            trace.Fold();
+            return trace.Get(1).ToArray().Single(e => e.Value == "new").Weight.Value;
+        }
     }
 
     /// <summary>Blocks that hold what is written to them in a list.</summary>

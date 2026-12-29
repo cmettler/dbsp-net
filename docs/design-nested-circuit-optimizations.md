@@ -181,25 +181,36 @@ the step's updates are put into it. The iterations they are in are found by bina
 through, and a tag of six bits, the end of the value's hash code, tells most of them apart without reading the value. A weight is
 changed in place; what comes in or goes out moves the rest in blocks.
 
+That pays while the step's updates are few: up to 32, or one for 256 of the history. With more of them the tags no longer tell much
+apart, and the whole history is added up as before.
+
 One worker, medians of three processes each, each the median over its steps, for one changed row; the memory held did not change:
 
 | program | one changed row |
 |---|---:|
-| the closure of a star of 3,000 nodes | 0.52 → 0.04 ms |
-| the same, 30,000 | 3.07 → 0.17 ms |
-| a node nobody reaches, with 100,000 edges | 8.33 → 0.32 ms |
-| the closure of a tree of 10,000 nodes, all under its root's key | 1.06 → 0.06 ms |
-| `MAX` over a recursion of 60,000 rows, in the loop | 11.0 → 9.3 ms |
-| a join `ON e.a > r.a AND e.a < r.a + 2` with 100,000 edges | 10.2 → 10.0 ms |
-| a counter up to 15,000, one row replaced in every iteration | 81 → 83 ms |
-| what a random graph of 60,000 edges reaches from a node, the node taken out or put back | 113 → 112 ms |
+| the closure of a star of 3,000 nodes | 0.62 → 0.04 ms |
+| the same, 30,000 | 3.04 → 0.16 ms |
+| a node nobody reaches, with 100,000 edges | 8.43 → 0.24 ms |
+| the closure of a tree of 10,000 nodes, all under its root's key | 1.18 → 0.08 ms |
+| `MAX` over a recursion of 60,000 rows, in the loop | 13.4 → 8.9 ms |
+| a join `ON e.a > r.a AND e.a < r.a + 2` with 100,000 edges | 10.3 → 10.5 ms |
+| a counter up to 15,000, one row replaced in every iteration | 81 → 86 ms |
+| what a random graph of 60,000 edges reaches from a node, the node taken out or put back | 118 → 114 ms |
 
-The last four read the history they change, or have short ones. The first step takes what it took, and so do small loops. (The
+The last four read the history they change, or have short ones. The counter's times lie between 66 and 95 ms (six processes each),
+so its two medians are the same within their spread. The first step takes what it took, and so do small loops. (The
 dictionary's column in the table above is from before this step.)
 
 - **Sorted by hash code within an iteration** the earlier update would be found by a search too, and the end of a step cost still less.
   But a join that reads the history then goes through its rows in the order of their hash codes, at random in memory: 26 instead of
   11 ms for the `MAX`. So the order stays the one the updates came in.
+- **Every step put in, however large**, was the first form. The review found what it cost: with all 100,000 edges of a node changed a
+  step took 30 instead of 18 ms, and a key that had up to eight updates before a large step lost the order of its history, so that a
+  join reading it took 7.5 instead of 6.1 ms. Now both take what they took before.
+- **A restore** takes the entries as they were saved, added up already, and only sorts and tags them: 1.8 instead of 3.7 ms for a key
+  of 100,000.
+- **In blocks** a sum of weights is held to the rule for any merged run (docs/design-data-errors.md, #49): what two runs hold of a row
+  must fit a long together, also where a third would bring it back into the range. In the dictionary only the total of all steps must.
 - **An entry has four fields.** With the tag as a fifth the JIT kept the struct in memory, and the random graph took 119 instead
   of 98 ms. The tag and the mark of the current step share a byte.
 

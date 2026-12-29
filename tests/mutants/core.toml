@@ -1100,8 +1100,8 @@ expect  = "killed"
 [[mutant]]
 id      = "nested-aggregate-trace-unordered"
 file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
-find    = "ByIteration = (a, b) => a.Iteration.CompareTo(b.Iteration);"
-replace = "ByIteration = (a, b) => b.Iteration.CompareTo(a.Iteration);"
+find    = 'order[i] = ((ulong)(uint)all[i].Iteration << 32) | (uint)i;'
+replace = 'order[i] = (uint)i;'
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
 expect  = "killed"
 
@@ -1118,7 +1118,7 @@ expect  = "killed"
 [[mutant]]
 id      = "nested-merge-tag-unset"
 file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
-find    = 'Tag = (byte)(ranks[i] % 64) }'
+find    = 'Tag = (byte)((uint)e.Value.GetHashCode() % 64) }'
 replace = 'Tag = 0 }'
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
 expect  = "killed"
@@ -1186,7 +1186,7 @@ replace = "step[put++] = step[k] with { Current = true };"
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
 expect  = "killed"
 
-# Only the step's own updates are added: taken as new, the earlier ones lose their order.
+# Only the step's own updates are read: added up with the whole history, one update costs as much as all.
 [[mutant]]
 id      = "nested-fold-adds-the-whole-history"
 file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
@@ -1226,8 +1226,58 @@ expect  = "killed"
 [[mutant]]
 id      = "nested-merge-short-one-taken-as-sorted"
 file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
-find    = 'Merge(list, first > Short ? first : 0);'
-replace = 'Merge(list, first);'
+find    = 'if (first > Short && (step'
+replace = 'if (first > 0 && (step'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# Added up with all of it, the updates keep their order: those that were there come first,
+[[mutant]]
+id      = "nested-sort-new-ones-first"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'all[e].Iteration > tail[t].Iteration ?'
+replace = 'all[e].Iteration >= tail[t].Iteration ?'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# one that is no longer there is gone,
+[[mutant]]
+id      = "nested-add-up-keeps-zeros"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = """
+            if (total != 0)
+            {
+                list.Add("""
+replace = """
+            if (total >= Int128.MinValue)
+            {
+                list.Add("""
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# and a sum that fits no weight fails.
+[[mutant]]
+id      = "nested-add-up-sum-wraps"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'current: false, ExactWeights.Narrow(total))'
+replace = 'current: false, new Z64(unchecked((long)total)))'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# A restored history is as one that was folded: with tags, by which the next step finds its updates, and sorted.
+[[mutant]]
+id      = "nested-restored-without-tags"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = '                    e = Tagged(e);'
+replace = '                    e = e with { Current = false };'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "nested-restored-unsorted"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'if (ordered || _more.Count > Short)'
+replace = 'if (ordered && _more.Count > Short)'
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
 expect  = "killed"
 
@@ -1419,13 +1469,8 @@ expect  = "killed"
 [[mutant]]
 id      = "nested-snapshot-restores-as-current"
 file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
-find    = """
-        FoldStep();
-        _touched.Capacity = 0;
-"""
-replace = """
-        _touched.Clear();
-"""
+find    = 'Add(new(value, iteration, current: false, weight));'
+replace = 'Add(new(value, iteration, current: true, weight));'
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitSnapshotTests"
 expect  = "killed"
 
@@ -1499,8 +1544,8 @@ expect  = "killed"
 [[mutant]]
 id      = "loop-trace-earlier-updates-unsorted"
 file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
-find    = 'if (list[i - 1].Iteration > list[i].Iteration)'
-replace = 'if (list[i - 1].Iteration > list[i].Iteration && list.Count < 0)'
+find    = 'if (second == all.Length)'
+replace = 'if (second <= all.Length)'
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
 expect  = "killed"
 
