@@ -1118,8 +1118,8 @@ expect  = "killed"
 [[mutant]]
 id      = "nested-fold-forgets-iteration"
 file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
-find    = "list.Add(new TimedEntry<TValue>(value, iteration, Current: false, w));"
-replace = "list.Add(new TimedEntry<TValue>(value, 0, Current: false, w));"
+find    = "list.Add(new TimedEntry<TValue>(value, iteration, Current: false, ExactWeights.Narrow(w)));"
+replace = "list.Add(new TimedEntry<TValue>(value, 0, Current: false, ExactWeights.Narrow(w)));"
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
 expect  = "killed"
 
@@ -1127,8 +1127,8 @@ expect  = "killed"
 [[mutant]]
 id      = "nested-fold-keeps-them-current"
 file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
-find    = "list.Add(new TimedEntry<TValue>(value, iteration, Current: false, w));"
-replace = "list.Add(new TimedEntry<TValue>(value, iteration, Current: true, w));"
+find    = "list.Add(new TimedEntry<TValue>(value, iteration, Current: false, ExactWeights.Narrow(w)));"
+replace = "list.Add(new TimedEntry<TValue>(value, iteration, Current: true, ExactWeights.Narrow(w)));"
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
 expect  = "killed"
 
@@ -1145,8 +1145,8 @@ expect  = "killed"
 [[mutant]]
 id      = "nested-short-fold-loses-a-weight"
 file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
-find    = 'list[at] = e with { Weight = list[at].Weight + e.Weight };'
-replace = 'list[at] = e;'
+find    = 'totals[at] += e.Weight.Value;'
+replace = 'totals[at] = e.Weight.Value;'
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
 expect  = "killed"
 
@@ -1163,8 +1163,8 @@ expect  = "killed"
 [[mutant]]
 id      = "nested-short-fold-keeps-zeros"
 file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
-find    = 'list.RemoveAll(static e => Z64.IsZero(e.Weight));'
-replace = ''
+find    = 'if (totals[i] != 0)'
+replace = 'if (totals[i] >= Int128.MinValue)'
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
 expect  = "killed"
 
@@ -1364,12 +1364,12 @@ replace = 'if (blocks is not null && _count > _limit && _limit < 0)'
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LoopInBlocksTests"
 expect  = "killed"
 
-# A key's first use in a step reads what earlier steps left of it.
+# A key the step asks for is read: what earlier steps left of it is in the blocks.
 [[mutant]]
 id      = "loop-trace-blocks-unread"
 file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
-find    = 'if (!known && _inBlocks)'
-replace = 'if (!known && _inBlocks && !ordered)'
+find    = 'if (_asked.Add(key))'
+replace = 'if (_asked.Add(key) && !ordered)'
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
 expect  = "killed"
 
@@ -1386,9 +1386,8 @@ expect  = "killed"
 [[mutant]]
 id      = "loop-trace-earlier-updates-not-added-up"
 file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
-find    = '''            Consolidate(earlier);
-            if (earlier.Count > 1)'''
-replace = '            if (earlier.Count > 1)'
+find    = '            Consolidate(earlier);'
+replace = ''
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
 expect  = "killed"
 
@@ -1396,12 +1395,8 @@ expect  = "killed"
 [[mutant]]
 id      = "loop-trace-earlier-updates-unsorted"
 file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
-find    = '''                if (ordered)
-                {
-                    Sort();'''
-replace = '''                if (ordered && _more.Count < 0)
-                {
-                    Sort();'''
+find    = 'if (ordered && !IsSorted(earlier))'
+replace = 'if (ordered && !IsSorted(earlier) && earlier.Count < 0)'
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
 expect  = "killed"
 
@@ -1467,6 +1462,64 @@ file    = "src/DbspNet.Core/Operators/Nested/TimedBlocks.cs"
 find    = '=> key;'
 replace = '=> new([]);'
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# A key that only gets updates is not read: a large key's whole history at every step is what a changed row would cost.
+[[mutant]]
+id      = "loop-trace-read-for-an-update"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = '''_byKey, key, out _);
+        var entries = history.Entries;'''
+replace = '''_byKey, key, out _);
+        history = ref (_inBlocks ? ref Asked(key) : ref history);
+        var entries = history.Entries;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# What was asked for in one step is read again in the next.
+[[mutant]]
+id      = "loop-trace-asked-for-ever"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = '            _asked.Clear();'
+replace = '            _ = _asked;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# A key's long history goes with the step: the list it was read into is not used again.
+[[mutant]]
+id      = "loop-trace-keeps-the-list-it-read"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'var whole = earlier.Count > Kept;'
+replace = 'var whole = false;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# Sums are exact, those of a short history
+[[mutant]]
+id      = "nested-short-fold-sum-wraps"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'ExactWeights.Narrow(totals[i])'
+replace = 'new Z64(unchecked((long)totals[i]))'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# and of a long one.
+[[mutant]]
+id      = "nested-fold-sum-wraps"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'ExactWeights.Narrow(w)'
+replace = 'new Z64(unchecked((long)w))'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# Blocks that are loaded hold nothing else.
+[[mutant]]
+id      = "loop-blocks-loaded-beside-others"
+file    = "src/DbspNet.Core/Operators/Nested/TimedBlocks.cs"
+find    = '''        _trace.Clear();
+        return codec'''
+replace = '        return codec'
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LoopInBlocksTests"
 expect  = "killed"
 
 # A circuit that asks for spines gets no blocks in its loops.

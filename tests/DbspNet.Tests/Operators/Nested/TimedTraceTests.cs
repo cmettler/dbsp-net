@@ -2,6 +2,7 @@
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using CsCheck;
 using DbspNet.Core.Algebra;
+using DbspNet.Core.Circuit;
 using DbspNet.Core.Collections;
 using DbspNet.Core.Operators.Nested;
 using DbspNet.Core.Operators.Stateful.Blocks;
@@ -93,6 +94,152 @@ public class TimedTraceTests
     [Fact]
     public void InBlocks_KeysThatAreTheirOwnValues_AreTheSame() =>
         SameInBlocks(() => NestedSqlCodecs.OwnKeyBlocks(KeySchema)!, (key, _) => key, freezeEntries: 1);
+
+    /// <summary>In blocks a key's earlier updates are read when the step asks for them, once, and not for a key that only gets
+    /// updates: those of a large key would cost each step its whole history.</summary>
+    [Fact]
+    public void InBlocks_AKeyIsReadWhenItIsAskedFor()
+    {
+        using var small = TraceBlocksMode.UseLoops(0);
+        var blocks = new Held();
+        var trace = new TimedTrace<int, object>(ordered: true, blocks);
+        trace.Add(1, "a", 3, new Z64(1));
+        trace.Fold();
+        Assert.True(trace.InBlocks);
+
+        trace.Add(1, "b", 2, new Z64(1));
+        trace.Add(1, "c", 4, new Z64(1));
+        Assert.Empty(blocks.Asked);
+        Assert.Equal(["a", "b", "c"], trace.Get(1).ToArray().Select(e => (string)e.Value));
+        trace.Add(1, "d", 5, new Z64(1));
+        Assert.Equal(["a", "b", "c", "d"], trace.Get(1).ToArray().Select(e => (string)e.Value));
+        Assert.Equal([1], blocks.Asked);
+        trace.Fold();
+        Assert.Equal(["a", "b", "c", "d"], blocks.Entries.Select(e => (string)e.Value));
+
+        // The next step reads it again.
+        Assert.Equal(["b", "a", "c", "d"], trace.Get(1).ToArray().Select(e => (string)e.Value));
+        Assert.Equal([1, 1], blocks.Asked);
+        trace.Add(1, "e", 1, new Z64(1));
+        trace.Fold();
+        Assert.Equal(["a", "b", "c", "d", "e"], blocks.Entries.Select(e => (string)e.Value));
+    }
+
+    /// <summary>What a step read of the blocks is gone at its end, whatever it was.</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(20)]
+    [InlineData(5_000)]
+    public void InBlocks_WhatAStepRead_IsNotKept(int updates)
+    {
+        using var small = TraceBlocksMode.UseLoops(0);
+        var blocks = new Held { Fresh = true };
+        var trace = new TimedTrace<int, object>(ordered: true, blocks);
+        for (var i = 0; i < updates; i++)
+        {
+            trace.Add(1, i, i % 7, new Z64(1));
+        }
+
+        trace.Fold();
+        var read = Read(trace, updates);
+        trace.Fold();
+        GC.Collect();
+        Assert.False(read.IsAlive);
+
+        // Nor is the list it was read into, if it was large: it would be as large from then on.
+        Assert.Equal(updates, trace.Get(1).Length);
+        Assert.InRange(blocks.Room, 0, 1_000);
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        static WeakReference Read(TimedTrace<int, object> trace, int updates)
+        {
+            var held = trace.Get(1);
+            Assert.Equal(updates, held.Length);
+            return new WeakReference(held[updates / 2].Value);
+        }
+    }
+
+    /// <summary>A sum is exact: it fails if it fits no weight, not if a part of it does not, in whatever order the parts came.</summary>
+    [Theory]
+    [InlineData(false, 0)]
+    [InlineData(true, 0)]
+    [InlineData(false, 20)]
+    [InlineData(true, 20)]
+    public void ASumPastALong_FailsOnlyIfItIsAskedFor(bool inBlocks, int others)
+    {
+        using var small = TraceBlocksMode.UseLoops(inBlocks ? 0 : int.MaxValue);
+        var trace = new TimedTrace<int, object>(ordered: true, new Held());
+        for (var i = 0; i < others; i++)
+        {
+            trace.Add(1, "other " + i, 0, new Z64(1));
+        }
+
+        trace.Add(1, "a", 0, new Z64(long.MaxValue));
+        trace.Add(1, "a", 0, new Z64(1));
+        trace.Add(1, "a", 0, new Z64(-1));
+        trace.Fold();
+        Assert.Equal(inBlocks, trace.InBlocks);
+        Assert.Equal(long.MaxValue, Weight());
+        trace.Fold();
+
+        trace.Add(1, "a", 0, new Z64(1));
+        if (!inBlocks)
+        {
+            Assert.Throws<OverflowException>(trace.Fold);
+            return;
+        }
+
+        // Nothing has asked for the sum, and it fits again before something does.
+        trace.Fold();
+        Assert.Throws<OverflowException>(() => trace.Get(1).Length);
+        trace = new TimedTrace<int, object>(ordered: true, new Held());
+        trace.Add(1, "a", 0, new Z64(long.MaxValue));
+        trace.Fold();
+        trace.Add(1, "a", 0, new Z64(5));
+        trace.Fold();
+        trace.Add(1, "a", 0, new Z64(-7));
+        trace.Fold();
+        Assert.Equal(long.MaxValue - 2, Weight());
+
+        long Weight() => trace.Get(1).ToArray().Single(e => e.Value is "a").Weight.Value;
+    }
+
+    /// <summary>Blocks that hold what is written to them in a list.</summary>
+    private sealed class Held : ITimedBlocks<int, object>
+    {
+        /// <summary>Each read gives objects of its own, as decoding does.</summary>
+        public bool Fresh { get; init; }
+
+        public List<int> Asked { get; } = [];
+
+        /// <summary>The room of the list the last read was given.</summary>
+        public int Room { get; private set; }
+
+        public List<NestedTimedEntry<int, object>> Entries { get; } = [];
+
+        long ITimedBlocks<int, object>.Entries => Entries.Count;
+
+        public MemoryEstimate Memory => default;
+
+        public void Read(int key, List<TimedEntry<object>> into)
+        {
+            Asked.Add(key);
+            Room = into.Capacity;
+            into.AddRange(Entries.Where(e => e.Key == key).Select(e => new TimedEntry<object>(Fresh ? (object)(e.Value + "!") : e.Value, e.Iteration, Current: false, e.Weight)));
+        }
+
+        public void Write(IReadOnlyList<NestedTimedEntry<int, object>> entries) => Entries.AddRange(entries);
+
+        public List<NestedTimedEntry<int, object>> All() => Entries;
+
+        public void Clear() => Entries.Clear();
+
+        public ValueTask SaveAsync(IBlockedTraceCodec codec, ISnapshotWriter writer, string fileName, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
+        public ValueTask LoadAsync(IBlockedTraceCodec codec, ISnapshotReader reader, string fileName, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+    }
 
     private static void SameInBlocks<TValue>(Func<ITimedBlocks<StructuralRow, TValue>> blocks, Func<StructuralRow, Random, TValue> value, int freezeEntries)
         where TValue : notnull

@@ -146,9 +146,23 @@ One worker, medians of three processes each (of two for the changed edge: 300 ed
 
 The first two stay below the limit; what differs there is noise. An edge in the middle of the path changes tens of thousands of rows.
 
-Below the limit nothing changes. Above it the loop holds a good third of what it held, and a changed row costs 0.1 ms more: its keys
-are searched in the runs and decoded, where the dictionary had them at hand. That is why the limit is there; at 125 bytes an entry, a
-trace below it takes 16 MB.
+Below the limit nothing changes. Above it the loop holds a good third of what it held, and a changed row costs 0.1 ms more where its
+keys have few rows: they are searched in the runs and decoded, where the dictionary had them at hand. That is why the limit is there;
+at 125 bytes an entry, a trace below it takes 16 MB.
+
+What a key with many rows costs depends on whether its history is asked for. An update alone reads nothing: a leaf of a tree of 50,000
+nodes, whose root has them all under its key, costs 0.15 ms (2.7 ms in the dictionary). A history that the step does ask for is read
+and decoded as a whole, once a step, and is gone at its end:
+
+| one key has all rows | one change and held, dictionary | in blocks |
+|---|---:|---:|
+| 200,000 edges out of a node nobody reaches, one of them changed | 11.7 ms, 31 MB | 0.02 ms, 8 MB |
+| a join `ON e.a > r.a AND e.a < r.a + 2` with 200,000 edges: all under one key | 22 ms, 31 MB | 157 ms, 7 MB |
+| `MAX` over a recursion of 200,000 rows, in the loop | 41 ms, 41 MB | 143 ms, 11 MB |
+| a counter up to 150,000, one row replaced in every iteration | 828 ms, 74 MB | 2,680 ms, 17 MB |
+
+So a loop that reads one very large key again at every step is three to seven times slower in blocks. What would help is a history
+sorted by iteration within a run, of which only the end is read (N6 below).
 
 The step that crosses the limit holds both forms for a moment. With a fixed heap the loop of 30,000 nodes gets through its first step
 from between 220 and 260 MB on, where the dictionaries alone needed between 190 and 220; without a limit the working set peaks at

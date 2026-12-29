@@ -123,8 +123,11 @@ internal abstract class TimedBlocks<TValue>(ITraceBlockFormat format, int freeze
     public ValueTask SaveAsync(IBlockedTraceCodec codec, ISnapshotWriter writer, string fileName, CancellationToken cancellationToken) =>
         codec.SaveBlockedAsync(writer, fileName, _trace, cancellationToken);
 
-    public ValueTask LoadAsync(IBlockedTraceCodec codec, ISnapshotReader reader, string fileName, CancellationToken cancellationToken) =>
-        codec.LoadBlockedAsync(reader, fileName, _trace, cancellationToken);
+    public ValueTask LoadAsync(IBlockedTraceCodec codec, ISnapshotReader reader, string fileName, CancellationToken cancellationToken)
+    {
+        _trace.Clear();
+        return codec.LoadBlockedAsync(reader, fileName, _trace, cancellationToken);
+    }
 
     private StructuralRow Stored(NestedTimedEntry<StructuralRow, TValue> entry)
     {

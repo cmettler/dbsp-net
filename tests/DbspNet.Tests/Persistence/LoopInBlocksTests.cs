@@ -212,6 +212,28 @@ public class LoopInBlocksTests
         }
     }
 
+    /// <summary>A loop that a checkpoint is read into holds what the checkpoint holds, and nothing it held before.</summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(Never)]
+    public async Task ALoopReadTwice_HoldsItOnce(int from)
+    {
+        var fs = new InMemoryTableFileSystem();
+        var p = Compile("reach", from);
+        p.Table("e").Insert(1, 2, 1);
+        p.Table("e").Insert(2, 3, 1);
+        p.Step();
+        await Snapshot.WriteAsync(p.Circuit, fs);
+
+        var read = Compile("reach", from);
+        var loop = Assert.Single(read.Circuit.Operators.OfType<NestedCircuitOperator>());
+        await Snapshot.ReadAsync(read.Circuit, fs);
+        var held = loop.Memory;
+        await Snapshot.ReadAsync(read.Circuit, fs);
+        Assert.Equal(Memory(p).Entries, held.Entries);
+        Assert.Equal(held, loop.Memory);
+    }
+
     /// <summary>With blocks switched off, or spines outside the loop, no trace is in blocks.</summary>
     [Fact]
     public void WithoutBlocks_NoTraceIsInBlocks()

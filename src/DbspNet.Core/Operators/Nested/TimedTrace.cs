@@ -5,6 +5,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Circuit;
+using DbspNet.Core.Collections;
 using DbspNet.Core.Operators.Stateful.Blocks;
 
 namespace DbspNet.Core.Operators.Nested;
@@ -41,8 +42,9 @@ internal readonly record struct TimedEntry<TValue>(TValue Value, int Iteration, 
 /// and find a bound in it by bisection.</para>
 /// <para>A trace that ends a step with more than <see cref="TraceBlocksMode.LoopEntries"/> entries moves to blocks, if it was given
 /// some: some 45 bytes an entry instead of 125 (docs/design-nested-circuit-optimizations.md). From then on the dictionary holds only
-/// the keys of the current step, each with what earlier steps left of it, read from the blocks when the step first asks for it; at
-/// the end of the step its own updates are written behind the others and the dictionary is empty again.</para>
+/// the updates of the current step, and for a key the step asks for also what earlier steps left of it, read from the blocks the
+/// first time. A key that only gets updates is not read. At the end of the step its updates are written behind the others and the
+/// dictionary is empty again.</para>
 /// </remarks>
 /// <param name="ordered">Whether a key's updates of earlier steps are kept sorted by iteration.</param>
 /// <param name="blocks">What holds the trace once it is large, or null.</param>
@@ -55,14 +57,15 @@ internal sealed class TimedTrace<TKey, TValue>(bool ordered = false, ITimedBlock
     /// <summary>Up to this many updates are added up by comparing each with those before it, not in a dictionary.</summary>
     internal const int Short = 8;
 
-    /// <summary>Up to this many keys, the dictionary of a trace in blocks is cleared at the end of a step and used again.</summary>
-    private const int KeptKeys = 256;
+    /// <summary>Up to this many keys or updates, what a trace in blocks needs for a step is cleared and used again.</summary>
+    private const int Kept = 256;
 
     private readonly long _limit = TraceBlocksMode.LoopEntries;
     private Dictionary<TKey, History> _byKey = [];
 
-    // The earlier steps' updates are in blocks, and _byKey holds only what this step has asked for.
+    // The earlier steps' updates are in blocks, and _byKey holds this step's: behind the earlier ones for the keys of _asked.
     private bool _inBlocks;
+    private HashSet<TKey> _asked = [];
 
     /// <summary>The updates of one key: one in place, more in a list.</summary>
     private struct History
@@ -76,22 +79,32 @@ internal sealed class TimedTrace<TKey, TValue>(bool ordered = false, ITimedBlock
         public readonly ReadOnlySpan<TimedEntry<TValue>> Entries =>
             _more is not null ? CollectionsMarshal.AsSpan(_more) : IsEmpty ? default : new ReadOnlySpan<TimedEntry<TValue>>(in _one);
 
-        /// <summary>Start with <paramref name="earlier"/>, the updates of earlier steps as the blocks gave them.</summary>
-        public void Start(List<TimedEntry<TValue>> earlier, bool ordered)
+        /// <summary>Put <paramref name="earlier"/>, the updates of earlier steps as the blocks gave them, before those of the current
+        /// step. Whether the list itself was taken over, as a long one is.</summary>
+        public bool Prepend(List<TimedEntry<TValue>> earlier, bool ordered)
         {
             Consolidate(earlier);
-            if (earlier.Count > 1)
+            if (earlier.Count == 0)
             {
-                _more = [.. earlier];
-                if (ordered)
-                {
-                    Sort();
-                }
+                return false;
             }
-            else if (earlier.Count == 1)
+
+            if (earlier.Count == 1 && IsEmpty)
             {
                 _one = earlier[0];
+                return false;
             }
+
+            if (ordered && !IsSorted(earlier))
+            {
+                earlier.Sort(ByIteration);
+            }
+
+            earlier.AddRange(Entries);
+            _one = default;
+            var whole = earlier.Count > Kept;
+            _more = whole ? earlier : [.. earlier];
+            return whole;
         }
 
         public void Add(TimedEntry<TValue> entry)
@@ -143,7 +156,7 @@ internal sealed class TimedTrace<TKey, TValue>(bool ordered = false, ITimedBlock
 
     // The keys updated in the current step, each once: a history ends with an update of the current step from its first one on.
     private readonly List<TKey> _touched = [];
-    private readonly List<TimedEntry<TValue>> _read = [];
+    private List<TimedEntry<TValue>> _read = [];
 
     // Of the dictionary; in blocks, only those of the current step.
     private long _count;
@@ -165,7 +178,7 @@ internal sealed class TimedTrace<TKey, TValue>(bool ordered = false, ITimedBlock
             return;
         }
 
-        ref var history = ref At(key);
+        ref var history = ref CollectionsMarshal.GetValueRefOrAddDefault(_byKey, key, out _);
         var entries = history.Entries;
         if (entries.IsEmpty || !entries[^1].Current)
         {
@@ -181,23 +194,29 @@ internal sealed class TimedTrace<TKey, TValue>(bool ordered = false, ITimedBlock
     {
         if (_inBlocks)
         {
-            return At(key).Entries;
+            return Asked(key).Entries;
         }
 
         ref var history = ref CollectionsMarshal.GetValueRefOrNullRef(_byKey, key);
         return Unsafe.IsNullRef(ref history) ? default : history.Entries;
     }
 
-    /// <summary>The updates of <paramref name="key"/>, begun if it has none here: with what the blocks hold of it, if they hold the
-    /// trace. So a key in the dictionary is one whose blocks were read.</summary>
-    private ref History At(TKey key)
+    /// <summary>The updates of <paramref name="key"/> with those the blocks hold of it, read when the step asks for the first
+    /// time.</summary>
+    private ref History Asked(TKey key)
     {
-        ref var history = ref CollectionsMarshal.GetValueRefOrAddDefault(_byKey, key, out var known);
-        if (!known && _inBlocks)
+        ref var history = ref CollectionsMarshal.GetValueRefOrAddDefault(_byKey, key, out _);
+        if (_asked.Add(key))
         {
-            _read.Clear();
             blocks!.Read(key, _read);
-            history.Start(_read, ordered);
+            if (history.Prepend(_read, ordered))
+            {
+                _read = [];
+            }
+            else
+            {
+                _read.Clear();
+            }
         }
 
         return ref history;
@@ -266,17 +285,19 @@ internal sealed class TimedTrace<TKey, TValue>(bool ordered = false, ITimedBlock
     /// <summary>Empty the dictionary; one that was large is given up, since clearing it costs its size at every step from then on.</summary>
     private void Forget()
     {
-        if (_byKey.Count > KeptKeys)
+        if (_byKey.Count > Kept)
         {
             _byKey = [];
+            _asked = [];
         }
         else
         {
             _byKey.Clear();
+            _asked.Clear();
         }
 
         _touched.Clear();
-        if (_touched.Capacity > KeptKeys)
+        if (_touched.Capacity > Kept)
         {
             _touched.Capacity = 0;
         }
@@ -285,11 +306,13 @@ internal sealed class TimedTrace<TKey, TValue>(bool ordered = false, ITimedBlock
     }
 
     /// <summary>Add up the updates of <paramref name="list"/> with one value and iteration, in the order of the first of each, and mark
-    /// them as of an earlier step.</summary>
+    /// them as of an earlier step. The sums are exact: only a total that fits no weight is an <see cref="OverflowException"/>, in
+    /// whatever order the updates came.</summary>
     private static void Consolidate(List<TimedEntry<TValue>> list)
     {
         if (list.Count <= Short)
         {
+            Span<Int128> totals = stackalloc Int128[Short];
             var kept = 0;
             for (var i = 0; i < list.Count; i++)
             {
@@ -302,34 +325,57 @@ internal sealed class TimedTrace<TKey, TValue>(bool ordered = false, ITimedBlock
 
                 if (at == kept)
                 {
-                    list[kept++] = e;
+                    list[kept] = e;
+                    totals[kept++] = e.Weight.Value;
                 }
                 else
                 {
-                    list[at] = e with { Weight = list[at].Weight + e.Weight };
+                    list[at] = e;
+                    totals[at] += e.Weight.Value;
                 }
             }
 
-            list.RemoveRange(kept, list.Count - kept);
-            list.RemoveAll(static e => Z64.IsZero(e.Weight));
+            var left = 0;
+            for (var i = 0; i < kept; i++)
+            {
+                if (totals[i] != 0)
+                {
+                    list[left++] = list[i] with { Weight = ExactWeights.Narrow(totals[i]) };
+                }
+            }
+
+            list.RemoveRange(left, list.Count - left);
             return;
         }
 
-        var sums = new Dictionary<(TValue, int), Z64>(list.Count);
+        var sums = new Dictionary<(TValue, int), Int128>(list.Count);
         foreach (var e in list)
         {
             ref var w = ref CollectionsMarshal.GetValueRefOrAddDefault(sums, (e.Value, e.Iteration), out _);
-            w += e.Weight;
+            w += e.Weight.Value;
         }
 
         list.Clear();
         foreach (var ((value, iteration), w) in sums)
         {
-            if (!Z64.IsZero(w))
+            if (w != 0)
             {
-                list.Add(new TimedEntry<TValue>(value, iteration, Current: false, w));
+                list.Add(new TimedEntry<TValue>(value, iteration, Current: false, ExactWeights.Narrow(w)));
             }
         }
+    }
+
+    private static bool IsSorted(List<TimedEntry<TValue>> list)
+    {
+        for (var i = 1; i < list.Count; i++)
+        {
+            if (list[i - 1].Iteration > list[i].Iteration)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /// <summary>
