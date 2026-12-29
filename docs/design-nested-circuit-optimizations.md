@@ -174,6 +174,38 @@ faster (111 against 244 µs for a changed edge).
 
 A loop's checkpoint from before is refused: a join's side and a distinct's rows are stored under a key now.
 
+**N6, a third step: a step's updates are put into a long history** (2026-12-29). At the end of a step the dictionary added up the whole
+history of every key the step had touched, through a second dictionary once there were more than eight updates: one row more under a
+key with 100,000 cost all of them. A history of earlier steps is sorted by iteration and holds a value once an iteration, so now only
+the step's updates are put into it. The iterations they are in are found by binary search. The earlier updates of these are gone
+through, and a tag of six bits, the end of the value's hash code, tells most of them apart without reading the value. A weight is
+changed in place; what comes in or goes out moves the rest in blocks.
+
+One worker, medians of three processes each, each the median over its steps, for one changed row; the memory held did not change:
+
+| program | one changed row |
+|---|---:|
+| the closure of a star of 3,000 nodes | 0.52 → 0.04 ms |
+| the same, 30,000 | 3.07 → 0.17 ms |
+| a node nobody reaches, with 100,000 edges | 8.33 → 0.32 ms |
+| the closure of a tree of 10,000 nodes, all under its root's key | 1.06 → 0.06 ms |
+| `MAX` over a recursion of 60,000 rows, in the loop | 11.0 → 9.3 ms |
+| a join `ON e.a > r.a AND e.a < r.a + 2` with 100,000 edges | 10.2 → 10.0 ms |
+| a counter up to 15,000, one row replaced in every iteration | 81 → 83 ms |
+| what a random graph of 60,000 edges reaches from a node, the node taken out or put back | 113 → 112 ms |
+
+The last four read the history they change, or have short ones. The first step takes what it took, and so do small loops. (The
+dictionary's column in the table above is from before this step.)
+
+- **Sorted by hash code within an iteration** the earlier update would be found by a search too, and the end of a step cost still less.
+  But a join that reads the history then goes through its rows in the order of their hash codes, at random in memory: 26 instead of
+  11 ms for the `MAX`. So the order stays the one the updates came in.
+- **An entry has four fields.** With the tag as a fifth the JIT kept the struct in memory, and the random graph took 119 instead
+  of 98 ms. The tag and the mark of the current step share a byte.
+
+What is left of a changed row's cost under a large key is the operator that reads the key's history: an aggregate reads its group once
+a step.
+
 **N9, a first step: only the loop on one worker** (2026-12-28). A program with a recursion anywhere in it ran on one worker as a whole, as
 the parallel compile refused it. Now what the loop imports is gathered on worker 0, as for a global rank, the loop runs there, and what
 stands in front of it and behind it is spread over the workers. The loops of the other workers are empty. A re-shard keeps the loop's
@@ -205,7 +237,7 @@ In the order in which they should be taken up.
 **N5, the second half. Step only what has work.** An iteration should step the operators that have input or work scheduled, by a
 ready queue, not all of them: 41 for the chain of `EXCEPT`s in docs/design-nested-circuit.md.
 
-**N6. Timed traces as sorted runs** (LFTJ §3.1 for what the index must offer). Its first two steps are built, see above. What
+**N6. Timed traces as sorted runs** (LFTJ §3.1 for what the index must offer). Its first three steps are built, see above. What
 is left: a key's history sorted by iteration within a run, so that a reader needs no list of its own; iterations run-length
 encoded and no column for weights that are all 1, which is what remains of FlowLog's Boolean weights once inputs can be
 deleted; and a join's key not stored twice where its columns are the row's.

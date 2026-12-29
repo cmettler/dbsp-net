@@ -20,9 +20,39 @@ namespace DbspNet.Core.Operators.Nested;
 /// step only, where all earlier steps are below it in the outer dimension, so only their iteration
 /// still tells them apart — Feldera's compaction to the frontier <c>(t, 0)</c> at the end of each
 /// step, which keeps the inner coordinate and folds the outer one.
+/// <para>The two are one byte, so that an entry has four fields: the JIT keeps no struct with more in registers.</para>
 /// </remarks>
 [StructLayout(LayoutKind.Auto)]
-internal readonly record struct TimedEntry<TValue>(TValue Value, int Iteration, bool Current, Z64 Weight);
+internal readonly record struct TimedEntry<TValue>
+{
+    private const byte Now = 64;
+
+    private readonly byte _mark;
+
+    public TimedEntry(TValue value, int iteration, bool current, Z64 weight) =>
+        (Value, Iteration, _mark, Weight) = (value, iteration, current ? Now : (byte)0, weight);
+
+    public TValue Value { get; }
+
+    public int Iteration { get; }
+
+    public Z64 Weight { get; init; }
+
+    /// <summary>Whether the update was made in the current step.</summary>
+    public bool Current
+    {
+        get => _mark == Now;
+        init => _mark = value ? Now : (byte)0;
+    }
+
+    /// <summary>In a long history of earlier steps the last six bits of the value's hash code, which save reading a value that can't
+    /// be the one looked for; it means nothing in any other. An update given one is of an earlier step.</summary>
+    public byte Tag
+    {
+        get => _mark;
+        init => _mark = value;
+    }
+}
 
 /// <summary>
 /// The timed history of a nested operator's input or output: per key, every update of the current
@@ -40,6 +70,9 @@ internal readonly record struct TimedEntry<TValue>(TValue Value, int Iteration, 
 /// iteration too, so a reader can walk a key's history forward with a cursor
 /// (<see cref="NestedAggregateOp{TIn,TKey,TValue,TAgg,TOut}"/>, <see cref="NestedJoinOp{TKey,TLeft,TRight,TOut}"/>)
 /// and find a bound in it by bisection.</para>
+/// <para>A history of more than <see cref="Short"/> updates is sorted by iteration in any trace. The end of a step puts the step's
+/// updates into it: it reads only the earlier ones of the iterations the step changed, and moves the others
+/// (<see cref="Merge"/>).</para>
 /// <para>A trace that ends a step with more than <see cref="TraceBlocksMode.LoopEntries"/> entries moves to blocks, if it was given
 /// some: some 45 bytes an entry instead of 125 (docs/design-nested-circuit-optimizations.md). From then on the dictionary holds only
 /// the updates of the current step, and for a key the step asks for also what earlier steps left of it, read from the blocks the
@@ -54,11 +87,14 @@ internal sealed class TimedTrace<TKey, TValue>(bool ordered = false, ITimedBlock
 {
     private static readonly Comparison<TimedEntry<TValue>> ByIteration = (a, b) => a.Iteration.CompareTo(b.Iteration);
 
-    /// <summary>Up to this many updates are added up by comparing each with those before it, not in a dictionary.</summary>
+    /// <summary>Up to this many updates are added up by comparing each with those before it.</summary>
     internal const int Short = 8;
 
     /// <summary>Up to this many keys or updates, what a trace in blocks needs for a step is cleared and used again.</summary>
     private const int Kept = 256;
+
+    /// <summary>Up to this many updates of a step, what adding them to a long history needs lies on the stack.</summary>
+    private const int Stacked = 32;
 
     private readonly long _limit = TraceBlocksMode.LoopEntries;
     private Dictionary<TKey, History> _byKey = [];
@@ -83,7 +119,7 @@ internal sealed class TimedTrace<TKey, TValue>(bool ordered = false, ITimedBlock
         /// step. Whether the list itself was taken over, as a long one is.</summary>
         public bool Prepend(List<TimedEntry<TValue>> earlier, bool ordered)
         {
-            Consolidate(earlier);
+            Consolidate(earlier, ordered);
             if (earlier.Count == 0)
             {
                 return false;
@@ -93,11 +129,6 @@ internal sealed class TimedTrace<TKey, TValue>(bool ordered = false, ITimedBlock
             {
                 _one = earlier[0];
                 return false;
-            }
-
-            if (ordered && !IsSorted(earlier))
-            {
-                earlier.Sort(ByIteration);
             }
 
             earlier.AddRange(Entries);
@@ -124,8 +155,8 @@ internal sealed class TimedTrace<TKey, TValue>(bool ordered = false, ITimedBlock
             }
         }
 
-        /// <summary>Consolidate the updates as of earlier steps, and sort them by iteration if <paramref name="ordered"/>; how many
-        /// are left.</summary>
+        /// <summary>Add the updates of the current step to those of earlier steps, sorted by iteration if <paramref name="ordered"/>;
+        /// how many are left.</summary>
         public int Fold(bool ordered)
         {
             if (_more is null)
@@ -134,7 +165,7 @@ internal sealed class TimedTrace<TKey, TValue>(bool ordered = false, ITimedBlock
                 return 1;
             }
 
-            Consolidate(_more);
+            Consolidate(_more, ordered, _more.Count > Short ? FirstCurrent(Entries) : 0);
             if (_more.Count == 1)
             {
                 _one = _more[0];
@@ -142,16 +173,8 @@ internal sealed class TimedTrace<TKey, TValue>(bool ordered = false, ITimedBlock
                 return 1;
             }
 
-            if (ordered && _more.Count > 0)
-            {
-                SortByIteration(_more);
-            }
-
             return _more.Count;
         }
-
-        /// <summary>Sort the updates by iteration, in whatever order they came.</summary>
-        public readonly void Sort() => _more?.Sort(ByIteration);
     }
 
     // The keys updated in the current step, each once: a history ends with an update of the current step from its first one on.
@@ -185,7 +208,7 @@ internal sealed class TimedTrace<TKey, TValue>(bool ordered = false, ITimedBlock
             _touched.Add(key);
         }
 
-        history.Add(new TimedEntry<TValue>(value, iteration, Current: true, weight));
+        history.Add(new TimedEntry<TValue>(value, iteration, current: true, weight));
         _count++;
     }
 
@@ -234,6 +257,18 @@ internal sealed class TimedTrace<TKey, TValue>(bool ordered = false, ITimedBlock
             return;
         }
 
+        FoldStep();
+        if (blocks is not null && _count > _limit)
+        {
+            blocks.Write(Entries());
+            _inBlocks = true;
+            Forget();
+        }
+    }
+
+    /// <summary>Add the current step's updates to those of earlier steps in the dictionary.</summary>
+    private void FoldStep()
+    {
         foreach (var key in _touched)
         {
             ref var history = ref CollectionsMarshal.GetValueRefOrNullRef(_byKey, key);
@@ -247,12 +282,6 @@ internal sealed class TimedTrace<TKey, TValue>(bool ordered = false, ITimedBlock
         }
 
         _touched.Clear();
-        if (blocks is not null && _count > _limit)
-        {
-            blocks.Write(Entries());
-            _inBlocks = true;
-            Forget();
-        }
     }
 
     /// <summary>Write the current step's updates to the blocks.</summary>
@@ -262,13 +291,7 @@ internal sealed class TimedTrace<TKey, TValue>(bool ordered = false, ITimedBlock
         foreach (var key in _touched)
         {
             var entries = CollectionsMarshal.GetValueRefOrNullRef(_byKey, key).Entries;
-            var first = entries.Length;
-            while (first > 0 && entries[first - 1].Current)
-            {
-                first--;
-            }
-
-            foreach (var e in entries[first..])
+            foreach (var e in entries[FirstCurrent(entries)..])
             {
                 step.Add(new(key, e.Value, e.Iteration, e.Weight));
             }
@@ -305,111 +328,310 @@ internal sealed class TimedTrace<TKey, TValue>(bool ordered = false, ITimedBlock
         _count = 0;
     }
 
-    /// <summary>Add up the updates of <paramref name="list"/> with one value and iteration, in the order of the first of each, and mark
-    /// them as of an earlier step. The sums are exact: only a total that fits no weight is an <see cref="OverflowException"/>, in
-    /// whatever order the updates came.</summary>
-    private static void Consolidate(List<TimedEntry<TValue>> list)
+    /// <summary>Where the updates of the current step begin: they are the last ones.</summary>
+    private static int FirstCurrent(ReadOnlySpan<TimedEntry<TValue>> entries)
     {
-        if (list.Count <= Short)
+        var first = entries.Length;
+        while (first > 0 && entries[first - 1].Current)
         {
-            Span<Int128> totals = stackalloc Int128[Short];
-            var kept = 0;
-            for (var i = 0; i < list.Count; i++)
-            {
-                var e = list[i] with { Current = false };
-                var at = 0;
-                while (at < kept && !(list[at].Iteration == e.Iteration && EqualityComparer<TValue>.Default.Equals(list[at].Value, e.Value)))
-                {
-                    at++;
-                }
+            first--;
+        }
 
-                if (at == kept)
-                {
-                    list[kept] = e;
-                    totals[kept++] = e.Weight.Value;
-                }
-                else
-                {
-                    list[at] = e;
-                    totals[at] += e.Weight.Value;
-                }
-            }
+        return first;
+    }
 
-            var left = 0;
-            for (var i = 0; i < kept; i++)
-            {
-                if (totals[i] != 0)
-                {
-                    list[left++] = list[i] with { Weight = ExactWeights.Narrow(totals[i]) };
-                }
-            }
-
-            list.RemoveRange(left, list.Count - left);
+    /// <summary>Add up the updates of <paramref name="list"/> with one value and iteration and mark them as of an earlier step; those
+    /// before <paramref name="first"/> were left by a call before, and the others follow in the order of their iterations. Afterwards
+    /// they are sorted by iteration if <paramref name="ordered"/> or more than <see cref="Short"/>. The sums are exact: only a total
+    /// that fits no weight is an <see cref="OverflowException"/>, in whatever order the updates came.</summary>
+    private static void Consolidate(List<TimedEntry<TValue>> list, bool ordered, int first = 0)
+    {
+        if (list.Count > Short)
+        {
+            // Up to Short earlier ones may lie in any order.
+            Merge(list, first > Short ? first : 0);
             return;
         }
 
-        var sums = new Dictionary<(TValue, int), Int128>(list.Count);
-        foreach (var e in list)
+        Span<Int128> totals = stackalloc Int128[Short];
+        var kept = 0;
+        for (var i = 0; i < list.Count; i++)
         {
-            ref var w = ref CollectionsMarshal.GetValueRefOrAddDefault(sums, (e.Value, e.Iteration), out _);
-            w += e.Weight.Value;
+            var e = list[i] with { Current = false };
+            var at = 0;
+            while (at < kept && !(list[at].Iteration == e.Iteration && EqualityComparer<TValue>.Default.Equals(list[at].Value, e.Value)))
+            {
+                at++;
+            }
+
+            if (at == kept)
+            {
+                list[kept] = e;
+                totals[kept++] = e.Weight.Value;
+            }
+            else
+            {
+                list[at] = e;
+                totals[at] += e.Weight.Value;
+            }
         }
 
-        list.Clear();
-        foreach (var ((value, iteration), w) in sums)
+        var left = 0;
+        for (var i = 0; i < kept; i++)
         {
-            if (w != 0)
+            if (totals[i] != 0)
             {
-                list.Add(new TimedEntry<TValue>(value, iteration, Current: false, ExactWeights.Narrow(w)));
+                list[left++] = list[i] with { Weight = ExactWeights.Narrow(totals[i]) };
             }
+        }
+
+        list.RemoveRange(left, list.Count - left);
+        if (ordered)
+        {
+            Sort(list);
         }
     }
 
-    private static bool IsSorted(List<TimedEntry<TValue>> list)
+    private static void Sort(List<TimedEntry<TValue>> list)
     {
         for (var i = 1; i < list.Count; i++)
         {
             if (list[i - 1].Iteration > list[i].Iteration)
             {
-                return false;
+                list.Sort(ByIteration);
+                return;
+            }
+        }
+    }
+
+    /// <summary>Add the updates from <paramref name="first"/> on to those before, which are sorted by iteration and hold a value once
+    /// an iteration. With none before, the updates may come in any order.</summary>
+    /// <remarks>An update that adds to an earlier one changes its weight or takes it out; any other goes behind those of its iteration.
+    /// The earlier ones of an iteration are gone through in turn, those that may be one of the step's looked up among these by hash
+    /// code, until all of these are found. Sorted by hash code the earlier ones could be searched, but a reader of the history would
+    /// then go through memory at random (docs/design-nested-circuit-optimizations.md).</remarks>
+    private static void Merge(List<TimedEntry<TValue>> list, int first)
+    {
+        var all = CollectionsMarshal.AsSpan(list);
+        var earlier = all[..first];
+        var step = all[first..];
+        var n = step.Length;
+
+        // The step's updates by iteration and hash code: a rank and where the update lies. With their tag they are of an earlier step.
+        // And the edits: twice the place in the earlier ones, and one more if the update there is taken out.
+        Span<ulong> ranks = n <= Stacked ? stackalloc ulong[Stacked] : new ulong[n];
+        Span<int> places = n <= Stacked ? stackalloc int[Stacked] : new int[n];
+        Span<int> edits = n <= Stacked ? stackalloc int[Stacked] : new int[first > 0 ? n : 0];
+        ranks = ranks[..n];
+        places = places[..n];
+        for (var i = 0; i < n; i++)
+        {
+            ranks[i] = Rank(step[i].Iteration, step[i].Value);
+            places[i] = i;
+            step[i] = step[i] with { Tag = (byte)(ranks[i] % 64) };
+        }
+
+        ranks.Sort(places);
+        int put = 0, edited = 0, to = 0;
+        for (int i = 0, end = first > 0 ? 0 : n; i < n; i = end)
+        {
+            if (first > 0)
+            {
+                // The step's updates of one iteration, and their ranks: both are sorted by iteration.
+                var iteration = step[i].Iteration;
+                while (end < n && step[end].Iteration == iteration)
+                {
+                    end++;
+                }
+
+                ulong tags = 0;
+                foreach (var rank in ranks[i..end])
+                {
+                    tags |= 1UL << (int)(rank % 64);
+                }
+
+                var from = Reaching(earlier, to, iteration);
+                to = Reaching(earlier, from, iteration + 1);
+                for (var left = end - i; from < to && left > 0; from++)
+                {
+                    if ((tags & (1UL << earlier[from].Tag)) == 0)
+                    {
+                        continue;
+                    }
+
+                    var rank = Rank(iteration, earlier[from].Value);
+                    var same = i + AtLeast(ranks[i..end], rank);
+                    if (same == end || ranks[same] != rank)
+                    {
+                        continue;
+                    }
+
+                    Int128 total = earlier[from].Weight.Value;
+                    if (Take(step, ranks[same..end], places[same..end], earlier[from].Value, ref total) is var taken and > 0)
+                    {
+                        left -= taken;
+                        if (total != 0)
+                        {
+                            earlier[from] = earlier[from] with { Weight = ExactWeights.Narrow(total) };
+                        }
+                        else
+                        {
+                            edits[edited++] = (2 * from) + 1;
+                        }
+                    }
+                }
+            }
+
+            // The others, added up among themselves: what is left of a value goes where its first update found lay.
+            for (var k = i; k + 1 < end; k++)
+            {
+                if (ranks[k + 1] == ranks[k] && step[places[k]] is var e && !Z64.IsZero(e.Weight))
+                {
+                    Int128 total = 0;
+                    Take(step, ranks[k..end], places[k..end], e.Value, ref total);
+                    step[places[k]] = e with { Weight = ExactWeights.Narrow(total) };
+                }
+            }
+
+            for (var k = i; k < end; k++)
+            {
+                if (!Z64.IsZero(step[k].Weight))
+                {
+                    step[put++] = step[k];
+                    if (first > 0)
+                    {
+                        edits[edited++] = 2 * to;
+                    }
+                }
             }
         }
 
-        return true;
+        if (first > 0)
+        {
+            Edit(all, first, step[..put].ToArray(), edits[..edited]);
+            CollectionsMarshal.SetCount(list, first + put - (edited - put));
+        }
+        else
+        {
+            CollectionsMarshal.SetCount(list, put);
+            Sort(list);
+        }
     }
 
-    /// <summary>
-    /// Sort a folded key's updates by iteration. Consolidated in the order they were held, they are at
-    /// most two sorted runs, the earlier steps' and this step's: those are merged in one pass, so a
-    /// key with a long history does not pay a sort for each step that touches it.
-    /// </summary>
-    private static void SortByIteration(List<TimedEntry<TValue>> list)
+    private static ulong Rank(int iteration, TValue value) => ((ulong)(uint)iteration << 32) | (uint)value.GetHashCode();
+
+    /// <summary>The first of <paramref name="ranks"/>, which are sorted, that is not below <paramref name="rank"/>.</summary>
+    private static int AtLeast(ReadOnlySpan<ulong> ranks, ulong rank)
     {
-        var split = 1;
-        while (split < list.Count && list[split - 1].Iteration <= list[split].Iteration)
+        int from = 0, to = ranks.Length;
+        while (from < to)
         {
-            split++;
-        }
-
-        if (split >= list.Count)
-        {
-            return;
-        }
-
-        // Merge [0, split) and [split, Count) from the back, the second run copied out first.
-        var tail = list.GetRange(split, list.Count - split);
-        int i = split - 1, t = tail.Count - 1, to = list.Count - 1;
-        while (t >= 0)
-        {
-            if (i >= 0 && list[i].Iteration > tail[t].Iteration)
+            var mid = (from + to) >>> 1;
+            if (ranks[mid] < rank)
             {
-                list[to--] = list[i--];
+                from = mid + 1;
             }
             else
             {
-                list[to--] = tail[t--];
+                to = mid;
             }
         }
+
+        return from;
+    }
+
+    /// <summary>Add the weights of the updates of <paramref name="value"/> under the first of <paramref name="ranks"/> to
+    /// <paramref name="total"/> and set them to 0; how many there were.</summary>
+    private static int Take(
+        Span<TimedEntry<TValue>> step, ReadOnlySpan<ulong> ranks, ReadOnlySpan<int> places, TValue value, ref Int128 total)
+    {
+        var taken = 0;
+        for (var k = 0; k < ranks.Length && ranks[k] == ranks[0]; k++)
+        {
+            ref var e = ref step[places[k]];
+            if (!Z64.IsZero(e.Weight) && EqualityComparer<TValue>.Default.Equals(e.Value, value))
+            {
+                total += e.Weight.Value;
+                e = e with { Weight = Z64.Zero };
+                taken++;
+            }
+        }
+
+        return taken;
+    }
+
+    /// <summary>Make the edits <see cref="Merge"/> found in the first <paramref name="first"/> updates of <paramref name="all"/>.</summary>
+    /// <remarks>What lies between two edits moves by the updates put in before it less those taken out. What moves to the front goes
+    /// first, from the front on; then what moves to the back, from the back on: so nothing is written over before it has
+    /// moved.</remarks>
+    private static void Edit(Span<TimedEntry<TValue>> all, int first, TimedEntry<TValue>[] put, ReadOnlySpan<int> edits)
+    {
+        int start = 0, by = 0;
+        for (var k = 0; k <= edits.Length; k++)
+        {
+            var end = k < edits.Length ? edits[k] / 2 : first;
+            if (by < 0)
+            {
+                all[start..end].CopyTo(all[(start + by)..]);
+            }
+
+            if (k < edits.Length)
+            {
+                var takenOut = edits[k] % 2;
+                start = end + takenOut;
+                by += 1 - (2 * takenOut);
+            }
+        }
+
+        var left = put.Length;
+        for (int k = edits.Length, end = first; k >= 0; k--)
+        {
+            var takenOut = k > 0 ? edits[k - 1] % 2 : 0;
+            start = k > 0 ? (edits[k - 1] / 2) + takenOut : 0;
+            if (by > 0)
+            {
+                all[start..end].CopyTo(all[(start + by)..]);
+            }
+
+            if (k > 0)
+            {
+                end = start - takenOut;
+                by -= 1 - (2 * takenOut);
+                if (takenOut == 0)
+                {
+                    all[end + by] = put[--left];
+                }
+            }
+        }
+    }
+
+    /// <summary>The first of <paramref name="entries"/> from <paramref name="from"/> on at <paramref name="iteration"/> or
+    /// later.</summary>
+    private static int Reaching(ReadOnlySpan<TimedEntry<TValue>> entries, int from, int iteration)
+    {
+        // In steps twice as long each time, then by bisection of the last one: what is near is found soon.
+        var to = from;
+        for (var by = 1; to < entries.Length && entries[to].Iteration < iteration; by *= 2)
+        {
+            from = to + 1;
+            to += by;
+        }
+
+        to = Math.Min(to, entries.Length);
+        while (from < to)
+        {
+            var mid = (from + to) >>> 1;
+            if (entries[mid].Iteration < iteration)
+            {
+                from = mid + 1;
+            }
+            else
+            {
+                to = mid;
+            }
+        }
+
+        return from;
     }
 
     /// <summary>Save the trace, between outer steps: its blocks as they are, else its entries.</summary>
@@ -483,22 +705,11 @@ internal sealed class TimedTrace<TKey, TValue>(bool ordered = false, ITimedBlock
                 throw new InvalidDataException($"a nested trace entry at iteration {iteration}");
             }
 
-            if (Z64.IsZero(weight))
-            {
-                continue;
-            }
-
-            CollectionsMarshal.GetValueRefOrAddDefault(_byKey, key, out _).Add(new TimedEntry<TValue>(value, iteration, Current: false, weight));
-            _count++;
+            Add(key, value, iteration, weight);
         }
 
-        if (ordered)
-        {
-            foreach (var history in _byKey.Values)
-            {
-                history.Sort();
-            }
-        }
+        FoldStep();
+        _touched.Capacity = 0;
     }
 
     /// <summary>

@@ -72,6 +72,98 @@ public class TimedTraceTests
         Assert.True(updates < 60 || longest > 2 * TimedTrace<int, int>.Short);
     }
 
+    /// <summary>A value whose hash code few others have to itself.</summary>
+    private readonly record struct Shared(int Number, int Codes)
+    {
+        public override int GetHashCode() => Number % Codes;
+    }
+
+    /// <summary>A long history takes in each step's updates where they belong: some add to an earlier one, some take one out, some are
+    /// new, one or many of them, at one iteration or over all of them, and values with one hash code stay apart.</summary>
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(3, true)]
+    [InlineData(40, false)]
+    [InlineData(1_000_000, true)]
+    public void ALongHistory_TakesInWhatAStepBrings(int codes, bool ordered)
+    {
+        int put = 0, takenOut = 0, changed = 0, both = 0;
+        Gen.Int.Sample(
+            seed =>
+            {
+                var random = new Random(seed);
+                var trace = new TimedTrace<int, Shared>(ordered);
+                var sums = new Dictionary<(int Iteration, int Number), long>();
+                var (iterations, numbers) = (random.Next(1, 12), random.Next(5, 90));
+                for (var step = 0; step < 12; step++)
+                {
+                    var before = sums.Where(s => s.Value != 0).ToDictionary();
+                    var updates = random.Next(3) == 0 ? random.Next(1, 200) : random.Next(1, 4);
+                    foreach (var iteration in Enumerable.Range(0, updates).Select(_ => random.Next(iterations)).Order())
+                    {
+                        // Half of them undo an update that is there.
+                        var there = sums.Where(s => s.Value != 0 && s.Key.Iteration == iteration).ToList();
+                        var (number, weight) = there.Count > 0 && random.Next(2) == 0
+                            ? there[random.Next(there.Count)] is var one ? (one.Key.Number, -one.Value) : default
+                            : (random.Next(numbers), random.Next(-1, 3));
+                        trace.Add(7, new Shared(number, codes), iteration, new Z64(weight));
+                        sums[(iteration, number)] = sums.GetValueOrDefault((iteration, number)) + weight;
+                    }
+
+                    trace.Fold();
+                    var held = trace.Get(7).ToArray();
+                    var expected = sums.Where(s => s.Value != 0).ToDictionary();
+                    Assert.Equal(
+                        expected.Select(s => (s.Key.Iteration, s.Key.Number, s.Value)).Order(),
+                        held.Select(e => (e.Iteration, e.Value.Number, e.Weight.Value)).Order());
+                    Assert.Equal(expected.Count, trace.Count);
+                    Assert.DoesNotContain(held, e => e.Current);
+                    if (ordered || held.Length > TimedTrace<int, Shared>.Short)
+                    {
+                        Assert.Equal(held.Select(e => e.Iteration).Order(), held.Select(e => e.Iteration));
+                    }
+
+                    if (before.Count > TimedTrace<int, Shared>.Short)
+                    {
+                        var (news, gone) = (expected.Keys.Except(before.Keys).Count(), before.Keys.Except(expected.Keys).Count());
+                        put += news > 0 ? 1 : 0;
+                        takenOut += gone > 0 ? 1 : 0;
+                        both += news > 0 && gone > 0 ? 1 : 0;
+                        changed += before.Any(b => expected.TryGetValue(b.Key, out var w) && w != b.Value) ? 1 : 0;
+                    }
+                }
+            },
+            iter: 300,
+            threads: 1);
+        Assert.True(Math.Min(Math.Min(put, takenOut), Math.Min(changed, both)) > 100, $"{put} {takenOut} {changed} {both}");
+    }
+
+    /// <summary>What a step does not change keeps its order, new updates come behind those of their iteration.</summary>
+    [Fact]
+    public void ALongHistory_KeepsTheOrderItsUpdatesCameIn()
+    {
+        var trace = new TimedTrace<int, string>(ordered: true);
+        for (var i = 0; i < 60; i++)
+        {
+            trace.Add(1, "v" + i, i / 20, new Z64(1));
+        }
+
+        trace.Fold();
+        Assert.Equal(Enumerable.Range(0, 60).Select(i => "v" + i), Values());
+
+        trace.Add(1, "v3", 0, new Z64(-1));
+        trace.Add(1, "v9", 0, new Z64(1));
+        trace.Add(1, "first", 1, new Z64(1));
+        trace.Add(1, "second", 1, new Z64(1));
+        trace.Add(1, "v45", 2, new Z64(-1));
+        trace.Fold();
+        string[] expected = [.. Enumerable.Range(0, 40).Where(i => i != 3).Select(i => "v" + i), "first", "second", .. Enumerable.Range(40, 20).Where(i => i != 45).Select(i => "v" + i)];
+        Assert.Equal(expected, Values());
+        Assert.Equal(2, trace.Get(1)[8].Weight.Value);
+
+        IEnumerable<string> Values() => trace.Get(1).ToArray().Select(e => e.Value);
+    }
+
     private static readonly Schema KeySchema = new([new SchemaColumn("k", new SqlIntegerType(Nullable: true))]);
 
     private static readonly Schema ValueSchema = new([new SchemaColumn("v", new SqlVarcharType(null, Nullable: true)), new SchemaColumn("n", new SqlBigintType(Nullable: false))]);
@@ -225,7 +317,7 @@ public class TimedTraceTests
         {
             Asked.Add(key);
             Room = into.Capacity;
-            into.AddRange(Entries.Where(e => e.Key == key).Select(e => new TimedEntry<object>(Fresh ? (object)(e.Value + "!") : e.Value, e.Iteration, Current: false, e.Weight)));
+            into.AddRange(Entries.Where(e => e.Key == key).Select(e => new TimedEntry<object>(Fresh ? (object)(e.Value + "!") : e.Value, e.Iteration, current: false, e.Weight)));
         }
 
         public void Write(IReadOnlyList<NestedTimedEntry<int, object>> entries) => Entries.AddRange(entries);
@@ -315,7 +407,9 @@ public class TimedTraceTests
             var held = actual.ToArray();
             Assert.Equal(held.OrderBy(e => e.Current).ThenBy(e => e.Iteration).Select(e => (e.Current, e.Iteration)), held.Select(e => (e.Current, e.Iteration)));
             Assert.Equal(
-                expected.ToArray().Select(e => e.ToString()).Order(StringComparer.Ordinal), held.Select(e => e.ToString()).Order(StringComparer.Ordinal));
+                expected.ToArray().Select(Text).Order(StringComparer.Ordinal), held.Select(Text).Order(StringComparer.Ordinal));
+
+            static string Text(TimedEntry<TValue> e) => $"{e.Value} {e.Iteration} {e.Current} {e.Weight}";
         }
     }
 }

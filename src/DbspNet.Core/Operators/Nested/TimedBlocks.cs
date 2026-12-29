@@ -168,7 +168,7 @@ internal abstract class TimedBlocks<TValue>(ITraceBlockFormat format, int freeze
 
         private readonly void Add<TCells>(TCells cells, Z64 weight)
             where TCells : struct, IStoredCells =>
-            Into.Add(new TimedEntry<TValue>(Blocks.Value(Key, cells, Blocks._iterationColumn), Blocks.Iteration(cells), Current: false, weight));
+            Into.Add(new TimedEntry<TValue>(Blocks.Value(Key, cells, Blocks._iterationColumn), Blocks.Iteration(cells), current: false, weight));
     }
 }
 

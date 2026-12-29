@@ -202,6 +202,7 @@ public class LoopInBlocksTests
 
         async Task<Dictionary<string, long>> FilesAsync()
         {
+            await CheckpointCleanup.WaitAsync(fs); // it removes files after the write has returned
             var files = new Dictionary<string, long>(StringComparer.Ordinal);
             await foreach (var f in fs.ListAsync(string.Empty))
             {
