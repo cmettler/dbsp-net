@@ -854,7 +854,7 @@ id      = "small-steps-over-a-transport"
 file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
 find    = '''&& _factory is null && Shape.IsWhole'''
 replace = '''&& Shape.IsWhole'''
-tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterRandomProgramTests"
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.CodecExchangeProgramTests"
 expect  = "killed"
 timeout = 120
 
