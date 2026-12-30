@@ -1906,3 +1906,13 @@ find    = 'StableTypeName.Of(type)'
 replace = 'type.FullName'
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.StateVersioningTests"
 expect  = "killed"
+
+# The copies of a broadcast join's right side are then never collected.
+[[mutant]]
+id      = "lateness-frontier-never-agreed"
+file    = "src/DbspNet.Core/Operators/Stateful/LatenessOperator.cs"
+find    = '''        _frontier.Agree();
+'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests"
+expect  = "killed"
