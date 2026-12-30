@@ -231,6 +231,7 @@ public class TrampolineTests
     [InlineData("SELECT DISTINCT 1, src FROM e", 1)]
     [InlineData("SELECT 1, id FROM t WHERE EXISTS (SELECT 1 FROM f WHERE f.k = t.id)", 1)]
     [InlineData("SELECT 1, id FROM t WHERE NOT EXISTS (SELECT 1 FROM f WHERE f.k = t.id)", 2)]
+    [InlineData("SELECT 1, c.id FROM (SELECT id + 0 AS id FROM t) c CROSS JOIN (SELECT MAX(k) AS m FROM f) g WHERE c.id > g.m", 2)] // that of MAX, and before they go round
     public void AStart_IsExchangedOnlyIfItMayTakeBackElsewhere(string start, int exchanges)
     {
         var plan = TrampolineHarness.Resolve(

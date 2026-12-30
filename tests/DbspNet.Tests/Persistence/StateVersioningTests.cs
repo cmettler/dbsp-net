@@ -359,6 +359,7 @@ public sealed class StateVersioningTests : IDisposable
     [Theory]
     [InlineData("SELECT x.g, SUM(x.v) AS s FROM a x GROUP BY x.g", "SELECT y.g, SUM(y.v) AS s FROM a y GROUP BY y.g")]
     [InlineData("WITH c AS (SELECT g FROM a) SELECT x.g FROM c x JOIN c y ON x.g = y.g", "WITH d AS (SELECT g FROM a) SELECT p.g FROM d p JOIN d q ON p.g = q.g")]
+    [InlineData("SELECT g FROM a", "SELECT s.g FROM (SELECT g FROM a) s")]
     public void NamesThatOnlyGuideLookup_DoNotCount(string one, string other) =>
         Assert.Equal(Fingerprint(one), Fingerprint(other));
 

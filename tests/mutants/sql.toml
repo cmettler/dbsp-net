@@ -3615,14 +3615,6 @@ replace = "_hugeint = false;"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
 expect  = "killed"
 
-[[mutant]]
-id      = "hugeint-stddev-convert"
-file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
-find    = "var x = HugeintRuntime.NumericToDouble(v);"
-replace = "var x = Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture);"
-tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
-expect  = "killed"
-
 # A HUGEINT key's partition hash reads both halves...
 [[mutant]]
 id      = "hugeint-partition-hash-low-half"

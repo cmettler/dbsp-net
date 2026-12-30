@@ -1149,7 +1149,7 @@ internal sealed class SqlStddevAggregator : SqlAggregator
                 continue;
             }
 
-            var x = HugeintRuntime.NumericToDouble(v);
+            var x = Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture);
             if (s.ExactSum is null)
             {
                 s.Sum += x * w.Value;

@@ -299,21 +299,23 @@ public class ParallelReshardTests
     // A join in a trampoline with a relation that every worker has keeps its left rows where they came, which no column
     // tells: the rewrite puts them anywhere, and what takes one back arrives elsewhere. What the join writes for the two must meet before it goes
     // round: here a row goes from i to i + 1 and back until it is at the last digit that u says, so once that is one
-    // no row comes by, each of the two would go round for ever.
+    // no row comes by, each of the two would go round for ever. The same for what the first rows come from.
     [Theory]
-    [InlineData("w WHERE w.at % 10 <> (SELECT MAX(a) FROM u)", 2, 3)]
-    [InlineData("w WHERE w.at % 10 <> (SELECT MAX(a) FROM u)", 4, 2)]
-    [InlineData("w CROSS JOIN (SELECT MAX(a) AS m FROM u) g WHERE w.at % 10 <> g.m", 2, 3)]
-    [InlineData("w CROSS JOIN (SELECT MAX(a) AS m FROM u) g WHERE w.at % 10 <> g.m", 4, 2)]
-    [InlineData("w CROSS JOIN (SELECT MAX(a) AS m FROM u) g WHERE w.at % 10 <> g.m BRANCH 2: SELECT DISTINCT 0, w.at + g.m FROM w CROSS JOIN (SELECT MAX(a) AS m FROM u) g", 2, 3)]
-    [InlineData("w CROSS JOIN (SELECT MAX(a) AS m FROM u) g WHERE w.at % 10 <> g.m BRANCH 2: SELECT DISTINCT 0, w.at + g.m FROM w CROSS JOIN (SELECT MAX(a) AS m FROM u) g", 4, 2)]
-    public async Task Reshard_RowsKeptAnywhereInATrampoline_DoNotGoRoundOnTheirOwn(string from, int oldW, int newW)
+    [InlineData("s", 24, "w WHERE w.at % 10 <> (SELECT MAX(a) FROM u)", 2, 3)]
+    [InlineData("s", 24, "w WHERE w.at % 10 <> (SELECT MAX(a) FROM u)", 4, 2)]
+    [InlineData("s", 24, "w CROSS JOIN (SELECT MAX(a) AS m FROM u) g WHERE w.at % 10 <> g.m", 2, 3)]
+    [InlineData("s", 24, "w CROSS JOIN (SELECT MAX(a) AS m FROM u) g WHERE w.at % 10 <> g.m", 4, 2)]
+    [InlineData("s", 24, "w CROSS JOIN (SELECT MAX(a) AS m FROM u) g WHERE w.at % 10 <> g.m BRANCH 2: SELECT DISTINCT 0, w.at + g.m FROM w CROSS JOIN (SELECT MAX(a) AS m FROM u) g", 2, 3)]
+    [InlineData("s", 24, "w CROSS JOIN (SELECT MAX(a) AS m FROM u) g WHERE w.at % 10 <> g.m BRANCH 2: SELECT DISTINCT 0, w.at + g.m FROM w CROSS JOIN (SELECT MAX(a) AS m FROM u) g", 4, 2)]
+    [InlineData("(SELECT at + 0 AS at FROM s) s0 CROSS JOIN (SELECT MAX(a) AS m FROM u) g WHERE g.m <> 1", 0, "w WHERE w.at % 10 <> 7", 2, 3)]
+    [InlineData("(SELECT at + 0 AS at FROM s) s0 CROSS JOIN (SELECT MAX(a) AS m FROM u) g WHERE g.m <> 1", 0, "w WHERE w.at % 10 <> 7", 4, 2)]
+    public async Task Reshard_RowsKeptAnywhereInATrampoline_DoNotGoRoundOnTheirOwn(string start, int rows, string from, int oldW, int newW)
     {
         string[] sql =
         [
             "CREATE TABLE s (at INT NOT NULL)",
             "CREATE TABLE u (a INT NOT NULL)",
-            "CREATE VIEW v AS WITH TRAMPOLINE w(b, at) BRANCH(b) AS (SELECT 1, at FROM s BRANCH 1: SELECT 0, at FROM w UNION ALL " +
+            "CREATE VIEW v AS WITH TRAMPOLINE w(b, at) BRANCH(b) AS (SELECT 1, at FROM " + start + " BRANCH 1: SELECT 0, at FROM w UNION ALL " +
             "SELECT 1, CASE WHEN w.at % 2 = 0 THEN w.at + 1 ELSE w.at - 1 END FROM " + from + ") SELECT at FROM w",
         ];
         ParallelCompiledProgram Compiled(int workers)
@@ -335,7 +337,7 @@ public class ParallelReshardTests
             }
 
             producer.Step();
-            Assert.Equal(24, producer.Outputs["v"].CurrentView.Count);
+            Assert.Equal(rows, producer.Outputs["v"].CurrentView.Count);
             await ParallelSnapshot.WriteAsync(producer.Circuit, fs);
         }
 

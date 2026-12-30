@@ -184,6 +184,29 @@ public class TrampolineLookupPbtTests
     public void Lookup_ForEachRow_IsTheDefinition(string name, string query, string filtered) =>
         TrampolineCorrelated.Check(name, query, filtered, linear: true);
 
+    /// <summary>Subqueries that are layered one on the other, a scalar one and whether that of a <c>NOT IN</c> holds a NULL, are one
+    /// lookup, in which each has its place.</summary>
+    [Theory]
+    [InlineData("SELECT 0, w.at FROM w WHERE w.at > (SELECT MIN(v) FROM f) OR w.at NOT IN (SELECT k FROM f)", "(2)*1", "(2)*-1")]
+    [InlineData("SELECT 0, CASE WHEN w.at NOT IN (SELECT k FROM f) THEN 10 ELSE 20 END + (SELECT MIN(v) FROM f) FROM w", "(15)*1", "(15)*-1 (26)*1")]
+    public void SubqueriesOneOnTheOther_KeepTheirPlaces(string branch, string first, string then)
+    {
+        var q = PlanToCircuit.Compile(TrampolineHarness.Resolve(
+            $"WITH TRAMPOLINE w(b, at) BRANCH(b) AS (SELECT 1, id FROM t BRANCH 1: {branch}) SELECT at FROM w"));
+
+        // The other one is whether the row is found.
+        var trampoline = Assert.Single(q.Circuit.Operators.OfType<TrampolineOp>());
+        Assert.Equal(2, trampoline.Circuit.Operators.Count(o => o.GetType().Name.StartsWith("TrampolineLookupOp", StringComparison.Ordinal)));
+        q.Table("t").Insert(2, 0, 0);
+        q.Table("f").Insert(1, 5);
+        q.Step();
+        Assert.Equal(first, TrampolineHarness.Show(q.Current));
+
+        q.Table("f").Push([([1, 5], -1), ([2, 6], 1)]);
+        q.Step();
+        Assert.Equal(then, TrampolineHarness.Show(q.Current));
+    }
+
     /// <summary>
     /// A row that gives the same after a change of the table as before does not go round again: a bound that moves and stops
     /// no other row, one more row that a NOT IN does not find, another entry that gives what the last one did.

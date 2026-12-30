@@ -750,6 +750,25 @@ public class TrampolineSharedLookupsPbtTests
         Assert.Equal("(1,3)*-1 (2,5)*-1", TrampolineHarness.Show(q.Current));
     }
 
+    /// <summary>The one row of the same two scalar subqueries is one table, in however many branches they are.</summary>
+    [Fact]
+    public void TheSameTwoScalars_AreOneRow()
+    {
+        var plan = TrampolineHarness.Resolve("""
+            WITH TRAMPOLINE w(b, n, x) BRANCH(b) AS (
+              SELECT id, 1, x FROM t
+              BRANCH 1: SELECT 0, w.n + (SELECT MAX(k) FROM f), w.x + (SELECT MIN(v) FROM f) FROM w
+              BRANCH 2: SELECT 0, w.n - (SELECT MAX(k) FROM f), w.x - (SELECT MIN(v) FROM f) FROM w)
+            SELECT n, x FROM w
+            """);
+        Assert.Equal((2, 1), (Lookups(plan, false), Lookups(plan, true)));
+        var q = PlanToCircuit.Compile(plan);
+        q.Table("t").Push([([1, 10, 0], 1), ([2, 20, 0], 1)]);
+        q.Table("f").Push([([3, 1], 1), ([4, 2], 1)]);
+        q.Step();
+        Assert.Equal("(-3,19)*1 (5,11)*1", TrampolineHarness.Show(q.Current));
+    }
+
     /// <summary>In front of a shared lookup the rows in flight are told apart in one pass, too, also where a branch reads them as a CTE:
     /// more branches are not more operators.</summary>
     [Theory]

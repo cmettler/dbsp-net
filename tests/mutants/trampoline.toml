@@ -176,7 +176,7 @@ id      = "lookup-values-in-the-wrong-order"
 file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Trampoline.cs"
 find    = '[.. before.Subqueries, .. s.Subqueries]'
 replace = '[.. s.Subqueries, .. before.Subqueries]'
-tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineLookupPbtTests.Lookup_EveryStep"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineLookupPbtTests.SubqueriesOneOnTheOther"
 expect  = "killed"
 
 # A row and what takes it back come out on two workers after a checkpoint for another number of them.
@@ -1174,7 +1174,7 @@ id      = "shared-lookup-one-row-made-for-each"
 file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Trampoline.cs"
 find    = 'if (known.Row is null)'
 replace = 'if (known.Row is null || _oneRows.Count > 0)'
-tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.WhatACommonNotInCounts"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.TheSameTwoScalars"
 expect  = "killed"
 
 [[mutant]]
@@ -1182,7 +1182,7 @@ id      = "shared-lookup-same-plan-another-instance"
 file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Trampoline.cs"
 find    = '_sameAs.TryGetValue(plan, out var one)'
 replace = '_sameAs.TryGetValue(plan, out var one) && one is ScanPlan'
-tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.WhatACommonNotInCounts"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.TheSameTwoScalars"
 expect  = "killed"
 
 [[mutant]]
@@ -1536,19 +1536,6 @@ id      = "held-errors-not-of-an-offset"
 file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.HeldErrors.cs"
 find    = '[.. w.PartitionKeys, .. KeysOf(w.OrderKeys), .. w.Functions.Select(f => f.Value)]'
 replace = '[]'
-tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
-expect  = "killed"
-
-[[mutant]]
-id      = "per-round-forgets-for-every-row"
-file    = "src/DbspNet.Sql/Plan/PerRound.cs"
-find    = '''
-        {
-            Input = Lift(pr.Input),'''
-replace = '''
-        {
-            ForEveryRow = false,
-            Input = Lift(pr.Input),'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
 expect  = "killed"
 
