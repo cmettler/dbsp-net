@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Text;
 using DbspNet.Core.Collections;
+using DbspNet.Core.Operators.Trampoline;
 
 namespace DbspNet.Core.Circuit;
 
@@ -302,7 +303,7 @@ internal static class ExchangeCensus
         for (var i = 0; i < n; i++)
         {
             var found = new List<IExchange>();
-            FindExchanges(operators[i], 0, operators, found, new HashSet<object>(ReferenceEqualityComparer.Instance));
+            FindHeld(operators[i], operators, found);
             if (found.Count > 0)
             {
                 found.Sort((a, b) => a.Id.CompareTo(b.Id));
@@ -362,11 +363,21 @@ internal static class ExchangeCensus
         }
     }
 
+    // An operator's exchanges, and for a trampoline those of the operators in it.
+    private static void FindHeld(IOperator op, IReadOnlyList<IOperator> operators, List<IExchange> found)
+    {
+        FindExchanges(op, 0, operators, found, new HashSet<object>(ReferenceEqualityComparer.Instance));
+        foreach (var inner in (op as TrampolineOp)?.Circuit.Operators ?? [])
+        {
+            FindHeld(inner, operators, found);
+        }
+    }
+
     // The exchanges an operator holds: its fields, through wrappers and closures, never into another
     // operator, a stream or a Z-set's rows. Shallow: exchanges sit in an operator's own fields.
     private static void FindExchanges(object o, int depth, IReadOnlyList<IOperator> operators, List<IExchange> found, HashSet<object> seen)
     {
-        if ((o as IExchangePort)?.Exchange is { } c)
+        if ((o as IExchange ?? (o as IExchangePort)?.Exchange) is { } c)
         {
             if (!found.Contains(c))
             {

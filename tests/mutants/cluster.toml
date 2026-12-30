@@ -835,3 +835,52 @@ replace = '''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
 expect  = "killed"
 timeout = 60
+
+# A trampoline's workers meet once per wave and share an object: neither crosses a transport.
+[[mutant]]
+id      = "shared-object-over-a-transport"
+file    = "src/DbspNet.Core/Circuit/CircuitBuilder.cs"
+find    = '''        if (parallel.HasTransport)
+'''
+replace = '''        if (parallel.HasTransport && parallel.Workers < 0)
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.CodecExchangeProgramTests.ATrampolineThatExchanges"
+expect  = "killed"
+timeout = 60
+
+# One thread cannot step all workers when what they send comes back on another.
+[[mutant]]
+id      = "small-steps-over-a-transport"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '''&& _factory is null && Shape.IsWhole'''
+replace = '''&& Shape.IsWhole'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterRandomProgramTests"
+expect  = "killed"
+timeout = 120
+
+# The format of an ASOF join's right side.
+[[mutant]]
+id      = "asof-exchange-without-a-format"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Asof.cs"
+find    = '''ExchangeFormats.Attach(builder, usable, plan.Right.Schema), rightPart'''
+replace = '''usable, rightPart'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.CodecExchangeProgramTests.AProgramOfItsOwnOperators"
+expect  = "killed"
+
+# The census counts a trampoline's exchanges as the trampoline's: those of its branches,
+[[mutant]]
+id      = "census-trampoline-without-its-branches"
+file    = "src/DbspNet.Core/Circuit/ExchangeCensus.cs"
+find    = '''(op as TrampolineOp)?.Circuit.Operators ?? []'''
+replace = '''(op as TrampolineOp)?.Circuit.Operators.Take(0) ?? []'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ExchangeCensusTests"
+expect  = "killed"
+
+# and its driver.
+[[mutant]]
+id      = "census-trampoline-without-its-driver"
+file    = "src/DbspNet.Core/Circuit/ExchangeCensus.cs"
+find    = '''(o as IExchange ?? (o as IExchangePort)?.Exchange)'''
+replace = '''(o as IExchangePort)?.Exchange'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ExchangeCensusTests"
+expect  = "killed"

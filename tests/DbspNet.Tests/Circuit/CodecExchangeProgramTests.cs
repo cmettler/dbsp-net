@@ -344,18 +344,19 @@ public class CodecExchangeProgramTests
 
     /// <summary>
     /// A recursion runs on one worker: what it reads is gathered there, and what reads it is spread again, over exchanges.
-    /// Over the codec it equals the same program over the local exchange, and the serial one.
+    /// An ASOF join has exchanges of its own. Over the codec each equals the same program over
+    /// the local exchange, and the serial one.
     /// </summary>
     [Theory]
-    [InlineData(2)]
-    [InlineData(3)]
-    public void ARecursion_IsWhatLocalExchangeGives(int workers)
+    [InlineData(2, "WITH RECURSIVE r AS (SELECT x, y FROM g UNION ALL SELECT r.x, g.y FROM r JOIN g ON r.y = g.x) SELECT x, COUNT(*) AS n, MAX(y) AS far FROM r GROUP BY x")]
+    [InlineData(3, "WITH RECURSIVE r AS (SELECT x, y FROM g UNION ALL SELECT r.x, g.y FROM r JOIN g ON r.y = g.x) SELECT x, COUNT(*) AS n, MAX(y) AS far FROM r GROUP BY x")]
+    [InlineData(3, "SELECT a.x, a.y, b.y AS prev FROM g AS a ASOF JOIN g AS b ON a.x = b.x AND a.y >= b.y")]
+    public void AProgramOfItsOwnOperators_IsWhatLocalExchangeGives(int workers, string query)
     {
         string[] sql =
         [
             "CREATE TABLE g (x INT NOT NULL, y INT NOT NULL)",
-            "CREATE VIEW v AS WITH RECURSIVE r AS (SELECT x, y FROM g UNION ALL SELECT r.x, g.y FROM r JOIN g ON r.y = g.x) " +
-                "SELECT x, COUNT(*) AS n, MAX(y) AS far FROM r GROUP BY x",
+            "CREATE VIEW v AS " + query,
         ];
         ParallelCompiledProgram Parallel(IExchangeFactory? exchanges)
         {

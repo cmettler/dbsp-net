@@ -9161,3 +9161,12 @@ find    = ''', replicated: broadcastRight)'''
 replace = ''')'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests"
 expect  = "killed"
+
+# The pairs of a grid are placed by their row, which in an indexed trace is the value.
+[[mutant]]
+id      = "reshard-places-a-grid-by-its-key"
+file    = "src/DbspNet.Persistence/ParallelReshard.cs"
+find    = '''or ReshardPlacement.Arrival or ReshardPlacement.OnLine or ReshardPlacement.Linear)'''
+replace = '''or ReshardPlacement.Arrival or ReshardPlacement.Linear)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardSubqueryPairsTests"
+expect  = "killed"

@@ -5,6 +5,7 @@
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Circuit;
 using DbspNet.Core.Collections;
+using DbspNet.Sql.Compiler;
 
 namespace DbspNet.Tests.Circuit;
 
@@ -119,5 +120,30 @@ public class ExchangeCensusTests
         Assert.Equal("0", feeds[1]);
         Assert.Equal(string.Empty, feeds[2]);
         Assert.Equal("1 2", feeds[3]);
+    }
+
+    /// <summary>A trampoline's driver and the exchanges of its branches, also of one in another's branch, are the trampoline's.</summary>
+    [Theory]
+    [InlineData("SELECT CASE WHEN MAX(n) > 1 THEN 1 ELSE 0 END, MAX(n) - 1 FROM t GROUP BY n % 3")]
+    [InlineData("SELECT 0, u.m FROM (WITH RECURSIVE s(c, m) USING TRAMPOLINE (c) AS (SELECT 1, n FROM t " +
+        "BRANCH 1: SELECT CASE WHEN MAX(m) > 1 THEN 1 ELSE 0 END, MAX(m) - 1 FROM s GROUP BY m % 3) SELECT m FROM s) AS u")]
+    public void Graph_CountsTheExchangesOfATrampolineAsItsOwn(string branch)
+    {
+        Assert.True(SqlProgram.TryCompileParallel(
+            [
+                "CREATE TABLE g (n INT NOT NULL)",
+                "CREATE VIEW v AS WITH RECURSIVE t(b, n) USING TRAMPOLINE (b) AS (SELECT 1, n FROM g BRANCH 1: " + branch + ") SELECT DISTINCT n FROM t",
+            ],
+            new HashSet<string>(["v"]), 2, out var p));
+        using (p)
+        {
+            p!.Table("g").Insert(5);
+            p.Step();
+            var lines = new System.Text.StringBuilder();
+            ExchangeCensus.Graph(7, p.Circuit.Replicas[0].Operators, p.Circuit.Exchanges, lines);
+            var graph = lines.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries);
+            Assert.True(p.Circuit.Exchanges.Count >= 3);
+            Assert.Contains("unmapped=0", graph[0], StringComparison.Ordinal);
+        }
     }
 }
