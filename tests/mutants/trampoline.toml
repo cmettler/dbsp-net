@@ -1087,6 +1087,15 @@ replace = 'source.Filters.AsEnumerable().Reverse().Aggregate(source.Plan,'
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.AFilterOverAnother"
 expect  = "killed"
 
+# what the join computes of it,
+[[mutant]]
+id      = "shared-lookup-value-of-the-columns-type"
+file    = "src/DbspNet.Sql/Compiler/SharedLookups.cs"
+find    = 'CorrelatedScalarSubqueryJoinPlan s => s.Schema[^1].Type.WithNullable(true)'
+replace = 'CorrelatedScalarSubqueryJoinPlan => c.Type.WithNullable(true)'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.EveryStep&DisplayName~scalar"
+expect  = "killed"
+
 [[mutant]]
 id      = "shared-lookup-value-of-a-subquery-lost"
 file    = "src/DbspNet.Sql/Compiler/SharedLookups.cs"

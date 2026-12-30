@@ -232,6 +232,30 @@ public class TrampolineSharedLookupsPbtTests
             true, 2, 1
         },
         {
+            // The join computes the value, which is of another type than what is grouped: a DECIMAL of another scale,
+            "scalar-of-another-scale",
+            """
+            WITH TRAMPOLINE w(b, n, x, c) BRANCH(b) AS (
+              SELECT 1 + id % 2, 3, x, CAST(0 AS DOUBLE) FROM t
+              BRANCH 1: SELECT CASE WHEN w.n > 0 THEN 2 ELSE 0 END, w.n - 1, w.x + 1, CAST((SELECT MAX(CAST(v AS DECIMAL(10, 2))) * 1.25 FROM f WHERE f.k = w.x) AS DOUBLE) FROM w
+              BRANCH 2: SELECT CASE WHEN w.n > 0 THEN 1 ELSE 0 END, w.n - 1, w.x, CAST((SELECT MAX(CAST(v AS DECIMAL(10, 2))) * 1.25 FROM f WHERE f.k = w.x) + 1 AS DOUBLE) FROM w WHERE w.c < 9 OR w.n = 3)
+            SELECT * FROM w
+            """,
+            true, 2, 1
+        },
+        {
+            // or whether a condition on it holds.
+            "scalar-that-is-a-condition",
+            """
+            WITH TRAMPOLINE w(b, n, x, y) BRANCH(b) AS (
+              SELECT 1 + id % 2, 3, x, y FROM t
+              BRANCH 1: SELECT CASE WHEN w.n > 0 THEN 2 ELSE 0 END, w.n - 1, w.y, w.x FROM w WHERE (SELECT COUNT(*) + 1 FROM f WHERE f.k = w.x) > 1
+              BRANCH 2: SELECT CASE WHEN w.n > 0 THEN 1 ELSE 0 END, w.n - 1, w.x + 1, w.y FROM w WHERE (SELECT COUNT(*) + 1 FROM f WHERE f.k = w.x) > 1)
+            SELECT * FROM w
+            """,
+            true, 2, 1
+        },
+        {
             // Nobody reads the value, but the table has it still.
             "scalar-that-nobody-reads",
             """

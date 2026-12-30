@@ -418,10 +418,16 @@ internal sealed class SharedLookups
     private static IEnumerable<ResolvedExpression> ColumnsOf(LogicalPlan plan, int from = 0) =>
         plan.Schema.Columns.Select((c, i) => new ResolvedColumn(from + i, c.Type));
 
-    // The table's columns behind the rows', of which there are now some; a scalar subquery gives the one it names.
+    // The table's columns behind the rows', of which there are now some. A scalar subquery gives the one it names, or what the join
+    // computes of it, which may be of another type.
     private static IEnumerable<ResolvedExpression?> Found(Use use, LogicalPlan rows, int[] columns) => use.Table.Schema.Columns.Select((c, i) =>
         Array.IndexOf(use.Node is CorrelatedScalarSubqueryJoinPlan ? NamedBy(use) : columns, i) is >= 0 and var at
-            ? new ResolvedColumn(rows.Schema.Count + at, use.Node is JoinPlan { JoinType: JoinType.Inner } ? c.Type : c.Type.WithNullable(true))
+            ? new ResolvedColumn(rows.Schema.Count + at, use.Node switch
+            {
+                CorrelatedScalarSubqueryJoinPlan s => s.Schema[^1].Type.WithNullable(true),
+                JoinPlan { JoinType: JoinType.Inner } => c.Type,
+                _ => c.Type.WithNullable(true),
+            })
             : null);
 
     // Rows with those of their columns that are read, and what each column is now.
