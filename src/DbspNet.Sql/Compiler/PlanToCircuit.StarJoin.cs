@@ -196,7 +196,7 @@ public static partial class PlanToCircuit
         var projects = false;
         if (IndexFusionMode.Enabled)
         {
-            (factIn, pre, projects) = CompileIndexInputCore(builder, input, ctx, nullKeyIndices: null);
+            (factIn, pre, projects, _) = CompileIndexInputCore(builder, input, ctx, nullKeyIndices: null);
         }
         else
         {
@@ -232,7 +232,7 @@ public static partial class PlanToCircuit
             var right = CompilePlan(builder, join.Right, ctx);
             var validKeyRight = builder.Filter(right, StarNoNullKey(rightIndices));
             var rightIndexed = builder.GroupProject(
-                workers > 1 ? builder.BroadcastExchange(validKeyRight) : validKeyRight,
+                workers > 1 ? builder.BroadcastExchange(ExchangeFormats.Attach(builder, validKeyRight, join.Right.Schema)) : validKeyRight,
                 StarRightKey(codec, rightKeySchema, rightIndices),
                 static row => row);
             IGroupTrace<StructuralRow, StructuralRow, Z64> rightTrace;

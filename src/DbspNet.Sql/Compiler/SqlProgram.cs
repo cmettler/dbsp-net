@@ -86,7 +86,7 @@ public static class SqlProgram
         NullCollation? nullCollation = null,
         SqlDialect dialect = SqlDialect.Default) =>
         TryCompileParallel(
-            statements, outputViews, ExecutionShape.SingleProcess(workers), out compiled, snapshotCodecs, options,
+            statements, outputViews, ExecutionShape.OfWorkers(workers), out compiled, snapshotCodecs, options,
             numericStringCoercion, nullCollation, dialect);
 
     internal static bool TryCompileParallel(
@@ -106,6 +106,12 @@ public static class SqlProgram
                 resolved.Tables, resolved.Views, shape, out compiled, snapshotCodecs, options, resolved.ErrorViewOutput))
         {
             return false;
+        }
+
+        if (shape.Cluster is not null)
+        {
+            compiled!.Circuit.BuildSettings =
+                [.. CompileSettings.Resolve(numericStringCoercion, nullCollation ?? NullCollationMode.DefaultFor(dialect), dialect), .. compiled.Circuit.BuildSettings];
         }
 
         var sql = statements.ToArray();

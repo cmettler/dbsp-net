@@ -86,22 +86,32 @@ public class CorrelatedInSubqueryTests
     }
 
     [Fact]
-    public void Resolver_NonEquiCorrelation_KeysOnTheOuterValues()
+    public void Resolver_NonEquiCorrelation_ComparesTheOuterValuesWithEveryRow()
     {
-        // Inequality correlation (outer.col > inner.col): the subquery is pushed over the distinct outer
-        // values, which lead its columns, and the semi-join keys on the probe and on them, NULL matching
-        // NULL (docs/design-decorrelation.md).
         var plan = Plan(
             [
                 "CREATE TABLE t (id INT NOT NULL, k INT NOT NULL)",
                 "CREATE TABLE u (uid INT NOT NULL, k INT NOT NULL)",
             ],
             "SELECT id FROM t WHERE id IN (SELECT uid FROM u WHERE u.k > t.k)");
+
+        // The value and t.k.
         var semi = Assert.IsType<SemiJoinPlan>(Assert.IsType<ProjectPlan>(plan).Input);
         Assert.Equal(2, semi.EquiKeys.Count);
-        Assert.IsNotType<NullSafeSemiJoinEqui>(semi.EquiKeys[0]); // the probe
-        Assert.IsType<NullSafeSemiJoinEqui>(semi.EquiKeys[1]); // t.k
-        Assert.Equal(2, semi.Subquery.Schema.Count);
+        Assert.Contains("Spread=true", PlanFingerprint.Describe(semi.Subquery), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Resolver_BareCorrelationWithoutEqui_ComparesTheOuterValuesWithEveryRow()
+    {
+        // An outer column in an expression that is no equality links nothing.
+        var plan = Plan(
+            [
+                "CREATE TABLE t (id INT NOT NULL, k INT NOT NULL)",
+                "CREATE TABLE u (uid INT NOT NULL, n INT NOT NULL)",
+            ],
+            "SELECT id FROM t WHERE id IN (SELECT uid FROM u WHERE u.n + t.k > 0)");
+        Assert.Contains("Spread=true", PlanFingerprint.Describe(plan), StringComparison.Ordinal);
     }
 
     [Fact]

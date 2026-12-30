@@ -60,8 +60,10 @@ public static partial class PlanToCircuit
         var keyed = leftIndices.Length > 0;
         Func<StructuralRow, int> leftPart = keyed ? StablePartitionHash.Key(leftIndices, leftKeySchema) : static _ => 0;
         Func<StructuralRow, int> rightPart = keyed ? StablePartitionHash.Key(rightIndices, rightKeySchema) : static _ => 0;
-        var leftIndexed = builder.ExchangeIndex(matchable, leftPart, KeyOf(codec, leftKeySchema, leftIndices));
-        var rightIndexed = builder.ExchangeIndex(usable, rightPart, KeyOf(codec, rightKeySchema, rightIndices));
+        var leftIndexed = builder.ExchangeIndex(
+            ExchangeFormats.Attach(builder, matchable, plan.Left.Schema), leftPart, KeyOf(codec, leftKeySchema, leftIndices));
+        var rightIndexed = builder.ExchangeIndex(
+            ExchangeFormats.Attach(builder, usable, plan.Right.Schema), rightPart, KeyOf(codec, rightKeySchema, rightIndices));
 
         Func<StructuralRow, StructuralRow, StructuralRow, bool>? residual = null;
         if (plan.Residual is { } residualExpression)

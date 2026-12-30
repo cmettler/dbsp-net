@@ -15,7 +15,7 @@ namespace DbspNet.Tests.EndToEnd;
 /// <summary>
 /// A query over two small tables against DuckDB: after every step of random multiset inserts and deletes, every
 /// compile path (the plan as written, typed, structural and spine; the optimized plan; a serial program and a
-/// parallel one on two workers, which optimize) and the batch oracle equal DuckDB's rows. The values are few and
+/// parallel one, which optimize) and the batch oracle equal DuckDB's rows. The values are few and
 /// often NULL, so rows match, miss and pad.
 /// </summary>
 internal static class DuckDbStepOracle
@@ -30,8 +30,10 @@ internal static class DuckDbStepOracle
         Spine,
         Optimized,
         Program,
-        ParallelProgram,
     }
+
+    /// <summary>A parallel program, named in a failure.</summary>
+    internal sealed record OnWorkers(string Name, int Workers, CompileOptions? Options = null);
 
     /// <param name="name">Names the query in a failure.</param>
     /// <param name="sql">The query, over <c>a</c> and <c>b</c>.</param>
@@ -39,10 +41,12 @@ internal static class DuckDbStepOracle
     /// <param name="onWorkers">Whether it runs on several workers too; a recursion does not.</param>
     /// <param name="duckSql">The query as DuckDB is asked it, if in other words.</param>
     /// <param name="dialect">The dialect that it is compiled under.</param>
+    /// <param name="parallel">The parallel programs; one on two workers if null.</param>
     public static void EveryStep_EqualsDuckDb(
-        string name, string sql, int iterations = 30, bool onWorkers = true, string? duckSql = null, SqlDialect dialect = SqlDialect.Default)
+        string name, string sql, int iterations = 30, bool onWorkers = true, string? duckSql = null, SqlDialect dialect = SqlDialect.Default,
+        IReadOnlyList<OnWorkers>? parallel = null)
     {
-        var paths = Enum.GetValues<CompilePath>().Where(p => onWorkers || p != CompilePath.ParallelProgram).ToList();
+        parallel ??= onWorkers ? [new OnWorkers("ParallelProgram", 2)] : [];
         string[] program = [TableA, TableB, "CREATE VIEW v AS " + sql];
         var plan = SqlProgram.Resolve(program, new HashSet<string>(["v"]), dialect: dialect).Views.Single(v => v.ViewName == "v").Query;
 
@@ -52,7 +56,12 @@ internal static class DuckDbStepOracle
         genOp.Array[0, 8].Array[1, 6].Sample(steps =>
         {
             var duck = DuckDbOracle.Open(TableA, TableB);
-            var engines = paths.ToDictionary(p => p, p => Engine.Of(p, plan, program, dialect));
+            var engines = Enum.GetValues<CompilePath>().ToDictionary(p => p.ToString(), p => Engine.Of(p, plan, program, dialect));
+            foreach (var run in parallel)
+            {
+                engines.Add(run.Name, Engine.Of(run, program, dialect));
+            }
+
             try
             {
                 var bags = new Dictionary<string, Dictionary<string, (object?[] Row, long Count)>>
@@ -153,16 +162,18 @@ internal static class DuckDbStepOracle
             _parallel = parallel;
         }
 
+        public static Engine Of(OnWorkers run, string[] program, SqlDialect dialect)
+        {
+            Assert.True(SqlProgram.TryCompileParallel(
+                program, new HashSet<string>(["v"]), run.Workers, out var parallel, options: run.Options, dialect: dialect));
+            return new Engine(null, null, parallel);
+        }
+
         public static Engine Of(CompilePath path, LogicalPlan plan, string[] program, SqlDialect dialect)
         {
-            var outputs = new HashSet<string>(["v"]);
-            switch (path)
+            if (path == CompilePath.Program)
             {
-                case CompilePath.Program:
-                    return new Engine(null, SqlProgram.Compile(program, outputs, dialect: dialect), null);
-                case CompilePath.ParallelProgram:
-                    Assert.True(SqlProgram.TryCompileParallel(program, outputs, 2, out var parallel, dialect: dialect));
-                    return new Engine(null, null, parallel);
+                return new Engine(null, SqlProgram.Compile(program, new HashSet<string>(["v"]), dialect: dialect), null);
             }
 
             return new Engine(path switch

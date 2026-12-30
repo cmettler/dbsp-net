@@ -7,7 +7,8 @@ Three GitHub Actions workflows gate the repository (docs/design-robustness.md, P
 | `ci.yml` (every push to main, every PR) | `build-test (x64, arm64)` | Release build with analyzers as errors, the full test suite (with the sqllogictest PR slice and the cgroup memory tests, below), the Nexmark B/ev gate ([benchmarks-bev-gate.md](benchmarks-bev-gate.md)) |
 | | `ci-scripts` | the tests for `scripts/ci` (the flake reporter, the quarantine list, the mutation runner), including that every checked-in mutant still applies to the source |
 | | `record-flakes` | push to main only: files the failed tests as issues (below) |
-| `nightly.yml` (07:17 UTC, manual, PRs that change it) | `bounded-memory (forced, forced-critical)` | the full suite under forced spilling ([design-bounded-memory.md](design-bounded-memory.md)) |
+| `nightly.yml` (07:17 UTC, manual, PRs that change it) | `bounded-memory (forced, forced-critical, each also -programs)` | the full suite under forced spilling, `ClusterProgramTests` and `CodecExchangeProgramTests` in jobs of their own ([design-bounded-memory.md](design-bounded-memory.md)) |
+| | `exchange-codec` | the full suite with every parallel SQL circuit's exchanges encoding each batch (below) |
 | | `quarantined (x64, arm64)` | the quarantined tests, alone (below) |
 | | `nexmark-bev (x64, arm64)` | the B/ev gate on the newest 10.0.x runtime |
 | | `tpcdi-gold` | TPC-DI SF=3 gold output ([benchmarks-tpcdi-gate.md](benchmarks-tpcdi-gate.md)) |
@@ -22,6 +23,22 @@ Three GitHub Actions workflows gate the repository (docs/design-robustness.md, P
 CI builds and tests in **Release**. A plain local `dotnet test` runs **Debug**, where the JIT keeps
 locals alive to the end of their method. A test about object lifetimes has to pass in both
 configurations: see the GcSurvival case below.
+
+## Exchange codec
+
+In one process an exchange hands over objects, so nothing would show that a batch survives being sent as bytes. With
+`DBSPNET_EXCHANGE_CODEC_STATS` set to a file, the test assembly gives every parallel circuit that the public SQL entry points compile
+a backend that encodes each batch in Send and decodes it in Receive (`tests/DbspNet.Tests/Circuit/CodecExchange.cs`;
+[design-distributed.md](design-distributed.md), D14). Every test's own assertions then judge the result. An
+exchange without a codec fails the build and is named. The nightly `exchange-codec` job runs the default suite this way, and
+fails if no batch was encoded. Before a push that touches the compiler's exchanges or the codec:
+
+```bash
+DBSPNET_EXCHANGE_CODEC_STATS=$PWD/TestResults/codec-stats.txt dotnet test tests/DbspNet.Tests -c Release
+```
+
+The file gets the counts by exchange and kind of bucket. Not covered: typed plans, circuits a test builds by hand, and those it
+compiles with an `ExecutionShape` of its own.
 
 ## Random programs
 
@@ -38,27 +55,30 @@ runs the same engine oracle over six boundary-value families (`edge-text`, `edge
 `edge-decimal`, each in both dialects), at the same counts: every program must end in the batch
 oracle's value or one clean data error, and the oracle range-checks each DATE, TIMESTAMP and
 DECIMAL it produces, so a silently wrapped value fails even when every engine agrees.
+`ClusterRandomProgramTests` runs programs of every family in the groups of a simulated cluster
+([design-distributed.md](design-distributed.md), D14); the seed also picks the worker count, the
+placement and the order in which a worker hears its sources.
 The tests carry `[Trait("Category", "RandomPrograms")]`.
 
 - **PR CI** runs a fixed-seed subset in `build-test`, as part of the full suite: 30 programs per
   family and stream mode, and 30 runner programs per family; for checkpoint chaos, 15 engine
   programs per family and stream mode and 15 runner programs per family; and for the DuckDB
-  reference, 30 programs per family and stream mode. It takes a few seconds.
+  reference, 30 programs per family and stream mode; and 15 per family and stream mode through a simulated cluster. It takes a few seconds.
 - **The nightly `random-programs` job** sets `DBSPNET_RANDOM_PROGRAMS=4000` (per family and stream
   mode, as does the DuckDB reference; the runner test takes a quarter of that, engine checkpoint
-  chaos a quarter, runner checkpoint chaos an eighth) and `DBSPNET_RANDOM_SEED` to the run id. The seed
+  chaos a quarter, the simulated cluster a quarter, runner checkpoint chaos an eighth) and `DBSPNET_RANDOM_SEED` to the run id. The seed
   is the same on x64 and arm64, so a failure on one only is an architecture difference. The step
   summary records the seed. A failure is red, and `record-flakes` files it like any failed test.
   Triage relabels a real divergence `bug`.
-- **Shards.** The job runs as five shards per arch, `random-programs (<arch>, k/5)`, split by theory
+- **Shards.** The job runs as six shards per arch, `random-programs (<arch>, k/6)`, split by theory
   with a test filter: 1, every theory the others don't name (the engine, DuckDB, runner and
   checkpoint-chaos oracles, about 20 minutes on the runners); 2, `DataErrors_*` and
   `WeightArithmetic_*` (about 17); 3, `IngestErrors_AreRejectedCleanly_*` (about 13); 4,
-  `IngestErrors_AreQuarantined_*` and the ingest facts (about 13); 5, the oracle tests (below,
-  `Category=Oracles`). One job of 40 minutes held all
+  `IngestErrors_AreQuarantined_*` and the ingest facts (about 13); 5, `ClusterRandomProgramTests`, which
+  took shard 1 past 25 minutes; 6, the oracle tests (below, `Category=Oracles`). One job of 40 minutes held all
   of it until the data-error gates (#48, #50, #52) and the weight-order gate (#57) took it to about
   63 (issues #53, #54). A new theory runs in shard 1 unless a shard names it; if that takes shard 1
-  past about 25 minutes, give it a shard of its own (the matrix, the `/5` and the filter) rather
+  past about 25 minutes, give it a shard of its own (the matrix, the `/6` and the filter) rather
   than minutes. Each shard uploads `nightly-random-programs-<arch>-shard<k>`, and an aborted shard
   files under `Nightly / nightly (random-programs-<arch>) aborted`, one issue per arch.
 - **A failure message** starts with the failing program's seed, family and stream mode, then a
@@ -95,7 +115,7 @@ depth `n`:
 
 - **PR CI** runs a quarter of each test's iterations (at least two) in `build-test`, as part of the
   full suite, with CsCheck's random seeds, so the samples differ from run to run.
-- **The nightly `random-programs` job's shard 5** runs `Category=Oracles` at twice the full depth
+- **The nightly `random-programs` job's shard 6** runs `Category=Oracles` at twice the full depth
   (`DBSPNET_ORACLE_DEPTH=2`; `n` runs `n` times it).
 - **The weekly mutation run** sets `DBSPNET_ORACLE_DEPTH=1`, so a mutant whose tests are oracle tests
   meets the depth they were written at (below, "Mutation testing").
@@ -290,10 +310,11 @@ after filing the other shards' findings.
 **Shards.** The full run (weekly, or a dispatch without `only`) is a matrix of four jobs
 (`fail-fast: false`): shard *I* of *N* (`run_mutants.py --shard I/N`) runs the mutants whose index in
 the lists is *I* mod *N*. Every shard also runs the canaries and pays for its own clean build and
-pristine test run, so each further shard saves less than the one before. A PR is two shards, an `only`
+pristine test run, so each further shard saves less than the one before. A PR is three shards, an `only`
 dispatch is one. Each shard has the 130-minute step limit (150 for the job). A mutant takes 26–28 s on the
 runners: with three shards the slowest of the full run took 130 minutes on 2026-12-27, and one shard no
-longer held `sql.toml` (264 of its 269 mutants in 130 minutes, on 2026-12-28).
+longer held `sql.toml` (264 of its 269 mutants in 130 minutes, on 2026-12-28). A day later nor did two
+(161 of 168 in the slower one).
 
 **Accepting a survivor.** Only after checking that the path is reachable (example: `IncrementalAggregateOp`
 keeps no cached state for groups of 8 rows or fewer, so a checkpoint mutant survives every test
@@ -423,8 +444,8 @@ A test that keeps flaking and can't be fixed yet can be quarantined. The trait n
 public void SomethingTimingDependent() { ... }
 ```
 
-- **Every gating run excludes it** with `--filter "Flaky!~#"`: `build-test` and both
-  `bounded-memory` suites.
+- **Every gating run excludes it** with `--filter "Flaky!~#"`: `build-test`, the
+  `bounded-memory` jobs and `exchange-codec`.
 - **Each of those jobs prints the quarantined list** first, in its "Quarantined tests" step and in
   the step summary, with each test's issue, file and line (`scripts/ci/quarantine.py`).
 - **The trait must name an issue.** A `Flaky` value that isn't `#NN` fails that step, so a test

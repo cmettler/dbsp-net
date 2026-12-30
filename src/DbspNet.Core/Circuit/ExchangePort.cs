@@ -18,11 +18,41 @@ internal interface IExchange : IDisposable
     ExchangeCensusMatrix? Census { get; }
 }
 
+/// <summary>
+/// Makes a circuit's exchanges, for a backend other than <see cref="LocalExchange{TBatch}"/> (docs/design-distributed.md,
+/// D14(b)). <see cref="ExecutionShape"/> carries what makes it. One serves one circuit, whose exchange ids count from 0, and
+/// which disposes it after its workers have stopped and before its exchanges, or when its build fails.
+/// </summary>
+internal interface IExchangeFactory : IDisposable
+{
+    /// <summary>The exchange at position <paramref name="id"/> of the build. Called once for each, by the first replica this
+    /// process builds; the circuit disposes it.</summary>
+    IExchangeBackend<TBatch> Create<TBatch>(ExecutionShape shape, int id, string label);
+
+    /// <summary>The incarnation of the cluster it reaches (<see cref="IGroupTransport.Incarnation"/>); 0 without one.</summary>
+    long Incarnation => 0;
+
+    /// <summary>The groups of the cluster agree on the plan: messages may come from now on. Only in a cluster.</summary>
+    /// <param name="tick">The first tick the circuit will run.</param>
+    /// <param name="fail">Fails the circuit from any thread (<see cref="ParallelCircuit.Abort"/>).</param>
+    void Start(long tick, Action<Exception> fail)
+    {
+    }
+
+    /// <summary>Every worker finished the tick, and none runs: called by the driver before it reports "done", so that a peer
+    /// cannot have sent anything of the next tick. A port cannot count ticks for itself: an operator may leave its exchange out of one.</summary>
+    void EndTick()
+    {
+    }
+}
+
 /// <summary>One exchange, as a backend implements it: it opens a port for each worker this process hosts.</summary>
 internal interface IExchangeBackend<TBatch> : IExchange
 {
     /// <summary>The port of <paramref name="worker"/>. <paramref name="abort"/> releases it when a peer fails.</summary>
-    ExchangePort<TBatch> OpenPort(WorkerIdentity worker, CancellationToken abort);
+    /// <param name="codec">The port's codec, to be asked for once the circuit is built; null in a circuit without a
+    /// transport.</param>
+    ExchangePort<TBatch> OpenPort(WorkerIdentity worker, CodecSource<TBatch>? codec, CancellationToken abort);
 }
 
 /// <summary>What a port says of itself whatever its batches are (the census, the stream-release scan, tests).</summary>
@@ -45,11 +75,13 @@ internal interface IExchangePort
 /// <remarks>
 /// <para><b>Ownership.</b> After <see cref="Send"/> the sender neither reads nor changes the batch: it belongs to the
 /// one worker it was sent to, and the exchange drops its own reference when it delivers it. A batch given to
-/// <see cref="Broadcast"/>, and all metadata, is shared by its receivers, who must not change it. Files a spilled batch
+/// <see cref="Broadcast"/> or <see cref="Multicast"/>, and all metadata, is shared by its receivers, who must not change it. Files a spilled batch
 /// holds travel with the object; a backend that crosses processes writes the rows into the receiver's own spill.</para>
+/// <para><b>Batches stay whole.</b> One <see cref="Send"/> is one <see cref="Receive"/>, and a batch arrives as the kind of
+/// bucket it was: operators keep one batch per source, and read a bucket by its type.</para>
 /// <para><b>Order.</b> Batches from one source arrive in the order they were sent. Between sources there is no order.</para>
-/// <para><b>Progress</b> (D5). Every worker sends before it receives, so <see cref="Send"/>, <see cref="Broadcast"/> and
-/// <see cref="Complete"/> must not wait for a peer to receive, unless the backend itself keeps receiving meanwhile.</para>
+/// <para><b>Progress</b> (D5). Every worker sends before it receives, so <see cref="Send"/>, <see cref="Multicast"/>,
+/// <see cref="Broadcast"/> and <see cref="Complete"/> must not wait for a peer to receive, unless the backend itself keeps receiving meanwhile.</para>
 /// <para><b>Failure.</b> A source that fails never completes. The abort releases its peers, whose wait throws
 /// <see cref="OperationCanceledException"/>. What they had received is lost with the tick, which is never retried.</para>
 /// <para><b>Misuse throws:</b> sending after completing, receiving before it, or a tick that sends to a worker which did not
@@ -70,6 +102,10 @@ internal abstract class ExchangePort<TBatch>(IExchange exchange, WorkerIdentity 
     /// <summary>Send <paramref name="batch"/>, of <paramref name="rows"/> rows, to worker <paramref name="destination"/>.
     /// An empty batch need not be sent.</summary>
     internal abstract void Send(int destination, TBatch batch, long rows);
+
+    /// <summary>Send one batch to each of several workers. They share it: a backend that crosses processes can send it once
+    /// to each process.</summary>
+    internal abstract void Multicast(ReadOnlySpan<int> destinations, TBatch batch, long rows);
 
     /// <summary>Send one batch to every worker, this one included. They share it.</summary>
     internal abstract void Broadcast(TBatch batch, long rows);

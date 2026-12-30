@@ -127,7 +127,7 @@ public class CorrelatedSubqueryDomainTests
     }
 
     /// <summary>Nor are tables that no equality links to the outer row, or to each other: a join without a key has the outer
-    /// row's values on one side, so all pairs of two tables are nobody's state. Those that
+    /// row's values on one side (<see cref="JoinPlan.Spread"/>), so all pairs of two tables are nobody's state. Those that
     /// an equality links are joined on it.</summary>
     [Theory]
     [InlineData("b, b AS c WHERE b.v < a.v AND c.v > a.v", 2, 0)]
@@ -147,8 +147,9 @@ public class CorrelatedSubqueryDomainTests
     {
         // The last join puts the subquery's results beside the outer rows, on the values.
         var joins = Joins($"SELECT (SELECT SUM(b.v) FROM {from}) AS n FROM a");
-        Assert.Equal((spread, keyed), (joins.Count(j => j.EquiKeys.Count == 0), joins.Count(j => j.EquiKeys.Count > 0)));
-        Assert.Equal(unconditional, joins.Count(j => j.EquiKeys.Count == 0 && j.Residual is null));
+        Assert.All(joins, j => Assert.Equal(j.EquiKeys.Count == 0, j.Spread));
+        Assert.Equal((spread, keyed), (joins.Count(j => j.Spread), joins.Count(j => j.EquiKeys.Count > 0)));
+        Assert.Equal(unconditional, joins.Count(j => j.Spread && j.Residual is null));
     }
 
     /// <summary>A condition on a query further out is evaluated where the rows are joined to the values of the query between, which
@@ -160,7 +161,7 @@ public class CorrelatedSubqueryDomainTests
     public void AConditionOnAQueryFurtherOut_AddsNoJoinWithItsValues(string where) =>
         Assert.DoesNotContain(
             Joins($"SELECT g, v FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.g = a.g AND EXISTS (SELECT 1 FROM b AS c WHERE {where}))"),
-            j => j.EquiKeys.Count == 0);
+            j => j.Spread);
 
     /// <summary>Several subqueries of a clause share the outer rows: each adds what the one before it added.</summary>
     [Fact]
@@ -378,7 +379,7 @@ public class CorrelatedSubqueryDomainTests
     [InlineData("b, b AS c WHERE b.g = c.g AND b.v < a.v")]
     [InlineData("b, b AS c WHERE b.v < a.v AND b.g = c.g AND c.v > a.v")]
     public void TablesAnEqualityLinks_AreJoinedOnItFirst(string from) =>
-        Assert.Empty(Joins($"SELECT (SELECT SUM(b.v) FROM {from}) AS n FROM a")[0].EquiKeys);
+        Assert.True(Joins($"SELECT (SELECT SUM(b.v) FROM {from}) AS n FROM a")[0].Spread);
 
     /// <summary>Of two tables that only the outer row links, each keeps its own conditions, also the one that is joined second.</summary>
     [Theory]
@@ -527,5 +528,22 @@ public class CorrelatedSubqueryDomainTests
                 TestDirectory.Delete(directory);
             }
         }
+    }
+
+    /// <summary>What joins the outer values, or what was joined to them, to every row there is, has its pairs spread over
+    /// the workers. An outer join has not: a row without a partner would be filled up on every worker that keeps it.</summary>
+    [Theory]
+    [InlineData("(SELECT v FROM b WHERE b.v < a.v) AS x CROSS JOIN b AS c", 2)]
+    [InlineData("b AS c CROSS JOIN (SELECT v FROM b WHERE b.v < a.v) AS x", 2)]
+    [InlineData("(SELECT v FROM b WHERE b.v < a.v) AS x LEFT JOIN b AS c ON c.v > x.v", 1)]
+    [InlineData("b AS c RIGHT JOIN (SELECT v FROM b WHERE b.v < a.v) AS x ON c.v > x.v", 1)]
+    [InlineData("(SELECT v FROM b WHERE b.v < a.v) AS x JOIN b AS c ON c.v = x.v", 1)]
+    [InlineData("(SELECT v FROM b WHERE b.g = a.g) AS x JOIN b AS c ON c.v = x.v", 0)]
+    [InlineData("b WHERE b.g = a.g AND b.v < a.v", 0)]
+    public void JoinsWithoutAKeyBesideTheOuterValues_AreSpread(string from, int spread)
+    {
+        var program = SqlProgram.Resolve(
+            [.. Tables, $"CREATE VIEW o AS SELECT a.g, (SELECT COUNT(*) FROM {from}) AS n FROM a"], new HashSet<string>(["o"], StringComparer.Ordinal));
+        Assert.Equal(spread, PlanFingerprint.Describe(program.Views[0].Query).Split("Spread=true").Length - 1);
     }
 }

@@ -122,7 +122,7 @@ public static partial class PlanToCircuit
             return rows;
         }
 
-        var settled = builder.Exchange(rows, WholeRowPartition(schema));
+        var settled = builder.Exchange(ExchangeFormats.Attach(builder, rows, schema), WholeRowPartition(schema));
         AttachDeltaFormat(settled, schema);
         ctx.SetPartition(settled, new PartitionInfo(ShardDisjoint: true, PartitionKey: null));
         ctx.WholeRowStreams[settled] = schema;

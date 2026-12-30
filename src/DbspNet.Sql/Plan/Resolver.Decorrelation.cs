@@ -223,7 +223,8 @@ public sealed partial class Resolver
     /// Where the values are read, the subquery's rows are joined to the domain on the equalities there are between the
     /// two. So its state is that of the rows that have a partner in the domain, and a change of the outer rows touches
     /// only the subquery's rows of the values that come or go. Without an equality every combination is compared with every
-    /// row (<c>b.v &lt; a.v</c>): then a change of either side is compared with all of the other.
+    /// row (<c>b.v &lt; a.v</c>), the pairs spread over the workers (<see cref="JoinPlan.Spread"/>): then a change of
+    /// either side is compared with all of the other.
     /// <para>A CTE of the subquery is computed once, for every combination, however often it is read; so is a recursion or a
     /// trampoline, whose rows carry the combination round the loop with them. The rows of each go their own way: what a
     /// query of the loop groups, counts or compares, it does for each combination by itself.</para>
@@ -475,7 +476,7 @@ public sealed partial class Resolver
                 new JoinPlan(
                     left.Plan, right.Plan, JoinType.Inner, [],
                     Between(left, right) is { Count: > 0 } on ? ExpressionRewriter.AndAll(on) : null,
-                    left.Plan.Schema.Concat(right.Plan.Schema)),
+                    left.Plan.Schema.Concat(right.Plan.Schema), Spread: true),
                 [.. left.Columns, .. right.Columns]);
 
             // The conjuncts the two can evaluate together and neither could by itself.
@@ -567,7 +568,8 @@ public sealed partial class Resolver
                     [.. j.EquiKeys.Select(e => e with { LeftIndex = e.LeftIndex + w })],
                     j.Residual is null ? null : Shift(j.Residual),
                     Widen(j.Schema),
-                    j.AllowNullKeys);
+                    j.AllowNullKeys,
+                    Spread: j.JoinType == JoinType.Inner && j.EquiKeys.Count == 0);
             }
 
             // The right side does: [left, domain, right], and the domain is moved to the front.
@@ -584,7 +586,8 @@ public sealed partial class Resolver
                     [.. j.EquiKeys.Select(e => e with { RightIndex = e.RightIndex + w })],
                     residual,
                     Spliced(j.Schema, leftCount, Schema),
-                    j.AllowNullKeys);
+                    j.AllowNullKeys,
+                    Spread: j.JoinType == JoinType.Inner && j.EquiKeys.Count == 0);
                 return ProjectColumns(
                     joined,
                     [

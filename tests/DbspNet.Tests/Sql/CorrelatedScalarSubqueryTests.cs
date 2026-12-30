@@ -156,6 +156,21 @@ public class CorrelatedScalarSubqueryTests
         Assert.Equal(1, WeightOf(q.Current, 3, null, 0L));
     }
 
+    [Fact]
+    public void Resolver_NonEquiCorrelation_ComparesTheOuterValuesWithEveryRow()
+    {
+        var plan = Plan(
+            [
+                "CREATE TABLE orders (cust INT NOT NULL, region INT NOT NULL, amt INT NOT NULL)",
+                "CREATE TABLE vips (vid INT NOT NULL, region INT NOT NULL, amt INT NOT NULL)",
+            ],
+            "SELECT cust FROM orders WHERE amt > (SELECT MAX(amt) FROM vips WHERE vips.region > orders.region)");
+
+        var filter = Assert.IsType<FilterPlan>(Assert.IsType<ProjectPlan>(plan).Input);
+        var join = Assert.IsType<CorrelatedScalarSubqueryJoinPlan>(filter.Input);
+        Assert.Contains("Spread=true", PlanFingerprint.Describe(join.Subquery), StringComparison.Ordinal);
+    }
+
     // ---------- End-to-end ----------
 
     [Fact]

@@ -46,7 +46,7 @@ internal sealed class LocalExchange<TBatch> : IExchangeBackend<TBatch>
 
     public ExchangeCensusMatrix? Census { get; }
 
-    public ExchangePort<TBatch> OpenPort(WorkerIdentity worker, CancellationToken abort) => new Port(this, worker, abort);
+    public ExchangePort<TBatch> OpenPort(WorkerIdentity worker, CodecSource<TBatch>? codec, CancellationToken abort) => new Port(this, worker, abort);
 
     public void Dispose()
     {
@@ -99,6 +99,14 @@ internal sealed class LocalExchange<TBatch> : IExchangeBackend<TBatch>
             }
 
             exchange._rows[me, destination] += rows;
+        }
+
+        internal override void Multicast(ReadOnlySpan<int> destinations, TBatch batch, long rows)
+        {
+            foreach (var j in destinations)
+            {
+                Send(j, batch, rows);
+            }
         }
 
         internal override void Broadcast(TBatch batch, long rows)

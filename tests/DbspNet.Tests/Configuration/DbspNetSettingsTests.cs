@@ -59,6 +59,14 @@ public partial class DbspNetSettingsTests
     }
 
     [Fact]
+    public void TheNightlyExchangeCodecEnvironment_Parses()
+    {
+        // .github/workflows/nightly.yml, exchange-codec.
+        Assert.Equal("/tmp/codec-stats.txt", Parse(("DBSPNET_EXCHANGE_CODEC_STATS", "/tmp/codec-stats.txt")).ExchangeCodecStats);
+        Assert.Null(new DbspNetSettings().ExchangeCodecStats); // unset: exchanges hand over objects
+    }
+
+    [Fact]
     public void TheNightlyRandomProgramsEnvironment_Parses()
     {
         // .github/workflows/nightly.yml, random-programs: the seed is the run id (an int64).
@@ -130,6 +138,7 @@ public partial class DbspNetSettingsTests
             ("DBSPNET_OUTPUT_MODE", "Truncate"),
             ("DBSPNET_BROADCAST_MAX_ROWS", "off"),
             ("DBSPNET_BROADCAST_VIEWS", " dim_a , dim_b,,dim_a "),
+            ("DBSPNET_SUBQUERY_PAIRS", "gather"),
             ("DBSPNET_INPUT_ORDER", "spec"),
             ("DBSPNET_CLOCK_RESOLUTION_USECS", "1000"),
             ("DBSPNET_INGEST_VALIDATE", "true"));
@@ -138,6 +147,9 @@ public partial class DbspNetSettingsTests
         Assert.True(s.OutputTruncate);
         Assert.Equal(0, s.BroadcastMaxRows);
         Assert.Equal(["dim_a", "dim_b"], s.BroadcastViews);
+        Assert.True(s.GatherSubqueryPairs);
+        Assert.False(Parse(("DBSPNET_SUBQUERY_PAIRS", "spread")).GatherSubqueryPairs);
+        Assert.False(new DbspNetSettings().GatherSubqueryPairs);
         Assert.False(s.InputsBySize);
         Assert.Equal(1000, s.ClockResolutionMicros);
         Assert.True(s.IngestValidate);

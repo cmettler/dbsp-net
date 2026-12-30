@@ -137,20 +137,35 @@ public static partial class PlanToCircuit
         var codec = ctx.Codec;
 
         // A row with a NULL in its key is kept like any other. It finds nothing: the table's rows with one are dropped.
-        var (rows, beforeRows, projects) = CompileIndexInputCore(builder, plan.Rows, ctx, nullKeyIndices: null);
+        var (rows, beforeRows, projects, _) = CompileIndexInputCore(builder, plan.Rows, ctx, nullKeyIndices: null);
         var keyOfRow = KeyOf(codec, plan.RowKey, plan.Probes);
-        var rowsIndexed = Index(rows, beforeRows, keyOfRow, plan.RowKey);
+        var rowsIndexed = Index(rows, beforeRows, keyOfRow, plan.RowKey, plan.Rows.Schema);
 
-        var (table, beforeTable, _) = CompileIndexInputCore(builder, plan.Table, ctx, nullKeyIndices: null);
+        var (table, beforeTable, _, _) = CompileIndexInputCore(builder, plan.Table, ctx, nullKeyIndices: null);
+        if (isCopied)
+        {
+            // What is sent is the table's rows, so each is filtered and projected once, not on every worker.
+            if (beforeTable is { } step)
+            {
+                table = builder.MapFilterRows<StructuralRow, StructuralRow, Z64>(
+                    table, row => step(row) is { } mapped ? (true, mapped) : (false, null!));
+                AttachDeltaFormat(table, plan.Table.Schema);
+                beforeTable = null;
+            }
+
+            table = builder.BroadcastExchange(ExchangeFormats.Attach(builder, table, plan.Table.Schema));
+        }
+
         var (keys, nullSafe) = (plan.Keys, plan.NullSafe);
         var dropsNull = keys.Where((k, i) => !nullSafe[i] && plan.Table.Schema[k].Type.Nullable).Any();
         var tableIndexed = Index(
-            isCopied ? builder.BroadcastExchange(table) : table,
+            table,
             !dropsNull ? beforeTable
             : beforeTable is null ? row => HasNoNullKey(row, keys, nullSafe) ? row : null
             : row => beforeTable(row) is { } mapped && HasNoNullKey(mapped, keys, nullSafe) ? mapped : null,
             KeyOf(codec, plan.TableKey, keys),
-            plan.TableKey);
+            plan.TableKey,
+            plan.Table.Schema);
 
         var rowsFormat = TraceBlocksMode.Join ? TraceBlockFormats.Create(plan.RowKey, plan.Rows.Schema) : null;
         var tableFormat = TraceBlocksMode.Join ? TraceBlockFormats.Create(plan.TableKey, plan.Table.Schema) : null;
@@ -183,12 +198,13 @@ public static partial class PlanToCircuit
         return new CompiledLookup(op, found, place is null || LeftWhereItCame(projects ? default : ctx.GetPartition(rows), place).IsSettled);
 
         Stream<IndexedZSet<StructuralRow, StructuralRow, Z64>> Index(
-            Stream<ZSet<StructuralRow, Z64>> input, Func<StructuralRow, StructuralRow?>? before, Func<StructuralRow, StructuralRow> keyOf, Schema key)
+            Stream<ZSet<StructuralRow, Z64>> input, Func<StructuralRow, StructuralRow?>? before, Func<StructuralRow, StructuralRow> keyOf, Schema key,
+            Schema schema)
         {
             if (isExchanged)
             {
                 var place = StablePartitionHash.WholeRow(key);
-                return ExchangeIndexFused(builder, input, before, row => place(keyOf(row)), keyOf);
+                return ExchangeIndexFused(builder, input, before, row => place(keyOf(row)), keyOf, schema);
             }
 
             return before is null

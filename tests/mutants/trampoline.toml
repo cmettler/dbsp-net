@@ -949,7 +949,7 @@ expect  = "killed"
 id      = "left-join-exchange-null-safe-ignored"
 file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
 find    = '''
-            (right, rightPre, _) = CompileIndexInputCore(builder, plan.Right, ctx, plan.AllowNullKeys ? null : rightIndices);
+            (right, rightPre, _, _) = CompileIndexInputCore(builder, plan.Right, ctx, plan.AllowNullKeys ? null : rightIndices);
         }
         else
         {
@@ -958,7 +958,7 @@ find    = '''
 
         // A hashed join'''
 replace = '''
-            (right, rightPre, _) = CompileIndexInputCore(builder, plan.Right, ctx, rightIndices);
+            (right, rightPre, _, _) = CompileIndexInputCore(builder, plan.Right, ctx, rightIndices);
         }
         else
         {

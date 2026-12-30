@@ -145,18 +145,33 @@ reflect that shape, not a backlog.
   negation.
 
 - Correlated subqueries that read the outer row anywhere else — **implemented**
-  (2026-12-18, CTEs, recursions, both sides of every join and `LATERAL` 2026-12-23;
-  `docs/design-decorrelation.md`): in any comparison or expression of the WHERE, the
-  select list, an aggregate's arguments, GROUP BY, HAVING, the ON of a join, a derived
-  table, a branch of a set operation, an UNNEST, the left of an IN, a CTE, the body of a
-  recursion, under a LIMIT or a window function, and in a subquery of its own, which may
-  read any query around it. It is evaluated for the values the outer rows have: their
-  distinct combinations, the *domain*, are joined to the subquery's rows where it reads
-  them, and the result is joined back to the outer rows on them, NULL to NULL (Neumann and
-  Kemper, "Unnesting Arbitrary Queries").
-    - An equality between an expression of the subquery's rows and one with an outer column
-      keys the join with the domain. Without one (`outer.col > inner.col` alone) every
-      combination of the outer values and the subquery's rows is computed and held.
+  (2026-12-27, #115 step 3; `Resolver.Decorrelation.cs`, `docs/design-decorrelation.md`): in a comparison or an
+  expression of the WHERE beside an equality, the select list, an aggregate's
+  argument, GROUP BY, HAVING, the ON of a join and either side of it, a derived table, a branch of a set
+  operation, an UNNEST, the left of an IN, a CTE, the body of a recursion or a trampoline, a
+  `LATERAL`, under a LIMIT or a window function, and a subquery of its own, which may read
+  any query around it; also a subquery with DISTINCT, GROUP BY or an aggregate
+  above the correlation, and a scalar one without an aggregate. It is evaluated
+  for the values the outer rows have: their distinct combinations, the *domain*,
+  are joined to the subquery's rows where it reads them, and the result is joined
+  back to the outer rows on them, NULL to NULL (Neumann and Kemper, "Unnesting
+  Arbitrary Queries").
+    - The join with the domain is on the equalities between an expression of the
+      subquery's rows and one with an outer column. The subquery's state is that of the rows it
+      joins, so a change of the outer rows touches only the rows of the values that come or go.
+      Of tables without an equality between them (`FROM b, c WHERE b.g = a.g AND c.g = a.g`)
+      the domain is joined to one that has an equality with it, and the others to the result.
+    - Without an equality (`b.v < a.v`; #115 step 4, 2026-12-28) every value is compared with every
+      row the subquery reads: the work and the pairs that pass are those of a join by hand on
+      `b.v < a.v`, and a change of either side is compared with all of the other. The
+      join has both sides as its state, not the pairs. On several workers the pairs are
+      spread over all of them (`docs/design-structural-parallel.md` §9.7). Several tables that no
+      equality links to each other either (`FROM b, c WHERE b.v < a.v AND c.v > a.v`) are joined to
+      the values one after the other. All but the last of these joins are state: the
+      pairs of values and rows of `b` that pass `b.v < a.v` are held, but never the pairs of `b` and `c`.
+    - A conjunct of the subquery that may raise an error, which includes arithmetic and most functions,
+      is evaluated for the rows of a value that the conjuncts in front of it leave. So the join with
+      the domain holds the rows it drops, too.
     - The outer rows are read twice, for the join and for their values. A plan with
       state is computed once for both (a CTE named `$outer`); filters and
       projections over a table are done twice.
@@ -165,6 +180,9 @@ reflect that shape, not a backlog.
     - Only values that an outer row has are asked for: a scalar with a GROUP
       BY of a column that is not equated, or without an aggregate, fails the step when one of
       them has two rows, not when another has.
+    - An aggregate without GROUP BY has a row over no rows too. As the scalar of
+      an outer row it is added at the join, elsewhere (in an IN, an EXISTS or a derived table)
+      as the domain less the values that have a group, an `EXCEPT` that takes no state of its own.
   Still refused, by name:
     - **[P3]** An aggregate whose arguments read only columns of an
       enclosing query (`SELECT (SELECT SUM(a.x) FROM b) FROM a`): SQL makes
@@ -1317,7 +1335,7 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
   <c>PlanToCircuit.Compile</c> — callers opt in with
   <c>Compile(Optimize(plan))</c>.
 - **[P1]** Subquery decorrelation — **done** in the resolver (Query constructs,
-  correlated subqueries), but for a correlation without an equality.
+  correlated subqueries).
 - **[P2]** Common subexpression elimination — **intra-view done**
   (`Optimizer/PlanCse.cs`, hash-consing to a DAG + per-reference compile
   memo on both compile paths; Calcite's `CommonRelSubExprRegisterRule`).
