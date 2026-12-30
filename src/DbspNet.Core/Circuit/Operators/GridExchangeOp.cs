@@ -16,7 +16,7 @@ namespace DbspNet.Core.Circuit.Operators;
 /// block-backed delta (in-step spilling, docs/design-bounded-memory.md §5.27) is written once for each worker: a trace may
 /// take over the runs it is given.
 /// </remarks>
-internal sealed class GridExchangeOp<TRow, TWeight> : IOperator
+internal sealed class GridExchangeOp<TRow, TWeight> : ExchangingOperator<IReadOnlyList<KeyValuePair<TRow, TWeight>>>
     where TRow : notnull
     where TWeight : struct, IZRing<TWeight>
 {
@@ -34,6 +34,7 @@ internal sealed class GridExchangeOp<TRow, TWeight> : IOperator
         Func<TRow, int> hash,
         WorkerLines lines,
         ExchangePort<IReadOnlyList<KeyValuePair<TRow, TWeight>>> port)
+        : base(port)
     {
         _input = input;
         _output = output;
@@ -45,8 +46,15 @@ internal sealed class GridExchangeOp<TRow, TWeight> : IOperator
         _slot = port.Worker.LocalIndex;
     }
 
-    public void Step()
+    protected override bool HasPhases => false;
+
+    public override void Send()
     {
+        if (SendsNothing(_input.Current.IsEmpty))
+        {
+            return;
+        }
+
         var profile = StepProfiler.Active;
         var t0 = profile ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
 
@@ -56,18 +64,19 @@ internal sealed class GridExchangeOp<TRow, TWeight> : IOperator
         {
             var t1 = System.Diagnostics.Stopwatch.GetTimestamp();
             StepProfiler.RecordSplit(_slot, t1 - t0, rows);
-            t0 = t1;
         }
+    }
 
-        _port.Await();
-
-        if (profile)
+    public override void Receive()
+    {
+        if (ReceivesNothing())
         {
-            var t2 = System.Diagnostics.Stopwatch.GetTimestamp();
-            StepProfiler.RecordWait(_slot, t2 - t0);
-            t0 = t2;
+            _output.SetCurrent(ZSet<TRow, TWeight>.Empty);
+            return;
         }
 
+        var profile = StepProfiler.Active;
+        var t0 = profile ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
         var column = _port.ReceiveAll();
         var gatherRows = _port.ReceivedRows;
         _output.SetCurrent(Gather(column, gatherRows));
