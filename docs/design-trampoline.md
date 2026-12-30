@@ -169,7 +169,7 @@ step ends, by coming to its end or to its limit, the weights are summed over all
 what is not zero is an error of a row that is there, and fails the step as anywhere else (docs/design-data-errors.md). State
 needs no repair, as what gave nothing gives nothing when it is taken back.
 
-They are held in filters and projections, and in the residual of a join. Any other operator that computes something from a row, a
+They are held in filters and projections, and in the residual of a join (for the spine traces in the filter behind it). Any other operator that computes something from a row, a
 group's key or argument, a sort key, the list of an `UNNEST`, has a filter before it that computes it first, so that no row comes
 to it that raises (`PlanToCircuit.EvaluatedBefore`); there is none if the expression cannot raise. Not held is what is no
 expression of one row: a sum that overflows for a group that is there for a round only, and an error in a loop inside a branch.
@@ -361,6 +361,9 @@ An idle step (no import changed) costs one test per import, no tick.
 The inner circuit is built with the outer circuit's `ParallelBuildContext`, so its joins and aggregates exchange rows by
 their keys like any others. **The dispatcher is the exchange**: a row in flight travels to the worker that holds the key
 its next branch looks up. This is what the nested circuit does not have: the loop of a `WITH RECURSIVE` runs on one worker.
+A subquery without an equality has no such key: its pairs are spread over a grid of the workers as outside a trampoline
+(docs/design-structural-parallel.md §9.7), also where branches look together. Behind what tells the branches apart again its
+pairs count as being nowhere in particular, so a `GROUP BY` of them exchanges.
 
 **Agreement.** Every worker runs the same ticks in step. What comes next, one sequential program says for all of them
 (`TrampolineDriver.Control`): the least stage in flight at any worker, and those who have rows of it feed them. The worker
@@ -502,7 +505,8 @@ Principles, each a decision the plan can carry:
 A checkpoint is taken between outer steps, when nothing is in flight. So the state of a trampoline is the state of its
 inner operators and nothing else: `TrampolineOp` saves each inner operator under a name of its own (`inner{i}.`), through
 the same codecs and run chains; unchanged runs are not written again. The fingerprint of its operators covers the inner ones, the mode,
-imports and variables, by names of types that do not say which build they are of (`StableTypeName`), as the outer circuit's does. That of the plan (`PlanFingerprint`, docs/persistence.md) covers the whole program, a trampoline's branches,
+imports and variables, by names of types that do not say which build they are of (`StableTypeName`), and how the pairs of a subquery
+without an equality are placed (`IFingerprintPlacement`), as the outer circuit's does. That of the plan (`PlanFingerprint`, docs/persistence.md) covers the whole program, a trampoline's branches,
 loops and limits included: one that changed, be it by a constant, does not restore, for what its operators hold is of rows that the
 new one would never have sent. Only the aliases of tables and the names of CTEs do not count. A checkpoint of `n` workers restores on `m`:
 the inner operators re-shard like outer ones, each asked for the order and the store of its own files

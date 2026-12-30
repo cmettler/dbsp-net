@@ -331,6 +331,11 @@ internal sealed class TrampolineOp : IMeetingOperator, ISnapshotable, ISnapshotO
             var op = _circuit.Operators[i];
             var type = op is IFingerprintIdentity identity ? identity.FingerprintType : op.GetType();
             sb.Append(CultureInfo.InvariantCulture, $";{i}:").Append(StableTypeName.Of(type));
+            if (op is IFingerprintPlacement placed)
+            {
+                sb.Append('@').Append(placed.FingerprintPlacement);
+            }
+
             if (op is ISnapshotable inner)
             {
                 sb.Append('{').Append(inner.SchemaFingerprint).Append('}');

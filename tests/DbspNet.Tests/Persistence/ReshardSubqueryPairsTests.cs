@@ -49,6 +49,12 @@ public class ReshardSubqueryPairsTests
         ["nulls"] = "SELECT z.v, COUNT(*) AS c, SUM(z.n) AS n FROM (SELECT w.v, (SELECT COUNT(*) FROM e WHERE w.v IS NULL OR e.v < w.v) AS n "
             + "FROM (SELECT NULLIF(v, 12) AS v FROM o) w) z GROUP BY z.v",
         ["two_levels"] = "SELECT o.k, o.v FROM o WHERE EXISTS (SELECT 1 FROM e WHERE e.v < o.v AND NOT EXISTS (SELECT 1 FROM e AS f WHERE f.v > e.v AND f.v < o.v))",
+        ["in_a_trampoline"] = "WITH TRAMPOLINE t(b, k, v, n) BRANCH(b) AS (SELECT 1 + k % 2, k, v, CAST(0 AS BIGINT) FROM o "
+            + "BRANCH 1: SELECT 2, t.k, t.v - 3, t.n + (SELECT COUNT(*) FROM e WHERE e.v < t.v) FROM t "
+            + "BRANCH 2: SELECT 0, t.k, t.v, t.n + (SELECT COUNT(*) FROM e WHERE e.v < t.v) FROM t) SELECT k, v, n FROM t",
+        ["exists_in_a_trampoline"] = "WITH TRAMPOLINE t(b, k, v, n) BRANCH(b) AS (SELECT 1 + k % 2, k, v, CAST(0 AS BIGINT) FROM o "
+            + "BRANCH 1: SELECT 2, t.k, t.v - 3, t.n + 1 FROM t WHERE EXISTS (SELECT 1 FROM e WHERE e.v < t.v) "
+            + "BRANCH 2: SELECT 0, t.k, t.v, t.n FROM t WHERE NOT EXISTS (SELECT 1 FROM e WHERE e.v > t.v + 8)) SELECT k, v, n FROM t",
     };
 
     private static readonly HashSet<string> Views = new(["v"], StringComparer.Ordinal);
@@ -313,6 +319,70 @@ public class ReshardSubqueryPairsTests
         var ex = await Assert.ThrowsAsync<InvalidDataException>(async () => await ParallelReshard.RewriteAsync(fs, restored));
         Assert.Contains(error, ex.Message, StringComparison.Ordinal);
         Assert.Equal(pointer, await fs.ReadAllBytesAsync("current.txt"));
+    }
+
+    /// <summary>
+    /// With other options, or other row counts, the same query compiles to the same operators, but they keep the rows on other
+    /// workers. The rows a snapshot holds would then miss those to come, so it is refused, by a restore as by a re-shard.
+    /// </summary>
+    [Theory]
+    [InlineData("count", 4)]
+    [InlineData("count", 3)]
+    [InlineData("not_exists", 4)]
+    [InlineData("not_exists", 3)]
+    [InlineData("every_pair", 4)]
+    [InlineData("every_pair", 3)]
+    [InlineData("in_a_trampoline", 4)]
+    [InlineData("in_a_trampoline", 3)]
+    [InlineData("exists_in_a_trampoline", 4)]
+    [InlineData("exists_in_a_trampoline", 3)]
+    public async Task ASnapshotOfAProgramWithOtherOptions_IsRefused(string query, int to)
+    {
+        const int From = 4;
+
+        // How many rows a trampoline has in flight or reads is not known in it, so neither side is small there.
+        var inATrampoline = query.EndsWith("in_a_trampoline", StringComparison.Ordinal);
+        var placements = inATrampoline ? [Grid, Gathered] : Placements;
+        foreach (var written in placements)
+        {
+            var fs = new InMemoryTableFileSystem();
+            string expected;
+            using (var producer = Compile(Queries[query], written, From))
+            {
+                Push(producer, Feed(0));
+                await ParallelSnapshot.WriteAsync(producer.Circuit, fs);
+                Push(producer, Feed(1));
+                expected = Dump(producer.Outputs["v"].CurrentView, producer.Outputs["v"].Schema.Count);
+            }
+
+            var pointer = await fs.ReadAllBytesAsync("current.txt");
+            foreach (var read in placements.Where(p => p != written).Append(written)) // its own last: a re-shard writes a new one
+            {
+                using var restored = Compile(Queries[query], read, to);
+                async Task Restore()
+                {
+                    if (to != From)
+                    {
+                        Assert.Equal(From, await ParallelReshard.RewriteAsync(fs, restored));
+                    }
+
+                    await ParallelSnapshot.ReadAsync(restored.Circuit, fs);
+                }
+
+                if (read != written)
+                {
+                    var ex = await Assert.ThrowsAsync<InvalidDataException>(Restore);
+                    Assert.Contains( // a trampoline tells of the operators in it as of its schema
+                        (inATrampoline ? "schema" : "operator") + " fingerprint mismatch", ex.Message, StringComparison.Ordinal);
+                    Assert.Equal(pointer, await fs.ReadAllBytesAsync("current.txt"));
+                    continue;
+                }
+
+                await Restore();
+                Push(restored, Feed(1));
+                Assert.Equal(expected, Dump(restored.Outputs["v"].CurrentView, restored.Outputs["v"].Schema.Count));
+            }
+        }
     }
 
     /// <summary>After a re-shard the delete of a row reaches every worker that keeps a copy of it. Where one stayed, a row

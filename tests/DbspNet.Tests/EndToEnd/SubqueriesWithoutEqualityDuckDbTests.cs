@@ -43,8 +43,8 @@ public class SubqueriesWithoutEqualityDuckDbTests
         { "null-to-null", "SELECT g, v, (SELECT COUNT(*) FROM b WHERE b.v IS NOT DISTINCT FROM a.v) AS n FROM a" },
         { "a-filter-of-its-own", "SELECT g, v, (SELECT COUNT(*) FROM b WHERE b.v < a.v AND b.g = 1) AS n FROM a" },
         { "distinct-values", "SELECT g, v, (SELECT COUNT(DISTINCT b.g) FROM b WHERE b.v <= a.v) AS n FROM a" },
-        // The value is not a column of b any more, by which b's rows may be spread.
-        { "grouped-by-a-value-of-both", "SELECT g, v, (SELECT MAX(u.c) FROM (SELECT t.d, COUNT(*) AS c FROM (SELECT ABS(b.v - a.v) AS d FROM b) AS t GROUP BY t.d) AS u) AS n FROM a" },
+        // The value is not a column of b any more, by which b's rows may be spread. The sum tells of any group in two parts.
+        { "grouped-by-a-value-of-both", "SELECT g, v, (SELECT SUM(u.c * u.c) FROM (SELECT t.d, COUNT(*) AS c FROM (SELECT ABS(b.v - a.v) AS d FROM b) AS t GROUP BY t.d) AS u) AS n FROM a" },
         { "in-of-a-distinct", "SELECT g, v FROM a WHERE g IN (SELECT DISTINCT b.g FROM b WHERE b.v <= a.v)" },
         { "one-outer-column-twice", "SELECT g, (SELECT COUNT(*) FROM b WHERE b.g < a.g AND b.v <> a.g) AS n FROM a" },
         // It reads the outer row, but not in its WHERE: every row there is with every value.
@@ -79,4 +79,37 @@ public class SubqueriesWithoutEqualityDuckDbTests
     [MemberData(nameof(Queries))]
     public void EveryStep_EqualsDuckDb(string name, string sql) =>
         DuckDbStepOracle.EveryStep_EqualsDuckDb(name, sql, iterations: 12, parallel: Placements);
+
+    /// <summary>
+    /// Grouped by a value of both sides, |b.v - a.v|: the two rows of b in each group are spread by b's own columns, so a
+    /// group counted where its rows are would be in two parts on some worker, and the sum of the squares too small.
+    /// </summary>
+    [Fact]
+    public void GroupsByAValueOfBothSides_AreWhole()
+    {
+        foreach (var run in Placements)
+        {
+            Assert.True(SqlProgram.TryCompileParallel(
+                [
+                    "CREATE TABLE a (g INT, v INT)",
+                    "CREATE TABLE b (g INT, v INT)",
+                    "CREATE VIEW v AS SELECT g, (SELECT SUM(u.c * u.c) FROM (SELECT t.d, COUNT(*) AS c FROM (SELECT ABS(b.v - a.v) AS d FROM b) AS t GROUP BY t.d) AS u) AS n FROM a",
+                ],
+                new HashSet<string>(["v"], StringComparer.Ordinal),
+                run.Workers,
+                out var compiled,
+                options: run.Options));
+            using var program = compiled!;
+            program.Table("a").Insert(1, 100);
+            for (var i = 1; i <= 16; i++)
+            {
+                program.Table("b").Insert(i, 100 - i);
+                program.Table("b").Insert(i, 100 + i);
+            }
+
+            program.Step();
+            var row = Assert.Single(program.Outputs["v"].CurrentView).Key;
+            Assert.Equal((run.Name, "64"), (run.Name, FormattableString.Invariant($"{row[1]}")));
+        }
+    }
 }

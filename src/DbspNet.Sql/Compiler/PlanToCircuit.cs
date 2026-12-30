@@ -2128,7 +2128,7 @@ public static partial class PlanToCircuit
                 rightValueComparer: StructuralRowComparer.Instance,
                 frontier: frontier,
                 monotoneKey: monotoneKey);
-            return residual is null ? spineJoined : builder.Filter(spineJoined, row => residual(row));
+            return residual is null ? spineJoined : FilterPairs(builder, spineJoined, residual);
         }
 
         return builder.IncrementalInnerJoin(
@@ -4261,8 +4261,9 @@ public static partial class PlanToCircuit
 
     /// <summary>
     /// The partition of a subquery's pairs (<see cref="JoinPlan.Spread"/>) past a chain that projects: that of the pairs,
-    /// where the chain leaves its columns in their places, as it does the values of the outer rows. None for any other
-    /// input: there the exchange this would save is in the snapshots there are.
+    /// where the chain leaves its columns in their places, as it does the values of the outer rows. None behind a dispatch,
+    /// each arm of which projects in its own way, and none for any other input: there the exchange this would save is in the
+    /// snapshots there are.
     /// </summary>
     private static PartitionInfo PartitionPast(LogicalPlan inputPlan, IEnumerable<LinearStage> stages, PartitionInfo input)
     {
@@ -4271,7 +4272,8 @@ public static partial class PlanToCircuit
             return default;
         }
 
-        var kept = stages.All(stage => stage.Columns is not { } columns || key.All(k => k < columns.Length && columns[k] == k));
+        var kept = stages.All(stage => stage.Kind == LinearStageKind.Filter
+            || (stage.Columns is { } columns && key.All(k => k < columns.Length && columns[k] == k)));
         return kept ? input : default;
     }
 
@@ -4958,11 +4960,11 @@ public static partial class PlanToCircuit
             if (leftLine is not null && rightLine is not null)
             {
                 leftIndexed = builder.GroupProject(
-                    builder.GridExchange(ExchangeFormats.Attach(builder, leftFiltered, plan.Left.Schema), leftLine.Of, leftLine.Lines(ctx.Workers)),
+                    builder.GridExchange(ExchangeFormats.Attach(builder, leftFiltered, plan.Left.Schema), leftLine.Of, leftLine.Lines(ctx.Workers), $"{pairs}"),
                     leftKeyOf,
                     static row => row);
                 rightIndexed = builder.GroupProject(
-                    builder.GridExchange(ExchangeFormats.Attach(builder, rightFiltered, plan.Right.Schema), rightLine.Of, rightLine.Lines(ctx.Workers)),
+                    builder.GridExchange(ExchangeFormats.Attach(builder, rightFiltered, plan.Right.Schema), rightLine.Of, rightLine.Lines(ctx.Workers), $"{pairs}"),
                     rightKeyOf,
                     static row => row);
             }
@@ -5061,7 +5063,8 @@ public static partial class PlanToCircuit
     /// <summary>
     /// How the pairs of a join without a key are spread over W workers (<see cref="JoinPlan.Spread"/>). Each is a
     /// <see cref="WorkerGrid"/>: a left row goes to one of its rows, a right row to one of its columns. The choice does not
-    /// depend on W, so a program has the same operators for every W and its snapshot can be re-sharded.
+    /// depend on W, so a program has the same operators for every W and its snapshot can be re-sharded. The names are in the
+    /// fingerprints of snapshots (<see cref="CircuitBuilder.GridExchange"/>).
     /// </summary>
     private enum PairPlacement
     {
@@ -5213,7 +5216,7 @@ public static partial class PlanToCircuit
                 combine, ctx.Options.Compaction,
                 keyComparer: StructuralRowComparer.Instance,
                 leftValueComparer: StructuralRowComparer.Instance);
-            return residual is null ? spineJoined : builder.Filter(spineJoined, row => residual(row));
+            return residual is null ? spineJoined : FilterPairs(builder, spineJoined, residual);
         }
 
         return builder.IncrementalInnerJoinSharedRight(

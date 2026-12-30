@@ -1595,3 +1595,44 @@ find    = '            AsofJoinPlan { LeftGate: { } gate } a => a with { Left = 
 replace = ''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
 expect  = "killed"
+
+[[mutant]]
+id      = "trampoline-placement-not-in-the-fingerprint"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineOp.cs"
+find    = 'if (op is IFingerprintPlacement placed)'
+replace = 'if (op is IFingerprintPlacement { FingerprintPlacement: "" } placed)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardSubqueryPairsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "shared-pairs-gathered"
+file    = "src/DbspNet.Sql/Compiler/SharedLookups.cs"
+find    = 'j.Spread);'
+replace = 'false);'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.PairsWithoutAKey"
+expect  = "killed"
+
+# Behind a dispatch the rows of its arms are where each arm's columns say: taken as in place, the parts of a group stay apart.
+[[mutant]]
+id      = "partition-past-a-dispatch"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = 'var kept = stages.All(stage => stage.Kind == LinearStageKind.Filter'
+replace = 'var kept = stages.All(stage => stage.Kind != LinearStageKind.Map'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.EveryStep"
+expect  = "killed"
+
+[[mutant]]
+id      = "held-errors-not-behind-a-spine-join"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.HeldErrors.cs"
+find    = 'return builder.Filter(joined, pair => taken(pair) is not null);'
+replace = 'return builder.Filter(joined, pair => taken(pair) is not null || residual(pair));'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "trampoline-over-a-transport-not-named"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineScope.cs"
+find    = '$" of the view {view}"'
+replace = '""'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.CodecExchangeProgramTests.ATrampoline"
+expect  = "killed"

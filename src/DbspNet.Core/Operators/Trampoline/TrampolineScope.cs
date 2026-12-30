@@ -121,10 +121,13 @@ internal sealed class TrampolineScope
         }
 
         // A trampoline whose rows all stay where they are runs its ticks alone.
-        var (driver, worker) = (exchanges > 0 ? builder.Shared((workers, abort) => new TrampolineDriver(workers, _options, abort)) : null)
+        var (driver, worker) = (exchanges > 0 ? builder.Shared(What(builder), (workers, abort) => new TrampolineDriver(workers, _options, abort)) : null)
             ?? (new TrampolineDriver(1, _options, builder.Abort), 0);
         return new TrampolineOp(circuit, [.. _imports], [.. _variables], [.. _exports], _staged!.Value, Phase, driver, worker, exchanges) { Held = Inner.Held };
     }
+
+    private string What(CircuitBuilder builder) =>
+        $"run the trampoline {_options.Name}{(builder.BuildLabel is { } view ? $" of the view {view}" : "")}, whose rows go from worker to worker";
 
     private InnerInput<TRow> Input<TRow>()
         where TRow : notnull

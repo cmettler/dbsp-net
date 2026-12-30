@@ -241,6 +241,7 @@ public class TrampolinePbtTests
             new("two workers, each at its part", Optimized, new CompileOptions { TrampolineTogether = null }, Workers: 2),
             new("three workers, one for all now and then", Own, new CompileOptions(), Workers: 3, GoOnAfter: 7),
             new("five workers", Optimized, new CompileOptions { TrampolineTickRows = 2 }, Workers: 5),
+            new("three workers, small tables on each", Own, new CompileOptions { BroadcastSmallDimensionJoins = true }, Workers: 3),
         ];
 
         if (asRecursion)

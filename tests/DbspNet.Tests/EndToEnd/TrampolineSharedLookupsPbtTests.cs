@@ -376,6 +376,33 @@ public class TrampolineSharedLookupsPbtTests
             """,
             true, 2, 1
         },
+        {
+            // Pairs without an equality, which are where the row and the entry meet, not where a key says. Each branch has a join
+            // of its own behind them, which gives a row that has no pair its 0.
+            "without-a-key",
+            """
+            WITH TRAMPOLINE w(b, n, x, y) BRANCH(b) AS (
+              SELECT 1 + id % 2, 2, x, y FROM t
+              BRANCH 1: SELECT CASE WHEN w.n > 0 THEN 2 ELSE 0 END, w.n - 1, CAST((SELECT COUNT(*) FROM f WHERE f.v < w.x) AS INT), w.x FROM w
+              BRANCH 2: SELECT CASE WHEN w.n > 0 THEN 1 ELSE 0 END, w.n - 1, CAST((SELECT COUNT(*) FROM f WHERE f.v < w.x) AS INT) + 1, w.y FROM w)
+            SELECT * FROM w
+            """,
+            false, 4, 3
+        },
+        {
+            // Two lots of such pairs in one group: a column of the entry is the key, in another place in each. The lookup's own
+            // place for the pairs says nothing of them behind what tells the two lots apart.
+            "without-a-key-in-one-group",
+            """
+            WITH TRAMPOLINE w(b, n, x, y) BRANCH(b) AS (
+              SELECT 1, 2, x, y FROM t
+              BRANCH 1: SELECT CASE WHEN w.n > 0 THEN 1 ELSE 0 END, w.n - 1, CAST(
+                (SELECT COUNT(*) FROM (SELECT u.k, COUNT(*) AS c FROM (SELECT f.v AS k FROM f WHERE f.k < w.x UNION ALL SELECT f.k FROM f WHERE f.v <> w.x) AS u
+                                       GROUP BY u.k) AS g WHERE g.c > 1) AS INT), w.y FROM w)
+            SELECT * FROM w
+            """,
+            false, 3, 2
+        },
     };
 
     private static readonly string[] Kinds = ["IncrementalJoinOp", "IncrementalLeftJoinOp", "BlockedJoinOp", "FilteredScalarJoinOp", "TrampolineLookupOp"];
@@ -409,6 +436,27 @@ public class TrampolineSharedLookupsPbtTests
         using (q)
         {
             Assert.All(q!.Circuit.Replicas, r => Assert.Equal(exchanges, Exchanges(r)));
+        }
+    }
+
+    /// <summary>Every worker has its part of the pairs without a key, whether the branches look for themselves or together.</summary>
+    [Theory]
+    [InlineData(false, 4)]
+    [InlineData(true, 2)]
+    public void PairsWithoutAKey_AreOfAllWorkers(bool shares, int grids)
+    {
+        var plan = TrampolineHarness.Resolve("""
+            WITH TRAMPOLINE w(b, x, n) BRANCH(b) AS (
+              SELECT 1 + id % 2, x, CAST(0 AS BIGINT) FROM t
+              BRANCH 1: SELECT 0, w.x, (SELECT COUNT(*) FROM f WHERE f.v < w.x) FROM w
+              BRANCH 2: SELECT 0, w.x, 1 + (SELECT COUNT(*) FROM f WHERE f.v < w.x) FROM w)
+            SELECT * FROM w
+            """);
+        Assert.True(PlanToCircuit.TryCompileParallel(plan, 4, out var q, options: new CompileOptions { TrampolineSharesLookups = shares }));
+        using (q)
+        {
+            Assert.All(q!.Circuit.Replicas, r => Assert.Equal(grids, Assert.Single(r.Operators.OfType<TrampolineOp>())
+                .Circuit.Operators.Count(o => o.GetType().Name.StartsWith("GridExchange", StringComparison.Ordinal))));
         }
     }
 

@@ -6,6 +6,7 @@ using System.Linq;
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Circuit;
 using DbspNet.Core.Collections;
+using DbspNet.Core.Operators.Linear;
 using DbspNet.Core.Operators.Stateful;
 using DbspNet.Core.Operators.Trampoline;
 using DbspNet.Sql.Parser.Ast;
@@ -16,7 +17,7 @@ namespace DbspNet.Sql.Compiler;
 
 /// <summary>
 /// The errors of a trampoline with rounds (<see cref="HeldErrors"/>). They are held where a filter or a projection takes a row; a
-/// join holds those of its residual itself. Any other node that evaluates an expression of its input's rows has a filter
+/// join holds those of its residual itself, or the filter behind it does (<see cref="FilterPairs"/>). Any other node that evaluates an expression of its input's rows has a filter
 /// before it that evaluates the expression first, so that no row comes to it that raises.
 /// </summary>
 public static partial class PlanToCircuit
@@ -33,6 +34,20 @@ public static partial class PlanToCircuit
     {
         Func<StructuralRow, StructuralRow?> step = row => RunStages(stages, row, codec);
         return IsHeld(builder, stages) ? builder.Held!.Hold(input, step, IsOfTheData) : step;
+    }
+
+    /// <summary>The pairs of <paramref name="joined"/> that <paramref name="residual"/> takes, behind a join that does not ask it
+    /// itself. Its errors are held where <paramref name="builder"/>'s circuit does that.</summary>
+    private static Stream<ZSet<StructuralRow, Z64>> FilterPairs(
+        CircuitBuilder builder, Stream<ZSet<StructuralRow, Z64>> joined, Func<StructuralRow, bool> residual)
+    {
+        if (builder.Held is null)
+        {
+            return builder.Filter(joined, residual);
+        }
+
+        var taken = builder.Held.Hold(joined, pair => residual(pair) ? pair : null, IsOfTheData);
+        return builder.Filter(joined, pair => taken(pair) is not null);
     }
 
     private static bool IsOfTheData(Exception error) => DeferredResidualErrors<Z64>.IsDataError(error) || error is InputContractException;

@@ -657,7 +657,8 @@ internal sealed class SharedLookups
                     [.. use.Keys.Select((k, i) => new JoinEquality(((ResolvedColumn)probes[i]).Index, At(k), k.Type))],
                     residual,
                     rows.Schema.Concat(isInner ? table.Schema : new Schema([.. table.Schema.Columns.Select(c => c with { Type = c.Type.WithNullable(true) })])),
-                    j.AllowNullKeys);
+                    j.AllowNullKeys,
+                    j.Spread);
             case SemiJoinPlan sj:
                 return new SemiJoinPlan(rows, table, Equi(), sj.IsAnti);
             case CorrelatedScalarSubqueryJoinPlan s:

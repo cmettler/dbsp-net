@@ -398,7 +398,9 @@ public sealed class CircuitBuilder
     /// its build. It is one process's: a build of only some of the workers is refused, and one whose exchanges cross a
     /// transport, which knows of no meeting but theirs, once each tick.
     /// </summary>
-    internal (T Meeting, int Worker)? Shared<T>(Func<int, CancellationToken, T> create)
+    /// <param name="what">What cannot be done without it, for the refusal: "run …".</param>
+    /// <param name="create">Makes the object.</param>
+    internal (T Meeting, int Worker)? Shared<T>(string what, Func<int, CancellationToken, T> create)
         where T : class, IExchange
     {
         if (_parallel is not { Workers: > 1 } parallel)
@@ -406,10 +408,10 @@ public sealed class CircuitBuilder
             return null;
         }
 
-        parallel.Shape.RequireWhole("share an object between the workers");
+        parallel.Shape.RequireWhole(what);
         if (parallel.HasTransport)
         {
-            throw new NotSupportedException("cannot share an object between the workers: this circuit's exchanges cross a transport");
+            throw new NotSupportedException($"cannot {what}: this circuit's exchanges cross a transport");
         }
 
         return (parallel.Shared(() => create(parallel.Workers, parallel.Abort)), parallel.Identity.LocalIndex);
@@ -453,17 +455,23 @@ public sealed class CircuitBuilder
     /// of the same <see cref="WorkerGrid"/>, every pair of rows meets on one worker, so the sum of the workers' joins is the
     /// join.
     /// </summary>
+    /// <param name="input">The rows of this side.</param>
+    /// <param name="hash">A row's hash, the same in every process.</param>
+    /// <param name="lines">The lines the rows go to.</param>
+    /// <param name="placement">How the grid is chosen for any number of workers. It is part of a snapshot's fingerprint: one
+    /// is only restored where the rows are placed in the same way.</param>
     /// <remarks>
     /// Outside a <see cref="ParallelCircuit"/>, or with a single worker, there is nothing to send, so this returns
     /// <paramref name="input"/> unchanged and adds no operator.
     /// </remarks>
     public Stream<ZSet<TRow, TWeight>> GridExchange<TRow, TWeight>(
-        Stream<ZSet<TRow, TWeight>> input, Func<TRow, int> hash, WorkerLines lines)
+        Stream<ZSet<TRow, TWeight>> input, Func<TRow, int> hash, WorkerLines lines, string placement)
         where TRow : notnull
         where TWeight : struct, IZRing<TWeight>
     {
         ArgumentNullException.ThrowIfNull(input);
         ArgumentNullException.ThrowIfNull(hash);
+        ArgumentException.ThrowIfNullOrEmpty(placement);
 
         if (_parallel is null || _parallel.Workers <= 1)
         {
@@ -474,7 +482,7 @@ public sealed class CircuitBuilder
         var port = _parallel.OpenExchange<IReadOnlyList<KeyValuePair<TRow, TWeight>>>(
             "grid", HasTransport ? ExchangePayload.Bucket(input) : null, BuildLabel);
         var output = new Stream<ZSet<TRow, TWeight>>(ZSet<TRow, TWeight>.Empty) { DeltaFormat = input.DeltaFormat };
-        _root.AddOperator(new GridExchangeOp<TRow, TWeight>(input, output, hash, lines, port));
+        _root.AddOperator(new GridExchangeOp<TRow, TWeight>(input, output, hash, lines, placement, port));
         return output;
     }
 

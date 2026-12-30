@@ -427,7 +427,10 @@ public class CodecExchangeProgramTests
 
         if (refused)
         {
-            Assert.Contains("transport", Assert.ThrowsAny<Exception>(() => Compile(out _)).ToString(), StringComparison.Ordinal);
+            Assert.Contains(
+                "cannot run the trampoline t of the view v, whose rows go from worker to worker: this circuit's exchanges cross a transport",
+                Assert.ThrowsAny<Exception>(() => Compile(out _)).ToString(),
+                StringComparison.Ordinal);
             return;
         }
 

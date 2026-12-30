@@ -99,6 +99,15 @@ public class TrampolineDataErrorTests
 
     private static readonly bool[] Modes = [false, true];
 
+    // A join of the spine family leaves its residual to a filter behind it.
+    private static readonly (bool Rounds, CompileOptions Traces, int Workers)[] Ways =
+    [
+        .. from rounds in Modes
+           from family in new[] { TraceFamily.Flat, TraceFamily.Spine }
+           from workers in family == TraceFamily.Flat ? new[] { 1, 2, 3 } : [1, 3]
+           select (rounds, new CompileOptions { TraceFamily = family }, workers),
+    ];
+
     /// <summary>The row leaves in the step that brings the entry.</summary>
     [Theory]
     [MemberData(nameof(Branches))]
@@ -106,14 +115,11 @@ public class TrampolineDataErrorTests
     {
         Assert.NotEmpty(name);
         var query = Query(branch);
-        foreach (var rounds in Modes)
+        foreach (var (rounds, traces, workers) in Ways)
         {
             var expected = Run(query, rounds, 1, new Change([], [], [0], []));
-            foreach (var workers in new[] { 1, 2, 3 })
-            {
-                var actual = Run(query, rounds, workers, new Change([0, 0], [], [], []), new Change([], [0, 0], [0], []));
-                Assert.Equal((rounds, workers, expected), (rounds, workers, actual));
-            }
+            var actual = Run(query, rounds, workers, traces, new Change([0, 0], [], [], []), new Change([], [0, 0], [0], []));
+            Assert.Equal((rounds, traces.TraceFamily, workers, expected), (rounds, traces.TraceFamily, workers, actual));
         }
     }
 
@@ -124,14 +130,11 @@ public class TrampolineDataErrorTests
     {
         Assert.NotEmpty(name);
         var query = Query(branch);
-        foreach (var rounds in Modes)
+        foreach (var (rounds, traces, workers) in Ways)
         {
             var expected = Run(query, rounds, 1, new Change([0], [], [], []));
-            foreach (var workers in new[] { 1, 2, 3 })
-            {
-                var actual = Run(query, rounds, workers, new Change([], [], [0], []), new Change([0], [], [], [0]));
-                Assert.Equal((rounds, workers, expected), (rounds, workers, actual));
-            }
+            var actual = Run(query, rounds, workers, traces, new Change([], [], [0], []), new Change([0], [], [], [0]));
+            Assert.Equal((rounds, traces.TraceFamily, workers, expected), (rounds, traces.TraceFamily, workers, actual));
         }
     }
 
@@ -150,15 +153,13 @@ public class TrampolineDataErrorTests
             [new([], [], [0], []), new([0], [], [], [])],
             [new([0, 0, 0], [], [], []), new([], [0, 0], [0], [])],
         ];
-        foreach (var rounds in Modes)
+        foreach (var (rounds, traces, workers) in Ways)
         {
-            foreach (var workers in new[] { 1, 2, 3 })
+            foreach (var steps in ways)
             {
-                foreach (var steps in ways)
-                {
-                    var error = Record.Exception(() => Run(query, rounds, workers, steps));
-                    Assert.True(error is DivideByZeroException or InputContractException, $"{rounds} {workers} {error?.ToString() ?? "no error"}");
-                }
+                var error = Record.Exception(() => Run(query, rounds, workers, traces, steps));
+                Assert.True(
+                    error is DivideByZeroException or InputContractException, $"{rounds} {traces.TraceFamily} {workers} {error?.ToString() ?? "no error"}");
             }
         }
     }
