@@ -131,7 +131,7 @@ public class NestedPayloadSnapshotTests
 
                 await ParallelSnapshot.ReadAsync(restored.Circuit, fs);
             });
-            Assert.Contains("snapshot schema version 8 not supported (this build expects 9)", e.Message, StringComparison.Ordinal);
+            Assert.Contains(FormattableString.Invariant($"snapshot schema version 8 not supported (this build expects {SnapshotManifest.CurrentSchemaVersion})"), e.Message, StringComparison.Ordinal);
             Assert.Equal(before, Contents(copy));
         }
         finally
