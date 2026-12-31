@@ -2,6 +2,7 @@
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using DbspNet.Arrow;
 using DbspNet.Sql.Plan;
+using DbspNet.Sql.TypeSystem;
 using ArrowSchema = Apache.Arrow.Schema;
 
 namespace DbspNet.Connectors.Abstractions;
@@ -74,8 +75,10 @@ public sealed class ArrowSchemaMapper : ISchemaMapper
             var inferred = ArrowSchemaBridge.FromArrowType(leaf.DataType, leaf.IsNullable);
 
             // Compare ignoring nullability (a NOT NULL declaration over a nullable
-            // source column is allowed — the source is trusted to honour it).
-            if (!inferred.WithNullable(false).Equals(col.Type.WithNullable(false)))
+            // source column is allowed — the source is trusted to honour it). A HUGEINT
+            // reads a decimal of scale 0, as DuckDB writes one (docs/design-hugeint.md).
+            if (!inferred.WithNullable(false).Equals(col.Type.WithNullable(false))
+                && !(col.Type is SqlHugeintType && inferred is SqlDecimalType { Scale: 0 }))
             {
                 throw new InvalidOperationException(
                     $"declared column '{col.Name}' is {col.Type.Display} but the source " +

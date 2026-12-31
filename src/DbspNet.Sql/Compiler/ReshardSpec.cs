@@ -24,14 +24,32 @@ public abstract record ReshardPlacement
     /// function the exchange in front of the operator uses.</summary>
     public sealed record Hash(Func<StructuralRow, int> Of) : ReshardPlacement;
 
+    /// <summary>As <see cref="Hash"/>, computed from the row under the key of an indexed trace: the operator keeps
+    /// its rows where they arrive, and that is not where its key hashes to (the left side of a broadcast
+    /// join).</summary>
+    public sealed record HashOfValue(Func<StructuralRow, int> Of) : ReshardPlacement;
+
+    /// <summary>As <see cref="HashOfValue"/>, for an output that claims no partition: the sum over workers is right
+    /// wherever a row sits, but a later delete goes where this says, and on another worker it would not meet the
+    /// row, which would then still raise its errors there. An entry found elsewhere is moved, not refused: a
+    /// re-shard before this placement existed spread such state anywhere.</summary>
+    public sealed record Arrival(Func<StructuralRow, int> Of) : ReshardPlacement;
+
     /// <summary>Gathered: all of it on worker 0.</summary>
     public sealed record Worker0 : ReshardPlacement;
 
     /// <summary>A full, identical copy on every worker (the broadcast side of a join).</summary>
     public sealed record Replicated : ReshardPlacement;
 
+    /// <summary>A copy on every worker of one line of a grid: a side of a join without a key
+    /// (<see cref="JoinPlan.Spread"/>). The hash is computed from an indexed trace's value row and must be the one of the
+    /// exchange before the join; the grid is a function of the worker count.</summary>
+    public sealed record OnLine(Func<StructuralRow, int> Of, Func<int, WorkerLines> Lines) : ReshardPlacement;
+
     /// <summary>Any placement: the operator is linear and every consumer reads the sum over
-    /// workers, so where an entry sits does not change the result.</summary>
+    /// workers, so where an entry sits does not change the result. Not for an operator whose output
+    /// claims a partition: a consumer that elides its exchange on the claim reads one worker (#145). Where the input's
+    /// own placement is known, <see cref="Arrival"/> is better.</summary>
     public sealed record Linear : ReshardPlacement;
 
     /// <summary>All of it to worker 0, from whichever workers hold it: an operator that places its own
@@ -48,7 +66,7 @@ public abstract record ReshardPlacement
 
     /// <summary>On <c>OfWholeRow(entry, schema) % W</c>.</summary>
     public static ReshardPlacement WholeRow(Schema schema) =>
-        new Hash(row => StablePartitionHash.OfWholeRow(row, schema));
+        new Hash(StablePartitionHash.WholeRow(schema));
 }
 
 /// <summary>One file a stateful operator writes into its snapshot directory, the codec it is
@@ -61,7 +79,8 @@ public sealed record ZSetReshardFile(
     : ReshardFile(Name, Placement);
 
 /// <summary>An indexed trace file (<c>trace.arrows</c>, <c>left.arrows</c>, <c>right.arrows</c>);
-/// placement over the key.</summary>
+/// placement over the key, or over each value row (<see cref="ReshardPlacement.HashOfValue"/>,
+/// <see cref="ReshardPlacement.Arrival"/>, <see cref="ReshardPlacement.OnLine"/>, <see cref="ReshardPlacement.Linear"/>).</summary>
 public sealed record IndexedReshardFile(
     string Name, ReshardPlacement Placement, IIndexedZSetTraceCodec<StructuralRow, StructuralRow, Z64> Codec)
     : ReshardFile(Name, Placement);
@@ -108,6 +127,24 @@ internal sealed class ReshardRecorder
     /// why: a re-shard then refuses rather than guessing where its state goes.</summary>
     public void RecordUnsupported(CircuitBuilder builder, int mark, string why) =>
         Record(builder, mark, why);
+
+    /// <summary>
+    /// Record the one operator added since <paramref name="mark"/> as the owner of a circuit whose operators
+    /// <paramref name="inner"/> recorded: its files are theirs, each behind its operator's
+    /// <paramref name="prefix"/> (a trampoline, docs/design-trampoline.md).
+    /// </summary>
+    public void RecordInner(CircuitBuilder builder, int mark, ReshardRecorder inner, Func<int, string> prefix)
+    {
+        var files = new List<ReshardFile>();
+        string? unsupported = null;
+        foreach (var (index, spec) in inner.Specs.OrderBy(s => s.Key))
+        {
+            unsupported ??= spec.Unsupported is { } why ? $"{spec.OperatorType} in it: {why}" : null;
+            files.AddRange(spec.Files.Select(f => f with { Name = prefix(index) + f.Name }));
+        }
+
+        Record(builder, mark, unsupported, [.. files]);
+    }
 
     private void Record(CircuitBuilder builder, int mark, string? unsupported, params ReshardFile?[] files)
     {

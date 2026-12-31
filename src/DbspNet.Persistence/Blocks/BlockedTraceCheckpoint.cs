@@ -75,7 +75,7 @@ internal static class BlockedTraceCheckpoint
         {
             var run = runs[r];
             string path;
-            if (run.Persisted is { } p && ReferenceEquals(p.Store, ctx.FileSystem))
+            if (run.Persisted is { } p && ReferenceEquals(p.Store, ctx.FileSystem) && session.Holds(p.Path))
             {
                 path = p.Path;
             }
@@ -348,7 +348,7 @@ internal static class BlockedTraceCheckpoint
         var manifest = SealedFile.Seal(buffer.ToArray());
         RunChain chain;
         if (fresh.Count == 0 && LastBlockSet.TryGetValue(owner, out var last)
-            && ReferenceEquals(last.Item1, fs) && manifest.AsSpan().SequenceEqual(last.Item3))
+            && ReferenceEquals(last.Item1, fs) && session.Holds(last.Item2) && manifest.AsSpan().SequenceEqual(last.Item3))
         {
             chain = last.Item2; // unchanged: name it again
         }
@@ -1021,6 +1021,8 @@ internal sealed class LazyTraceBlock : ITraceBlock
     public object? ValueCell(int i, int column) => Loaded.ValueCell(i, column);
 
     public int ValueHash(int i) => Volatile.Read(ref _valueHashes) is { } hashes ? hashes[i] : Loaded.ValueHash(i);
+
+    public ReadOnlySpan<int> ValueHashes => Volatile.Read(ref _valueHashes) is { } hashes ? hashes : Loaded.ValueHashes;
 
     public bool ValueEquals(int i, StructuralRow value) => Loaded.ValueEquals(i, value);
 

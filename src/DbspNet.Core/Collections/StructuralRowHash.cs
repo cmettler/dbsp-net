@@ -120,6 +120,12 @@ public static class StructuralRowHash
     /// <see cref="Fold"/> does.</summary>
     internal static int Narrow(ulong wide) => (int)(wide ^ (wide >> 32));
 
+    /// <summary>The hash of the one-cell row <c>[value]</c>, as <see cref="Of{TCells}"/> computes it (one cell, in
+    /// lane 0), without making the row: a gathered run's value hash (issue #71). Held to the row's own hash by
+    /// <c>GatheredRunTests</c>.</summary>
+    internal static int OneInt64(long value) =>
+        Narrow(Wide(StepLane(LaneSeed(0, 1), Cell(value)), LaneSeed(1, 1), LaneSeed(2, 1), LaneSeed(3, 1)));
+
     /// <summary>
     /// Value seed for a boxed cell. Every branch depends only on the value's content; unknown types
     /// go to <see cref="ExternalCellHash"/> and, failing that, to the type's own
@@ -147,6 +153,7 @@ public static class StructuralRowHash
         double d => Cell(d),
         string s => Cell(s),
         Decimal128 m => Cell(m),
+        Int128 h => Cell(h),
         _ => Opaque(value),
     };
 
@@ -161,6 +168,14 @@ public static class StructuralRowHash
     public static ulong Cell(Decimal128 value) => value.StableHash64();
 
     public static ulong Cell(long value) => (ulong)value;
+
+    /// <summary>A HUGEINT by both halves: the low half, and the high half less the low half's sign extension,
+    /// multiplied, so that a value that fits a long (whose high half is that extension) seeds as the long does,
+    /// and no simple pattern of the bits (a value and its complement) seeds alike. Content-based, unlike
+    /// <see cref="Int128.GetHashCode"/>, which is seeded per process (it combines the halves through
+    /// <see cref="HashCode"/>).</summary>
+    public static ulong Cell(Int128 value) =>
+        (ulong)value ^ (((ulong)(value >> 64) - (ulong)((long)value >> 63)) * Prime);
 
     /// <summary>
     /// Deliberately the same as <see cref="Opaque"/> of the boxed form, so <c>int</c> need not sit

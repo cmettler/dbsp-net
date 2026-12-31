@@ -3,6 +3,7 @@
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Circuit;
 using DbspNet.Core.Collections;
+using DbspNet.Core.Operators.Trampoline;
 
 namespace DbspNet.Core.Operators.Stateful;
 
@@ -50,6 +51,12 @@ internal sealed class IncrementalJoinSharedRightOp<TKey, TLeft, TRight, TOut, TW
     // Last tick's output count, used to pre-size this tick's delta builder
     // (docs/design-row-representation.md §16.8).
     private int _lastOutputSize;
+
+    /// <summary>What holds the residual's errors beyond a tick (<see cref="DeferredResidualErrors{TWeight}.HeldBy"/>).</summary>
+    internal HeldErrors? Held
+    {
+        init => _residualErrors.HeldBy = value;
+    }
 
     public IncrementalJoinSharedRightOp(
         Stream<IndexedZSet<TKey, TLeft, TWeight>> leftIn,

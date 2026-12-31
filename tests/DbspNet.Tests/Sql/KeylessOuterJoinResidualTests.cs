@@ -43,6 +43,22 @@ public sealed class KeylessOuterJoinResidualTests
         AllEnginesAgree(program);
     }
 
+    /// <summary>The order of the operators is part of a checkpoint's fingerprint: on several workers the preserved side is
+    /// exchanged behind the DISTINCT of the matched rows, as it has been.</summary>
+    [Theory]
+    [InlineData(DbspNet.Sql.Compiler.TraceFamily.Flat, 1)]
+    [InlineData(DbspNet.Sql.Compiler.TraceFamily.Spine, 0)]
+    public void OnSeveralWorkers_TheOperatorsKeepTheirOrder(DbspNet.Sql.Compiler.TraceFamily family, int at)
+    {
+        Assert.True(DbspNet.Sql.Compiler.PlanToCircuit.TryCompileParallel(
+            TrampolineHarness.Resolve("SELECT e.src, f.v FROM e LEFT JOIN f ON e.src < f.v"), 3, out var compiled, options: new DbspNet.Sql.Compiler.CompileOptions { TraceFamily = family }));
+        using var q = compiled!;
+        var names = q.Circuit.Replicas[0].Operators.Select(o => o.GetType().Name.Split('`')[0].Replace("Spine", string.Empty, StringComparison.Ordinal)).ToList();
+        var first = names.IndexOf("ExchangeOp", at);
+        Assert.Equal(["ExchangeOp", "DistinctOp", "ExchangeOp"], names.Skip(first).Take(3));
+        Assert.Equal(2, names.Count(n => n == "ExchangeOp"));
+    }
+
     private static RandomProgram Program(string sql, bool signed, params IReadOnlyList<Push>[] ticks) =>
         new(TypeFamily.ByName("int"), 0, signed, [new ProgramView("v1", sql, sql)], ticks);
 

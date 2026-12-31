@@ -2,3 +2,5 @@
 # no line-ending or whitespace conversion may touch them (docs/persistence.md, "Format compatibility").
 tests/checkpoint-corpus/** -text -diff
 tests/checkpoint-corpus/*/generation.json diff
+# A parallel snapshot written by an older build (tests/DbspNet.Tests/Persistence/NestedPayloadSnapshotTests.cs): bytes too.
+tests/parallel-fixtures/** -text -diff

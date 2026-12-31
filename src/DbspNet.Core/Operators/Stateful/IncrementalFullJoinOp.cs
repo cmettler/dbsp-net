@@ -3,6 +3,7 @@
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Circuit;
 using DbspNet.Core.Collections;
+using DbspNet.Core.Operators.Trampoline;
 
 namespace DbspNet.Core.Operators.Stateful;
 
@@ -80,6 +81,12 @@ internal sealed class IncrementalFullJoinOp<TKey, TLeft, TRight, TOut, TWeight> 
     // Last tick's output count, used to pre-size this tick's delta builder
     // (docs/design-row-representation.md §16.8).
     private int _lastOutputSize;
+
+    /// <summary>What holds the residual's errors beyond a tick (<see cref="DeferredResidualErrors{TWeight}.HeldBy"/>).</summary>
+    internal HeldErrors? Held
+    {
+        init => _residualErrors.HeldBy = value;
+    }
 
     public IncrementalFullJoinOp(
         Stream<IndexedZSet<TKey, TLeft, TWeight>> leftIn,
@@ -171,8 +178,8 @@ internal sealed class IncrementalFullJoinOp<TKey, TLeft, TRight, TOut, TWeight> 
             if (_residual is { } residual)
             {
                 ResidualOuterJoin.JoinInto(builder, key, oldL, dlK, drK, newR, residual, _joinCombine, _residualErrors);
-                ResidualOuterJoin.PadInto(builder, key, oldL, dlK, oldR, drK, newR, residual, _nullPadRightCombine);
-                ResidualOuterJoin.PadInto(builder, key, oldR, drK, oldL, dlK, newL, _residualFromRight!, _nullPadLeftCombine);
+                ResidualOuterJoin.PadInto(builder, key, oldL, dlK, oldR, drK, newR, residual, _nullPadRightCombine, _residualErrors);
+                ResidualOuterJoin.PadInto(builder, key, oldR, drK, oldL, dlK, newL, _residualFromRight!, _nullPadLeftCombine, _residualErrors);
                 continue;
             }
 

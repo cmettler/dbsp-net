@@ -1,6 +1,7 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using System.Collections.Generic;
+using System.Linq;
 using DbspNet.Sql.Plan;
 using DbspNet.Sql.TypeSystem;
 using BinOp = DbspNet.Sql.Parser.Ast.BinaryOperator;
@@ -66,67 +67,132 @@ internal static class ExpressionRewriter
     public static HashSet<int> CollectColumnIndices(ResolvedExpression expr)
     {
         var set = new HashSet<int>();
-        VisitColumns(expr, i => set.Add(i));
+        VisitColumns(expr, (i, _) => set.Add(i), inLambda: false);
         return set;
     }
 
-    /// <summary>How many times each column index is referenced, added into <paramref name="counts"/>.</summary>
+    /// <summary>
+    /// How many times each column index is referenced, added into <paramref name="counts"/>. A reference in a
+    /// lambda's body counts twice: it is read once for each element of a list, so inlining a computed column there
+    /// repeats the work.
+    /// </summary>
     public static void CountColumnReferences(ResolvedExpression expr, Dictionary<int, int> counts) =>
-        VisitColumns(expr, i => counts[i] = counts.GetValueOrDefault(i) + 1);
+        VisitColumns(expr, (i, inLambda) => counts[i] = counts.GetValueOrDefault(i) + (inLambda ? 2 : 1), inLambda: false);
+
+    /// <summary>
+    /// Whether <paramref name="inner"/> had better stay a projection of its own under <paramref name="outer"/>. Put in for
+    /// the columns that read it, an expression is computed as often as it is read. For a small one that is cheaper than a row in
+    /// between, but layers of them (x + x over x + x) double with each, in the time to compile them and in that of every row.
+    /// </summary>
+    public static bool IsBetterApart(IEnumerable<ResolvedExpression> outer, IReadOnlyList<ProjectionItem> inner) =>
+        Repeated(outer, inner).Values.Sum() > MostRepeated;
+
+    /// <summary>
+    /// The columns of <paramref name="inner"/> that the conjuncts of a filter above it had better read as they are; none where
+    /// the whole filter can go below. Small ones do not count as long as they do not add up to too much, so that a conjunct
+    /// that reads only those goes below. What stays above reads the others as often as before, so when the optimizer comes by
+    /// again and asks for that alone, it does not move bit by bit after all.
+    /// </summary>
+    public static HashSet<int> BetterReadAsTheyAre(ResolvedExpression filter, IReadOnlyList<ProjectionItem> inner)
+    {
+        var repeated = Repeated([filter], inner);
+        if (repeated.Values.Sum() <= MostRepeated)
+        {
+            return [];
+        }
+
+        var small = repeated.Values.Where(IsSmall).Sum() <= MostRepeated;
+        return [.. repeated.Where(r => !small || !IsSmall(r.Value)).Select(r => r.Key)];
+
+        static bool IsSmall(long nodes) => nodes <= MostRepeated / 10;
+    }
+
+    // The nodes that are computed for each column that is read more than once, if it is put in. Columns and literals are free.
+    private static Dictionary<int, long> Repeated(IEnumerable<ResolvedExpression> outer, IReadOnlyList<ProjectionItem> inner)
+    {
+        var uses = new Dictionary<int, int>();
+        foreach (var e in outer)
+        {
+            CountColumnReferences(e, uses);
+        }
+
+        return uses.Where(u => u.Value > 1 && inner[u.Key].Expression is not (ResolvedColumn or ResolvedLiteral))
+            .ToDictionary(u => u.Key, u => (long)u.Value * Size(inner[u.Key].Expression));
+    }
+
+    // Far beyond what a query has that nobody generated, so that those keep their plans, and what is saved of them.
+    private const int MostRepeated = 1_000;
+
+    /// <summary>How many nodes <paramref name="expr"/> has.</summary>
+    internal static int Size(ResolvedExpression expr)
+    {
+        var size = 0;
+        Visit(expr, (_, _) => size++, inLambda: false);
+        return size;
+    }
 
     // Calls `visit` once per ResolvedColumn occurrence (not correlation refs, which index
-    // into the OUTER schema; the decorrelator walks those via CollectCorrelationIndices).
-    private static void VisitColumns(ResolvedExpression e, Action<int> visit)
+    // into the OUTER schema; the decorrelator walks those via CollectCorrelationIndices),
+    // with whether it is in a lambda's body. A lambda's parameter is never a column.
+    private static void VisitColumns(ResolvedExpression e, Action<int, bool> visit, bool inLambda) =>
+        Visit(e, (node, inBody) =>
+        {
+            if (node is ResolvedColumn c)
+            {
+                visit(c.Index, inBody);
+            }
+        }, inLambda);
+
+    // Calls `visit` for each node, a parent before its children and those in evaluation order.
+    private static void Visit(ResolvedExpression e, Action<ResolvedExpression, bool> visit, bool inLambda)
     {
+        visit(e, inLambda);
         switch (e)
         {
-            case ResolvedColumn c:
-                visit(c.Index);
+            case ResolvedLambda l:
+                Visit(l.Body, visit, inLambda: true);
                 break;
             case ResolvedBinary b:
-                VisitColumns(b.Left, visit);
-                VisitColumns(b.Right, visit);
+                Visit(b.Left, visit, inLambda);
+                Visit(b.Right, visit, inLambda);
                 break;
             case ResolvedUnary u:
-                VisitColumns(u.Operand, visit);
+                Visit(u.Operand, visit, inLambda);
                 break;
             case ResolvedIsNull isn:
-                VisitColumns(isn.Operand, visit);
+                Visit(isn.Operand, visit, inLambda);
                 break;
             case ResolvedCast cast:
-                VisitColumns(cast.Operand, visit);
+                Visit(cast.Operand, visit, inLambda);
                 break;
             case ResolvedFunctionCall fn:
                 foreach (var a in fn.Arguments)
                 {
-                    VisitColumns(a, visit);
+                    Visit(a, visit, inLambda);
                 }
 
                 break;
             case ResolvedInList il:
-                VisitColumns(il.Probe, visit);
+                Visit(il.Probe, visit, inLambda);
                 foreach (var v in il.Values)
                 {
-                    VisitColumns(v, visit);
+                    Visit(v, visit, inLambda);
                 }
 
                 break;
             case ResolvedCaseWhen ce:
                 foreach (var w in ce.Whens)
                 {
-                    VisitColumns(w.Condition, visit);
-                    VisitColumns(w.Result, visit);
+                    Visit(w.Condition, visit, inLambda);
+                    Visit(w.Result, visit, inLambda);
                 }
 
                 if (ce.ElseResult is not null)
                 {
-                    VisitColumns(ce.ElseResult, visit);
+                    Visit(ce.ElseResult, visit, inLambda);
                 }
 
                 break;
-            case ResolvedCorrelationRef:
-                break;
-            // ResolvedLiteral: no columns.
         }
     }
 
@@ -148,6 +214,9 @@ internal static class ExpressionRewriter
             {
                 case ResolvedCorrelationRef r:
                     acc.Add(r.OuterIndex);
+                    break;
+                case ResolvedLambda l:
+                    Walk(l.Body, acc);
                     break;
                 case ResolvedBinary b:
                     Walk(b.Left, acc);
@@ -195,6 +264,46 @@ internal static class ExpressionRewriter
     }
 
     /// <summary>
+    /// <paramref name="expr"/> with each direct child replaced by <paramref name="map"/> of it, called in
+    /// evaluation order; an expression without children is returned as it is.
+    /// </summary>
+    public static ResolvedExpression MapChildren(ResolvedExpression expr, Func<ResolvedExpression, ResolvedExpression> map) =>
+        expr switch
+        {
+            // `with`, not a fresh node: keeps the dialect flags stamped at resolve time.
+            ResolvedBinary b => b with { Left = map(b.Left), Right = map(b.Right) },
+            ResolvedUnary u => u with { Operand = map(u.Operand) },
+            ResolvedIsNull isn => isn with { Operand = map(isn.Operand) },
+            ResolvedCast cast => cast with { Operand = map(cast.Operand) },
+            ResolvedFunctionCall fn => fn with { Arguments = fn.Arguments.Select(map).ToList() },
+            ResolvedInList il => il with { Probe = map(il.Probe), Values = il.Values.Select(map).ToList() },
+            ResolvedCaseWhen ce => ce with
+            {
+                Whens = ce.Whens.Select(w => new ResolvedCaseClause(map(w.Condition), map(w.Result))).ToList(),
+                ElseResult = ce.ElseResult is null ? null : map(ce.ElseResult),
+            },
+            ResolvedLambda l => l with { Body = map(l.Body) },
+            _ => expr,
+        };
+
+    /// <summary><paramref name="expr"/> with each column replaced by <paramref name="column"/>'s result and each
+    /// correlation reference by <paramref name="correlation"/>'s.</summary>
+    public static ResolvedExpression Rewrite(
+        ResolvedExpression expr,
+        Func<ResolvedColumn, ResolvedExpression> column,
+        Func<ResolvedCorrelationRef, ResolvedExpression> correlation)
+    {
+        return Map(expr);
+
+        ResolvedExpression Map(ResolvedExpression e) => e switch
+        {
+            ResolvedColumn c => column(c),
+            ResolvedCorrelationRef r => correlation(r),
+            _ => MapChildren(e, Map),
+        };
+    }
+
+    /// <summary>
     /// Shift every column index in the expression by <paramref name="delta"/>.
     /// Used when pushing a predicate past a join into the right-side input:
     /// join-output columns [leftCount, leftCount + rightCount) need to
@@ -226,10 +335,12 @@ internal static class ExpressionRewriter
                 ShiftClauses(ce.Whens, delta),
                 ce.ElseResult is null ? null : ShiftColumnIndices(ce.ElseResult, delta),
                 ce.Type),
+            ResolvedLambda l => l with { Body = ShiftColumnIndices(l.Body, delta) },
+
             // Correlation refs index OUTER columns, not local ones — shifting
-            // a local-column delta past them is a no-op.
-            ResolvedCorrelationRef => expr,
-            _ => expr,
+            // a local-column delta past them is a no-op. A lambda's parameter is no column.
+            ResolvedCorrelationRef or ResolvedLambdaParameter or ResolvedLiteral => expr,
+            _ => throw Unknown(expr),
         };
 
         static List<ResolvedExpression> ShiftArgs(IReadOnlyList<ResolvedExpression> args, int d)
@@ -295,8 +406,9 @@ internal static class ExpressionRewriter
                 RemapClauses(ce.Whens, remap),
                 ce.ElseResult is null ? null : RemapColumnIndices(ce.ElseResult, remap),
                 ce.Type),
-            ResolvedCorrelationRef => expr,
-            _ => expr,
+            ResolvedLambda l => l with { Body = RemapColumnIndices(l.Body, remap) },
+            ResolvedCorrelationRef or ResolvedLambdaParameter or ResolvedLiteral => expr,
+            _ => throw Unknown(expr),
         };
 
         static List<ResolvedExpression> RemapArgs(IReadOnlyList<ResolvedExpression> args, int[] remap)
@@ -359,8 +471,11 @@ internal static class ExpressionRewriter
                 SubstituteClauses(ce.Whens, projection),
                 ce.ElseResult is null ? null : SubstituteViaProjection(ce.ElseResult, projection),
                 ce.Type),
-            ResolvedCorrelationRef => expr,
-            _ => expr,
+
+            // A projection's expression reads no lambda's parameter, so it means the same in a lambda's body.
+            ResolvedLambda l => l with { Body = SubstituteViaProjection(l.Body, projection) },
+            ResolvedCorrelationRef or ResolvedLambdaParameter or ResolvedLiteral => expr,
+            _ => throw Unknown(expr),
         };
 
         static List<ResolvedExpression> SubstituteArgs(
@@ -391,4 +506,9 @@ internal static class ExpressionRewriter
             return list;
         }
     }
+
+    /// <summary>A node no rewrite knows: refused, never passed by, as passing it would leave its columns as they
+    /// were.</summary>
+    private static InvalidOperationException Unknown(ResolvedExpression e) =>
+        new($"internal: no rewrite for {e.GetType().Name}");
 }

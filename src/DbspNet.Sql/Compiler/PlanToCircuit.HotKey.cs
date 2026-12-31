@@ -23,12 +23,18 @@ public static partial class PlanToCircuit
     /// The key column is traced down through projections to the expression that computes it; null when
     /// it does not reach one, when the expression reads no nullable column, or when NULL inputs give NULL.
     /// </summary>
-    private static StructuralRow? HotLeftKey(JoinPlan plan, int[] leftIndices, Schema leftKeySchema, CompileContext ctx)
+    private static StructuralRow? HotLeftKey(LogicalPlan left, int[] leftIndices, Schema leftKeySchema, CompileContext ctx)
     {
+        // The rows of a trampoline's branches that are looked up together: that of the first which has one.
+        if (ctx.Readers is not null && left is UnionAllPlan union)
+        {
+            return union.Branches.Select(b => HotLeftKey(b, leftIndices, leftKeySchema, ctx)).FirstOrDefault(key => key is not null);
+        }
+
         var values = new object?[leftIndices.Length];
         for (var c = 0; c < leftIndices.Length; c++)
         {
-            var (expr, below) = ColumnSource(plan.Left, leftIndices[c], ctx);
+            var (expr, below) = ColumnSource(left, leftIndices[c], ctx);
             var reads = ExpressionRewriter.CollectColumnIndices(expr);
             if (reads.Count == 0 || !reads.Any(i => below.Schema[i].Type.Nullable))
             {
@@ -53,7 +59,7 @@ public static partial class PlanToCircuit
         return ctx.Codec.AdoptRow(leftKeySchema, values);
     }
 
-    // Column `column` of `plan` as an expression over the first node below it that is not a projection,
+    // Column `column` of `plan` as an expression over the first node below it that is not a projection (or one better left apart),
     // looking into CTE bodies (the parallel program compile does not inline them; an analysis only, so
     // the body is read, never compiled here). A CTE seen twice (recursion) ends the walk.
     private static (ResolvedExpression Expr, LogicalPlan Below) ColumnSource(LogicalPlan plan, int column, CompileContext ctx)
@@ -71,7 +77,7 @@ public static partial class PlanToCircuit
             {
                 plan = c.Cte.Plan;
             }
-            else if (plan is ProjectPlan p)
+            else if (plan is ProjectPlan p && !ExpressionRewriter.IsBetterApart([expr], p.Projections))
             {
                 expr = ExpressionRewriter.SubstituteViaProjection(expr, p.Projections);
                 plan = p.Input;
@@ -113,7 +119,8 @@ public static partial class PlanToCircuit
         // Hot: no exchange of the left; the right's hot group on every worker.
         var hotLeft = builder.GroupProject(builder.Filter(left, HotIs(leftKey, hot, true)), leftKey, static row => row);
         var hotRightRows = builder.Filter(builder.Filter(right, StarNoNullKey(rightIndices)), HotIs(rightKey, hotRight, true));
-        var hotRightIndexed = builder.GroupProject(builder.BroadcastExchange(hotRightRows), rightKey, static row => row);
+        var hotRightIndexed = builder.GroupProject(
+            builder.BroadcastExchange(ExchangeFormats.Attach(builder, hotRightRows, plan.Right.Schema)), rightKey, static row => row);
         var hotJoined = EmitLeftJoin(
             builder, ctx, hotLeft, hotRightIndexed, joinCombine, nullPadCombine, leftCodec, rightCodec,
             leftReshard: ReshardPlacement.Anywhere, rightReshard: ReshardPlacement.OnEveryWorker,
@@ -122,11 +129,11 @@ public static partial class PlanToCircuit
 
         // Cold: the hashed join, NULL keys bypassing it padded, as CompileLeftOuterJoin does.
         var coldLeft = builder.Exchange(
-            builder.Filter(left, HotIs(leftKey, hot, false)), HotHash(leftIndices, leftKeySchema));
+            ExchangeFormats.Attach(builder, builder.Filter(left, HotIs(leftKey, hot, false)), plan.Left.Schema), HotHash(leftIndices, leftKeySchema));
         var nullKeyLeft = builder.Filter(coldLeft, HotNullKey(leftIndices, true));
         var coldIndexed = builder.GroupProject(builder.Filter(coldLeft, HotNullKey(leftIndices, false)), leftKey, static row => row);
         var coldRight = builder.Filter(builder.Filter(right, StarNoNullKey(rightIndices)), HotIs(rightKey, hotRight, false));
-        var coldRightIndexed = builder.ExchangeIndex(coldRight, HotHash(rightIndices, rightKeySchema), rightKey);
+        var coldRightIndexed = builder.ExchangeIndex(ExchangeFormats.Attach(builder, coldRight, plan.Right.Schema), HotHash(rightIndices, rightKeySchema), rightKey);
         var coldJoined = EmitLeftJoin(
             builder, ctx, coldIndexed, coldRightIndexed, joinCombine, nullPadCombine, leftCodec, rightCodec,
             leftReshard: ReshardPlacement.WholeRow(leftKeySchema), rightReshard: ReshardPlacement.WholeRow(rightKeySchema),
@@ -143,6 +150,7 @@ public static partial class PlanToCircuit
 
         // The hot rows sit where they arrived: no partition claim.
         Interlocked.Increment(ref HotKeySplitMode.Built);
+        HotKeySplitMode.BuiltOnThisThread++;
         HotKeySplitMode.LastHotKey = hot;
         return result;
     }
@@ -177,7 +185,7 @@ public static partial class PlanToCircuit
     private static Func<StructuralRow, bool> HotNullKey(int[] indices, bool want) => row => !HasNoNullKey(row, indices) == want;
 
     private static Func<StructuralRow, int> HotHash(int[] indices, Schema keySchema) =>
-        row => StablePartitionHash.OfRow(row, indices, keySchema);
+        StablePartitionHash.Key(indices, keySchema);
 
     private static Func<StructuralRow, StructuralRow> HotPad(Func<StructuralRow, StructuralRow, StructuralRow> pad) =>
         row => pad(null!, row);

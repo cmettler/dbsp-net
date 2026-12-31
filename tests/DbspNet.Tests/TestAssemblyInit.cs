@@ -17,12 +17,23 @@ internal static class TestAssemblyInit
     {
         RuntimeHelpers.RunModuleConstructor(typeof(DbspNet.Persistence.Blocks.BlockSchema).Module.ModuleHandle);
 
+        // Every parallel SQL circuit's exchanges through the batch codec (docs/design-distributed.md, D14). A process a test
+        // starts does the same. CodecExchangeTests fails if the switch did not reach a compile.
+        if (DbspNet.Core.Configuration.DbspNetSettings.Validate().ExchangeCodecStats is { } codecStats)
+        {
+            DbspNet.Core.Circuit.ExecutionShape.DefaultExchanges = static () => new Circuit.CodecExchanges(Circuit.CodecStats.Suite);
+            AppDomain.CurrentDomain.ProcessExit += (_, _) => Circuit.CodecStats.Suite.Append(codecStats);
+        }
+
         // A forced in-step spill run (DBSPNET_STEP_SPILL_ROWS=0) writes how many deltas it built as
-        // blocks, so a green suite is known not to be vacuous (docs/design-bounded-memory.md §5.14). Appended:
-        // a test that loads a second copy of this assembly (its own AssemblyLoadContext) adds a zero line.
+        // blocks, so a green suite is known not to be vacuous (docs/design-bounded-memory.md §5.14).
         // Validating first: a bad DBSPNET_* setting fails the run here, naming every problem.
         if (DbspNet.Core.Configuration.DbspNetSettings.Validate().StepSpillStats is { } path)
         {
+            // Only this process's count is the proof. The nightly tolerates a missing line (on CI the test host
+            // often ends before its exit handler runs) but not a zero, so a process a test starts, or a second
+            // copy of this assembly in its own AssemblyLoadContext, must not write one of its own.
+            Environment.SetEnvironmentVariable("DBSPNET_STEP_SPILL_STATS", null);
             AppDomain.CurrentDomain.ProcessExit += (_, _) => File.AppendAllText(
                 path,
                 FormattableString.Invariant(

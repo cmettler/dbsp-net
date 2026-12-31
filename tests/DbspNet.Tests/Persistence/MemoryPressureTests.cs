@@ -12,6 +12,7 @@
 //      completes once (xt82: the parked workers never reached an operator boundary);
 //   7. every output is unchanged at each pinned level.
 using DbspNet.Core.Algebra;
+using DbspNet.Core.Circuit;
 using DbspNet.Core.Collections;
 using DbspNet.Core.Operators.Stateful.Blocks;
 using DbspNet.Persistence;
@@ -403,7 +404,7 @@ public class MemoryPressureTests
         Assert.Equal(1, relief.Listed);
         using var barrier = new Barrier(2);
         using var level = MemoryPressure.Use(high ? PressureLevel.High : PressureLevel.Low);
-        var waiter = new Thread(() => PressureRelief.WaitRelieving(barrier, relief, CancellationToken.None));
+        var waiter = new Thread(() => PressureRelief.WaitRelieving(new BarrierWait(barrier), relief, CancellationToken.None));
         waiter.Start();
         Thread.Sleep(PressureRelief.WaitSliceMs * 3); // the waiter times out a few slices
         barrier.SignalAndWait();
@@ -412,6 +413,34 @@ public class MemoryPressureTests
         Assert.Equal(1, barrier.CurrentPhaseNumber); // one rendezvous, however many slices
         Assert.Equal(high ? 0 : 1, trace.ManagedEntries);
         Assert.Equal(high ? 0 : 1, relief.Listed);
+    }
+
+    [Fact]
+    public void A_waiting_worker_whose_circuit_another_thread_steps_leaves_the_push_to_that_one()
+    {
+        using var low = MemoryPressure.Use(PressureLevel.Low);
+        var relief = new PressureRelief();
+        var trace = new BlockedIndexedTrace(RowFormat, freezeEntries: 1 << 20);
+        var outer = PressureRelief.Current;
+        PressureRelief.Current = relief;
+        try
+        {
+            trace.IntegrateRows(new ZSet<StructuralRow, Z64>(new Dictionary<StructuralRow, Z64> { [new StructuralRow(1L)] = new Z64(1) }));
+        }
+        finally
+        {
+            PressureRelief.Current = outer;
+        }
+
+        using var level = MemoryPressure.Use(PressureLevel.High);
+        using (relief.Borrow(CancellationToken.None))
+        {
+            relief.WhileWaiting();
+            Assert.Equal(1, trace.ManagedEntries);
+        }
+
+        relief.WhileWaiting();
+        Assert.Equal(0, trace.ManagedEntries);
     }
 
     [Theory]

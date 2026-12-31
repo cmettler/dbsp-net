@@ -102,6 +102,7 @@ public static partial class TypedPlanCompiler
                 (errorInput, var errorStream) = builder.ZSetInput<StructuralRow, Z64>();
                 errorOutput = builder.Output(errorStream);
             });
+            circuit.PlanFingerprint = PlanFingerprint.OfQuery(plan);
 
             errors.Push = errorInput!.Push;
             errors.Discard = errorInput.Discard;
@@ -158,10 +159,18 @@ public static partial class TypedPlanCompiler
         int workers,
         out ParallelTypedCompiledQuery? compiled,
         ISqlSnapshotCodecs? snapshotCodecs = null,
+        CompileOptions? options = null) =>
+        TryCompileParallel(plan, ExecutionShape.SingleProcess(workers), out compiled, snapshotCodecs, options);
+
+    internal static bool TryCompileParallel(
+        LogicalPlan plan,
+        ExecutionShape shape,
+        out ParallelTypedCompiledQuery? compiled,
+        ISqlSnapshotCodecs? snapshotCodecs = null,
         CompileOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(plan);
-        ArgumentOutOfRangeException.ThrowIfLessThan(workers, 1);
+        ArgumentNullException.ThrowIfNull(shape);
         compiled = null;
         var compileOptions = options ?? CompileOptions.Default;
 
@@ -182,9 +191,9 @@ public static partial class TypedPlanCompiler
         ParallelCircuit? circuit = null;
         try
         {
-            circuit = ParallelCircuit.Build(workers, builder =>
+            circuit = ParallelCircuit.Build(shape, builder =>
             {
-                var ctx = new CompileContext(builder, meta, workers, snapshotCodecs, compileOptions);
+                var ctx = new CompileContext(builder, meta, snapshotCodecs, compileOptions);
                 var top = TryCompileNode(plan, ctx) ?? throw new UnsupportedPlanException();
                 InvokeNamedOutput(builder, top.RowType, top.Stream, OutputPortName);
                 topNode = top;
@@ -192,10 +201,11 @@ public static partial class TypedPlanCompiler
                 builder.Output(errorStream, ErrorView.Name + ":out");
             });
             circuit.PartitionFingerprint = StablePartitionHash.Fingerprint;
+            circuit.PlanFingerprint = PlanFingerprint.OfQuery(plan);
 
             var errors = new IngestErrorSink(compileOptions.ResolvedIngestErrors);
             var errorInput = circuit.ShardedInput<StructuralRow, Z64>(
-                ErrorView.Name, row => StablePartitionHash.OfWholeRow(row, ErrorView.Schema));
+                ErrorView.Name, StablePartitionHash.WholeRow(ErrorView.Schema));
             var errorOutput = circuit.ShardedOutput<StructuralRow, Z64>(ErrorView.Name + ":out");
             errors.Push = errorInput.Push;
             errors.Discard = errorInput.Discard;
@@ -224,7 +234,7 @@ public static partial class TypedPlanCompiler
             // sum. Only worth the parallel hand-off for W > 1; W == 1 keeps the
             // lazy serial decode. A non-disjoint output keeps the summing path.
             IOutputGather? disjointGather = null;
-            if (workers > 1 && topNode!.ShardDisjoint)
+            if (shape.Workers > 1 && topNode!.ShardDisjoint)
             {
                 var getters = TypedRowEmitter.BuildFieldGetters(outputSchema)
                     ?? throw new UnsupportedPlanException();
@@ -311,7 +321,8 @@ public static partial class TypedPlanCompiler
         IReadOnlyDictionary<string, Stream<ZSet<StructuralRow, Z64>>> structuralScans,
         IRowCodec<StructuralRow> outputCodec,
         ISqlSnapshotCodecs? snapshotCodecs = null,
-        CompileOptions? options = null)
+        CompileOptions? options = null,
+        Dictionary<RecursiveLoop, IReadOnlyList<Stream<ZSet<StructuralRow, Z64>>?>>? loopCache = null)
     {
         ArgumentNullException.ThrowIfNull(builder);
         ArgumentNullException.ThrowIfNull(plan);
@@ -323,6 +334,8 @@ public static partial class TypedPlanCompiler
             var ctx = new CompileContext(builder, structuralScans, snapshotCodecs, options ?? CompileOptions.Default)
             {
                 ScanRefCounts = PlanToCircuit.CountReferences(plan).Scans,
+                Root = plan,
+                LoopCache = loopCache,
             };
             var topNode = TryCompileNode(plan, ctx)
                 ?? throw new UnsupportedPlanException();
@@ -410,6 +423,18 @@ public static partial class TypedPlanCompiler
         /// </summary>
         public IReadOnlyDictionary<string, int>? ScanRefCounts { get; init; }
 
+        /// <summary>The plan being compiled (boundary-adapter mode): what recursive loops are compiled against.</summary>
+        public LogicalPlan? Root { get; init; }
+
+        /// <summary>The recursive loops compiled structurally so far (boundary-adapter mode).</summary>
+        public PlanToCircuit.BoundaryLoops? Loops { get; set; }
+
+        /// <summary>
+        /// Where <see cref="Loops"/> keeps the loops it compiles: the caller's, so a structural
+        /// compile after a failed attempt reuses them (null: a cache of this attempt's own).
+        /// </summary>
+        public Dictionary<RecursiveLoop, IReadOnlyList<Stream<ZSet<StructuralRow, Z64>>?>>? LoopCache { get; init; }
+
         /// <summary>
         /// Cache of structural-row scans already lifted to their typed
         /// stream — repeat scans on the same table share the lifted
@@ -459,7 +484,7 @@ public static partial class TypedPlanCompiler
         public CompileOptions Options { get; }
 
         /// <summary>
-        /// Replica count when compiling for a <see cref="ParallelCircuit"/>; 1 for
+        /// Global worker count (<see cref="CircuitBuilder.Workers"/>) when compiling for a <see cref="ParallelCircuit"/>; 1 for
         /// a single circuit. When &gt; 1 the lowering emits an <c>exchange</c>
         /// before each key-sensitive operator (join / aggregate / distinct).
         /// </summary>
@@ -480,7 +505,7 @@ public static partial class TypedPlanCompiler
             StructuralScans = null;
             SnapshotCodecs = null;
             Options = CompileOptions.Default;
-            Workers = 1;
+            Workers = builder.Workers;
         }
 
         public CompileContext(
@@ -494,13 +519,12 @@ public static partial class TypedPlanCompiler
             StructuralScans = structuralScans;
             SnapshotCodecs = snapshotCodecs;
             Options = options;
-            Workers = 1;
+            Workers = builder.Workers;
         }
 
         public CompileContext(
             CircuitBuilder builder,
             Dictionary<string, ParallelInputMeta> parallelInputs,
-            int workers,
             ISqlSnapshotCodecs? snapshotCodecs,
             CompileOptions options)
         {
@@ -510,7 +534,7 @@ public static partial class TypedPlanCompiler
             StructuralScans = null;
             SnapshotCodecs = snapshotCodecs;
             Options = options;
-            Workers = workers;
+            Workers = builder.Workers;
         }
     }
 
@@ -553,13 +577,14 @@ public static partial class TypedPlanCompiler
         FilterPlan => CompileLinearChain(plan, ctx),
         ProjectPlan => CompileLinearChain(plan, ctx),
         JoinPlan j => CompileJoin(j, ctx),
+        AsofJoinPlan aj => CompileAsofJoin(aj, ctx),
         AggregatePlan a => CompileAggregate(a, ctx),
         UnionAllPlan u => CompileUnionAll(u, ctx),
         DistinctPlan d => CompileDistinct(d, ctx),
         DifferencePlan diff => CompileDifference(diff, ctx),
         CteScanPlan c => CompileCteScan(c, ctx),
         ScalarSubqueryJoinPlan s => CompileScalarSubqueryJoin(s, ctx),
-        RecursiveCtePlan r => CompileRecursiveCte(r, ctx),
+        RecursivePlan r => CompileRecursive(r, ctx),
         TopKPlan t => CompileTopK(t, ctx),
         PartitionedTopKPlan pt => CompilePartitionedTopK(pt, ctx),
         // Rank-in-output (ROW_NUMBER / RANK / DENSE_RANK as a column) has no typed
@@ -1008,6 +1033,9 @@ public static partial class TypedPlanCompiler
         var keyless = plan.EquiKeys.Count == 0;
         if (keyless && plan.JoinType is not AstJoinType.Inner) return null;
 
+        // Its pairs are spread by the structural compiler.
+        if (plan.Spread && ctx.Workers > 1) return null;
+
         // Each side's pointwise work (Filter/Project chain, and a once-scanned table's
         // structural→typed lift) runs inside its indexing pass (§9.13).
         var left = TryCompileIndexInput(plan.Left, ctx);
@@ -1248,108 +1276,31 @@ public static partial class TypedPlanCompiler
     }
 
     /// <summary>
-    /// Compiles a <see cref="RecursiveCtePlan"/>: hybrid path that
-    /// keeps the operator structural-internal (it evaluates its
-    /// base / recursive subplans via <see cref="BatchPlanEvaluator"/>
-    /// over <see cref="StructuralRow"/> traces) and wraps the output
-    /// stream with a typed <see cref="LinearOperators.MapRows{TIn,TOut,TWeight}"/>
-    /// so the rest of the typed pipeline can compose with it.
-    /// <para>
-    /// Only available in boundary-adapter mode — relies on
-    /// <see cref="CompileContext.StructuralScans"/> for the external
-    /// table deltas the recursive op needs. Standalone mode bails
-    /// (its tests can use the structural-fallback path instead).
-    /// </para>
+    /// Compiles a <see cref="RecursivePlan"/>: the loop, and whatever its bodies read, compile
+    /// structurally over the boundary's structural scans (<see cref="PlanToCircuit.BoundaryLoops"/>,
+    /// each loop once), and a typed <see cref="LinearOperators.MapRows{TIn,TOut,TWeight}"/> lifts the
+    /// relation's stream so the rest of the typed pipeline composes with it. Boundary-adapter mode
+    /// only; standalone mode returns null.
     /// </summary>
-    private static TypedNode? CompileRecursiveCte(RecursiveCtePlan plan, CompileContext ctx)
+    private static TypedNode? CompileRecursive(RecursivePlan plan, CompileContext ctx)
     {
-        if (ctx.StructuralScans is null) return null;
-
-        // The output schema must be typed-eligible for the
-        // downstream MapRows projection to succeed.
-        var outputRowType = TypedRowEmitter.EmitRowType(plan.Schema);
-        if (outputRowType is null) return null;
-
-        // Walk both subplans to collect (name, schema) for every
-        // external base table the body references. ScanPlan carries
-        // its own Schema, so no separate plumbing required.
-        // Unsupported plan shapes inside the body throw at runtime
-        // via BatchPlanEvaluator — same surface as structural.
-        var externalSchemas = new Dictionary<string, Schema>(StringComparer.Ordinal);
-        try
+        if (ctx.StructuralScans is null || ctx.Root is null)
         {
-            CollectExternalScans(plan.BasePlan, plan.SelfRef, externalSchemas);
-            CollectExternalScans(plan.RecursivePlan, plan.SelfRef, externalSchemas);
-        }
-        catch (InvalidOperationException)
-        {
-            // Body contains a shape we can't statically walk — let
-            // structural handle it.
             return null;
         }
 
-        // Wire the existing structural delta streams; bail if any
-        // referenced table isn't in the boundary's scan map.
-        var externalStreams = new Dictionary<string, Stream<ZSet<StructuralRow, Z64>>>(StringComparer.Ordinal);
-        foreach (var (name, _) in externalSchemas)
+        var outputRowType = TypedRowEmitter.EmitRowType(plan.Schema);
+        if (outputRowType is null)
         {
-            if (!ctx.StructuralScans.TryGetValue(name, out var stream)) return null;
-            externalStreams[name] = stream;
+            return null;
         }
 
-        // Compile the recursive body structurally onto the shared nested-circuit
-        // (fixpoint) primitive — the same construction the structural path uses,
-        // including the spine import-trace family when in spine mode.
-        var structuralOutput = PlanToCircuit.CompileRecursiveCteFixpoint(
-            ctx.Builder,
-            plan,
-            externalStreams,
-            externalSchemas,
-            StructuralRowCodec.Instance,
-            ctx.SnapshotCodecs,
-            PlanToCircuit.RecursiveSpineConfig(ctx.Options));
-
-        // Lift the structural output to typed via MapRows. Cost is
-        // paid only at the boundary between the recursive op and the
-        // surrounding typed pipeline — the recursive iteration loop
-        // inside the op stays all-structural.
+        ctx.Loops ??= new PlanToCircuit.BoundaryLoops(
+            ctx.Builder, ctx.Root, ctx.StructuralScans, ctx.SnapshotCodecs, ctx.Options, ctx.LoopCache ?? PlanToCircuit.NewLoopCache());
+        var structuralOutput = ctx.Loops.Compile(plan);
         var lifter = BuildStructuralToTypedDelegate(plan.Schema, outputRowType);
-        var typedOutput = InvokeMapRows(
-            ctx.Builder, typeof(StructuralRow), outputRowType, structuralOutput, lifter);
+        var typedOutput = InvokeMapRows(ctx.Builder, typeof(StructuralRow), outputRowType, structuralOutput, lifter);
         return new TypedNode(outputRowType, plan.Schema, typedOutput);
-    }
-
-    /// <summary>
-    /// Walks a recursive-CTE subplan and records every external base
-    /// table (ScanPlan) along with its declared schema. Mirrors the
-    /// structural <c>CollectRecursiveExternalTables</c> but captures
-    /// schemas too.
-    /// </summary>
-    private static void CollectExternalScans(
-        LogicalPlan plan, CteRef selfRef, Dictionary<string, Schema> result)
-    {
-        switch (plan)
-        {
-            case ScanPlan s:
-                if (!result.ContainsKey(s.TableName)) result[s.TableName] = s.Schema;
-                break;
-            case CteScanPlan c:
-                if (ReferenceEquals(c.Cte, selfRef)) return; // self-reference, skip
-                throw new InvalidOperationException(
-                    $"recursive CTE body cannot reference other CTE '{c.Cte.Name}' in v1");
-            case FilterPlan f:
-                CollectExternalScans(f.Input, selfRef, result); break;
-            case ProjectPlan p:
-                CollectExternalScans(p.Input, selfRef, result); break;
-            case JoinPlan j:
-                CollectExternalScans(j.Left, selfRef, result);
-                CollectExternalScans(j.Right, selfRef, result); break;
-            case UnionAllPlan u:
-                foreach (var b in u.Branches) CollectExternalScans(b, selfRef, result); break;
-            default:
-                throw new InvalidOperationException(
-                    $"{plan.GetType().Name} is not supported inside a recursive CTE body");
-        }
     }
 
     /// <summary>
@@ -1366,7 +1317,7 @@ public static partial class TypedPlanCompiler
     {
         if (!ctx.CteCache.TryGetValue(plan.Cte, out var cached))
         {
-            var compiled = TryCompileNode(plan.Cte.Plan, ctx);
+            var compiled = TryCompileNode(PlanToCircuit.OptimizedBody(plan.Cte), ctx);
             if (compiled is null) return null;
             cached = compiled;
             ctx.CteCache[plan.Cte] = cached;
@@ -1701,6 +1652,9 @@ public static partial class TypedPlanCompiler
         // The no-PARTITION-BY case is a single global window; leave it structural.
         if (plan.PartitionKeys.Count == 0) return null;
 
+        // An exact DOUBLE sum is the structural aggregators' alone.
+        if (ctx.Options.ExactDoubleSums && plan.Aggregates.Any(PlanToCircuit.SumsDoubles)) return null;
+
         var inner = TryCompileNode(plan.Input, ctx);
         if (inner is null) return null;
         var rowType = inner.RowType;
@@ -1979,6 +1933,9 @@ public static partial class TypedPlanCompiler
     /// </summary>
     private static TypedNode? CompileAggregate(AggregatePlan plan, CompileContext ctx)
     {
+        // An exact DOUBLE sum is the structural aggregators' alone.
+        if (ctx.Options.ExactDoubleSums && plan.Aggregates.Any(PlanToCircuit.SumsDoubles)) return null;
+
         // Bare-column group keys take the fast path: typed field reads, and the
         // exchange-elision check below needs their column indices. Any other
         // scalar key expression (CAST(ts AS DATE), a + b, …) takes the general
@@ -2064,6 +2021,25 @@ public static partial class TypedPlanCompiler
         // expression key always re-shards.
         var needsExchange = ctx.Workers > 1
             && !(allColumns && inner.PartitionKey is { } p && IsKeySubset(p, groupIndices));
+
+        if (PlanToCircuit.KeepsOnlyItsKeys(plan) && TypedRowEmitter.EmitRowType(plan.Schema) == keyRowType)
+        {
+            var keys = InvokeMapRows(ctx.Builder, inner.RowType, keyRowType, Materialize(ctx.Builder, inner), keyExtractor);
+            if (needsExchange)
+            {
+                try
+                {
+                    keys = InvokeExchange(ctx.Builder, keyRowType, keys, BuildRowHashPartition(keyRowType));
+                }
+                catch (NotSupportedException)
+                {
+                    return null; // as below: a key type outside the stable hash
+                }
+            }
+
+            var distinct = EmitDistinct(ctx, keyRowType, keys, BuildAdaptedZSetCodec(ctx.SnapshotCodecs, keySchema, keyRowType));
+            return new TypedNode(keyRowType, plan.Schema, distinct, PartitionKey: ctx.Workers > 1 ? BuildIota(keySchema.Count) : null);
+        }
 
         object indexed;
         if (needsExchange)
@@ -2245,10 +2221,11 @@ public static partial class TypedPlanCompiler
             case AggregateKind.Count:
                 {
                     if (call.Argument is null) return null;
-                    // For non-null arg, COUNT(col) reduces to COUNT(*).
-                    // For nullable arg, build a TypedCountNullableAggregator
-                    // with an isPresent extractor.
-                    if (!call.Argument.Type.Nullable)
+                    // For a non-null arg that cannot raise (a column, a literal), COUNT(col) reduces to COUNT(*).
+                    // For a nullable arg, or one that may raise (COUNT(i // z): its error is DuckDB's and the
+                    // structural path's, 2026-12-21), build a TypedCountNullableAggregator with an isPresent
+                    // extractor, which evaluates it.
+                    if (!call.Argument.Type.Nullable && !Optimizer.PlanOptimizer.MayRaise(call.Argument))
                     {
                         var inParam = Expression.Parameter(inputRowType, "in");
                         if (TypedExpressionCompiler.TryBuildInto(call.Argument, inParam) is null)
@@ -2504,8 +2481,9 @@ public static partial class TypedPlanCompiler
         }
         else
         {
-            // Definite-value arg (non-nullable struct) — always present.
-            body = Expression.Constant(true);
+            // Definite-value arg (non-nullable struct) — always present, but evaluated, so an error it raises is raised
+            // (COUNT of an argument that may raise).
+            body = Expression.Block(built, Expression.Constant(true));
         }
 
         var delegateType = typeof(Func<,>).MakeGenericType(inputRowType, typeof(bool));
@@ -2571,8 +2549,8 @@ public static partial class TypedPlanCompiler
                 : typeof(TypedSumDecimalAggregator<>);
             var closed = open.MakeGenericType(inputRowType);
             return argNullable
-                ? Activator.CreateInstance(closed, argExtract, SignedInputsMode.Enabled, sumType.Precision, sumType.Scale)
-                : Activator.CreateInstance(closed, argExtract, sumType.Precision, sumType.Scale);
+                ? Activator.CreateInstance(closed, argExtract, SignedInputsMode.Enabled, sumType.Precision, sumType.Scale, call.DuckDbDecimalSum)
+                : Activator.CreateInstance(closed, argExtract, sumType.Precision, sumType.Scale, call.DuckDbDecimalSum);
         }
 
         return null;
@@ -2588,14 +2566,15 @@ public static partial class TypedPlanCompiler
             ? TypedExpressionCompiler.UnderlyingType(resultClr)
             : resultClr;
 
-        if (call.ResultType is SqlDecimalType)
+        // A DECIMAL argument's mean: a DECIMAL of its type, or under SqlDialect.DuckDb one of DuckDB's DOUBLEs.
+        if (call.Argument.Type is SqlDecimalType argType)
         {
             if (underlyingClr != typeof(Clast.DatabaseDecimal.Values.Decimal128)) return null;
             var open = argNullable
                 ? typeof(TypedAvgDecimalNullableAggregator<>)
                 : typeof(TypedAvgDecimalAggregator<>);
             var closed = open.MakeGenericType(inputRowType);
-            return Activator.CreateInstance(closed, argExtract);
+            return Activator.CreateInstance(closed, argExtract, argType.Scale, call.DecimalMean);
         }
 
         // AVG of an integer typed as the integer (SqlDialect.Feldera) has no typed
@@ -2838,7 +2817,7 @@ public static partial class TypedPlanCompiler
     // doesn't change the value; see through it so FILTER members share a base.
     // A SMALLINT / TINYINT cast is typed INTEGER but checks its range: not one of them.
     private static ResolvedExpression UnwrapNullableCast(ResolvedExpression e)
-        => e is ResolvedCast { Operand: ResolvedColumn c, NarrowIntegerBits: 0 } cast && c.Type.WithNullable(true).Equals(cast.Type.WithNullable(true))
+        => e is ResolvedCast { Operand: ResolvedColumn c, NarrowIntegerBits: 0, NestedNarrowing: null } cast && c.Type.WithNullable(true).Equals(cast.Type.WithNullable(true))
             ? c
             : e;
 

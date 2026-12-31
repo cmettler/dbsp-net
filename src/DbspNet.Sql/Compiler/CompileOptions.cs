@@ -126,8 +126,19 @@ public sealed record CompileOptions
     /// A relation whose size cannot be estimated is treated as large and is not
     /// broadcast, so an incomplete <see cref="RelationRowCounts"/> only ever costs a
     /// missed broadcast (the correct hash join), never a wrong one.
+    /// <para>What is broadcast decides where state lives, so a snapshot is refused where the choice is another one: restore with
+    /// the threshold and the <see cref="RelationRowCounts"/> it was written with, not with fresh counts.</para>
     /// </summary>
     public long BroadcastMaxRows { get; init; }
+
+    /// <summary>
+    /// Opt-out of spreading the pairs of a correlated subquery that no equality links to the outer query
+    /// (<c>b.v &lt; a.v</c>) over the workers: both sides are gathered on worker 0 instead. That holds each row once and
+    /// sends it once, and one worker computes all pairs. By default each row goes to one line of a
+    /// <see cref="DbspNet.Core.Circuit.WorkerGrid"/>, or to every worker where <see cref="BroadcastMaxRows"/> says its side
+    /// is small. It decides where the join's state lives, so a snapshot is refused where the choice is another one.
+    /// </summary>
+    public bool GatherSubqueryPairs { get; init; }
 
     /// <summary>
     /// Base-relation row counts (source table name → row count) the deployment
@@ -264,4 +275,52 @@ public sealed record CompileOptions
 
     /// <summary>The policy a compile under these options pins.</summary>
     internal IngestErrorPolicy ResolvedIngestErrors => IngestErrors ?? IngestErrorPolicyMode.Current;
+
+    /// <summary>
+    /// The most iterations a recursive CTE's loop may take in one step; past it the step fails, and
+    /// the circuit with it. A recursion that diverges reaches it, and so does one whose derivations
+    /// are longer than the limit (a chain of more edges than the limit, for a transitive closure).
+    /// Null reads <c>DBSPNET_RECURSION_LIMIT</c> (default 10,000; <c>off</c> is unbounded);
+    /// <see cref="NoRecursionLimit"/> is unbounded, as Feldera and DuckDB are.
+    /// </summary>
+    public int? RecursionLimit { get; init; }
+
+    /// <summary>
+    /// Every DOUBLE sum exact, rounded once when it is read (<see cref="ExactDoubleSum"/>): SUM, AVG and the
+    /// moments of STDDEV and VARIANCE over a DOUBLE or REAL argument, in GROUP BY and window aggregates. A
+    /// running double sum depends on the order its rows came and went in, so the same rows can give results
+    /// that differ in the last bits after different sequences of changes; an exact sum depends on the rows
+    /// alone. It costs two fixed-point accumulators of 288 bytes per group and aggregate, and the
+    /// aggregates take the structural path. A recursive loop's sums are exact whatever this says.
+    /// </summary>
+    public bool ExactDoubleSums { get; init; }
+
+    /// <summary>A <see cref="RecursionLimit"/> that never stops a recursion.</summary>
+    public const int NoRecursionLimit = int.MaxValue;
+
+    /// <summary>
+    /// How many rows in flight one tick of a trampoline takes at most, if its branches treat rows one by one
+    /// (docs/design-trampoline.md, Memory): with more in flight it follows some to their end first.
+    /// </summary>
+    public int TrampolineTickRows { get; init; } = 1 << 16;
+
+    /// <summary>How the rows of a trampoline that looks nothing up run many rounds at a time
+    /// (docs/design-trampoline.md, Runs); null, for tests, for a circuit in which they go round like any others.</summary>
+    internal DbspNet.Core.Operators.Trampoline.TrampolineRunOptions? TrampolineRuns { get; init; } = new();
+
+    /// <summary>When one thread runs a trampoline's tick for all workers (docs/design-trampoline.md, Small ticks on one
+    /// thread); null, for tests and measurements: never.</summary>
+    internal DbspNet.Core.Operators.Trampoline.TrampolineTogether? TrampolineTogether { get; init; } = new();
+
+    /// <summary>Whether branches of a trampoline that look in the same table under the same key share the lookup
+    /// (docs/design-trampoline.md, One lookup for all branches); false, for tests and measurements: each has its own.</summary>
+    internal bool TrampolineSharesLookups { get; init; } = true;
+
+    /// <summary>Run trampolines on the nested circuit, as the recursion they are equivalent to: the other
+    /// implementation, for tests and measurements.</summary>
+    internal bool TrampolinesAsRecursion { get; init; }
+
+    /// <summary>The limit a compile under these options gives each recursive CTE.</summary>
+    internal int ResolvedRecursionLimit =>
+        RecursionLimit ?? DbspNet.Core.Configuration.DbspNetSettings.Current.RecursionLimit ?? NoRecursionLimit;
 }

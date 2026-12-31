@@ -59,15 +59,28 @@ and direct `PushArrow`/IPC unless the `object?[]` push is named.
 | INT/BIGINT `+ - *`, unary `-`, `MIN/-1` | err (`OverflowException`) | panic (fail) | keep |
 | `ABS(INT_MIN)` | err | panic | keep |
 | `SUM(BIGINT)` | err, **order-dependent**: `{MAX, MAX, −MAX}` in one tick overflows, though the sum is `MAX`; across ticks it doesn't | accumulates in i128, then checks the final cast | Int128 accumulator, check the result: overflow iff the true sum overflows |
+| `SUM` into a HUGEINT (of a HUGEINT; of an INTEGER or BIGINT under `SqlDialect.DuckDb`), `AVG(HUGEINT)` (added 2026-12-19, docs/design-hugeint.md) | — | Feldera has no HUGEINT; DuckDB's running sum raises `Overflow in HUGEINT addition` when a partial sum leaves the range | **built**: Int256 accumulator, check the result: overflow iff the true sum is past the HUGEINT range |
+| HUGEINT `+ - *`, unary `-`, `ABS`, `/ %` by 0, `MIN / -1`, `CAST` out of range (added 2026-12-19) | — | — | **built**: err (`OverflowException` with DuckDB's message; `DivideByZeroException`), as BIGINT's |
 | `CAST` to INT/BIGINT out of range, NaN/Inf→INT | err | error (fail) | keep |
 | `CAST(x AS SMALLINT/TINYINT)` | **⚠ silent**: both are parsed as INTEGER, 100000 passes | error | range-check the CAST (storage stays INTEGER; true 8/16-bit arithmetic stays a type-system gap in docs/skipped.md) |
 | DECIMAL arithmetic / CAST over precision | err | panic | keep |
 | `SUM(DECIMAL(38,s))` past 38 digits | **⚠ silent**: 39 digits returned in a DECIMAL(38,0) column (only the Int128 range is checked) | accumulator panics, final cast checked | check the declared precision at the result |
+| `SUM` of a DECIMAL under `SqlDialect.DuckDb` (a `DECIMAL(38, s)`), `AVG` of one (a DOUBLE) (added 2026-12-20, `SqlDialect`'s remarks) | — | DuckDB raises `Overflow in SUM of DECIMAL: the result does not fit in DECIMAL(38)` at a SUM's result and `Overflow in HUGEINT addition` where its running sum leaves the 128-bit range; its `avg` function only the latter, its `SUM(x) / COUNT(x)` (the rewritten `AVG`) both | **built**: Int256 accumulator, the total checked: past the 128-bit range the HUGEINT error, past 38 digits the DECIMAL one (`SUM`, and `AVG` where DuckDB computes it as `SUM / COUNT`); overflow iff the true total is past them, in any order of rows |
 | `CAST(VARCHAR AS DECIMAL)` too large | err, but a `FormatException` "Cannot parse" | error | `OverflowException` naming the type |
 | int, DECIMAL `/ %` by 0 | err (`DivideByZeroException`) | panic | keep; add Feldera's `DIV_NULL(a,b)` (NULL on a zero divisor or overflow) |
 | DOUBLE `/ %` by 0 | ±Inf / NaN | same (IEEE) | keep |
+| `/`, `//`, `%` under `SqlDialect.DuckDb` (added 2026-12-20, `SqlDialect`'s remarks) | — | DuckDB 2.0.1: `/` of integers and DECIMALs is a DOUBLE division, ±Inf / NaN by 0; `//` (and `%` of integers and DECIMALs) by 0 raises `Division by zero in expression (x // y). Use TRY(...)…`, of DOUBLEs too, as does an INTERVAL's `/`; `%` of REAL and DOUBLE is NaN by 0; `MIN // -1` raises `Overflow in division of MIN / -1`, `MIN % -1` is 0 | **built**: `/` IEEE; a zero divisor of the others a `DivideByZeroException` with DuckDB's message (the expression as DuckDB prints it, without its advice), `MIN // -1` an `OverflowException` with DuckDB's, `MIN % -1` 0. `DIV_NULL` keeps the other dialects' division |
+| `+`, `-`, `*` of DECIMALs under `SqlDialect.DuckDb` (added 2026-12-20, `SqlDialect`'s remarks) | — | DuckDB 2.0.1 keeps the scale and cuts the width (a product of two DECIMALs of at most 18 digits to 18, else to 38): a value past it raises `Overflow in multiplication of DECIMAL(18) (a * b). You might want to add an explicit cast to a bigger decimal.` (`addition`, `subtraction` likewise); a product's scale past 38 is a bind error `Needed scale 43 to accurately represent the multiplication result, …` | **built**: DuckDB's types, its operands read as DuckDB types them (a literal by its digits); a value past the type an `OverflowException` with DbspNet's message (`The result does not fit NUMERIC(18,17).`, or .NET's past 128 bits), not DuckDB's; the scale error DuckDB's, at resolve |
+| `printf`'s width or precision past the 32-bit `int` (`%*d` of 2^32, `%.*d` of -2^32, `%2147483648d`) (added 2026-12-20) | **⚠** a width made a string of that many characters (out of memory, the circuit poisoned); a precision below the `int` range was read as 0 | — | **built**: `FormatException` `number is too big`, where DuckDB's fork of fmt raises it: a width whose magnitude, a precision whose value, or a number written in the format (an index, a width, a precision) past the `int`; a precision of another type `precision is not integer` |
+| `CAST(x AS UBIGINT)` outside 0 to 2^64 - 1 (added 2026-12-20; docs/design-hugeint.md, "DuckDB's hash") | — | — | **built**: `OverflowException` with DuckDB's message; `TRY_CAST` gives NULL |
+| `printf` of a precision or an index written with a leading zero (`%.05f`, `%01$d`, `%.00000000001f`) (added 2026-12-21) | reads the number (`[1.50000]`, `7`) | DuckDB's fmt reads `0` as a flag where a number starts there and refuses the rest: `Invalid type specifier "5" for formatting a value of type float`, `Invalid type specifier "$" …` | **not followed**: DbspNet's reading stays; a width written so (`%05d`) is the zero flag in both |
+| `printf('%2147483647d', 1)`, a width at the `int`'s maximum (added 2026-12-21) | a 2 GiB string, past DbspNet's memory budget: the step fails with the budget's error | DuckDB returns the 2 GiB string | **not followed**: the budget is DbspNet's guard (docs/design-memory-limits.md); one past the `int` is fmt's error in both |
+| a range check inside a cast to a LIST or STRUCT (`CAST([k] AS UBIGINT[])`, `CAST({'a': k} AS STRUCT(a UBIGINT))`, `SMALLINT[]`, `TINYINT[][]`) (added 2026-12-21) | **⚠ silent**: the element was not checked, `[-1]`, `[100000]` | DuckDB raises `Type INT32 with value -1 can't be cast because the value is out of range for the destination type UINT64` (`INT16`, `INT8`) | **built**: each part checked as the scalar cast is (`ResolvedCast.NestedNarrowing`), with DuckDB's message; under `SqlDialect.DuckDb` a scalar SMALLINT and TINYINT cast's message is DuckDB's too; `TRY_CAST` makes the part NULL (docs/design-nested-types.md) |
+| a list function that refuses a value: `list_reduce` of an empty list, a NULL among `list_select`'s indexes or in `list_where`'s mask, a list past 2^32 elements, an INTERVAL of both signs as a step (changed 2026-12-24) | **⚠** err, but an `ArgumentException`: not one of the data, so in a join residual, a semi-join or a trampoline's lookup it failed a step for a pair that is never there | DuckDB raises, with this message | **built**: `FormatException`, the same message |
+| `COUNT(x)` of a NOT NULL `x` that may raise (`COUNT(i // z)`, `COUNT(1 // 0)`) (added 2026-12-21) | **⚠** the typed paths counted rows without evaluating `x` (as `COUNT(*)`), so no error; the structural path raised | DuckDB evaluates `x` unless its statistics prove it never NULL (then `count_star`): a division's result may be NULL to them, so `x` raises; `COUNT(CAST(i * 1000000000 AS INTEGER))` it counts without evaluating | **built**: every path evaluates an `x` that may raise (`PlanOptimizer.MayRaise`: anything but a column, a literal, or a comparison, `AND`, `OR`, `NOT`, `IS NULL` or safe cast of them, none of which raises by itself), and counts a column or a literal without reading it (`CountArgumentErrorTests`); DuckDB's statistics are not followed, so where they prove `x` not NULL DbspNet raises and DuckDB counts |
 | `CAST(VARCHAR AS INT)` malformed | err; `'12.5'`→13 and `'1e3'`→1000 (DuckDB-style) | error on both | Feldera dialect: error; Default dialect keeps DuckDB's (the existing `SqlDialect` split) |
 | `CAST(VARCHAR AS DOUBLE/DATE/TIMESTAMP/TIME)` malformed | err (`FormatException`) | error | keep |
+| `CAST(VARCHAR AS DOUBLE/REAL)` with a group separator (`'1,5'`, `'1,000.5'`) (added 2026-12-22) | **⚠ silent**: 15 and 1000.5 (.NET's `AllowThousands`, the default of `double.Parse`) | error | **built**: a `FormatException`, as other malformed text; `TRY_CAST` gives NULL (`FloatTextCastTests`) |
 | `CAST(VARCHAR AS BOOLEAN)` | `InvalidOperationException` at **compile** | supported, error on bad text | out of scope (a missing cast, not a data error): a clean compile error |
 | `TRY_CAST` | NULL on failure; operand errors still raise | `SAFE_CAST`/`TRY_CAST` the same | add `SAFE_CAST` as an alias |
 | Invalid UTF-8 | no expression can produce it | none can (VARBINARY→VARCHAR is hex) | nothing to do |
@@ -77,7 +90,9 @@ and direct `PushArrow`/IPC unless the `object?[]` push is named.
 | `MAKE_DATE`-style construction | no such function | NULL on bad fields | n/a |
 | `JSON_EXTRACT_STRING` on malformed JSON | **⚠ crash** (`JsonReaderException`) | `PARSE_JSON` errors, `TRY_PARSE_JSON` NULL | `FormatException`; JSON type/`PARSE_JSON` stay out of scope |
 | `REGEXP_*` with a bad pattern from a column | **⚠ crash** (`RegexParseException`) | error | `FormatException` naming the pattern |
-| An `AND` guard: `WHERE z<>0 AND i/z>0` | err (no short-circuit guarantee) | Calcite: same, no guarantee | keep (SQL leaves the order undefined); document `CASE`/`DIV_NULL` as the guards |
+| An `AND` guard: `WHERE z<>0 AND i/z>0` | err (no short-circuit guarantee) | Calcite: same, no guarantee | keep (SQL leaves the order undefined); document `CASE`/`DIV_NULL` as the guards. **Changed 2026-12-19** (docs/design-lambdas.md, "Guards"): the paths disagreed (the typed compiler short-circuited a non-nullable `AND`, the structural one never did, and a merged filter put the outer predicate first). Now `AND` and `OR` read the right operand only where the left does not decide, on every path, and merged filters keep the inner predicate first, so a guard works as in DuckDB |
+| `x IS [NOT] NULL` of a NOT NULL `x` that may raise (`(i / z) IS NULL` in a projection, a filter or an aggregate's argument: `COUNT((i / z) IS NULL)`) (added 2026-12-22) | **⚠** the typed paths, serial and parallel, folded it to its constant without evaluating `x`, so no error; the structural paths and programs raised | not checked | **built**: the typed paths evaluate an `x` that may raise (`PlanOptimizer.MayRaise`) before giving the constant; a column or a literal is still not read (`CountArgumentErrorTests`) |
+| `ROUND(x, n)` of a DOUBLE or REAL with `n` outside 0–15, of a DECIMAL with `n` 39 or more below its scale, or with a BIGINT `n` past INTEGER (added 2026-12-22) | **⚠ crash** (`ArgumentOutOfRangeException` from `Math.Round`, `IndexOutOfRangeException`); a BIGINT `n` was narrowed unchecked, so `ROUND(x, 4294967298)` was `ROUND(x, 2)` | a value for any `n`; a BIGINT `n` is cast to INTEGER, which fails past it | **built**: a value for any INTEGER `n` (`SqlBuiltinRuntime.Round`, `DecimalRuntime.Round`); a BIGINT `n` past INTEGER is an `OverflowException` (`RoundDigitsTests`) |
 
 ### At ingest
 
@@ -234,7 +249,9 @@ Two relaxations of the gate's error rule, both confined to the edge families:
 - **Evaluation order.** When the engines all raise and the batch oracle doesn't (or the reverse),
   the oracle re-evaluates the view's *optimized* plan, which the engines run, and that decides. A
   filter pushed below a join meets rows the join would have dropped, and SQL leaves that order to
-  the implementation. Counted in the test output ("ticks whose error the optimizer's evaluation
+  the implementation. So does a projection that stays one of its own because what reads it would
+  compute a huge expression again and again (`ExpressionRewriter.IsBetterApart`): it computes its
+  columns also for a row that the filter above it drops, or that a `CASE` above it skips. Counted in the test output ("ticks whose error the optimizer's evaluation
   order decided").
 
 **PR 2, ingest.** Everything listed under PR 2 above, on every ingest path: `object?[]` pushes
@@ -561,6 +578,51 @@ Not changed: `PartitionedOffsetOp` (LAG/LEAD) and ROW_NUMBER as a column still e
 copies, since each copy is an output row. Their key merges are checked, but a weight near 2^63 is
 out of reach there in practice. Direct tests: `WeightPositionTests` (each site family, both TOP-K
 state modes, the engine and the batch oracle). Mutants: the #55 `weights-*` entries.
+
+### Parallel steps (2026-12-21)
+
+A data error fails a parallel step as it fails the serial one: the step raises the exception itself, of the
+same type and with the same message. `ParallelCircuit.Step` gathers the failures of its workers into an
+`AggregateException`, worker by worker, and that is its contract in Core. The SQL layer's parallel query and
+program (`ParallelStructuralCompiledQuery`, `ParallelTypedCompiledQuery`, `ParallelCompiledProgram`, so every
+program `SqlProgram.TryCompileParallel` compiles) step through `ParallelStepErrors.Step`, which raises the first
+worker's failure with that worker's stack, as `Snapshot.ReadAsync` already raises a parallel restore's first
+failing load and a parallel push its first rejected row. Where several workers fail, the serial step would have
+raised the error of whichever row it met first; the parallel one raises the lowest worker's, so with two
+different bad rows the two may name different rows, and where those rows fail differently (an overflow in one, a
+division by zero in the other) raise exceptions of different types. DuckDB, reading in its own order, may name a third. A hang (`DbspHangException`, which a serial step cannot
+have) and a step whose workers were only cancelled keep the aggregate. The circuit stays poisoned, with the
+aggregate as the fault a later step reports. At W = 1 the circuit steps inline and raises what its replica
+raised, as the serial step does, so nothing is unwrapped: an `AggregateException` an operator raises itself (a
+failed background read it waited on, as `RunColdGroups` waits on a giant block) keeps its type, message and
+inner exceptions. `ParallelStepErrorTests` holds it for an overflow, a division by zero in two dialects, a bad
+cast and a SUM past BIGINT, with one bad row and with bad rows on every worker, on programs of two and four
+workers and on the structural and typed parallel queries, and for an operator's own aggregate at W = 1 and 2.
+
+### Trampolines (2026-12-26)
+
+A step of a trampoline with rounds computes rows on its way that are not there when it ends. An expression that raises for one of
+them does not fail the step; it does if the row is still there at the step's end (docs/design-trampoline.md, Rounds, Errors).
+
+### Errors in rows DuckDB never evaluates (2026-12-20)
+
+DbspNet evaluates an expression for every row that reaches it in its plan; DuckDB, after its optimizer, only for the
+rows that reach it in DuckDB's plan, and DuckDB's optimizer moves filters further than DbspNet does: into an inlined
+CTE or subquery, below a join, and at run time into a join's other side (its join filters, built from the values the
+build side holds). So a zero divisor of `//` or `%` (or any other expression error) in a row that a filter outside it
+would drop can raise in DbspNet where DuckDB returns rows:
+
+- `WITH c AS (SELECT k, i // z AS q FROM t) SELECT k, q FROM c WHERE k > 5` raises on every path (a CTE is computed
+  whole) for a row with `k <= 5` and `z = 0`; DuckDB inlines the CTE, pushes `k > 5` into it and never divides that row.
+- The subquery joined to another table (`... s JOIN u ON s.k = u.k`) raises on every path for a row the join drops.
+- `SELECT k, q FROM (SELECT k, i // z AS q FROM t) s WHERE k > 5` raises on the query paths that do not run the
+  optimizer (typed, structural, spine) and in the batch oracle; programs and the optimized path push the filter down
+  as DuckDB does.
+
+Whether DuckDB raises depends on its own pushdown and, for its join filters, on the data, so DbspNet does not try to
+follow it: this is a known difference, not a defect to fix. It is older than DuckDB's division (an integer `%` by zero
+raised in DbspNet before 2026-12-20 as it does now). The tests against DuckDB keep their divisors guarded or their zero
+divisors in rows every plan evaluates (`DivisionDuckDbTests`).
 
 ## Decision
 

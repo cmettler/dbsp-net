@@ -39,7 +39,8 @@ env:
 jobs:
   # A full run (weekly, or a dispatch without `only`) is split into shards: shard I of N runs the
   # mutants whose index % N == I, and every shard runs the canaries and pays for its own clean build
-  # and pristine test run. A PR or an `only` dispatch is one shard (0/1 = every chosen mutant).
+  # and pristine test run. A PR is three shards: sql.toml alone is about four hours. An `only` dispatch is
+  # one (0/1 = every chosen mutant).
   mutants:
     name: mutants (shard ${{ matrix.shard }})
     runs-on: ubuntu-latest
@@ -47,7 +48,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON((github.event_name == 'pull_request' || github.event.inputs.only != '') && '[0]' || '[0, 1, 2]') }}
+        shard: ${{ fromJSON(github.event_name == 'pull_request' && '[0, 1, 2]' || github.event.inputs.only != '' && '[0]' || '[0, 1, 2, 3]') }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -74,9 +75,12 @@ jobs:
 
       # DBSPNET_CGROUP_TESTS: memory.toml's startup-check wiring mutant is killed only by the cgroup recovery
       # test (docs/design-memory-limits.md §6.5), which needs the runner's systemd-run scopes.
+      # DBSPNET_ORACLE_DEPTH: the oracle tests (docs/ci.md) at their full depth, as their mutants were written
+      # against; PR CI runs a quarter of their iterations.
       - name: Run the mutants
         env:
           DBSPNET_CGROUP_TESTS: "on"
+          DBSPNET_ORACLE_DEPTH: "1"
           ONLY: ${{ github.event.inputs.only }}
           SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
         run: |

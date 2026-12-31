@@ -1,0 +1,1638 @@
+# Mutants over trampolines (docs/design-trampoline.md), what a query around them reads into them
+# (docs/design-decorrelation.md) and Flummi (docs/design-flummi.md); scripts/ci/run_mutants.py.
+# Not listed: a replica that does not ask the others for the least stage (a deadlock, which costs a run its timeout);
+# clearing the rows in flight after a step that failed (the circuit is poisoned, nobody reads them);
+# sharing a lookup with one in what it finds (the compiler goes round for ever).
+
+# The driver.
+# Fed at once, a row that is taken back can keep itself alive by a way round that only the new input closes.
+[[mutant]]
+id      = "trampoline-one-phase"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineDriver.cs"
+find    = '[TrampolineFeed.Down, TrampolineFeed.Up]'
+replace = '[TrampolineFeed.All]'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "trampoline-phases-in-the-wrong-order"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineDriver.cs"
+find    = '[TrampolineFeed.Down, TrampolineFeed.Up]'
+replace = '[TrampolineFeed.Up, TrampolineFeed.Down]'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolinePbtTests"
+expect  = "killed"
+
+# What an anti-join looks at takes rows away when it grows: it is fed in the other phase.
+[[mutant]]
+id      = "trampoline-polarity-ignored"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolinePorts.cs"
+find    = 'positive: part == TrampolineFeed.Up == (polarity == TrampolinePolarity.Monotone));'
+replace = 'positive: part == TrampolineFeed.Up == (polarity >= TrampolinePolarity.Monotone));'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "trampoline-limit-one-round-late"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineDriver.cs"
+find    = 'RoundsBefore(stage) >= _options.MaxRounds'
+replace = 'RoundsBefore(stage) > _options.MaxRounds'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineErrorTests"
+expect  = "killed"
+
+# Rows that cancelled are not in flight.
+[[mutant]]
+id      = "trampoline-limit-counts-nothing"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineDriver.cs"
+find    = 'if (Least() == TrampolinePending.None)'
+replace = 'if (_replicas.Length == 0)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineTests"
+expect  = "killed"
+
+# Lookups: what a row finds in a table, or that it finds nothing, without rounds.
+[[mutant]]
+id      = "lookup-adds-at-once"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineLookupOp.cs"
+find    = '(difference < 0 ? Now(way) : Later(way))'
+replace = 'Now(way)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.TrampolineLookupOpTests"
+expect  = "killed"
+
+# A row that goes while its table changes has already given back what it gave for the old table only.
+[[mutant]]
+id      = "lookup-takes-back-twice"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineLookupOp.cs"
+find    = 'Split(key, row, weight, ways, entries, change);'
+replace = ''
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.TrampolineLookupOpTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "lookup-fails-for-a-pair-that-never-is"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineLookupOp.cs"
+find    = '''
+        if (error is not null)
+        {
+            _unsure.Add(key);'''
+replace = '''
+        if (error is not null)
+        {
+            throw error;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineLookupPbtTests.APair|FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineLookupPbtTests.AListThatNeverIs"
+expect  = "killed"
+
+[[mutant]]
+id      = "lookup-forgets-an-error"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineLookupOp.cs"
+find    = '_unsure.Add(key);'
+replace = ''
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineLookupPbtTests.APair"
+expect  = "killed"
+
+# A trace may still hold a row that is gone, once there and once gone.
+[[mutant]]
+id      = "lookup-fails-for-a-row-that-is-gone"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineLookupOp.cs"
+find    = 'if (weight != 0)'
+replace = 'if (weight >= 0)'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineLookupPbtTests.ARow"
+expect  = "killed"
+
+[[mutant]]
+id      = "lookup-looks-at-every-pair"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineLookupOp.cs"
+find    = '''
+        if (was == isFound)
+        {'''
+replace = '''
+        if (was == isFound)
+        {
+            foreach (var (entry, _) in old)
+            {
+                _lookup.Matches(row, entry);
+            }
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.TrampolineLookupOpTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "lookup-one-match-for-all-ways"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineLookupOp.cs"
+find    = '_matched = new(ReferenceEqualityComparer.Instance);'
+replace = '_matched = new(EqualityComparer<int[]>.Create((_, _) => true, _ => 0));'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.TrampolineLookupOpTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "lookup-forgets-what-matched"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineLookupOp.cs"
+find    = '_matched[ways] = entry;'
+replace = ''
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.TrampolineLookupOpTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "lookup-refusal-of-a-list-is-the-engines"
+file    = "src/DbspNet.Sql/Expressions/LambdaFunctions.cs"
+find    = 'throw new FormatException("Cannot perform list_reduce'
+replace = 'throw new ArgumentException("Cannot perform list_reduce'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineLookupPbtTests.AList"
+expect  = "killed"
+
+[[mutant]]
+id      = "lookup-count-of-a-not-in-in-the-way"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "filter && IsHiddenStatus(filter.Input.Schema[^1])"
+replace = "filter && !IsHiddenStatus(filter.Input.Schema[^1])"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineLookupPbtTests.AnAverage"
+expect  = "killed"
+
+# The constant row of a loop in a branch is made by the outermost trampoline, whose steps a checkpoint counts.
+[[mutant]]
+id      = "lookup-constant-in-an-inner-circuit"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Trampoline.cs"
+find    = '_looksUp = loop.Trampoline is { Staged: false };'
+replace = '_looksUp = around && loop.Trampoline is { Staged: false };'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineLookupPbtTests.Restored"
+expect  = "killed"
+
+[[mutant]]
+id      = "lookup-table-fed-by-sign"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Trampoline.cs"
+find    = 'ReferenceEquals(child, table) ? TrampolinePolarity.Whole'
+replace = 'ReferenceEquals(child, table) ? TrampolinePolarity.Monotone'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineLookupPbtTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "lookup-null-finds-null"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Lookup.cs"
+find    = 'var dropsNull = '
+replace = 'var dropsNull = false && '
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineLookupPbtTests.Lookup_EveryStep"
+expect  = "killed"
+
+[[mutant]]
+id      = "lookup-values-in-the-wrong-order"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Trampoline.cs"
+find    = '[.. before.Subqueries, .. s.Subqueries]'
+replace = '[.. s.Subqueries, .. before.Subqueries]'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineLookupPbtTests.SubqueriesOneOnTheOther"
+expect  = "killed"
+
+# A row and what takes it back come out on two workers after a checkpoint for another number of them.
+[[mutant]]
+id      = "lookup-always-settled"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Lookup.cs"
+find    = 'place is null || LeftWhereItCame(projects ? default : ctx.GetPartition(rows), place).IsSettled'
+replace = 'true'
+tests   = "FullyQualifiedName~ParallelReshardTests.Reshard_RowsKeptAnywhereInATrampoline"
+expect  = "killed"
+
+# What a change of the table does not change for a row must not go round again.
+[[mutant]]
+id      = "lookup-filters-apart"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Dispatch.cs"
+find    = 'if (ctx.Phase is not null && LookupOf('
+replace = 'if (ctx.Phase is not null && chain.Stages.Count == 0 && LookupOf('
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.AChange_GoesRoundForThoseWhoSeeIt"
+expect  = "killed"
+
+# Small ticks on one thread. (Not listed: what would leave workers waiting for each other for ever.)
+[[mutant]]
+id      = "together-however-many-rows"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineDriver.cs"
+find    = 'return sum - most >= together.Rows;'
+replace = 'return sum >= together.Rows;'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineThreadsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "inner-circuit-without-a-sign-of-life"
+file    = "src/DbspNet.Core/Circuit/StepProgress.cs"
+find    = 'if (_circuit.IsInner)'
+replace = 'if (_circuit.IsInner && op < 0)'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineThreadsTests|FullyQualifiedName~DbspNet.Tests.Connectors.TrampolineWaitingTests.ManyTicks"
+expect  = "killed"
+
+[[mutant]]
+id      = "runs-without-a-sign-of-life"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineRunOp.cs"
+find    = 'progress?.Moved();'
+replace = ''
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.TrampolineWaitingTests.ManyTicks"
+expect  = "killed"
+
+[[mutant]]
+id      = "ticks-after-another-worker-has-failed"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineScope.cs"
+find    = 'new TrampolineDriver(1, _options, builder.Abort)'
+replace = 'new TrampolineDriver(1, _options, CancellationToken.None)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.TrampolineWaitingTests.AnotherWorker"
+expect  = "killed"
+
+[[mutant]]
+id      = "runs-after-another-worker-has-failed"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineRunOp.cs"
+find    = 'abort.ThrowIfCancellationRequested();'
+replace = '_ = abort.IsCancellationRequested;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.TrampolineWaitingTests.AnotherWorker"
+expect  = "killed"
+
+[[mutant]]
+id      = "together-while-operators-are-timed"
+file    = "src/DbspNet.Core/Circuit/RootCircuit.cs"
+find    = 'ProfileOperators || _owner is { IsTimed: true };'
+replace = 'ProfileOperators;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.TrampolineWaitingTests.Profiled"
+expect  = "killed"
+
+[[mutant]]
+id      = "trampoline-waiting-is-work"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineDriver.cs"
+find    = 'if (start != 0)'
+replace = 'if (start < 0)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.TrampolineWaitingTests.Profiled"
+expect  = "killed"
+
+[[mutant]]
+id      = "together-on-the-first-tick"
+file    = "src/DbspNet.Core/Circuit/RootCircuit.cs"
+find    = 'return _meetings is not [-1] && !IsFirstTick && !IsTimed;'
+replace = 'return _meetings is not [-1] && !IsTimed;'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineTogetherTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "together-with-a-meeting-unsaid"
+file    = "src/DbspNet.Core/Circuit/RootCircuit.cs"
+find    = '.Exchanges) == exchanges ? meetings : [-1];'
+replace = '.Exchanges) <= exchanges ? meetings : [-1];'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineTogetherTests"
+expect  = "killed"
+
+# A trampoline in a branch says that it meets others, and in its circuit too.
+[[mutant]]
+id      = "together-without-the-nested-driver"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineOp.cs"
+find    = '_exchanges == 0 ? 0 : _exchanges + 1;'
+replace = '_exchanges;'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineTogetherTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "exchange-of-nothing-asks-one-worker"
+file    = "src/DbspNet.Core/Circuit/LocalExchange.cs"
+find    = '''
+            for (var src = 0; src < Workers; src++)
+            {
+                if (exchange._cells[src, Worker.GlobalId].Full)'''
+replace = '''
+            for (var src = 0; src < 1; src++)
+            {
+                if (exchange._cells[src, Worker.GlobalId].Full)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineTogetherTests"
+expect  = "killed"
+
+# The same for a step of the whole circuit: when the thread that asks for it runs it for all workers.
+[[mutant]]
+id      = "small-step-however-many-rows"
+file    = "src/DbspNet.Core/Circuit/Together.cs"
+find    = 'if (rows >= together.Rows)'
+replace = 'if (rows > together.Rows)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepsTests.TooLarge"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-smaller-ones-rest-too"
+file    = "src/DbspNet.Core/Circuit/Together.cs"
+find    = 'if (rows >= _tooMany && _rest > 0)'
+replace = 'if (_rest > 0)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepsTests.TooLarge"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-rest-never-grows"
+file    = "src/DbspNet.Core/Circuit/Together.cs"
+find    = '_nextRest = Math.Min(together.LongestRest, 2 * _nextRest);'
+replace = '_nextRest = 1;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepsTests.TooLarge"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-rest-without-end"
+file    = "src/DbspNet.Core/Circuit/Together.cs"
+find    = '''
+_rest = Math.Min(together.LongestRest, _nextRest);
+            _nextRest = Math.Min(together.LongestRest, 2 * _nextRest);'''
+replace = '''
+_rest = _nextRest;
+            _nextRest = 2 * _nextRest;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepsTests.TooLarge"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-too-large-with-more-rows-only"
+file    = "src/DbspNet.Core/Circuit/Together.cs"
+find    = '_tooMany = Math.Min(_tooMany, rows);'
+replace = '_tooMany = rows;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepsTests.TooLarge"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-as-large-is-not-forgiven"
+file    = "src/DbspNet.Core/Circuit/Together.cs"
+find    = 'else if (rows >= _tooMany && (_nextRest /= 2) <= 1)'
+replace = 'else if (rows > _tooMany && (_nextRest /= 2) <= 1)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepsTests.TooLarge"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-smaller-forgives"
+file    = "src/DbspNet.Core/Circuit/Together.cs"
+find    = 'else if (rows >= _tooMany && (_nextRest /= 2) <= 1)'
+replace = 'else if ((_nextRest /= 2) <= 1)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepsTests.TooLarge"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-one-forgives-all"
+file    = "src/DbspNet.Core/Circuit/Together.cs"
+find    = '(_nextRest /= 2) <= 1)'
+replace = '(_nextRest /= 2) >= 0)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepsTests.TooLarge"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-time-of-one-worker"
+file    = "src/DbspNet.Core/Circuit/Together.cs"
+find    = 'Microseconds: workers * (25 + (2 * meetings))'
+replace = 'Microseconds: 25 + (2 * meetings)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepsTests.TheTime"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-clock-goes-on-in-a-trampoline"
+file    = "src/DbspNet.Core/Circuit/Together.cs"
+find    = '_until += Stopwatch.GetTimestamp() - start;'
+replace = '_until += 0 * start;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepsTests.TheClock"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-trampoline-without-end"
+file    = "src/DbspNet.Core/Circuit/Together.cs"
+find    = 'meeting.MeetHere(_latest);'
+replace = 'meeting.MeetHere(long.MaxValue);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepsTests.TheClock|FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepThreadsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-trampoline-deaf-to-the-time"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineDriver.cs"
+find    = '|| (_latest != long.MaxValue && Stopwatch.GetTimestamp() >= _latest))'
+replace = '|| _latest < 0)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepThreadsTests.ALong"
+expect  = "killed"
+
+# Once the workers have taken over, whichever of them decides runs a small tick for all again.
+[[mutant]]
+id      = "small-step-trampoline-late-for-ever"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineDriver.cs"
+find    = '            _latest = long.MaxValue;'
+replace = '            _latest = latest;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepThreadsTests.ALong"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-not-by-default"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = 'Together = StepTogether.For(replicas.Length, replicas[0].Meetings);'
+replace = 'Together = null;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepThreadsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-rows-of-one-worker"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = 'rows += replica.PendingRows;'
+replace = 'rows = replica.PendingRows;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepThreadsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-while-timed"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '_smallSteps is not null && !StepProfiler.Enabled'
+replace = '_smallSteps is not null'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepThreadsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-while-watched"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '!StepProfiler.Enabled && HangWatch.StallTimeout is null'
+replace = '!StepProfiler.Enabled'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepThreadsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-under-pressure"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = 'MemoryPressure.Current == PressureLevel.Low'
+replace = 'MemoryPressure.Current <= PressureLevel.Moderate'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepThreadsTests"
+expect  = "killed"
+
+# The caller of a step hears of a failed worker in one way, with the circuit marked, whoever ran it.
+[[mutant]]
+id      = "small-step-fails-by-itself"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '''
+            _stepErrors[0] = e;
+            return;'''
+replace = '''
+            _ = e;
+            throw;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepThreadsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-begun-anew"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = 'Dispatch(_restOfStepJob);'
+replace = 'Dispatch(_stepJob);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepsTests.However|FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepThreadsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-exchange-without-its-fault"
+file    = "src/DbspNet.Core/Circuit/RootCircuit.cs"
+find    = '''
+_meeting = Meeting.Sent;
+            StepFaults.InExchange();'''
+replace = '_meeting = Meeting.Sent;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.StepFaultInjectionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "pending-rows-of-the-last-push"
+file    = "src/DbspNet.Core/Circuit/InputHandle.cs"
+find    = '_root.PendingRows += rows;'
+replace = '_root.PendingRows = rows;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepsTests.PendingRows"
+expect  = "killed"
+
+[[mutant]]
+id      = "pending-rows-never-taken"
+file    = "src/DbspNet.Core/Circuit/InputHandle.cs"
+find    = '''
+        CountPending(-_pendingRows);
+        if (_mergeMany is not null)'''
+replace = '        if (_mergeMany is not null)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepsTests.PendingRows"
+expect  = "killed"
+
+# What is around a step that one thread runs: the workers' places, the memory they free, the caller's thread.
+[[mutant]]
+id      = "small-step-never-rests"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '_smallSteps.End(rows, done);'
+replace = '_ = rows;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepSurroundingsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-in-the-callers-context"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = 'SynchronizationContext.SetSynchronizationContext(null);'
+replace = 'SynchronizationContext.SetSynchronizationContext(context);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepSurroundingsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-takes-the-callers-context"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = 'SynchronizationContext.SetSynchronizationContext(context);'
+replace = '_ = context;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepSurroundingsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-on-any-scheduler"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = ' && TaskScheduler.Current == TaskScheduler.Default'
+replace = ''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepSurroundingsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "workers-places-after-a-job-left"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '                _progress[w].End();'
+replace = '                _ = w;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepSurroundingsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "worker-writes-its-place-after-the-job"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '''
+                AbandonedReturned(replica);
+                return;
+            }
+        }
+    }'''
+replace = '''
+                AbandonedReturned(replica);
+                return;
+            }
+
+            progress.End();
+        }
+    }'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepSurroundingsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-fault-at-the-first-worker"
+file    = "src/DbspNet.Core/Circuit/RootCircuit.cs"
+find    = 'replicas[w].CaptureFaultSite(w == at ? e : null);'
+replace = 'replicas[w].CaptureFaultSite(w == 0 ? e : null);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepSurroundingsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-fault-without-the-others"
+file    = "src/DbspNet.Core/Circuit/RootCircuit.cs"
+find    = 'replicas[w].CaptureFaultSite(w == at ? e : null);'
+replace = 'replicas[at].CaptureFaultSite(e);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepSurroundingsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-failed-and-still-running"
+file    = "src/DbspNet.Core/Circuit/RootCircuit.cs"
+find    = '                replicas[w].Progress.End();'
+replace = '                _ = w;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepSurroundingsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-turn-not-shown"
+file    = "src/DbspNet.Core/Circuit/RootCircuit.cs"
+find    = '''
+        Progress.Turn(here: true);
+        PressureRelief.Current = _relief;'''
+replace = '        PressureRelief.Current = _relief;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepSurroundingsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-turn-never-over"
+file    = "src/DbspNet.Core/Circuit/RootCircuit.cs"
+find    = '''
+        Progress.Turn(here: false);
+    }
+
+    private void ReceiveIfMet()'''
+replace = '''
+    }
+
+    private void ReceiveIfMet()'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepSurroundingsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-turn-before-the-first"
+file    = "src/DbspNet.Core/Circuit/RootCircuit.cs"
+find    = '''
+        _meeting = Meeting.None;
+        Progress.Turn(here: false);'''
+replace = '        _meeting = Meeting.None;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepSurroundingsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-trampoline-is-nobodys-work"
+file    = "src/DbspNet.Core/Circuit/RootCircuit.cs"
+find    = '                        replica.Progress.Turn(here: true);'
+replace = '                        _ = replica;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepSurroundingsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-relief-unknown"
+file    = "src/DbspNet.Core/Circuit/RootCircuit.cs"
+find    = '''
+        Progress.Turn(here: true);
+        PressureRelief.Current = _relief;'''
+replace = '        Progress.Turn(here: true);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepSurroundingsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-relief-kept"
+file    = "src/DbspNet.Core/Circuit/RootCircuit.cs"
+find    = '''
+            PressureRelief.Current = outerRelief;
+            StreamRelease.CurrentFirstTick = outerFirst;
+            StreamRelease.CurrentOp = outerOp;
+            replicas[0]'''
+replace = '''
+            StreamRelease.CurrentFirstTick = outerFirst;
+            StreamRelease.CurrentOp = outerOp;
+            replicas[0]'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepSurroundingsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rest-of-a-step-relief-unknown"
+file    = "src/DbspNet.Core/Circuit/RootCircuit.cs"
+find    = '''
+        PressureRelief.Current = _relief;
+        StreamRelease.CurrentFirstTick = null;'''
+replace = '        StreamRelease.CurrentFirstTick = null;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepSurroundingsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "small-step-frees-nothing"
+file    = "src/DbspNet.Core/Circuit/RootCircuit.cs"
+find    = '''
+        _relief.AtBoundary();
+        AfterOperatorStep?.Invoke(this, op);'''
+replace = '        AfterOperatorStep?.Invoke(this, op);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.SmallStepSurroundingsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "relief-while-another-thread-steps"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/PressureRelief.cs"
+find    = '''
+        if (Interlocked.CompareExchange(ref _taken, 1, 0) != 0)
+        {
+            return;'''
+replace = '''
+        if (Interlocked.CompareExchange(ref _taken, 1, 0) > 1)
+        {
+            return;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MemoryPressureTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "steps-while-the-worker-frees-memory"
+file    = "src/DbspNet.Core/Circuit/RootCircuit.cs"
+find    = 'using var _ = replicas[at]._relief.Borrow(abort);'
+replace = 'using var _ = default(PressureRelief.Loan);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.TrampolineWaitingTests.ThePressureComes"
+expect  = "killed"
+
+# Not even one worker is another's for longer than its step takes.
+[[mutant]]
+id      = "relief-lent-for-every-step"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/PressureRelief.cs"
+find    = 'public void Dispose() => relief?.GiveBack();'
+replace = 'public void Dispose() => _ = relief;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MemoryPressureTests"
+expect  = "killed"
+
+# Every tick gives results, not only the last.
+[[mutant]]
+id      = "trampoline-results-of-one-tick"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolinePorts.cs"
+find    = 'if (_sum is null && _only is null)'
+replace = 'if (_sum is null)'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolinePbtTests"
+expect  = "killed"
+
+# Runs.
+[[mutant]]
+id      = "runs-past-the-limit"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineRunOp.cs"
+find    = 'var rounds = Math.Min(runs.Burst - (done % runs.Burst), options.MaxRounds - done);'
+replace = 'var rounds = runs.Burst - (done % runs.Burst);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineErrorTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineRunsPbtTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "runs-forget-the-weight"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineRunOp.cs"
+find    = '''
+            _weight = weight;
+            if (_burst(row, rounds, this) is { } on)'''
+replace = '''
+            _weight = Z64.One;
+            if (_burst(row, rounds, this) is { } on)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineRunsPbtTests"
+expect  = "killed"
+
+# The rows in flight have columns of their own.
+[[mutant]]
+id      = "runs-in-flight-written-as-what-arrives"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Trampoline.cs"
+find    = 'TraceBlockFormats.Create(run.GoesOn.Steps.Schema, Schema.Empty),'
+replace = 'TraceBlockFormats.Create(run.Start.Schema, Schema.Empty),'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineRunsPbtTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "runs-second-row-lost"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Trampoline.cs"
+find    = '                gives.InFlight(on, rounds);'
+replace = '                _ = rounds;'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineRunsPbtTests"
+expect  = "killed"
+
+# On several workers: what takes a row back has to be where the row is before both go round.
+[[mutant]]
+id      = "trampoline-start-not-settled"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Trampoline.cs"
+find    = 'i => Settle(builder, CompilePlan(builder, i.Plan, ctx), i.Plan.Schema, ctx)'
+replace = 'i => CompilePlan(builder, i.Plan, ctx)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "trampoline-rounds-not-settled"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Trampoline.cs"
+find    = 'rows.Define(Settle(scope.Inner, CompilePlan(scope.Inner, bodies[0], context), flight, context));'
+replace = 'rows.Define(CompilePlan(scope.Inner, bodies[0], context));'
+tests   = "FullyQualifiedName~ParallelReshardTests.Reshard_RowsKept"
+expect  = "killed"
+
+[[mutant]]
+id      = "trampoline-kept-anywhere-is-settled"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Trampoline.cs"
+find    = 'Settled = place is not ReshardPlacement.Linear };'
+replace = 'Settled = true };'
+tests   = "FullyQualifiedName~ParallelReshardTests.Reshard_RowsKept"
+expect  = "killed"
+
+# A join's result claims its left side's partition, and an aggregate behind it trusts that.
+[[mutant]]
+id      = "reshard-broadcast-left-anywhere"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Trampoline.cs"
+find    = 'ReshardPlacement.Hash hash => new ReshardPlacement.HashOfValue(hash.Of),'
+replace = 'ReshardPlacement.Hash => ReshardPlacement.Anywhere,'
+tests   = "FullyQualifiedName~ParallelReshardTests.Reshard_ThenContinue"
+expect  = "killed"
+
+# An operator in a trampoline knows its files by their names without the prefix: its window store's...
+[[mutant]]
+id      = "reshard-inner-store-forgotten"
+file    = "src/DbspNet.Persistence/ParallelReshard.cs"
+find    = 'if (owner.Operator is IStoreSnapshot store && name == "trace.arrows")'
+replace = 'if (owner.Operator is IStoreSnapshot store && z.Name == "trace.arrows")'
+tests   = "FullyQualifiedName~ParallelReshardTests.Reshard_"
+expect  = "killed"
+
+# ...and the one it reads partition by partition.
+[[mutant]]
+id      = "reshard-inner-order-forgotten"
+file    = "src/DbspNet.Persistence/ParallelReshard.cs"
+find    = '?.OrderFor(name) as Func<StructuralRow, int>'
+replace = '?.OrderFor(z.Name) as Func<StructuralRow, int>'
+tests   = "FullyQualifiedName~LazyPartitionTests"
+expect  = "killed"
+
+# What a branch sees: its rows of one round, and of one wave.
+[[mutant]]
+id      = "linear-with-a-look-at-the-others"
+file    = "src/DbspNet.Sql/Plan/TrampolineReads.cs"
+find    = 'SemiJoinPlan sj => !Reads(sj.Subquery) && IsLinear(sj.Input),'
+replace = 'SemiJoinPlan sj => IsLinear(sj.Input),'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineRoundsPbtTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "linear-joined-with-itself"
+file    = "src/DbspNet.Sql/Plan/TrampolineReads.cs"
+find    = '? !Reads(j.Right) && IsLinear(j.Left)'
+replace = '? IsLinear(j.Left)'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineRoundsPbtTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "round-not-a-key-of-a-semi-join"
+file    = "src/DbspNet.Sql/Plan/PerRound.cs"
+find    = '[.. SameRound(), .. keys.Select(Behind)], sj.IsAnti)'
+replace = '[.. keys.Select(Behind)], sj.IsAnti)'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineRoundsPbtTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "round-without-its-empty-aggregate"
+file    = "src/DbspNet.Sql/Plan/PerRound.cs"
+find    = 'if (a.GroupKeys.Count > 0 || InEveryRound(a.Input))'
+replace = 'if (a.GroupKeys.Count >= 0 || InEveryRound(a.Input))'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineRoundsPbtTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "round-lost-by-a-full-join"
+file    = "src/DbspNet.Sql/Plan/PerRound.cs"
+find    = 'JoinType.FullOuter => new ResolvedCaseWhen('
+replace = 'JoinType.FullOuter when _width > 9 => new ResolvedCaseWhen('
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineRoundsPbtTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "waves-never-meet"
+file    = "src/DbspNet.Sql/Plan/TrampolineRoutes.cs"
+find    = 'if (a == b && (sameRun || arrivals[a] != TrampolineArrival.Wave))'
+replace = 'if (a == b)'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineWavesPbtTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "waves-lost-on-the-way"
+file    = "src/DbspNet.Sql/Plan/TrampolineRoutes.cs"
+find    = 'for (var changed = true; changed;)'
+replace = 'for (var changed = false; changed;)'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineWavesPbtTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "wave-without-its-sender"
+file    = "src/DbspNet.Sql/Plan/Resolver.Trampoline.cs"
+find    = '[new ResolvedColumn(1, PerRound.WaveType), Integer(label, _labelType)], PerRound.WaveType);'
+replace = '[new ResolvedColumn(1, PerRound.WaveType), Integer(0, _labelType)], PerRound.WaveType);'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineWavesPbtTests"
+expect  = "killed"
+
+# BRANCH k DISTINCT admits a row the first time it comes; RETURN AT keeps what n rounds gave.
+[[mutant]]
+id      = "distinct-admits-the-last-time"
+file    = "src/DbspNet.Sql/Plan/Resolver.Trampoline.cs"
+find    = 'new AggregateCall(AggregateKind.Min, new ResolvedColumn(0, PerRound.RoundType), PerRound.RoundType)'
+replace = 'new AggregateCall(AggregateKind.Max, new ResolvedColumn(0, PerRound.RoundType), PerRound.RoundType)'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineWavesPbtTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "return-at-one-round-late"
+file    = "src/DbspNet.Sql/Plan/Resolver.Trampoline.cs"
+find    = 'Compare(BinaryOperator.Less, new ResolvedColumn(0, PerRound.RoundType), most)'
+replace = 'Compare(BinaryOperator.LessEqual, new ResolvedColumn(0, PerRound.RoundType), most)'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineWavesPbtTests|FullyQualifiedName~DbspNet.Tests.Sql.TrampolineErrorTests"
+expect  = "killed"
+
+# The linear mode counts from the change on, not from the start of the run.
+[[mutant]]
+id      = "limit-of-its-own-from-the-change"
+file    = "src/DbspNet.Sql/Plan/Resolver.Trampoline.cs"
+find    = '|| clause.Limit is not null'
+replace = '|| clause.Limit is { Action: RecursionLimitAction.Return }'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineTests"
+expect  = "killed"
+
+# WITH MUTUALLY RECURSIVE a … (WITH MUTUALLY RECURSIVE b …) are two clauses.
+[[mutant]]
+id      = "with-behind-with-takes-its-limit"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'TakeWhile(c => ReferenceEquals(c.Mutual, clause))'
+replace = 'TakeWhile(c => c.Mutual is not null)'
+tests   = "FullyQualifiedName~MutuallyRecursiveTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "topk-behind-a-column-list"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'Query: SelectStatement innerSel, ColumnNames: null } dt)'
+replace = 'Query: SelectStatement innerSel } dt)'
+tests   = "FullyQualifiedName~PartitionedTopKTests"
+expect  = "killed"
+
+# Read from a query around it (docs/design-decorrelation.md, CTEs and recursions).
+[[mutant]]
+id      = "loop-round-column-stays"
+file    = "src/DbspNet.Sql/Plan/LogicalPlan.cs"
+find    = 'Trampoline is { } t ? t with { RoundColumn = t.RoundColumn + columnsInFront } : null);'
+replace = 'Trampoline);'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineCorrelatedRoundsPbtTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "cte-of-no-query"
+file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
+find    = 'new UnionAllPlan([], Widen(cte.Plan.Schema))) { Outer = _scope.Parent };'
+replace = 'new UnionAllPlan([], Widen(cte.Plan.Schema)));'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.CorrelatedCtesDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "full-join-null-keys-lost"
+file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
+find    = 'return alone.Count == 0 ? joinedRows : new'
+replace = 'return alone.Count >= 0 ? joinedRows : new'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.CorrelatedCtesDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "full-join-value-of-the-left-side-only"
+file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
+find    = '[new ResolvedCaseClause(new ResolvedIsNull(left, Negated: true, new SqlBooleanType(false)), left)], right, Schema[m].Type),'
+replace = '[new ResolvedCaseClause(new ResolvedIsNull(left, Negated: true, new SqlBooleanType(false)), left)], left, Schema[m].Type),'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.CorrelatedCtesDuckDbTests"
+expect  = "killed"
+
+# NULL is an outer value like any other, in every kind of join that compares them.
+[[mutant]]
+id      = "left-join-null-safe-ignored"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = 'var validKeyRight = fuseExchange || plan.AllowNullKeys ? right :'
+replace = 'var validKeyRight = fuseExchange ? right :'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.CorrelatedCtesDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "left-join-exchange-null-safe-ignored"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = '''
+            (right, rightPre, _, _) = CompileIndexInputCore(builder, plan.Right, ctx, plan.AllowNullKeys ? null : rightIndices);
+        }
+        else
+        {
+            right = CompilePlan(builder, plan.Right, ctx);
+        }
+
+        // A hashed join'''
+replace = '''
+            (right, rightPre, _, _) = CompileIndexInputCore(builder, plan.Right, ctx, rightIndices);
+        }
+        else
+        {
+            right = CompilePlan(builder, plan.Right, ctx);
+        }
+
+        // A hashed join'''
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineCorrelatedRoundsPbtTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "right-join-null-safe-ignored"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = '''
+        var nullKeyRight = plan.AllowNullKeys ? null : builder.Filter(right, row => !HasNoNullKey(row, rightIndices));
+        var validKeyLeft = plan.AllowNullKeys ? left :'''
+replace = '''
+        var nullKeyRight = plan.AllowNullKeys ? null : builder.Filter(right, row => !HasNoNullKey(row, rightIndices));
+        var validKeyLeft = leftIndices.Length == 0 ? left :'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarSubqueryTests.ARightJoin"
+expect  = "killed"
+
+[[mutant]]
+id      = "full-join-null-safe-ignored"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = '''
+        var validKeyLeft = plan.AllowNullKeys ? left : builder.Filter(left, row => HasNoNullKey(row, leftIndices));
+        var nullKeyRight'''
+replace = '''
+        var validKeyLeft = builder.Filter(left, row => HasNoNullKey(row, leftIndices));
+        var nullKeyRight'''
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.CorrelatedCtesDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "outer-join-with-residual-null-safe-ignored"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = '''
+        // the OUTER join's schema so the padded and matched branches agree.
+        var validKeyLeft = plan.AllowNullKeys ? left :'''
+replace = '''
+        // the OUTER join's schema so the padded and matched branches agree.
+        var validKeyLeft = leftIndices.Length == 0 ? left :'''
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.CorrelatedCtesDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "nested-outer-join-null-safe-ignored"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = '                if (j.AllowNullKeys)'
+replace = '                if (leftIndices.Length == 0)'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineCorrelatedRoundsPbtTests"
+expect  = "killed"
+
+# One lookup for all branches: which uses are one,
+[[mutant]]
+id      = "shared-lookup-mixes-outer-and-inner"
+file    = "src/DbspNet.Sql/Compiler/SharedLookups.cs"
+find    = '(a.JoinType == JoinType.Inner) == (b.JoinType == JoinType.Inner),'
+replace = 'a.JoinType == b.JoinType || b.JoinType != a.JoinType,'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.EveryStep&DisplayName~left-or-not"
+expect  = "killed"
+
+[[mutant]]
+id      = "shared-lookup-mixes-semi-and-anti"
+file    = "src/DbspNet.Sql/Compiler/SharedLookups.cs"
+find    = 'a.IsAnti == b.IsAnti,'
+replace = 'a.IsAnti == b.IsAnti || a.IsAnti || b.IsAnti,'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.EveryStep&DisplayName~exists"
+expect  = "killed"
+
+[[mutant]]
+id      = "shared-lookup-null-finds-null"
+file    = "src/DbspNet.Sql/Compiler/SharedLookups.cs"
+find    = 'k.First.Column == k.Second.Column && k.First.NullSafe == k.Second.NullSafe &&'
+replace = 'k.First.Column == k.Second.Column &&'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.EveryStep&DisplayName~intersect-or-join"
+expect  = "killed"
+
+[[mutant]]
+id      = "shared-lookup-by-another-column"
+file    = "src/DbspNet.Sql/Compiler/SharedLookups.cs"
+find    = 'k.First.Column == k.Second.Column && k.First.NullSafe'
+replace = 'k.First.Column >= 0 && k.First.NullSafe'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.EveryStep&DisplayName~not-the-same"
+expect  = "killed"
+
+[[mutant]]
+id      = "shared-lookup-of-other-rows"
+file    = "src/DbspNet.Sql/Compiler/SharedLookups.cs"
+find    = '&& IsByTheSame([Probes(a, x), Probes(b, y)], a)'
+replace = '&& Probes(a, x).Count == Probes(b, y).Count'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.EveryStep"
+expect  = "killed"
+
+# what each row is asked and what becomes of it,
+[[mutant]]
+id      = "shared-lookup-filter-dropped"
+file    = "src/DbspNet.Sql/Compiler/SharedLookups.cs"
+find    = 'filter is null ? found : new FilterPlan(found,'
+replace = 'filter is null || columns.Count >= 0 ? found : new FilterPlan(found,'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.EveryStep"
+expect  = "killed"
+
+[[mutant]]
+id      = "shared-lookup-residual-dropped"
+file    = "src/DbspNet.Sql/Compiler/SharedLookups.cs"
+find    = 'u.Residual is null ? null : Over(u.Residual, found[i])'
+replace = 'u.Residual is null || i > 0 ? null : Over(u.Residual, found[i])'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.EveryStep&DisplayName~left"
+expect  = "killed"
+
+[[mutant]]
+id      = "shared-lookup-residual-for-all"
+file    = "src/DbspNet.Sql/Compiler/SharedLookups.cs"
+find    = 'r => r ?? Truth'
+replace = 'r => r ?? residuals.First(other => other is not null)!'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.EveryStep"
+expect  = "killed"
+
+[[mutant]]
+id      = "shared-lookup-second-filter-first"
+file    = "src/DbspNet.Sql/Compiler/SharedLookups.cs"
+find    = 'source.Filters.Aggregate(source.Plan,'
+replace = 'source.Filters.AsEnumerable().Reverse().Aggregate(source.Plan,'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.AFilterOverAnother"
+expect  = "killed"
+
+# what the join computes of it,
+[[mutant]]
+id      = "shared-lookup-value-of-the-columns-type"
+file    = "src/DbspNet.Sql/Compiler/SharedLookups.cs"
+find    = 'CorrelatedScalarSubqueryJoinPlan s => s.Schema[^1].Type.WithNullable(true)'
+replace = 'CorrelatedScalarSubqueryJoinPlan => c.Type.WithNullable(true)'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.EveryStep&DisplayName~scalar"
+expect  = "killed"
+
+[[mutant]]
+id      = "shared-lookup-value-of-a-subquery-lost"
+file    = "src/DbspNet.Sql/Compiler/SharedLookups.cs"
+find    = '.Concat(NamedBy(this))'
+replace = ''
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.EveryStep&DisplayName~scalar"
+expect  = "killed"
+
+# who reads the very same rows,
+[[mutant]]
+id      = "shared-rows-as-they-are-told-more"
+file    = "src/DbspNet.Sql/Compiler/SharedLookups.cs"
+find    = 'return column >= 0 && uses.TrueForAll(u => ReadOfRows(u).Append(column).Distinct().Count() == plan.Schema.Count)'
+replace = 'return column >= 0'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.TheWholeRow"
+expect  = "killed"
+
+[[mutant]]
+id      = "shared-rows-by-a-number-of-two"
+file    = "src/DbspNet.Sql/Compiler/SharedLookups.cs"
+find    = 'labels.Select(l => l[c].Value).Distinct().Count() == uses.Count, -1)'
+replace = 'labels.Select(l => l[c].Value).Distinct().Count() > 1, -1)'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.TheWholeRow"
+expect  = "killed"
+
+[[mutant]]
+id      = "shared-rows-by-other-columns"
+file    = "src/DbspNet.Sql/Compiler/SharedLookups.cs"
+find    = 'if (!sources.TrueForAll(s => IsSame(s.Plan, plan)) || !IsByTheSame(probes, uses[0]))'
+replace = 'if (!sources.TrueForAll(s => IsSame(s.Plan, plan)))'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.TheWholeRow"
+expect  = "killed"
+
+[[mutant]]
+id      = "shared-rows-never-as-they-are"
+file    = "src/DbspNet.Sql/Compiler/SharedLookups.cs"
+find    = 'AsTheyAre(uses) ?? Numbered(uses)'
+replace = '(uses.Count == 0 ? AsTheyAre(uses) : null) ?? Numbered(uses)'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.TheWholeRow"
+expect  = "killed"
+
+[[mutant]]
+id      = "shared-lookup-one-with-more-rows"
+file    = "src/DbspNet.Sql/Compiler/SharedLookups.cs"
+find    = 'a.IsSubsetOf(b) || b.IsSubsetOf(a)'
+replace = 'a.IsSubsetOf(b) || !a.IsSubsetOf(b)'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.TheSameRows"
+expect  = "killed"
+
+[[mutant]]
+id      = "shared-lookup-one-told-more"
+file    = "src/DbspNet.Sql/Compiler/SharedLookups.cs"
+find    = '(_staged || SourceOf(u.Rows).Plan is ScanPlan ?'
+replace = '(_staged || u.Rows is not null ?'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.AChange_GoesRoundForTheOneOfTwo"
+expect  = "killed"
+
+[[mutant]]
+id      = "shared-lookup-of-less-than-nothing"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Trampoline.cs"
+find    = 'options.TrampolineSharesLookups && !SignedInputsMode.Enabled'
+replace = 'options.TrampolineSharesLookups'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.SignedInputs"
+expect  = "killed"
+
+# and what makes two tables or two nodes one instance.
+[[mutant]]
+id      = "shared-lookup-table-imported-twice"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Trampoline.cs"
+find    = 'SharesLookups ? TheOne(plan) : plan'
+replace = 'SharesLookups && plan is ScanPlan ? TheOne(plan) : plan'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.EveryStep&DisplayName~in-a-query"
+expect  = "killed"
+
+[[mutant]]
+id      = "shared-lookup-of-other-columns"
+file    = "src/DbspNet.Sql/Compiler/SharedLookups.cs"
+find    = '&& Found.AsSpan().SequenceEqual(other.Found)'
+replace = '&& Found.Length + other.Found.Length > 0'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.ATable_IsLookedUpOnce"
+expect  = "killed"
+
+[[mutant]]
+id      = "shared-lookup-one-row-made-for-each"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Trampoline.cs"
+find    = 'if (known.Row is null)'
+replace = 'if (known.Row is null || _oneRows.Count > 0)'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.TheSameTwoScalars"
+expect  = "killed"
+
+[[mutant]]
+id      = "shared-lookup-same-plan-another-instance"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Trampoline.cs"
+find    = '_sameAs.TryGetValue(plan, out var one)'
+replace = '_sameAs.TryGetValue(plan, out var one) && one is ScanPlan'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.TheSameTwoScalars"
+expect  = "killed"
+
+[[mutant]]
+id      = "shared-lookup-cte-optimized-twice"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "return cte.IsOptimized ? cte.Plan : PlanCse.Eliminate(Fixpoint(cte.Plan, cte.IsInLoop));"
+replace = "return cte.IsOptimized && cte.Plan is ScanPlan ? cte.Plan : PlanCse.Eliminate(Fixpoint(cte.Plan, cte.IsInLoop));"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.ManyLookupsInARow"
+timeout = 120 # it takes twice as long with every lookup
+expect  = "killed"
+
+# One pass for all who read it: each its rows, with all of its own steps,
+[[mutant]]
+id      = "dispatch-compared-before-the-reader"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Dispatch.cs"
+find    = 'IsReadBySeveral(plan, ctx) && !(ctx.Phase is not null && IsMadeOfWhatIsFound(plan));'
+replace = 'IsReadBySeveral(plan, ctx);'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.AChange_GoesRoundForTheOneOfTwoThatTellsIt_AlsoWithAThird"
+expect  = "killed"
+
+[[mutant]]
+id      = "dispatch-not-of-a-cte"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Trampoline.cs"
+find    = 'eachNodeOnce: program.SharesLookups'
+replace = 'eachNodeOnce: false'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.MoreBranches_AreNoMoreOperators"
+expect  = "killed"
+
+[[mutant]]
+id      = "dispatch-forgets-what-follows"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Dispatch.cs"
+find    = '(LinearStage[])[.. a.Stages, .. stages.Skip(1)]'
+replace = '(LinearStage[])[.. a.Stages]'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.EveryStep&DisplayName~two-in-one-group"
+expect  = "killed"
+
+[[mutant]]
+id      = "dispatch-forgets-what-else-is-asked"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Dispatch.cs"
+find    = '[.. also is null ? [] : new[] { FilterStage(also) }, .. stages.Skip(1)]'
+replace = '[.. stages.Skip(1)]'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.EveryStep&DisplayName~by-either-column"
+expect  = "killed"
+
+[[mutant]]
+id      = "dispatch-by-another-column"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Lookup.cs"
+find    = '_numbers >= 0 ? _layout[n.Column] == _numbers : _layout[n.Column] >= 0'
+replace = '_layout[n.Column] >= 0'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.EveryStep&DisplayName~by-either-column"
+expect  = "killed"
+
+[[mutant]]
+id      = "dispatch-of-all-not-of-the-numbered"
+file    = "src/DbspNet.Core/Operators/Trampoline/RowWays.cs"
+find    = '_ofNumber[known] = [.. _ofNumber[known], way];'
+replace = '_ofNumber[known] = [.. _ofNumber[known]];'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.DispatchOpTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "dispatch-with-the-size-of-another"
+file    = "src/DbspNet.Core/Operators/Trampoline/DispatchOp.cs"
+find    = '_steps.Add((step, _outputs.Count));'
+replace = '_steps.Add((step, 0));'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.DispatchOpTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "lookup-gives-all-to-one-reader"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineLookupOp.cs"
+find    = '_outputOf.Add(_outputs.Count);'
+replace = '_outputOf.Add(0);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.TrampolineLookupOpTests"
+expect  = "killed"
+
+# and where they are, if it is known.
+[[mutant]]
+id      = "dispatch-forgets-where-rows-are"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Dispatch.cs"
+find    = 'return key is null ? default : partition with { ShardDisjoint = false, PartitionKey = key };'
+replace = 'return default;'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.WhatIsGrouped"
+expect  = "killed"
+
+[[mutant]]
+id      = "dispatch-key-where-it-was"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Dispatch.cs"
+find    = 'key = [.. key.Select(c => Array.IndexOf(stage.Columns!, c))];'
+replace = 'key = [.. key];'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.EveryStep|FullyQualifiedName~TrampolineShapesPbtTests.AlikeInRounds"
+expect  = "killed"
+
+[[mutant]]
+id      = "dispatch-claims-what-one-arm-does"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Dispatch.cs"
+find    = 'after.TrueForAll(p => IsSamePartition(p, after[0])) ? after[0] : default'
+replace = 'after[0]'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.WhatIsGrouped"
+expect  = "killed"
+
+[[mutant]]
+id      = "dispatch-always-settled"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.Dispatch.cs"
+find    = 'MarkSettled(ctx, output, before.IsSettled);'
+replace = 'MarkSettled(ctx, output, true);'
+tests   = "FullyQualifiedName~ParallelReshardTests.Reshard_RowsKeptAnywhere"
+expect  = "killed"
+
+[[mutant]]
+id      = "shared-lookup-frequent-key-on-one-worker"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.HotKey.cs"
+find    = 'if (ctx.Readers is not null && left is UnionAllPlan union)'
+replace = 'if (ctx.Readers is not null && left is UnionAllPlan { Branches.Count: 0 } union)'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.AKeyThatMostRowsHave"
+expect  = "killed"
+
+# Flummi (docs/design-flummi.md).
+[[mutant]]
+id      = "flummi-assigns-out-of-turn"
+file    = "src/DbspNet.Sql/Flummi/FlummiCompiler.Pass.cs"
+find    = 'string InTurn(int number, string value, string variable) => !_guarded ? value'
+replace = 'string InTurn(int number, string value, string variable) => number > 0 ? value'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.FlummiDuckDbTests|FullyQualifiedName~DbspNet.Tests.Sql.FlummiCompilerTests"
+expect  = "killed"
+
+# Where there is a loop around it, nobody makes somebody for ever.
+[[mutant]]
+id      = "flummi-gather-without-siblings"
+file    = "src/DbspNet.Sql/Flummi/FlummiCompiler.Pass.cs"
+find    = '" HAVING COUNT(*) > 0");'
+replace = 'string.Empty);'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.FlummiDuckDbTests.EveryStep&DisplayName~gather-of-nobody"
+expect  = "killed"
+
+[[mutant]]
+id      = "flummi-null-is-no-key"
+file    = "src/DbspNet.Sql/Flummi/FlummiCompiler.Pass.cs"
+find    = 'IS NOT DISTINCT FROM {Column(v.Name)}'
+replace = '= {Column(v.Name)}'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.FlummiDuckDbTests|FullyQualifiedName~DbspNet.Tests.Sql.FlummiCompilerTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "flummi-waits-for-another-round"
+file    = "src/DbspNet.Sql/Flummi/FlummiCompiler.Pass.cs"
+find    = 'others += $" AND \"@o\".{Round} = {State}.{Round}";'
+replace = 'others += $" AND \"@o\".{Round} >= 0";'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.FlummiDuckDbTests|FullyQualifiedName~DbspNet.Tests.Sql.FlummiCompilerTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "flummi-first-loop-is-no-branch"
+file    = "src/DbspNet.Sql/Flummi/FlummiCompiler.cs"
+find    = '_pieces.Where(p => p > 1 || _program.Heads.Contains(p))'
+replace = '_pieces.Where(p => p > 1)'
+tests   = "FullyQualifiedName~FlummiCompilerTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "flummi-sums-the-siblings"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'Any(i => HasAggregate(i.Expression) || MentionsWindowFunction'
+replace = 'Any(i => MentionsWindowFunction'
+tests   = "FullyQualifiedName~FlummiCompilerTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Errors of the data in a step's rounds (Trampoline/HeldErrors.cs, Compiler/PlanToCircuit.HeldErrors.cs)
+
+[[mutant]]
+id      = "trampoline-errors-count-at-once"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineScope.cs"
+find    = 'Inner.Held ??= new HeldErrors();'
+replace = '_ = Inner;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "trampoline-held-errors-are-dropped"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineDriver.cs"
+find    = '''
+            ThrowHeld();
+            yield return new(TrampolineWork.Done);'''
+replace = '            yield return new(TrampolineWork.Done);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "trampoline-limit-hides-the-error"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineDriver.cs"
+find    = '''
+                        ThrowHeld();
+'''
+replace = ''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "held-errors-last-weight-counts"
+file    = "src/DbspNet.Core/Operators/Trampoline/HeldErrors.cs"
+find    = '(held.Weight + weight, held.Error)'
+replace = '(weight, held.Error)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests|FullyQualifiedName~DbspNet.Tests.Operators.HeldErrorsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "held-errors-of-one-worker"
+file    = "src/DbspNet.Core/Operators/Trampoline/HeldErrors.cs"
+find    = '                all.Add(place, row, weight, error);'
+replace = '                _ = (place, row, weight, error);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.HeldErrorsTests|FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "held-errors-stay"
+file    = "src/DbspNet.Core/Operators/Trampoline/HeldErrors.cs"
+find    = '''
+        all.Clear();
+'''
+replace = ''
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.HeldErrorsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "held-errors-residual-counts-at-once"
+file    = "src/DbspNet.Core/Operators/Stateful/DeferredResidualErrors.cs"
+find    = 'on.Add(_place, pair, held.Exact, held.Error);'
+replace = 'held.Error.Throw();'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "held-errors-outer-join-pads-at-once"
+file    = "src/DbspNet.Core/Operators/Stateful/ResidualOuterJoin.cs"
+find    = '''
+                    return false;
+                }
+            };'''
+replace = '''
+                    throw;
+                }
+            };'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "held-errors-single-step-not-held"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = 'if (stages.Count == 1 && !IsHeld(builder, stages))'
+replace = 'if (stages.Count == 1)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "held-errors-folded-into-the-join"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = '''
+            || IsHeld(builder, stages.Take(1))
+'''
+replace = ''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "held-errors-not-of-a-dispatch"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.HeldErrors.cs"
+find    = 'stage.MayRaise || (stage.Dispatch is { } dispatch && dispatch.Arms.Exists(a => a.Stages.Any(MayRaise)))'
+replace = 'stage.MayRaise'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "held-errors-star-join"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.StarJoin.cs"
+find    = '''
+        if (builder.Held is not null
+'''
+replace = '''
+        if (builder.Held is { } h && h is null
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "held-errors-not-of-an-argument"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.HeldErrors.cs"
+find    = 'a.GroupKeys.Concat(a.Aggregates.SelectMany(c => c.Expressions()))'
+replace = 'a.GroupKeys'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "held-errors-not-of-a-group-key"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.HeldErrors.cs"
+find    = 'a.GroupKeys.Concat(a.Aggregates.SelectMany(c => c.Expressions()))'
+replace = 'a.Aggregates.SelectMany(c => c.Expressions())'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "held-errors-not-of-an-in"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.HeldErrors.cs"
+find    = 'Evaluating(s.Input, s.EquiKeys.Select(k => k.OuterKey))'
+replace = 's.Input'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "held-errors-not-of-a-scalars-key"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.HeldErrors.cs"
+find    = 'Evaluating(s.Input, s.CorrelationKeys.Select(k => k.OuterKey))'
+replace = 's.Input'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "held-errors-not-of-an-unnest"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.HeldErrors.cs"
+find    = 'Evaluating(u.Input, [u.List])'
+replace = 'u.Input'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "held-errors-not-of-a-top-k"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.HeldErrors.cs"
+find    = 'Evaluating(t.Input, t.PartitionKeys.Concat(KeysOf(t.SortKeys)))'
+replace = 't.Input'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "held-errors-not-of-a-rank"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.HeldErrors.cs"
+find    = 'Evaluating(r.Input, r.PartitionKeys.Concat(KeysOf(r.SortKeys)))'
+replace = 'r.Input'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "held-errors-not-of-a-window"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.HeldErrors.cs"
+find    = '[.. w.PartitionKeys, .. w.OrderKey is { } o ? KeysOf([o]) : [], .. w.Aggregates.SelectMany(c => c.Expressions())]'
+replace = '[]'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "held-errors-not-of-an-offset"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.HeldErrors.cs"
+find    = '[.. w.PartitionKeys, .. KeysOf(w.OrderKeys), .. w.Functions.Select(f => f.Value)]'
+replace = '[]'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "held-errors-old-scalar-keeps-its-error"
+file    = "src/DbspNet.Core/Operators/Stateful/FilteredScalarJoinOp.cs"
+find    = 'op.Passes(was, weight, new Z64(-1))'
+replace = 'op.Passes(was, weight, Z64.One)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "held-errors-not-of-a-filtered-scalar"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = 'leftCodec, rightCodec) { Held = builder.Held });'
+replace = 'leftCodec, rightCodec));'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "round-not-a-key-of-an-asof-join"
+file    = "src/DbspNet.Sql/Plan/PerRound.cs"
+find    = '.. _key.Columns.Take(width).Select((c, i) => new AsofKey(i, i, c.Type, NullSafe: false)),'
+replace = ''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "asof-join-keeps-every-round"
+file    = "src/DbspNet.Sql/Plan/PerRound.cs"
+find    = 'AsofJoinPlan { JoinType: JoinType.LeftOuter } aj => InEveryRound(aj.Left),'
+replace = 'AsofJoinPlan aj => InEveryRound(aj.Left),'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineRoundsPbtTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "asof-residual-may-raise-in-rounds"
+file    = "src/DbspNet.Sql/Plan/PerRound.cs"
+find    = 'if (aj.Residual is { } residual && !ScalarPredicatePushdown.CannotRaise(residual))'
+replace = 'if (aj.Residual is { } residual && _width > 9 && !ScalarPredicatePushdown.CannotRaise(residual))'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "held-errors-not-of-an-asof-gate"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.HeldErrors.cs"
+find    = '            AsofJoinPlan { LeftGate: { } gate } a => a with { Left = Evaluating(a.Left, [gate]) },'
+replace = ''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "trampoline-placement-not-in-the-fingerprint"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineOp.cs"
+find    = 'if (op is IFingerprintPlacement placed)'
+replace = 'if (op is IFingerprintPlacement { FingerprintPlacement: "" } placed)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardSubqueryPairsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "shared-pairs-gathered"
+file    = "src/DbspNet.Sql/Compiler/SharedLookups.cs"
+find    = 'j.Spread);'
+replace = 'false);'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.PairsWithoutAKey"
+expect  = "killed"
+
+# Behind a dispatch the rows of its arms are where each arm's columns say: taken as in place, the parts of a group stay apart.
+[[mutant]]
+id      = "partition-past-a-dispatch"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = 'var kept = stages.All(stage => stage.Kind == LinearStageKind.Filter'
+replace = 'var kept = stages.All(stage => stage.Kind != LinearStageKind.Map'
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.TrampolineSharedLookupsPbtTests.EveryStep"
+expect  = "killed"
+
+[[mutant]]
+id      = "held-errors-not-behind-a-spine-join"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.HeldErrors.cs"
+find    = 'return builder.Filter(joined, pair => taken(pair) is not null);'
+replace = 'return builder.Filter(joined, pair => taken(pair) is not null || residual(pair));'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TrampolineDataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "trampoline-over-a-transport-not-named"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineScope.cs"
+find    = '$" of the view {view}"'
+replace = '""'
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.CodecExchangeProgramTests.ATrampoline"
+expect  = "killed"

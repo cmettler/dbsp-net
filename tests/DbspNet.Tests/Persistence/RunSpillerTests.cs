@@ -21,6 +21,7 @@
 //  10. (§5.30) a checkpoint that rewrites spilled runs leaves the bodies it read to the cache.
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Collections;
+using DbspNet.Core.Operators.Nested;
 using DbspNet.Core.Operators.Stateful.Blocks;
 using DbspNet.Persistence;
 using DbspNet.Persistence.Blocks;
@@ -122,7 +123,7 @@ public class RunSpillerTests
             BlockAccess.Spiller = savedSpiller;
             BlockCache.Budget = savedBudget;
             BlockCache.Clear();
-            Directory.Delete(dir, recursive: true);
+            TestDirectory.Delete(dir);
         }
     }
 
@@ -272,6 +273,60 @@ public class RunSpillerTests
             Assert.Equal(0, spiller.Files);
             Assert.Equal(0, FilesIn(dir));
             return Task.CompletedTask;
+        });
+    }
+
+    // A recursion's traces, once in blocks, spill as an operator's outside the loop do, and are read back a key at a time.
+    [Fact]
+    public async Task A_loops_traces_spill_and_give_the_same_rows()
+    {
+        string[] sql =
+        [
+            "CREATE TABLE e (a INT NOT NULL, b INT NOT NULL)",
+            "CREATE VIEW j AS WITH RECURSIVE r AS (SELECT a, b FROM e UNION SELECT r.a, e.b FROM r JOIN e ON r.b = e.a) SELECT a, b FROM r",
+        ];
+        CompiledProgram Loop(int from)
+        {
+            using var loops = TraceBlocksMode.UseLoops(from);
+            return SqlProgram.Compile(sql, Views, ArrowSqlSnapshotCodecs.Instance);
+        }
+
+        await WithSpillerAsync(1, async (spiller, dir) =>
+        {
+            var (loop, twin) = (Loop(100), Loop(int.MaxValue));
+            var fs = new InMemoryTableFileSystem();
+            for (var tick = 0; tick < 8; tick++)
+            {
+                foreach (var p in new[] { loop, twin })
+                {
+                    for (var i = tick == 0 ? 0 : 60; i < (tick == 0 ? 60 : 62); i++)
+                    {
+                        p.Table("e").Insert(i + (tick * 2), i + (tick * 2) + 1);
+                    }
+
+                    if (tick > 0)
+                    {
+                        p.Table("e").Delete(tick * 5, (tick * 5) + 1);
+                    }
+
+                    p.Step();
+                }
+
+                Assert.Equal(Rows(twin), Rows(loop));
+                if (tick == 4)
+                {
+                    // A checkpoint of blocks on disk, continued from.
+                    await Snapshot.WriteAsync(loop.Circuit, fs);
+                    loop = Loop(100);
+                    await Snapshot.ReadAsync(loop.Circuit, fs);
+                }
+            }
+
+            var memory = loop.Circuit.Operators.OfType<NestedCircuitOperator>().Single().Memory;
+            Assert.True(spiller.Files > 0, "nothing was spilled");
+            Assert.True(memory.SpilledBytes > 0, memory.ToString());
+
+            static List<string> Rows(CompiledProgram p) => [.. p.Outputs["j"].CurrentView.Select(e => $"{e.Key} {e.Value}").Order(StringComparer.Ordinal)];
         });
     }
 
@@ -842,7 +897,7 @@ public class RunSpillerTests
         }
         finally
         {
-            Directory.Delete(parent, recursive: true);
+            TestDirectory.Delete(parent);
         }
     }
 }

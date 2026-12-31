@@ -15,7 +15,9 @@ namespace DbspNet.Tests.Sql;
 /// on the named columns plus a projection that merges each shared column to a
 /// single unqualified copy (taken from the preserved side for outer joins).
 /// Output order is: merged USING columns, then remaining left, then remaining
-/// right.
+/// right; under <see cref="SqlDialect.DuckDb"/> DuckDB's (2026-12-21): the left
+/// side's columns in their order, each USING column merged where the left side
+/// has it, then the right side's others.
 /// </summary>
 public class JoinUsingTests
 {
@@ -158,6 +160,70 @@ public class JoinUsingTests
         Assert.Contains("x", names);
     }
 
+    // ---- DuckDB's order (SqlDialect.DuckDb) ----
+
+    /// <summary>Two tables whose USING columns are not first, and some of whose keys are NULL or unmatched.</summary>
+    private static readonly string[] Offset =
+    [
+        "CREATE TABLE a (x INT, k INT, y VARCHAR, j INT)",
+        "CREATE TABLE b (j INT, z INT, k INT, w VARCHAR)",
+    ];
+
+    /// <summary>The columns and rows of <paramref name="sql"/> over <see cref="Offset"/>'s rows under
+    /// <paramref name="dialect"/>, on a program (which optimizes) and on the plan typed.</summary>
+    private static (string Columns, string[] Rows) RunOffset(string sql, SqlDialect dialect)
+    {
+        string[] statements = [.. Offset, "CREATE VIEW v AS " + sql];
+        var outputs = new HashSet<string>(["v"]);
+        var plan = SqlProgram.Resolve(statements, outputs, dialect: dialect).Views.Single(v => v.ViewName == "v").Query;
+        var program = SqlProgram.Compile(statements, outputs, dialect: dialect);
+        var query = PlanToCircuit.Compile(plan);
+        object?[][] a = [[1, 10, "a1", 100], [2, 20, "a2", 200], [3, null, "a3", 300]];
+        object?[][] b = [[100, 7, 10, "b1"], [999, 8, 30, "b2"], [200, 9, 20, "b3"]];
+        program.Table("a").Push([.. a.Select(r => (SqlTestHelpers.EncodeStrings(r), 1L))]);
+        program.Table("b").Push([.. b.Select(r => (SqlTestHelpers.EncodeStrings(r), 1L))]);
+        program.Step();
+        query.Table("a").Push([.. a.Select(r => (SqlTestHelpers.EncodeStrings(r), 1L))]);
+        query.Table("b").Push([.. b.Select(r => (SqlTestHelpers.EncodeStrings(r), 1L))]);
+        query.Step();
+        string[] Text(ZSet<StructuralRow, Z64> rows) =>
+        [
+            .. rows.Select(kv => string.Join("|", Enumerable.Range(0, kv.Key.Count).Select(i => kv.Key[i]?.ToString() ?? "NULL")))
+                .Order(StringComparer.Ordinal),
+        ];
+        var programRows = Text(program.Outputs["v"].CurrentView);
+        Assert.Equal(programRows, Text(query.Current));
+        return (string.Join(",", plan.Schema.Columns.Select(c => c.Name)), programRows);
+    }
+
+    /// <summary>Each as DuckDB 2.0.1 gives it: INNER and LEFT take the left side's key, RIGHT the right side's, FULL the
+    /// first that is not NULL; a qualified star of the left side keeps its columns.</summary>
+    [Theory]
+    [InlineData("SELECT * FROM a JOIN b USING (k)", "x,k,y,j,j,z,w", "1|10|a1|100|100|7|b1;2|20|a2|200|200|9|b3")]
+    [InlineData("SELECT * FROM a LEFT JOIN b USING (k)", "x,k,y,j,j,z,w", "1|10|a1|100|100|7|b1;2|20|a2|200|200|9|b3;3|NULL|a3|300|NULL|NULL|NULL")]
+    [InlineData("SELECT * FROM a RIGHT JOIN b USING (k)", "x,k,y,j,j,z,w", "1|10|a1|100|100|7|b1;2|20|a2|200|200|9|b3;NULL|30|NULL|NULL|999|8|b2")]
+    [InlineData("SELECT * FROM a FULL JOIN b USING (k)", "x,k,y,j,j,z,w", "1|10|a1|100|100|7|b1;2|20|a2|200|200|9|b3;3|NULL|a3|300|NULL|NULL|NULL;NULL|30|NULL|NULL|999|8|b2")]
+    [InlineData("SELECT * FROM a JOIN b USING (k, j)", "x,k,y,j,z,w", "1|10|a1|100|7|b1;2|20|a2|200|9|b3")]
+    [InlineData("SELECT * FROM a JOIN b USING (j, k)", "x,k,y,j,z,w", "1|10|a1|100|7|b1;2|20|a2|200|9|b3")]
+    [InlineData("SELECT * FROM a FULL JOIN b USING (j, k)", "x,k,y,j,z,w", "1|10|a1|100|7|b1;2|20|a2|200|9|b3;3|NULL|a3|300|NULL|NULL;NULL|30|NULL|999|8|b2")]
+    [InlineData("SELECT * FROM a RIGHT JOIN b USING (k, j)", "x,k,y,j,z,w", "1|10|a1|100|7|b1;2|20|a2|200|9|b3;NULL|30|NULL|999|8|b2")]
+    [InlineData("SELECT a.* FROM a JOIN b USING (k)", "x,k,y,j", "1|10|a1|100;2|20|a2|200")]
+    [InlineData("SELECT * FROM b JOIN a USING (k)", "j,z,k,w,x,y,j", "100|7|10|b1|1|a1|100;200|9|20|b3|2|a2|200")]
+    [InlineData("SELECT k, * FROM a JOIN b USING (k)", "k,x,k,y,j,j,z,w", "10|1|10|a1|100|100|7|b1;20|2|20|a2|200|200|9|b3")]
+    public void UnderDuckDb_TheLeftSidesOrder(string sql, string columns, string rows)
+    {
+        var (names, actual) = RunOffset(sql, SqlDialect.DuckDb);
+        Assert.Equal(columns, names);
+        Assert.Equal(rows.Split(';').Order(StringComparer.Ordinal), actual);
+    }
+
+    [Fact]
+    public void InTheOtherDialects_TheMergedColumnsFirst()
+    {
+        Assert.Equal("k,x,y,j,j,z,w", RunOffset("SELECT * FROM a FULL JOIN b USING (k)", SqlDialect.Default).Columns);
+        Assert.Equal("k,j,x,y,z,w", RunOffset("SELECT * FROM a JOIN b USING (k, j)", SqlDialect.Feldera).Columns);
+    }
+
     [Fact]
     public void Using_UnknownColumn_Throws()
     {
@@ -170,5 +236,154 @@ public class JoinUsingTests
 
         Assert.ThrowsAny<Exception>(() =>
             resolver.Resolve(Parser.ParseStatement("SELECT * FROM a JOIN b USING (nope)")));
+    }
+
+    private static LogicalPlan Resolve(string query)
+    {
+        var resolver = new Resolver(new Catalog());
+        foreach (var table in new[] { "a (g INT, v INT)", "b (g INT, v INT)", "l (g BIGINT, w INT)", "n (g INT NOT NULL, w INT NOT NULL)", "k (p INT, v INT, q INT, g INT, r INT)" })
+        {
+            resolver.Resolve(Parser.ParseStatement("CREATE TABLE " + table));
+        }
+
+        return ((SelectPlan)resolver.Resolve(Parser.ParseStatement(query))).Query;
+    }
+
+    /// <summary>A table's key is a column of its own only where the merged column is no copy of it (issue #180).</summary>
+    [Theory]
+    [InlineData("SELECT b.g FROM a FULL JOIN b USING (g) GROUP BY g", "b.g")]
+    [InlineData("SELECT a.g FROM a FULL JOIN b USING (g) GROUP BY g", "a.g")]
+    [InlineData("SELECT b.g FROM a LEFT JOIN b USING (g) GROUP BY g", "b.g")]
+    [InlineData("SELECT g FROM a LEFT JOIN b USING (g) GROUP BY b.g", "g")]
+    [InlineData("SELECT * FROM a FULL JOIN (SELECT g FROM b) AS d USING (g) GROUP BY d.g, a.v", "g")]
+    [InlineData("SELECT l.g FROM a LEFT JOIN l USING (g) GROUP BY g", "l.g")]
+    [InlineData("SELECT a.g FROM a JOIN l USING (g) GROUP BY g", "a.g")]
+    public void AnotherColumnThanTheGroupKey_IsRefusedByItsName(string query, string column) =>
+        Assert.Equal(
+            $"column '{column}' must appear in GROUP BY or in an aggregate",
+            Assert.Throws<ResolveException>(() => Resolve(query)).Message);
+
+    [Theory]
+    [InlineData("SELECT a.g FROM a LEFT JOIN b USING (g) GROUP BY g")]
+    [InlineData("SELECT b.g FROM a RIGHT JOIN b USING (g) GROUP BY g")]
+    [InlineData("SELECT a.g, b.g AS bg FROM a JOIN b USING (g) GROUP BY g")]
+    [InlineData("SELECT g FROM a JOIN b USING (g) GROUP BY b.g")]
+    [InlineData("SELECT l.g FROM a JOIN l USING (g) GROUP BY g")]
+    public void ACopyOfTheGroupKey_IsTheGroupKey(string query) => Assert.NotNull(Resolve(query));
+
+    [Theory]
+    [InlineData("SELECT z.g FROM a FULL JOIN b USING (g)", "unknown column 'z.g'")]
+    [InlineData("SELECT b.h FROM a FULL JOIN b USING (g)", "unknown column 'b.h'")]
+    [InlineData("SELECT z.* FROM a FULL JOIN b USING (g)", "unknown table 'z' in SELECT z.*")]
+    [InlineData("SELECT 1 AS x FROM a FULL JOIN b USING (g) JOIN n AS b ON b.w = a.v", "duplicate table alias 'b' in FROM clause")]
+    [InlineData("SELECT 1 AS x FROM (SELECT g FROM a) AS a FULL JOIN (SELECT g FROM b) AS d USING (g) JOIN n AS d ON d.w = 1", "duplicate table alias 'd' in FROM clause")]
+    public void ANameThatIsNotThere_IsRefusedAsBefore(string query, string message) =>
+        Assert.Equal(message, Assert.Throws<ResolveException>(() => Resolve(query)).Message);
+
+    /// <summary>The merged column of a FULL JOIN has no name with a table, a table's key has one.</summary>
+    [Theory]
+    [InlineData("g", "g")]
+    [InlineData("b.g", "b.g")]
+    [InlineData("a.v", "a.v")]
+    public void AnOuterKey_IsRefusedByItsName(string key, string name) =>
+        Assert.Equal(
+            $"a correlated subquery reads the outer column '{name}' in a window function, which is not supported",
+            Assert.Throws<ResolveException>(() => Resolve(
+                "SELECT 1 AS x FROM a FULL JOIN b USING (g) WHERE EXISTS "
+                + $"(SELECT SUM(y.w) OVER (PARTITION BY {key}) AS s FROM (SELECT v AS w FROM a) AS y)")).Message);
+
+    [Theory]
+    [InlineData("a JOIN l", "g BIGINT, ag INTEGER, og BIGINT")]
+    [InlineData("a LEFT JOIN l", "g BIGINT, ag INTEGER, og BIGINT")]
+    [InlineData("a RIGHT JOIN l", "g BIGINT, ag INTEGER, og BIGINT")]
+    [InlineData("a FULL JOIN l", "g BIGINT, ag INTEGER, og BIGINT")]
+    [InlineData("a JOIN n", "g INTEGER, ag INTEGER, og INTEGER")]
+    [InlineData("a RIGHT JOIN n", "g INTEGER NOT NULL, ag INTEGER, og INTEGER NOT NULL")]
+    [InlineData("a LEFT JOIN n", "g INTEGER, ag INTEGER, og INTEGER")]
+    [InlineData("a FULL JOIN n", "g INTEGER, ag INTEGER, og INTEGER")]
+    public void ATablesKey_HasThatTablesType(string from, string columns)
+    {
+        var other = from[^1];
+        var schema = Resolve($"SELECT g, a.g AS ag, {other}.g AS og FROM {from} USING (g)").Schema;
+        Assert.Equal(columns, string.Join(", ", schema.Columns.Select(c => c.Name + " " + c.Type.Display)));
+    }
+
+    [Theory]
+    [InlineData("SELECT * FROM a FULL JOIN b USING (g)", "g, v, v")]
+    [InlineData("SELECT b.* FROM a FULL JOIN b USING (g)", "g, v")]
+    [InlineData("SELECT a.*, b.* FROM a JOIN b USING (g)", "g, v, g, v")]
+    [InlineData("SELECT *, b.g AS x FROM a FULL JOIN b USING (g)", "g, v, v, x")]
+    [InlineData("SELECT *, ROW_NUMBER() OVER (PARTITION BY b.g ORDER BY a.v) AS n FROM a LEFT JOIN b USING (g)", "g, v, v, n")]
+    public void AStar_HasTheKeyOnce_AndATablesStarItsOwn(string query, string columns) =>
+        Assert.Equal(columns, string.Join(", ", Resolve(query).Schema.Columns.Select(c => c.Name)));
+
+    /// <summary>A table's star has the table's columns in the table's order, wherever the join puts its keys.</summary>
+    [Theory]
+    [InlineData("SELECT k.* FROM a JOIN k USING (g)")]
+    [InlineData("SELECT k.* FROM k JOIN a USING (g)")]
+    [InlineData("SELECT k.* FROM a LEFT JOIN k USING (g)")]
+    [InlineData("SELECT k.* FROM k FULL JOIN a USING (g)")]
+    [InlineData("SELECT k.* FROM k JOIN l USING (g)")]
+    [InlineData("SELECT k.* FROM a JOIN k USING (g, v)")]
+    [InlineData("SELECT k.* FROM a JOIN k USING (v, g)")]
+    [InlineData("SELECT k.* FROM k LEFT JOIN (SELECT CAST(g AS BIGINT) AS g, v FROM a) AS d USING (g, v)")] // one key is k's own, the other the merged
+    [InlineData("SELECT k.* FROM k LEFT JOIN (SELECT g, CAST(v AS BIGINT) AS v FROM a) AS d USING (g, v)")]
+    [InlineData("SELECT k.* FROM k JOIN n USING (g) LEFT JOIN (SELECT v FROM a) AS d USING (v)")]
+    [InlineData("SELECT k.* FROM (SELECT v FROM a) AS d FULL JOIN k USING (v) FULL JOIN n USING (g)")]
+    [InlineData("SELECT k.* FROM a JOIN k USING (g) GROUP BY k.p, k.v, k.q, k.g, k.r")]
+    [InlineData("SELECT k.* FROM a LEFT JOIN k USING (g, v) GROUP BY k.p, k.v, k.q, k.g, k.r")]
+    public void ATablesStar_IsInTheTablesOrder(string query) =>
+        Assert.Equal("p, v, q, g, r", string.Join(", ", Resolve(query).Schema.Columns.Select(c => c.Name)));
+
+    /// <summary>A join carries a table's own key only for a statement that reads it: another has the plan it had.</summary>
+    [Theory]
+    [InlineData("SELECT g, a.v FROM a LEFT JOIN b USING (g)", 3)]
+    [InlineData("SELECT * FROM a FULL JOIN b USING (g)", 3)]
+    [InlineData("SELECT a.*, b.v AS w FROM a LEFT JOIN b USING (g)", 3)]
+    [InlineData("SELECT a.*, b.* FROM a JOIN b USING (g)", 3)]
+    [InlineData("SELECT b.g FROM a LEFT JOIN b USING (g)", 4)]
+    [InlineData("SELECT b.* FROM a LEFT JOIN b USING (g)", 4)]
+    [InlineData("SELECT b.g FROM a FULL JOIN b USING (g)", 4)]
+    [InlineData("SELECT a.g, b.g AS h FROM a FULL JOIN b USING (g)", 5)]
+    [InlineData("SELECT g, a.v FROM a LEFT JOIN b USING (g) WHERE EXISTS (SELECT 1 FROM n WHERE n.w = b.g)", 4)]
+    public void AJoin_CarriesTheKeysThatAreRead(string query, int columns) =>
+        Assert.Equal(columns, Assert.Single(MergesOfA(Resolve(query))).Projections.Count);
+
+    [Fact]
+    public void AJoin_CarriesNoKeyThatAnEarlierStatementRead()
+    {
+        var resolver = new Resolver(new Catalog());
+        LogicalPlan? plan = null;
+        foreach (var sql in new[]
+        {
+            "CREATE TABLE a (g INT, v INT)", "CREATE TABLE b (g INT, v INT)",
+            "SELECT b.g FROM a LEFT JOIN b USING (g)", "SELECT g FROM a LEFT JOIN b USING (g)",
+        })
+        {
+            plan = (resolver.Resolve(Parser.ParseStatement(sql)) as SelectPlan)?.Query;
+        }
+
+        Assert.Equal(3, Assert.Single(MergesOfA(plan!)).Projections.Count);
+    }
+
+    // The projections that merge the keys of a join of the table a.
+    private static List<ProjectPlan> MergesOfA(LogicalPlan plan)
+    {
+        var joins = new List<ProjectPlan>();
+        Collect(plan);
+        return joins;
+
+        void Collect(LogicalPlan plan)
+        {
+            if (plan is ProjectPlan { Input: JoinPlan { Left: ScanPlan { TableName: "a" } } } merged)
+            {
+                joins.Add(merged);
+            }
+
+            foreach (var input in PlanColumnLiveness.Children(plan))
+            {
+                Collect(input);
+            }
+        }
     }
 }

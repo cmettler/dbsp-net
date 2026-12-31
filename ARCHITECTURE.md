@@ -85,18 +85,24 @@ lists) uses flat nodes, not nested binary ones, which avoids deep recursion.
 
 **Resolver.** It binds names to column indices and types every expression. It
 expands `*` and splits aggregates. It lifts subqueries into semi-join and
-scalar-subquery-join plans, including decorrelation, and recognises the
-window, rank, TOP-K and temporal-filter shapes. Errors throw `ResolveException`.
+scalar-subquery-join plans, and recognises the window, rank, TOP-K and
+temporal-filter shapes. A correlated subquery is decorrelated: on the
+equalities of its WHERE where they hold all its outer columns, else by
+evaluating it for the distinct values the outer rows have, joined to its rows
+on the equalities there are, or each to every row (`Resolver.Decorrelation.cs`). Errors throw `ResolveException`.
 
 **Logical plan.** A record algebra in `LogicalPlan.cs`. It covers Scan, Filter,
-Project, Join, Aggregate, UnionAll, Distinct, Difference, SemiJoin,
+Project, Join, AsofJoin, Aggregate, UnionAll, Distinct, Difference, SemiJoin,
 (Correlated)ScalarSubqueryJoin, CteScan, RecursiveCte, TopK, PartitionedTopK,
 PartitionedRank, WindowAggregate, WindowOffset and TemporalFilter. Every node
 carries its output `Schema`.
 
 **Optimizer** (`Sql/Optimizer/`). It rewrites bottom-up to a fixed point.
 - Predicate pushdown (respecting outer-join rules) and filter merging.
+- Join keys from a WHERE: an inner join without a key takes the equalities between its sides
+  (`FROM a, b WHERE a.x = b.y`).
 - Projection composition.
+  A projection stays apart where expressions of more than about a thousand nodes would be computed more than once.
 - Aggregate-input narrowing, including non-linear aggregates when the input's
   weights are provably positive.
 - Join column pruning, through inner joins and residual-free outer joins.
@@ -105,6 +111,9 @@ carries its output `Schema`.
 - A final hash-consing CSE (`PlanCse`).
 - Program-level dead-column elimination (`PlanColumnLiveness`), opt-in via
   `CompileOptions.EliminateDeadColumns`.
+
+The bodies of CTEs and of recursive loops are optimized by the compiler, each where it is
+compiled (`OptimizeCteBody`); the plan holds them as resolved.
 
 **Compile-time lowering.** These rewrites happen in the compilers, not in the
 plan. Each is a `*Mode.cs` switch, default on, that tests can turn off per
@@ -168,7 +177,7 @@ Other circuit-level features:
   never on the step path. `LastStepDuration` times the last tick.
   `ProfileOperators` / `CollectOperatorProfile` and `StepProfiler` give
   per-operator timings.
-- **Persistence hooks.** `Operators` (positional IDs plus a plan fingerprint)
+- **Persistence hooks.** `Operators` (positional IDs plus fingerprints)
   and `RestoreTickCount`.
 
 ### Data-parallel execution
@@ -178,7 +187,11 @@ across W workers.
 - Inputs are hash-sharded (`ShardedInputHandle`, `StablePartitionHash`), and
   outputs are gathered.
 - Exchange operators (`Circuit/Operators/Exchange*`, `BroadcastExchangeOp`)
-  repartition streams at a barrier coordinated by `ExchangeCoordinator`.
+  repartition streams through an `ExchangePort` (send, complete, receive); in one process, a mailbox grid and a barrier.
+- A small step is not worth waking the workers for. The thread that calls `Step`
+  runs it for all of them, replica by replica from exchange to exchange, with
+  the same results and state (`docs/design-trampoline.md`, Small steps on one
+  thread).
 - The SQL compilers insert exchanges where a keyed operator needs
   co-partitioned input.
 - Small dimensions in INNER and LEFT joins can be broadcast instead of
@@ -194,8 +207,9 @@ The entry points are:
 - `SqlProgram.TryCompileParallel`, which returns a `ParallelCompiledProgram`.
 
 Each one returns `false` when the plan can't shard soundly, and the caller then
-compiles serially. `SqlProgram.ParallelBlockers` explains the refusal. Current
-blockers include recursive CTEs and some semi-join or difference shapes. `LATENESS` runs on both structural parallel
+compiles serially. `SqlProgram.ParallelBlockers` explains the refusal. The structural compile refuses nothing the engine has today: the
+one reason left is a key of a type without a stable hash. What has no key to shard on runs on worker 0: a global window or TOP-K, and the
+loop of a recursive CTE (not a trampoline, which shards). `LATENESS` runs on both structural parallel
 paths. Design notes:
 [`design-structural-parallel.md`](docs/design-structural-parallel.md) and
 [`design-tpcdi-batch1.md`](docs/design-tpcdi-batch1.md).
@@ -226,7 +240,7 @@ incrementalises against it. All of them implement `ISnapshotable`.
 
 | Operator | Role |
 |---|---|
-| `DistinctOp` | set semantics (`DISTINCT`, `UNION`, `INTERSECT`) |
+| `DistinctOp` | set semantics (`DISTINCT`, `UNION`, `INTERSECT`, a `GROUP BY` without aggregates) |
 | `IncrementalAggregateOp` | grouped aggregates; an `IAggregator` per call; a lazy before+delta group view (`LazyMergeMultiset`) |
 | `LinearAggregateOp` | trace-free path for linear aggregates (SUM/COUNT/AVG) |
 | `IncrementalJoinOp` | inner join, `ΔL⋈R + L⋈ΔR + ΔL⋈ΔR`; unit key for CROSS / non-equi |
@@ -240,14 +254,30 @@ incrementalises against it. All of them implement `ISnapshotable`.
 | `RangeRankOp` | a global rank split across workers by key range |
 | `PartitionedWindowAggregateOp` | `agg OVER (PARTITION BY … ORDER BY … RANGE …)` |
 | `PartitionedOffsetOp` | `LAG` / `LEAD` / `FIRST_VALUE` / `LAST_VALUE` |
+| `AsofJoinOp` | `ASOF [LEFT] JOIN`: per key both sides ordered by time, a right change re-matching only the left rows it can reach ([design-asof-join.md](docs/design-asof-join.md)) |
 | `TemporalFilterOp` | `NOW()` windows; rows age in and out as the clock advances |
 | `LatenessOperator` | drops late rows; advances the `LATENESS` frontier |
 | `IntegrateOp` | stored output (the full view, not just deltas) |
 
-Recursion uses the nested-circuit fixpoint primitives in `Core/Operators/Nested/`
-(`SemiNaiveFixpointOperator`, `FixpointOperator`, `NestedScopeBuilder`).
-Inserts are semi-naive and deletes use delete-and-re-derive (DRED). Only
-multiset (non-set) input deltas fall back to recompute.
+Recursion uses the nested circuit in `Core/Operators/Nested/`.
+`NestedOperators.Nested` (`NestedScope`) is DBSP's incremental recursion: a loop
+whose streams carry changes in two dimensions (outer step and iteration), with
+joins, `DISTINCT`, aggregates and differences inside and several recursive
+variables (`docs/design-nested-circuit.md`). `WITH RECURSIVE` and
+`WITH MUTUALLY RECURSIVE` compile onto it: their plan is a `RecursiveLoop` of
+one relation or of the bindings, read through `RecursivePlan`; whatever the bodies
+read beside the recursion compiles in front of the loop and enters it as an
+import, and the part that reads the recursion is built of the scope's operators.
+
+A trampoline (`WITH TRAMPOLINE`) is a `RecursiveLoop` too, marked with a `TrampolineLoop`, and
+has a driver of its own in `Core/Operators/Trampoline/`. `TrampolineOp` owns an
+inner `RootCircuit` of the ordinary operators and feeds its output back into its
+input until no row is in flight, so inside a trampoline spilling, block traces,
+exchanges and checkpoints are those of any circuit, and there is no second
+dimension. One operator is its own: `TrampolineLookupOp`, an outer join or a
+scalar subquery that knows the phases of a step. `TrampolineRunOp` runs a program that looks nothing up without a circuit,
+each row many rounds at a time. `docs/design-trampoline.md` has the reasons;
+`Sql/Flummi/` compiles imperative programs to trampolines (`docs/design-flummi.md`).
 
 Semi-joins and anti-joins are compiled in SQL from these operators. They have
 no dedicated operator.
@@ -309,6 +339,15 @@ A column declared `LATENESS d` promises that no future value falls more than
   and set ops, and through monotone scalar functions (`date_trunc`, `tumble_start`,
   `dateadd`, via `IScalarFunction.Monotonicity`). Each such function comes with a
   frontier transform. Anything unproven is treated as non-monotone.
+  A join key is bounded by the frontiers of both sides, an outer join's
+  preserved key too: a row of the other side still changes the preserved rows
+  of its key.
+  The same holds for the match key of a semi-join, anti-join or correlated
+  scalar subquery, and for `EXCEPT`. Other columns of their input lose the mark,
+  as does every input column of an uncorrelated scalar subquery. A window keeps
+  the mark of a partition key, and of its first order key when a change reaches
+  only rows with no smaller key (an ascending frame or `LAG`, a descending
+  `LEAD`). A temporal filter keeps only the bound its own clock gives.
 - **State.** Keyed stateful operators take an optional `(IFrontier, monotoneKey)`
   and drop trace keys below it. GC reduces *state*, never *output*. Joins GC only
   when the key is monotone on both sides. Spine batches GC per batch, using
@@ -326,10 +365,11 @@ were written inline, and the sources stay base-table columns.
 **Parallel.** Both structural parallel paths enforce `LATENESS`. Each replica
 sees only its shard, so a frontier built from its own max would drop different
 rows than the serial path. Instead, each replica's `LatenessOperator` joins a
-step-boundary `GlobalMaxReduction`. After every `ParallelCircuit.Step`, the
-driver takes the max of the replicas' `max_seen` and hands it back to each.
+step-boundary `GlobalMaxReduction`. At the end of every `ParallelCircuit.Step`,
+the max of the replicas' `max_seen` is handed back to each (`StepBoundary`,
+which also sums their counts of dropped rows).
 - The driver does this between the "done" rendezvous and the next "go", so it
-  needs no extra barrier or exchange: about 15 ns per column per step at W=12.
+  needs no extra barrier or exchange: about 40 ns per column per step at W=12.
 - Every replica therefore drops against the global frontier as of the start of
   the tick, which is the serial rule and Feldera's (it filters on the delayed
   waterline).
@@ -464,7 +504,7 @@ The tests of record:
   unoptimized, optimized-vs-original, and on spine, and each run is checked
   against `BatchPlanEvaluator`. This is the "incremental ≡ batch" check.
 - **Feature property suites.** LATENESS, temporal filters, TUMBLE, recursive
-  CTEs, CSE, TOP-K variants, the four DBSP laws, and parallel global operators.
+  CTEs, trampolines, CSE, TOP-K variants, the four DBSP laws, and parallel global operators.
 - **`Persistence/PersistenceConformanceTests`.** Checks that save → restore →
   step equals an uninterrupted run, across the `flat`, `spine` and `blocks`
   families.

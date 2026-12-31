@@ -52,8 +52,8 @@ internal static class TypedBuiltinScalarFunctions
     internal static readonly MethodInfo MathExp =
         typeof(Math).GetMethod(nameof(Math.Exp), new[] { typeof(double) })!;
 
-    internal static Expression BuildSign(Expression arg, SqlType argType) =>
-        TypedExpressionCompiler.PropagateUnary(arg, v => BuiltinScalarFunctions.SignOf(v, argType));
+    internal static Expression BuildSign(Expression arg, SqlType argType, SqlType type) =>
+        TypedExpressionCompiler.PropagateUnary(arg, v => BuiltinScalarFunctions.SignOf(v, argType, type));
 
     internal static Expression BuildUnaryDouble(Expression arg, MethodInfo math) =>
         TypedExpressionCompiler.PropagateUnary(arg, v => Expression.Call(math, v));
@@ -110,25 +110,25 @@ internal static class TypedBuiltinScalarFunctions
     {
         var a = fn.Arguments[0];
         var b = fn.Arguments[1];
-        if (a.Type is SqlNullType || b.Type is SqlNullType)
+        if (a.Type is SqlNullType or SqlStructType or SqlListType || b.Type is SqlNullType or SqlStructType or SqlListType)
         {
-            return null; // the structural compiler handles untyped NULLs
+            return null; // the structural compiler handles untyped NULLs, LISTs and STRUCTs
         }
 
         // Evaluate each argument once, compare in the common type, and return x as written
         // (a BIGINT beside a DOUBLE is compared as DOUBLE but returned exactly).
         var xLocal = Expression.Variable(x.Type, "x");
         var yLocal = Expression.Variable(y.Type, "y");
-        var common = BuiltinScalarFunctions.NullIfComparisonType(a.Type, b.Type);
-        var xC = Lift(TypedExpressionCompiler.StrictCast(new ResolvedCast(a, common), xLocal));
-        var yC = Lift(TypedExpressionCompiler.StrictCast(new ResolvedCast(b, common), yLocal));
-        var equal = Expression.AndAlso(
-            Expression.AndAlso(
-                Expression.Property(xC, nameof(Nullable<int>.HasValue)),
-                Expression.Property(yC, nameof(Nullable<int>.HasValue))),
-            Expression.Equal(
-                Expression.Property(xC, nameof(Nullable<int>.Value)),
-                Expression.Property(yC, nameof(Nullable<int>.Value))));
+        var (xCast, yCast) = BuiltinScalarFunctions.NullIfComparison(fn);
+        var xC = Lift(TypedExpressionCompiler.StrictCast(xCast, xLocal));
+        var yC = Lift(TypedExpressionCompiler.StrictCast(yCast, yLocal));
+        var equal = TypedExpressionCompiler.ReadOnce(xC, a => Expression.AndAlso(
+            Expression.Property(a, nameof(Nullable<int>.HasValue)),
+            TypedExpressionCompiler.ReadOnce(yC, b => Expression.AndAlso(
+                Expression.Property(b, nameof(Nullable<int>.HasValue)),
+                Expression.Equal(
+                    Expression.Property(a, nameof(Nullable<int>.Value)),
+                    Expression.Property(b, nameof(Nullable<int>.Value)))))));
 
         var result = Lift(xLocal);
         return Expression.Block(
@@ -215,11 +215,11 @@ internal static class TypedBuiltinScalarFunctions
             Expression.Call(v, isUpper ? Utf8ToUpperInvariant : Utf8ToLowerInvariant));
     }
 
-    internal static Expression BuildLength(Expression arg)
+    internal static Expression BuildLength(Expression arg, SqlType type)
     {
-        // PG semantics: LENGTH = number of code points.
+        // PG semantics: LENGTH = number of code points; a BIGINT under DuckDB's dialect.
         return TypedExpressionCompiler.PropagateUnary(arg, v =>
-            Expression.Call(v, Utf8CodePointCount));
+            BuiltinScalarFunctions.WidenCount(Expression.Call(v, Utf8CodePointCount), type));
     }
 
     internal static readonly MethodInfo ConcatTyped =
@@ -377,13 +377,19 @@ internal static class TypedBuiltinScalarFunctions
         return TypedExpressionCompiler.PropagateUnary(arg, v => Expression.Call(mathMethod, v));
     }
 
-    internal static Expression BuildFloorCeil(Expression arg, SqlType argType, bool floor)
+    internal static Expression BuildFloorCeil(Expression arg, SqlType argType, SqlType type, bool floor)
     {
         if (argType is SqlIntegerType or SqlBigintType)
         {
             // FLOOR(int) = int; nullable input → nullable output, the
             // arg expression already has the right type.
             return arg;
+        }
+
+        // DuckDB's: a DECIMAL(w, 0) of a DECIMAL(w, s).
+        if (argType is SqlDecimalType ds && type is SqlDecimalType { Scale: 0 } && ds.Scale > 0)
+        {
+            return TypedExpressionCompiler.PropagateUnary(arg, v => BuiltinScalarFunctions.DuckDbFloorCeil(v, ds, floor));
         }
 
         if (argType is SqlDecimalType d)
@@ -401,9 +407,18 @@ internal static class TypedBuiltinScalarFunctions
         return TypedExpressionCompiler.PropagateUnary(arg, v => Expression.Call(runtimeMethod, v));
     }
 
-    internal static Expression BuildRound(Expression[] args, IReadOnlyList<ResolvedExpression> astArgs)
+    internal static Expression BuildRound(Expression[] args, ResolvedFunctionCall fn)
     {
+        var astArgs = fn.Arguments;
         var argType = astArgs[0].Type;
+        if (fn.Dialect == SqlDialect.DuckDb)
+        {
+            return args.Length == 1
+                ? TypedExpressionCompiler.PropagateUnary(args[0], v => BuiltinScalarFunctions.DuckDbRound(v, null, fn)!)
+                : TypedExpressionCompiler.PropagateBinary(args[0], args[1], (xv, dv) =>
+                    BuiltinScalarFunctions.DuckDbRound(xv, dv.Type == typeof(int) ? dv : Expression.Convert(dv, typeof(int)), fn)!);
+        }
+
         if (argType is SqlIntegerType or SqlBigintType)
         {
             // Nothing to round, but the scale is still evaluated (and may raise), as on the
@@ -424,7 +439,7 @@ internal static class TypedBuiltinScalarFunctions
             // Two-arg: NULL on either propagates.
             return TypedExpressionCompiler.PropagateBinary(args[0], args[1], (xv, dv) =>
             {
-                var digits = dv.Type == typeof(int) ? dv : Expression.Convert(dv, typeof(int));
+                var digits = RoundDigitsAsInt(dv);
                 return Expression.Call(typeof(DecimalRuntime).GetMethod(nameof(DecimalRuntime.CheckPrecision))!, Expression.Call(method, xv, scale, digits), Expression.Constant(decType.Precision));
             });
         }
@@ -441,21 +456,25 @@ internal static class TypedBuiltinScalarFunctions
         }
 
         return TypedExpressionCompiler.PropagateBinary(args[0], args[1], (xv, dv) =>
-        {
-            var digits = dv.Type == typeof(int) ? dv : Expression.Convert(dv, typeof(int));
-            return Expression.Call(runtimeMethod, xv, digits);
-        });
+            Expression.Call(runtimeMethod, xv, RoundDigitsAsInt(dv)));
     }
+
+    /// <summary>ROUND's number of digits, an INTEGER or a BIGINT, as an <see cref="int"/>
+    /// (<see cref="SqlBuiltinRuntime.RoundDigits"/>).</summary>
+    private static Expression RoundDigitsAsInt(Expression digits) =>
+        digits.Type == typeof(int)
+            ? digits
+            : Expression.Call(typeof(SqlBuiltinRuntime).GetMethod(nameof(SqlBuiltinRuntime.RoundDigits))!, digits);
 
     internal static Expression BuildPower(Expression x, Expression y)
     {
         // Both widen to double inside the propagate closure; result
-        // is Nullable<double> iff either operand is nullable.
+        // is Nullable<double> iff either operand is nullable. A negative exponent divides by x.
         return TypedExpressionCompiler.PropagateBinary(x, y, (xv, yv) =>
         {
             var xd = xv.Type == typeof(double) ? xv : Expression.Convert(xv, typeof(double));
             var yd = yv.Type == typeof(double) ? yv : Expression.Convert(yv, typeof(double));
-            return Expression.Call(typeof(Math).GetMethod(nameof(Math.Pow))!, xd, yd);
+            return Expression.Call(typeof(Math).GetMethod(nameof(Math.Pow))!, ExpressionCompiler.CanonicalDivisor(xd), yd);
         });
     }
 

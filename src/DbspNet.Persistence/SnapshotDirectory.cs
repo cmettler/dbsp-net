@@ -17,15 +17,35 @@ internal sealed class TableFileSystemSnapshotContext : ISnapshotWriter, ISnapsho
     private readonly ITableFileSystem _fs;
     private readonly string _prefix;
 
+    // The operator's own directory, ending in '/': the prefix, but for a scoped context, whose prefix goes
+    // on with the beginning of its files' names.
+    private readonly string _directory;
+
     public TableFileSystemSnapshotContext(
         ITableFileSystem fs, string prefix, Runs.CheckpointSession? session = null, SnapshotFiles? files = null)
     {
         _fs = fs;
         // Normalise: ensure prefix ends with '/' so file keys concatenate cleanly.
         _prefix = prefix.EndsWith('/') ? prefix : prefix + "/";
+        _directory = _prefix;
         Session = session;
         Files = files;
     }
+
+    private TableFileSystemSnapshotContext(TableFileSystemSnapshotContext outer, string prefix)
+    {
+        _fs = outer._fs;
+        _prefix = outer._prefix + prefix;
+        _directory = outer._directory;
+        Session = outer.Session;
+        Files = outer.Files;
+    }
+
+    /// <summary>A context of its own (not a wrapper), so an inner operator's traces write and read run
+    /// chains as an outer one's do.</summary>
+    public ISnapshotWriter Scoped(string prefix) => new TableFileSystemSnapshotContext(this, prefix);
+
+    ISnapshotReader ISnapshotReader.Scoped(string prefix) => new TableFileSystemSnapshotContext(this, prefix);
 
     /// <summary>The snapshot directory's file digests (docs/design-robustness.md, Phase 2): written
     /// files are recorded there, and read files are checked against it before they are decoded. Null
@@ -35,7 +55,8 @@ internal sealed class TableFileSystemSnapshotContext : ISnapshotWriter, ISnapsho
     /// <summary>The store, for files outside this prefix (runs, which snapshots share).</summary>
     internal ITableFileSystem FileSystem => _fs;
 
-    /// <summary>This context's key prefix, ending in '/'.</summary>
+    /// <summary>What every key of this context begins with: the operator's directory and '/', then in a
+    /// scoped context the beginning of its files' names.</summary>
     internal string Prefix => _prefix;
 
     /// <summary>The checkpoint this writer belongs to, when it may write incremental runs
@@ -77,7 +98,7 @@ internal sealed class TableFileSystemSnapshotContext : ISnapshotWriter, ISnapsho
     /// <summary>The chain the parent directory's run index records for <paramref name="filename"/>, or null.</summary>
     internal async ValueTask<Runs.RunChain?> ChainAsync(string filename, CancellationToken cancellationToken = default)
     {
-        var trimmed = _prefix.TrimEnd('/');
+        var trimmed = _directory.TrimEnd('/');
         var slash = trimmed.LastIndexOf('/');
         if (slash < 0)
         {
@@ -86,6 +107,6 @@ internal sealed class TableFileSystemSnapshotContext : ISnapshotWriter, ISnapsho
 
         _index ??= Runs.RunIndex.ReadAsync(_fs, trimmed[..slash], Files, cancellationToken).AsTask();
         var index = await _index.ConfigureAwait(false);
-        return index?.Find(trimmed[(slash + 1)..] + "/" + filename, _fs);
+        return index?.Find(trimmed[(slash + 1)..] + "/" + _prefix[_directory.Length..] + filename, _fs);
     }
 }

@@ -43,11 +43,26 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Each suite in two parts whose filters complement each other. ClusterProgramTests and CodecExchangeProgramTests run a
+        # 26-view program twice in each case, which takes minutes under forced spill: with them, a suite took 90 minutes.
+        # min-seconds: a part under it means the env did not apply.
         include:
           - suite: forced
             pressure: ""
+            tests: "FullyQualifiedName!~.ClusterProgramTests.&FullyQualifiedName!~.CodecExchangeProgramTests."
+            min-seconds: 540
+          - suite: forced-programs
+            pressure: ""
+            tests: "(FullyQualifiedName~.ClusterProgramTests.|FullyQualifiedName~.CodecExchangeProgramTests.)"
+            min-seconds: 120
           - suite: forced-critical
             pressure: critical
+            tests: "FullyQualifiedName!~.ClusterProgramTests.&FullyQualifiedName!~.CodecExchangeProgramTests."
+            min-seconds: 540
+          - suite: forced-critical-programs
+            pressure: critical
+            tests: "(FullyQualifiedName~.ClusterProgramTests.|FullyQualifiedName~.CodecExchangeProgramTests.)"
+            min-seconds: 120
     env:
       DBSPNET_RUN_SPAN_BLOCK_BYTES: "8192"
       DBSPNET_RUN_SPAN_BLOCK_ENTRIES: "16"
@@ -65,7 +80,7 @@ jobs:
       # takes ~1,200 s on some runners and ~715 s on faster ones (PR #16, 2026-12-02; it was
       # ~21–24 min on the first runs, 2026-11-30). A forced run under this floor means the env
       # did not apply.
-      MIN_FORCED_SECONDS: "540"
+      MIN_FORCED_SECONDS: ${{ matrix.min-seconds }}
     steps:
       - uses: actions/checkout@v7
 
@@ -104,7 +119,7 @@ jobs:
           start=$(date +%s)
           status=0
           timeout --kill-after=1m 90m \
-            dotnet test tests/DbspNet.Tests -c Release --no-build --filter "Flaky!~#" \
+            dotnet test tests/DbspNet.Tests -c Release --no-build --filter "Flaky!~#&${{ matrix.tests }}" \
             --logger "trx;LogFileName=results.trx" \
             --results-directory TestResults || status=$?
           echo "$status" > TestResults/test-exit-code.txt
@@ -143,6 +158,76 @@ jobs:
           path: |
             TestResults
             spill-stats.txt
+          if-no-files-found: warn
+
+  # The default suite with every parallel SQL circuit's exchanges encoding and decoding each batch
+  # (docs/ci.md, "Exchange codec"). A program whose exchange has no codec fails its build, so this also covers what the SQL tests compile.
+  exchange-codec:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      # Turns it on, and names the file the counts are appended to.
+      DBSPNET_EXCHANGE_CODEC_STATS: ${{ github.workspace }}/codec-stats.txt
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      - uses: actions/cache@v6
+        with:
+          path: ${{ env.NUGET_PACKAGES }}
+          key: nuget-${{ runner.os }}-x64-${{ hashFiles('Directory.Packages.props', '**/*.csproj') }}
+          restore-keys: nuget-${{ runner.os }}-x64-
+
+      - name: Restore
+        run: dotnet restore dbspnet.slnx
+
+      - name: Build (Release)
+        run: dotnet build dbspnet.slnx -c Release --no-restore
+
+      # Fails on a Flaky trait that doesn't name its issue (#NN).
+      - name: Quarantined tests
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/quarantine.py | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Test (exchange-codec)
+        run: |
+          rm -f "$DBSPNET_EXCHANGE_CODEC_STATS"
+          mkdir -p TestResults
+          status=0
+          timeout --kill-after=1m 30m \
+            dotnet test tests/DbspNet.Tests -c Release --no-build --filter "Flaky!~#" \
+            --logger "trx;LogFileName=results.trx" \
+            --results-directory TestResults || status=$?
+          echo "$status" > TestResults/test-exit-code.txt
+          if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
+            echo "::error::The test run hit its 30-minute limit (exit $status)."
+          fi
+          exit $status
+
+      # CodecExchangeTests writes it too, so it is there even when the test host's exit handler does not run.
+      - name: Check that batches were encoded
+        run: |
+          set -euo pipefail
+          cat "$DBSPNET_EXCHANGE_CODEC_STATS"
+          batches=$(awk '$1 == "codec" { if ($5 > n) n = $5 } END { print n + 0 }' "$DBSPNET_EXCHANGE_CODEC_STATS")
+          echo "### exchange-codec: $batches batches through the codec" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$batches" -le 0 ]; then
+            echo "::error::No exchange batch was encoded: the switch did not apply."
+            exit 1
+          fi
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: nightly-exchange-codec
+          path: |
+            TestResults
+            codec-stats.txt
           if-no-files-found: warn
 
   # The quarantined tests ([Trait("Flaky", "#NN")], docs/ci.md), alone, in the default env on both
@@ -216,21 +301,24 @@ jobs:
   # subset; this run takes a new seed each night (the run id), the same on both architectures, so
   # a failure on one only is an architecture difference. A failure is red, is recorded by
   # record-flakes, and prints its seed: DBSPNET_RANDOM_SEED=<seed> DBSPNET_RANDOM_PROGRAMS=1 replays it.
-  # Four shards per arch, split by theory (docs/ci.md): one job ran ~20 min until the data-error gates
+  # Six shards per arch, split by theory (docs/ci.md): one job ran ~20 min until the data-error gates
   # (#48, #50, #52) and the weight-order gate (#57) took it to ~63 and past its limit (#53, #54).
-  # Shard 1 runs every theory the others don't name, so a new one always runs somewhere.
+  # Shard 1 runs every random-program theory the others don't name, so a new one always runs somewhere.
+  # Shard 6 runs the oracle tests (Category=Oracles: the DuckDB oracle classes and the recursion shapes),
+  # which PR CI runs at a quarter of their iterations, at twice their full depth (DBSPNET_ORACLE_DEPTH).
   random-programs:
-    name: random-programs (${{ matrix.arch }}, ${{ matrix.shard }}/4)
+    name: random-programs (${{ matrix.arch }}, ${{ matrix.shard }}/6)
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         arch: [x64, arm64]
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6]
     env:
       DBSPNET_RANDOM_PROGRAMS: "4000"
       DBSPNET_RANDOM_SEED: ${{ github.run_id }}
+      DBSPNET_ORACLE_DEPTH: "2"
     steps:
       - uses: actions/checkout@v7
 
@@ -250,8 +338,9 @@ jobs:
       # Its own limit (40 min; ~13-20 expected per shard on the runners) sits inside the job's 60, as in ci.yml.
       - name: Test (random programs)
         run: |
+          category=RandomPrograms
           case "${{ matrix.shard }}" in
-            1) theories="FullyQualifiedName!~.DataErrors_&FullyQualifiedName!~.WeightArithmetic_&FullyQualifiedName!~.IngestErrors_&FullyQualifiedName!~.IngestStreams_"
+            1) theories="FullyQualifiedName!~.DataErrors_&FullyQualifiedName!~.WeightArithmetic_&FullyQualifiedName!~.IngestErrors_&FullyQualifiedName!~.IngestStreams_&FullyQualifiedName!~.ClusterRandomProgramTests."
                what="the engine, DuckDB, runner and checkpoint-chaos oracles" ;;
             2) theories="FullyQualifiedName~.DataErrors_|FullyQualifiedName~.WeightArithmetic_"
                what="the data-error and weight-order gates" ;;
@@ -259,13 +348,17 @@ jobs:
                what="ingest errors, rejected" ;;
             4) theories="FullyQualifiedName~.IngestErrors_AreQuarantined_|FullyQualifiedName~.IngestErrors_ThePrSeed|FullyQualifiedName~.IngestStreams_"
                what="ingest errors, quarantined" ;;
+            5) theories="FullyQualifiedName~.ClusterRandomProgramTests."
+               what="the simulated cluster" ;;
+            6) category=Oracles theories="FullyQualifiedName~."
+               what="the DuckDB oracle classes and the recursion shapes, at twice their full depth" ;;
             *) echo "::error::no theories for shard ${{ matrix.shard }}"; exit 1 ;;
           esac
-          echo "### random programs (${{ matrix.arch }}, shard ${{ matrix.shard }}/4: $what): seed $DBSPNET_RANDOM_SEED, $DBSPNET_RANDOM_PROGRAMS per family and stream mode (DuckDB reference: the same; checkpoint chaos: a quarter, runners an eighth)" >> "$GITHUB_STEP_SUMMARY"
+          echo "### random programs (${{ matrix.arch }}, shard ${{ matrix.shard }}/6: $what): seed $DBSPNET_RANDOM_SEED, $DBSPNET_RANDOM_PROGRAMS per family and stream mode (DuckDB reference: the same; checkpoint chaos and the simulated cluster: a quarter, runners an eighth)" >> "$GITHUB_STEP_SUMMARY"
           mkdir -p TestResults
           status=0
           timeout --kill-after=1m 40m \
-            dotnet test tests/DbspNet.Tests -c Release --no-build --filter "Category=RandomPrograms&Flaky!~#&($theories)" \
+            dotnet test tests/DbspNet.Tests -c Release --no-build --filter "Category=$category&Flaky!~#&($theories)" \
             --logger "trx;LogFileName=results.trx" --logger "console;verbosity=detailed" \
             --results-directory TestResults || status=$?
           echo "$status" > TestResults/test-exit-code.txt
@@ -618,7 +711,7 @@ jobs:
   # never write issues. It only reports: the failed jobs stay red, so the run stays red. The B/ev
   # and TPC-DI gates are deterministic checks, not tests: their failures show as red jobs.
   record-flakes:
-    needs: [bounded-memory, quarantined, random-programs, corruption, crash-loops, sqllogictest]
+    needs: [bounded-memory, exchange-codec, quarantined, random-programs, corruption, crash-loops, sqllogictest]
     if: ${{ failure() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -643,6 +736,6 @@ jobs:
             [ -d "$d" ] || continue
             d=${d%/}
             label=${d#results/}
-            dirs+=("${label#nightly-}=$d")  # forced, forced-critical, random-programs-<arch>-shard<k>, corruption-<arch>, crash-loops-<arch>-shard<k>, sqllogictest-<arch>, quarantined-<arch>
+            dirs+=("${label#nightly-}=$d")  # forced[-critical][-programs], exchange-codec, random-programs-<arch>-shard<k>, corruption-<arch>, crash-loops-<arch>-shard<k>, sqllogictest-<arch>, quarantined-<arch>
           done
           python3 scripts/ci/report_test_failures.py --file-issues "${dirs[@]}"

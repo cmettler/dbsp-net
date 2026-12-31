@@ -231,4 +231,290 @@ public class OrderedPartitionStoreTests
 
         Assert.True(promoteAt > 40 || store.LargePartitions > 0, "no partition was promoted");
     }
+
+    private static OrderedPartitionStore Cold() => new(
+        BlockSchema.TryCreate(Schema.Empty, RowSchema)!,
+        row => (long)row[0]!,
+        StructuralRowComparer.Instance,
+        new CountSum(),
+        coldFormat: BlockSchema.TryCreate(KeySchema, RowSchema));
+
+    private static StructuralRow Row(long v, int p) => new(v, null, p);
+
+    // Rows v < `rows` of partition p, with this weight, as a step.
+    private static void Tick(OrderedPartitionStore store, int p, int rows, long weight)
+    {
+        store.Integrate([.. Enumerable.Range(0, rows).Select(v => (new StructuralRow(p), Row(v, p), weight))]);
+        store.EndTick();
+    }
+
+    /// <summary>What a partition's rows changed by waits for a checkpoint to write it, and without one for ever. Rows that come and
+    /// go are nothing once the partition is empty, however few they are, and nothing is counted for them.</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(8)]
+    [InlineData(100)]
+    public void APartitionThatEmpties_LeavesNothing(int rows)
+    {
+        using var pressure = MemoryPressure.Use(PressureLevel.Low); // the cache these assert stays
+        using var blocks = TraceBlocksMode.Use(join: true);
+        var store = Cold();
+        for (var cycle = 0; cycle < 50; cycle++)
+        {
+            Tick(store, cycle, rows, 1);
+            Assert.Equal(rows, store.Entries);
+            Assert.True(store.CacheBytes > 0);
+            Tick(store, cycle, rows, -1);
+            Assert.Equal((0, 0), (store.Entries, store.CacheBytes));
+        }
+    }
+
+    /// <summary>One that keeps a row holds at most twice what is left, or a few.</summary>
+    [Fact]
+    public void APartitionThatKeepsARow_HoldsFewChanges()
+    {
+        using var pressure = MemoryPressure.Use(PressureLevel.Low); // the cache these assert stays
+        using var blocks = TraceBlocksMode.Use(join: true);
+        var store = Cold();
+        store.Integrate([(new StructuralRow(0), Row(100, 0), 1)]);
+        long most = 0, bytes = 0;
+        for (var cycle = 0; cycle < 500; cycle++)
+        {
+            foreach (var weight in new[] { 1, -1 })
+            {
+                Tick(store, 0, 8, weight);
+                most = Math.Max(most, store.Entries);
+                bytes = Math.Max(bytes, store.CacheBytes);
+            }
+        }
+
+        Assert.InRange(most, 9, 64);
+        Assert.InRange(bytes, 1, 20_000);
+        store.DropCache();
+        Assert.Equal((1, 0), (store.Entries, store.CacheBytes));
+        Assert.Equal([(Row(100, 0), 1L, 100L)], store.Read(new StructuralRow(0), long.MinValue, long.MaxValue, false, out _));
+    }
+
+    /// <summary>The rows left are counted by their own sizes: one wide row among narrow ones that come and go stays counted.</summary>
+    [Fact]
+    public void AWideRowThatStays_IsCountedAsWide()
+    {
+        using var pressure = MemoryPressure.Use(PressureLevel.Low); // the cache these assert stays
+        using var blocks = TraceBlocksMode.Use(join: true);
+        var store = Cold();
+        store.Integrate([(new StructuralRow(0), new StructuralRow(100L, new string('x', 50_000), 0), 1)]);
+        store.EndTick();
+        var alone = store.CacheBytes;
+        for (var cycle = 0; cycle < 50; cycle++)
+        {
+            foreach (var weight in new[] { 1, -1 })
+            {
+                Tick(store, 0, 8, weight);
+                Assert.InRange(store.CacheBytes, alone, alone + 20_000);
+            }
+        }
+    }
+
+    /// <summary>Once the record has the rows, the queue is the difference to it: a deletion for each while they are gone.</summary>
+    [Fact]
+    public void AfterAFlush_TheQueueIsTheDifferenceToTheRecord()
+    {
+        using var pressure = MemoryPressure.Use(PressureLevel.Low); // the cache these assert stays
+        using var blocks = TraceBlocksMode.Use(join: true);
+        var store = Cold();
+        Tick(store, 0, 8, 1);
+        store.DropCache();
+        Assert.Equal((8, 0), (store.Entries, store.CacheBytes));
+        for (var cycle = 0; cycle < 50; cycle++)
+        {
+            Tick(store, 0, 8, -1);
+            Assert.Equal(16, store.Entries);
+            Assert.Empty(store.Read(new StructuralRow(0), long.MinValue, long.MaxValue, false, out _));
+            Tick(store, 0, 8, 1);
+            Assert.InRange(store.Entries, 8, 8 + 64);
+            Assert.InRange(store.CacheBytes, 1, 20_000);
+        }
+
+        store.DropCache();
+        Assert.Equal(0, store.CacheBytes);
+        Assert.Equal(8, store.Read(new StructuralRow(0), long.MinValue, long.MaxValue, false, out _).Count);
+    }
+
+    // New partition p with one row, straight to the record, as a bulk step writes it (§5.52).
+    private static void Append(OrderedPartitionStore store, int p)
+    {
+        store.AppendNew([(new StructuralRow(p), Row(0, p), 1)], [new StructuralRow(p)]);
+        store.EndStep();
+    }
+
+    /// <summary>#221: a new partition's row is in the record, so its deletion waits in the queue when it empties. The queue is
+    /// written once most of its partitions are not cached, and the ones that are stay cached.</summary>
+    [Fact]
+    public void PartitionsThatComeAndGo_DoNotPileUpInTheQueue()
+    {
+        using var pressure = MemoryPressure.Use(PressureLevel.Low); // the cache these assert stays
+        using var blocks = TraceBlocksMode.Use(join: true);
+        var store = Cold();
+        for (var p = 0; p < 10; p++)
+        {
+            Tick(store, p, 2, 1);
+        }
+
+        long most = 0, bytes = 0;
+        for (var p = 100; p < 5_100; p++)
+        {
+            Append(store, p);
+            Tick(store, p, 1, -1);
+            most = Math.Max(most, store.Entries);
+            bytes = Math.Max(bytes, store.CacheBytes);
+        }
+
+        Assert.InRange(store.Flushes, 1, 5);
+        Assert.InRange(most, 1_000, 2_500);
+        Assert.InRange(bytes, 1, 600_000);
+        Assert.Equal(10, store.SmallManaged.Partitions);
+        Assert.True(store.CacheBytes > 0);
+
+        // The cached partitions change on, and the record has all of it.
+        Tick(store, 3, 1, -1);
+        store.DropCache();
+        Assert.Equal((19, 0), (store.Entries, store.CacheBytes));
+        Assert.Equal([(Row(1, 3), 1L, 1L)], store.Read(new StructuralRow(3), long.MinValue, long.MaxValue, false, out _));
+        Assert.Empty(store.Read(new StructuralRow(200), long.MinValue, long.MaxValue, false, out _));
+    }
+
+    /// <summary>A cached partition's queue is not written with the others: what it gained stays counted, and only the others'
+    /// changes are written, however many it has.</summary>
+    [Fact]
+    public void ACachedPartitionsQueue_StaysWhenTheOthersAreWritten()
+    {
+        using var pressure = MemoryPressure.Use(PressureLevel.Low);
+        using var blocks = TraceBlocksMode.Use(join: true);
+        var store = Cold();
+        var next = 100;
+        void WriteQueue()
+        {
+            var flushes = store.Flushes;
+            for (var end = next + 2_000; store.Flushes == flushes; next++)
+            {
+                Assert.True(next < end, "the queue was not written");
+                Append(store, next);
+                Tick(store, next, 1, -1);
+            }
+        }
+
+        Tick(store, 0, 1, 1);
+        var narrow = store.CacheBytes;
+        var wide = Enumerable.Range(1, 3).Select(v => new StructuralRow((long)v, Utf8String.Of(new string('x', 50_000)), 0)).ToList();
+        store.Integrate([.. wide.Select(row => (new StructuralRow(0), row, 1L))]);
+        store.EndTick();
+        var grown = store.CacheBytes;
+        Assert.True(grown > narrow + 100_000);
+
+        // Each write takes one deletion for each partition that went, and none of the cached partition's four rows.
+        for (var writes = 1; writes <= 2; writes++)
+        {
+            var first = next;
+            WriteQueue();
+            Assert.Equal(grown, store.CacheBytes);
+            Assert.Equal(next - 100, store.FlushedEntries);
+            Assert.True(next > first);
+        }
+
+        // All its rows go, and what they were counted for with them.
+        store.Integrate([.. wide.Select(row => (new StructuralRow(0), row, -1L))]);
+        store.EndTick();
+        Tick(store, 0, 1, -1);
+        WriteQueue();
+        Assert.Equal(0, store.CacheBytes);
+        store.DropCache();
+        Assert.Equal(0, store.Entries);
+    }
+
+    /// <summary>A queue that is not large next to the cache waits.</summary>
+    [Fact]
+    public void AQueueSmallNextToTheCache_IsNotWritten()
+    {
+        using var pressure = MemoryPressure.Use(PressureLevel.Low);
+        using var blocks = TraceBlocksMode.Use(join: true);
+        var store = Cold();
+        for (var p = 0; p < 1_000; p++)
+        {
+            Tick(store, p, 1, 1);
+        }
+
+        for (var p = 2_000; p < 3_900; p++)
+        {
+            Append(store, p);
+            Tick(store, p, 1, -1);
+        }
+
+        Assert.Equal(0, store.Flushes);
+    }
+
+    /// <summary>A partition that grows into chunks is counted in the cache no more.</summary>
+    [Fact]
+    public void APartitionThatLeavesForChunks_IsCountedNoMore()
+    {
+        using var blocks = TraceBlocksMode.Use(join: true);
+        var store = Cold();
+        for (var v = 0; v < 40; v++)
+        {
+            store.Integrate([.. Enumerable.Range(0, 500).Select(i => (new StructuralRow(0), Row((v * 500) + i, 0), 1L))]);
+            store.Read(new StructuralRow(0), 0, 1, false, out _);
+        }
+
+        Assert.Equal((0, 0L), (store.SmallManaged.Partitions, store.CacheBytes));
+        Assert.Equal(20_000, store.Entries);
+    }
+
+    /// <summary>A partition loaded from its record and a queue that was summed on the way has the model's rows.</summary>
+    [Theory]
+    [InlineData(1, 1)]
+    [InlineData(2, 1)]
+    [InlineData(3, long.MaxValue / 3)]
+    public void AQueueSummedOnTheWay_IsTheModelsRows(int seed, long unit)
+    {
+        using var blocks = TraceBlocksMode.Use(join: true);
+        var rnd = new Random(seed);
+        var store = Cold();
+        var model = new[] { new Dictionary<StructuralRow, long>(), new Dictionary<StructuralRow, long>() };
+        for (var batch = 0; batch < 600; batch++)
+        {
+            var changes = new List<(StructuralRow Key, StructuralRow Row, long Weight)>();
+            foreach (var p in new[] { 0, 1 })
+            {
+                foreach (var v in Enumerable.Range(0, 100).OrderBy(_ => rnd.Next()).Take(rnd.Next(1, 9)))
+                {
+                    var row = Row(v, p);
+                    var had = model[p].GetValueOrDefault(row);
+                    var has = rnd.Next(3) == 0 ? 0 : unit * rnd.Next(1, 4);
+                    if (has != had)
+                    {
+                        changes.Add((new StructuralRow(p), row, has - had));
+                        model[p][row] = has;
+                    }
+                }
+            }
+
+            store.Integrate(changes);
+            store.EndTick();
+            if (rnd.Next(5) == 0)
+            {
+                store.DropCache();
+            }
+
+            if (rnd.Next(100) == 0)
+            {
+                store.Freeze();
+            }
+
+            foreach (var p in new[] { 0, 1 })
+            {
+                Assert.Equal(
+                    model[p].Where(m => m.Value != 0).Select(m => (m.Key, m.Value)).OrderBy(m => m.Key, StructuralRowComparer.Instance),
+                    store.Read(new StructuralRow(p), long.MinValue, long.MaxValue, false, out _).Select(r => (r.Row, r.Weight)));
+            }
+        }
+    }
 }

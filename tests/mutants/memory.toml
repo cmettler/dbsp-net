@@ -8,9 +8,14 @@
 #     escapes (leaving the step unpoisoned);
 #   - the report's content: the failed step's deltas kept, no worker position, no top operators, the wrong advice (D6);
 #   - the output write: a budget error that poisons, one not mapped, a W>1 decode's out-of-memory that does not poison;
-#   - D2: the native-output margin's edge and factor, the free room's inactive_file, the build's weight expansion, native
-#     without a heap limit, the cgroup2 mount's root; the startup check's 85% edges, and its reading of the explicit limit;
+#   - D2: the free room's inactive_file, the cgroup2 mount's root; the startup check's 85% edges, and its reading of the
+#     explicit limit (the native-output margin went with issue #71);
+#   - issue #71's streamed full write: an entry's copies cut across batches, the byte cut, the reused buffers (reused and
+#     cleared), a refusal part way, the placements' positions, an abandoned session's files, the batch in the report,
+#     the workers merged in hash order, a gathered batch appended to the run (and not over an overlap);
 #   - D5: a checkpoint or restore marker not written or not removed, a leftover not reported, recounted or not removed.
+#   - issue #148's PipelineRunner truncate writes: not streamed, written behind the next step, an out-of-memory not mapped
+#     or poisoning, the batch buffers kept, the report without its batch or the view's size.
 # The unit tests (MemoryBudgetTests, CgroupMemoryTests, OutputFromBlocksTests) inject the out-of-memory; MemoryLimitTests
 # raises a real one under DOTNET_GCHeapHardLimit in a crash child; the startup check's wiring reads the real process
 # settings (no seam), so only the cgroup recovery test sees it: the mutation job sets DBSPNET_CGROUP_TESTS=on.
@@ -286,30 +291,6 @@ tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.MemoryBudgetTests"
 expect  = "killed"
 
 [[mutant]]
-id      = "memory-native-margin-edge"
-file    = "src/DbspNet.Core/Configuration/CgroupMemory.cs"
-find    = """
-        return need <= room;
-"""
-replace = """
-        return need < room;
-"""
-tests   = "FullyQualifiedName~DbspNet.Tests.Configuration.CgroupMemoryTests|FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
-expect  = "killed"
-
-[[mutant]]
-id      = "memory-native-factor-ignored"
-file    = "src/DbspNet.Core/Configuration/CgroupMemory.cs"
-find    = """
-        var need = (estimateBytes * factor) + headroomBytes;
-"""
-replace = """
-        var need = estimateBytes + headroomBytes;
-"""
-tests   = "FullyQualifiedName~DbspNet.Tests.Configuration.CgroupMemoryTests|FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
-expect  = "killed"
-
-[[mutant]]
 id      = "memory-free-room-counts-inactive-file"
 file    = "src/DbspNet.Core/Configuration/CgroupMemory.cs"
 find    = """
@@ -318,33 +299,242 @@ find    = """
 replace = """
         var inactive = 0L;
 """
-tests   = "FullyQualifiedName~DbspNet.Tests.Configuration.CgroupMemoryTests|FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+tests   = "FullyQualifiedName~DbspNet.Tests.Configuration.CgroupMemoryTests"
 expect  = "killed"
 
+# Issue #71: a view's full write streamed from its blocks, one batch at a time.
 [[mutant]]
-id      = "memory-native-expansion-ignored"
-file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
-find    = "var estimate = (long)Math.Min(4e18, viewBytes * expansion);"
-replace = "var estimate = (long)Math.Min(4e18, viewBytes * 1.0);"
+id      = "stream-drops-an-entrys-later-copies"
+file    = "src/DbspNet.Persistence/Blocks/ViewArrow.cs"
+find    = "            _carryLeft -= take;"
+replace = "            _carryLeft = 0;"
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
 expect  = "killed"
 
 [[mutant]]
-id      = "memory-native-without-heap-limit"
+id      = "stream-ignores-the-byte-cut"
+file    = "src/DbspNet.Persistence/Blocks/ViewArrow.cs"
+find    = "                take = Math.Min(take, fits);"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-byte-cut-rounds-up"
 file    = "src/DbspNet.Persistence/Blocks/ViewArrow.cs"
 find    = """
-        if (!heapLimit)
-        {
-            return false;
-        }
+                    if (n > 0)
+                    {
+                        break;
+                    }
+
+"""
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-stale-entries-kept"
+file    = "src/DbspNet.Persistence/Blocks/ViewArrow.cs"
+find    = "            System.Array.Clear(_entries.Blocks, n, previous - n);"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-buffers-not-reused"
+file    = "src/DbspNet.Persistence/Blocks/ViewArrow.cs"
+find    = "            if (fit >= 0)"
+replace = "            if (fit >= 0 && length < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-reused-buffer-not-cleared"
+file    = "src/DbspNet.Persistence/Blocks/ViewArrow.cs"
+find    = """
+            var memory = array.AsMemory(0, checked((int)length));
+            memory.Span.Clear();
 """
 replace = """
-        if (!heapLimit)
-        {
-            return true;
-        }
+            var memory = array.AsMemory(0, checked((int)length));
 """
-tests   = "FullyQualifiedName~DbspNet.Tests.Configuration.CgroupMemoryTests|FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-buffer-fit-unbounded"
+file    = "src/DbspNet.Persistence/Blocks/ViewArrow.cs"
+find    = "a >= length && a <= 2 * length && "
+replace = "a >= length && "
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-unused-buffers-kept"
+file    = "src/DbspNet.Persistence/Blocks/ViewArrow.cs"
+find    = """
+                _free.Clear();
+                (_free, _used) = (_used, _free);
+"""
+replace = """
+                _free.AddRange(_used);
+                _used.Clear();
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-refusal-commits-part-of-the-view"
+file    = "src/DbspNet.Connectors.Abstractions/FullViewWriter.cs"
+find    = """
+                // the view another way, as a first write.
+                return StreamOutcome.Refused;
+"""
+replace = """
+                // the view another way, as a first write.
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-placement-position-ignored"
+file    = "src/DbspNet.Connectors.EngineeredWood/DeltaOutputConnector.cs"
+find    = "_addresses[row] = owner.Address(placement.RelativePath, placement.FirstRowPosition + k);"
+replace = "_addresses[row] = owner.Address(placement.RelativePath, placement.FirstRowPosition);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-abandoned-session-keeps-its-files"
+file    = "src/DbspNet.Connectors.EngineeredWood/DeltaOutputConnector.cs"
+find    = """
+                if (_txn is not null)
+                {
+                    await _txn.DisposeAsync().ConfigureAwait(false);
+                }
+"""
+replace = """
+                if (_writer is null && _txn is not null)
+                {
+                    await _txn.DisposeAsync().ConfigureAwait(false);
+                }
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-budget-error-without-the-batch"
+file    = "src/DbspNet.Core/Circuit/MemoryBudget.cs"
+find    = """
+            if (WritingBatch.Batch > 0)
+            {
+                sb.Append"""
+replace = """
+            if (WritingBatch.Batch < 0)
+            {
+                sb.Append"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-sink-not-reset-after-commit"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = "                        await ResetAfterCommitAsync(connector, e).ConfigureAwait(false);"
+replace = "                        _ = e;"
+# A Delta sink's retry streams (its begin truncates) or declines (its disposal forgets): only a sink that does
+# neither, as FailStopTests' cannot-reset sink, shows the reset skipped (design-memory-limits.md §7.7).
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests|FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests.AFailureAfterTheCommit"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-poisoned-write-mapped-to-budget-error"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = "        catch (Exception e) when (_fault is null && writing is not null && DbspNet.Core.Circuit.MemoryBudget.FindOutOfMemory(e) is not null)"
+replace = "        catch (Exception e) when (writing is not null && DbspNet.Core.Circuit.MemoryBudget.FindOutOfMemory(e) is not null)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-refused-append-not-declined"
+file    = "src/DbspNet.Connectors.EngineeredWood/DeltaOutputConnector.cs"
+find    = """
+            catch (NotSupportedException)
+            {
+                return false;
+            }
+"""
+replace = """
+            catch (NotSupportedException)
+            {
+                throw;
+            }
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-partitioned-table-accepted"
+file    = "src/DbspNet.Connectors.EngineeredWood/DeltaOutputConnector.cs"
+find    = "            if (_table.CurrentSnapshot.Metadata.PartitionColumns.Count > 0)"
+replace = "            if (_table.CurrentSnapshot.Metadata.PartitionColumns.Count < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-building-batch-unnamed"
+file    = "src/DbspNet.Connectors.Abstractions/FullViewWriter.cs"
+find    = "                _writingBatch = (source.Batches + 1, -1, -1);"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-buffers-dropped-at-a-views-end"
+file    = "src/DbspNet.Persistence/Blocks/ViewArrow.cs"
+find    = "            if (_used.Count > 0)"
+replace = "            if (_used.Count >= 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-batch-bytes-estimated"
+file    = "src/DbspNet.Persistence/Blocks/ViewArrow.cs"
+find    = "_entries, ViewArrow.BufferBytes(arrays));"
+replace = "_entries, bytes);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-batch-cut-ignores-validity"
+file    = "src/DbspNet.Persistence/Blocks/ViewArrow.cs"
+find    = "        long bytes = (kinds.Length + 7) / 8;"
+replace = "        long bytes = 0;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-gathered-hashes-in-input-order"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
+find    = "        OrderGatheredHashes(order, sources, indexes, values, count);"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.GatheredRun"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-gathered-keys-by-entry-only"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
+find    = "            if (block.KeyEquals(index, key))"
+replace = "            if (block.KeyEquals(index, key) && keys.Count < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.GatheredRun"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-gathered-merge-streams-to-a-file"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
+find    = "            var merged = Merge(newer, older, stream: spill);"
+replace = "            var merged = Merge(newer, older);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.GatheredRun"
 expect  = "killed"
 
 [[mutant]]
@@ -456,4 +646,568 @@ find    = """
 """
 replace = ""
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.MemoryBudgetTests|FullyQualifiedName~DbspNet.Tests.Persistence.CrashLoops.CrashStorageTests.Kill_AtTheCheckpointMarker"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-gathered-runs-not-concatenated"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
+find    = "            if (concatenate && Concatenable(older, newer))"
+replace = "            if (concatenate && Concatenable(older, newer) && spill)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.GatheredRunTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-concatenation-ignores-overlap"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
+find    = "        && newer.Blocks[0].FirstHash > older.Blocks[^1].LastHash;"
+replace = "        ;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.GatheredRunTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-concatenation-not-levelled"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
+find    = """
+        while (_compact && _runs.Count >= 2 && _runs[0].Entries * 4 >= _runs[1].Entries)
+        {
+            var (newer, older) = (_runs[0], _runs[1]);
+"""
+replace = """
+        while (_compact && _runs.Count >= 2 && (concatenate || _runs[0].Entries * 4 >= _runs[1].Entries))
+        {
+            var (newer, older) = (_runs[0], _runs[1]);
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.GatheredRunTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-not-in-hash-order"
+file    = "src/DbspNet.Persistence/Blocks/ViewArrow.cs"
+find    = "            _heads.Enqueue(shard, ((ulong)block.Hashes[index] << 32) | (uint)shard);"
+replace = "            _heads.Enqueue(shard, (ulong)shard);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+# Issue #150: equal rows summed across the workers.
+[[mutant]]
+id      = "stream-hash-group-not-summed"
+file    = "src/DbspNet.Persistence/Blocks/ViewArrow.cs"
+find    = "                if (_heads.TryPeek(out _, out var next) && next >> 32 == priority >> 32)"
+replace = "                if (_shards.Count > 64 && _heads.TryPeek(out _, out var next) && next >> 32 == priority >> 32)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-hash-group-gathers-one"
+file    = "src/DbspNet.Persistence/Blocks/ViewArrow.cs"
+find    = "        while (_heads.TryPeek(out _, out var next) && next >> 32 == hash)"
+replace = "        while (_heads.TryPeek(out _, out var next) && next >> 32 == hash + 1)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-hash-group-equal-rows-apart"
+file    = "src/DbspNet.Persistence/Blocks/ViewArrow.cs"
+find    = "            if (_groupAt.TryGetValue(row, out var i))"
+replace = "            if (_groupAt.TryGetValue(row, out var i) && i < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-hash-group-collisions-merged"
+file    = "src/DbspNet.Persistence/Blocks/ViewArrow.cs"
+find    = "            if (_groupAt.TryGetValue(row, out var i))"
+replace = "            if (_groupAt.TryGetValue(_groupAt.Count > 0 ? _groupAt.Keys.First() : row, out var i))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-negative-overflow-dropped"
+file    = "src/DbspNet.Persistence/Blocks/ViewArrow.cs"
+find    = "            if (weight > long.MaxValue || weight < long.MinValue)"
+replace = "            if (weight > long.MaxValue || weight < long.MinValue - (Int128)1)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-sum-overflow-not-refused"
+file    = "src/DbspNet.Persistence/Blocks/ViewArrow.cs"
+find    = "            if (weight > long.MaxValue || weight < long.MinValue)"
+replace = "            if (weight > long.MaxValue + (Int128)1 || weight < long.MinValue)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-gathered-run-spilled-mid-write"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
+find    = """
+        _runs.Insert(0, new Run([.. blocks], count));
+        Compact(spill: false, concatenate: true);
+"""
+replace = """
+        _runs.Insert(0, new Run([.. blocks], count));
+        Compact(concatenate: true);
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.GatheredRunTests"
+expect  = "killed"
+
+# Issue #71's third PR (docs/design-memory-limits.md §7.7): the write by rows and the truncate write, streamed. The row
+# stream (a row's copies cut across batches, the byte cut with validity, the last batch's rows let go, a merged
+# stream's negative count, hash order), its managed column writers (validity, string offsets, booleans), the runner
+# (truncate writes streamed, the whole truncate write uncached, a refused row stream written whole, a sink without the
+# contract detected), the Delta truncate session (its truncate, the per-batch writes), the index's row batches (at once,
+# concatenated) and StreamRows over an unfrozen level.
+
+[[mutant]]
+id      = "rows-drops-a-rows-later-copies"
+file    = "src/DbspNet.Persistence/Blocks/RowStream.cs"
+find    = """
+            bytes += take * _carryBytes;
+            _carryLeft -= take;
+"""
+replace = """
+            bytes += take * _carryBytes;
+            _carryLeft = 0;
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rows-ignores-the-byte-cut"
+file    = "src/DbspNet.Persistence/Blocks/RowStream.cs"
+find    = "            var fits = (_batchBytes - bytes) / _carryBytes;"
+replace = "            var fits = long.MaxValue;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rows-cut-ignores-validity"
+file    = "src/DbspNet.Persistence/Blocks/RowStream.cs"
+find    = "        long bytes = (schema.Count + 7) / 8;"
+replace = "        long bytes = 0;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rows-last-batch-kept"
+file    = "src/DbspNet.Persistence/Blocks/RowStream.cs"
+find    = """
+        _rows.Clear();
+        _buffers.NextBatch();
+"""
+replace = """
+        _buffers.NextBatch();
+"""
+# The row stream's own tests: the runner's would write the repeated batch without end (a 600 s timeout).
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests.ARowStream_"
+expect  = "killed"
+
+[[mutant]]
+id      = "rows-merged-negative-not-refused"
+file    = "src/DbspNet.Persistence/Blocks/RowStream.cs"
+find    = "            if (weight.Value < 0 && _sources.Count > 1 && !_hashOrdered)"
+replace = "            if (weight.Value < 0 && _sources.Count > 64 && !_hashOrdered)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
+expect  = "killed"
+
+# Issue #150: equal rows summed across sources in hash order.
+[[mutant]]
+id      = "rows-hash-group-not-summed"
+file    = "src/DbspNet.Persistence/Blocks/RowStream.cs"
+find    = "            if (_hashOrdered && _heads.TryPeek(out _, out var next) && next >> 32 == priority >> 32)"
+replace = "            if (_hashOrdered && _sources.Count > 64 && _heads.TryPeek(out _, out var next) && next >> 32 == priority >> 32)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rows-hash-group-gathers-one"
+file    = "src/DbspNet.Persistence/Blocks/RowStream.cs"
+find    = "        while (_heads.TryPeek(out _, out var next) && next >> 32 == hash)"
+replace = "        while (_heads.TryPeek(out _, out var next) && next >> 32 == hash + 1)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rows-hash-group-equal-rows-apart"
+file    = "src/DbspNet.Persistence/Blocks/RowStream.cs"
+find    = "            if (_groupAt.TryGetValue(row, out var i))"
+replace = "            if (_groupAt.TryGetValue(row, out var i) && i < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rows-hash-group-collisions-merged"
+file    = "src/DbspNet.Persistence/Blocks/RowStream.cs"
+find    = "            if (_groupAt.TryGetValue(row, out var i))"
+replace = "            if (_groupAt.TryGetValue(_groupAt.Count > 0 ? _groupAt.Keys.First() : row, out var i))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rows-sum-overflow-not-refused"
+file    = "src/DbspNet.Persistence/Blocks/RowStream.cs"
+find    = "                if (total > long.MaxValue || total < long.MinValue)"
+replace = "                if (total > long.MaxValue + (Int128)1 || total < long.MinValue)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rows-negative-overflow-dropped"
+file    = "src/DbspNet.Persistence/Blocks/RowStream.cs"
+find    = "                if (total > long.MaxValue || total < long.MinValue)"
+replace = "                if (total > long.MaxValue || total < long.MinValue - (Int128)1)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rows-writer-not-hash-ordered"
+file    = "src/DbspNet.Connectors.Abstractions/FullViewWriter.cs"
+find    = "buffers, hashOrdered: ordered is not null);"
+replace = "buffers, hashOrdered: false);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rows-not-in-hash-order"
+file    = "src/DbspNet.Persistence/Blocks/RowStream.cs"
+find    = "            _heads.Enqueue(source, ((ulong)(uint)row.GetHashCode() << 32) | (uint)source);"
+replace = "            _heads.Enqueue(source, (ulong)source);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rows-null-not-marked"
+file    = "src/DbspNet.Persistence/Blocks/RowStream.cs"
+find    = "            bits.Value.Span[i >> 3] &= (byte)~(1 << (i & 7));"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rows-string-offsets-not-advanced"
+file    = "src/DbspNet.Persistence/Blocks/RowStream.cs"
+find    = "                        position += s.Span.Length;"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rows-boolean-false-as-true"
+file    = "src/DbspNet.Persistence/Blocks/RowStream.cs"
+find    = "                    if (Cell(rows, i, c) is true)"
+replace = "                    if (Cell(rows, i, c) is not null)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rows-truncate-not-streamed"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = "            if (await _fullWriter.WriteFullStreamedAsync(connector, output, incremental: null, tick, cancellationToken).ConfigureAwait(false))"
+replace = "            if (ViewBlocks && !ViewBlocks && await _fullWriter.WriteFullStreamedAsync(connector, output, incremental: null, tick, cancellationToken).ConfigureAwait(false))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rows-whole-truncate-caches-the-view"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = """
+            if (_profile is null)
+            {
+                var arrow = ArrowExtensions.ToArrowView(output.Schema, output.EnumerateView());
+"""
+replace = """
+            if (_profile is null)
+            {
+                var arrow = ArrowExtensions.ToArrowView(output.Schema, output.CurrentView);
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rows-refused-counted-written"
+file    = "src/DbspNet.Connectors.Abstractions/FullViewWriter.cs"
+find    = "        if (rowOutcome == StreamOutcome.Written)"
+replace = "        if (rowOutcome is StreamOutcome.Written or StreamOutcome.Refused)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rows-contract-not-detected"
+file    = "src/DbspNet.Connectors.Abstractions/FullViewWriter.cs"
+find    = "            return map.TargetMethods[at].DeclaringType != typeof(IOutputConnector);"
+replace = "            return true;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rows-truncate-session-keeps-old-files"
+file    = "src/DbspNet.Connectors.EngineeredWood/DeltaOutputConnector.cs"
+find    = """
+            _txn = table.StartTransaction();
+            await _txn.DeleteAsync(global::EngineeredWood.Expressions.Expressions.True, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                _writer = owner.RefuseStreamedAppend
+                    ? throw new NotSupportedException("refused (tests)")
+                    : _txn.OpenDataFileWriter();
+            }
+            catch (NotSupportedException)
+            {
+                _writer = null;
+            }
+"""
+replace = """
+            _txn = table.StartTransaction();
+            try
+            {
+                _writer = owner.RefuseStreamedAppend
+                    ? throw new NotSupportedException("refused (tests)")
+                    : _txn.OpenDataFileWriter();
+            }
+            catch (NotSupportedException)
+            {
+                _writer = null;
+            }
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rows-truncate-per-batch-drops-batches"
+file    = "src/DbspNet.Connectors.EngineeredWood/DeltaOutputConnector.cs"
+find    = "            else if (batch.Length > 0)"
+replace = "            else if (batch.Length > 1 << 30)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rows-incremental-rows-not-indexed"
+file    = "src/DbspNet.Connectors.EngineeredWood/DeltaOutputConnector.cs"
+find    = "            owner._index!.AddRows(keys, _addresses, count);"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rows-index-batch-staged-until-commit"
+file    = "src/DbspNet.Persistence/Blocks/OutputRowIndex.cs"
+find    = """
+            _trace.IntegrateEntries(count, i => Row(rows[i]), i => new StructuralRow(addresses[i]), _ => 1, batchRun: true);
+            Count += count;
+"""
+replace = """
+            for (var i = 0; i < count; i++)
+            {
+                Add(rows[i], addresses[i]);
+            }
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rows-index-batch-merged"
+file    = "src/DbspNet.Persistence/Blocks/OutputRowIndex.cs"
+find    = "            _trace.IntegrateEntries(count, i => Row(rows[i]), i => new StructuralRow(addresses[i]), _ => 1, batchRun: true);"
+replace = "            _trace.IntegrateEntries(count, i => Row(rows[i]), i => new StructuralRow(addresses[i]), _ => 1, batchRun: false);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rows-streamrows-materializes-an-unfrozen-level"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
+find    = "        _managed.Any(l => l.Floor != long.MinValue || l.Rows is null) || WithPendingRun() is not { } runs"
+replace = "        _managed.Count > 0 || WithPendingRun() is not { } runs"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rows-pending-overflow-thrown"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
+find    = """
+        catch (OverflowException)
+        {
+            return null;
+        }
+
+        var rows = built.Where"""
+replace = """
+        catch (OverflowException)
+        {
+            throw;
+        }
+
+        var rows = built.Where"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests.StreamRows_"
+expect  = "killed"
+
+# Issue #148 (docs/design-memory-limits.md §7.8): PipelineRunner's truncate writes stream through the shared FullViewWriter.
+
+[[mutant]]
+id      = "pipeline-truncate-not-streamed"
+file    = "src/DbspNet.Connectors.Abstractions/PipelineRunner.cs"
+find    = "                    if (await _fullWriter.WriteFullStreamedAsync(o, view, incremental: null, tick, cancellationToken).ConfigureAwait(false))"
+replace = "                    if (tick < 0 && await _fullWriter.WriteFullStreamedAsync(o, view, incremental: null, tick, cancellationToken).ConfigureAwait(false))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.PipelineRunnerStreamingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "pipeline-write-behind"
+file    = "src/DbspNet.Connectors.Abstractions/PipelineRunner.cs"
+find    = """
+                // On the engine thread, before the next Step: the write streams the view, which the next Step changes.
+                await WriteOutputsAsync(cancellationToken).ConfigureAwait(false);
+"""
+replace = """
+                // On the engine thread, before the next Step: the write streams the view, which the next Step changes.
+                _ = Task.Run(async () => await WriteOutputsAsync(cancellationToken).ConfigureAwait(false), cancellationToken);
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.PipelineRunnerStreamingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "pipeline-output-oom-not-mapped"
+file    = "src/DbspNet.Connectors.Abstractions/PipelineRunner.cs"
+find    = "        catch (Exception e) when (writing is not null && DbspNet.Core.Circuit.MemoryBudget.FindOutOfMemory(e) is not null)"
+replace = "        catch (Exception e) when (writing is not null && DbspNet.Core.Circuit.MemoryBudget.FindOutOfMemory(e) is null)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.PipelineRunnerStreamingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "pipeline-output-budget-error-poisons"
+file    = "src/DbspNet.Connectors.Abstractions/PipelineRunner.cs"
+find    = """
+            if (OutputWriteBudget(e, writing) is var fault && !ReferenceEquals(fault, e))
+"""
+replace = """
+            Poison(e);
+            if (OutputWriteBudget(e, writing) is var fault && !ReferenceEquals(fault, e))
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.PipelineRunnerStreamingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "pipeline-buffers-kept"
+file    = "src/DbspNet.Connectors.Abstractions/PipelineRunner.cs"
+find    = """
+                // The batch buffers of this write's streamed full writes go with it.
+                _fullWriter.EndOutputWrite();
+"""
+replace = """
+                // The batch buffers of this write's streamed full writes go with it.
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.PipelineRunnerStreamingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "pipeline-budget-batch-unnamed"
+file    = "src/DbspNet.Connectors.Abstractions/PipelineRunner.cs"
+find    = "_query.Circuit.OutputBudgetExceeded(oom, view, bytes, _fullWriter.WritingBatch)"
+replace = "_query.Circuit.OutputBudgetExceeded(oom, view, bytes, default)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.PipelineRunnerStreamingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "pipeline-budget-view-unsized"
+file    = "src/DbspNet.Connectors.Abstractions/PipelineRunner.cs"
+find    = "                bytes = _view!.ViewBytes;"
+replace = "                bytes = 0;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.PipelineRunnerStreamingTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# The nested columns of a view's stream of rows
+
+[[mutant]]
+id      = "row-stream-ignores-nested-bytes"
+file    = "src/DbspNet.Persistence/Blocks/ViewArrow.cs"
+find    = ' + (data.Children?.Sum(BufferBytes) ?? 0)'
+replace = ''
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests|FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "row-stream-shifts-a-lists-elements"
+file    = "src/DbspNet.Persistence/Blocks/RowStream.cs"
+find    = 'offsets.Span[((i + 1) * 4)..], elements.Count);'
+replace = 'offsets.Span[(i * 4)..], elements.Count);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests|FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "entries-run-sum-wraps"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
+find    = "                        group[j] = (group[j].Block, group[j].Index, group[j].Weight + c.Block.Weight(c.Index));"
+replace = "                        group[j] = (group[j].Block, group[j].Index, (long)(group[j].Weight + c.Block.Weight(c.Index)));"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "entries-equal-runs-apart"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
+find    = "                    if (at.TryGetValue(row, out var j))"
+replace = "                    if (at.TryGetValue(row, out var j) && j < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+# A partition store sums its queue once it has doubled,
+[[mutant]]
+id      = "partition-store-queues-for-ever"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/OrderedPartitionStore.cs"
+find    = "if (sum || Rows.Count > _sumAt)"
+replace = "if (sum)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.OrderedPartitionStoreTests"
+expect  = "killed"
+
+# and when the partition empties,
+[[mutant]]
+id      = "partition-store-empties-with-a-queue"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/OrderedPartitionStore.cs"
+find    = "queued.Add(change, perRow, sum: emptied);"
+replace = "queued.Add(change, perRow, sum: false);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.OrderedPartitionStoreTests"
+expect  = "killed"
+
+# with the rows that are gone from the record too.
+[[mutant]]
+id      = "partition-store-queue-forgets-a-deletion"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/OrderedPartitionStore.cs"
+find    = "for (var rest = sum; rest != 0;)"
+replace = "for (var rest = sum; rest > 0;)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.OrderedPartitionStoreTests"
+expect  = "killed"
+
+# What it counts goes with the queue,
+[[mutant]]
+id      = "partition-store-counts-what-was-summed"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/OrderedPartitionStore.cs"
+find    = "            _rowBytes = 0;"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.OrderedPartitionStoreTests"
+expect  = "killed"
+
+# with a partition that emptied,
+[[mutant]]
+id      = "partition-store-counts-an-empty-partition"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/OrderedPartitionStore.cs"
+find    = "added -= ((CachedRows)cached).Bytes;"
+replace = "added -= 0;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.OrderedPartitionStoreTests"
+expect  = "killed"
+
+# and with one that leaves for chunks: its rows
+[[mutant]]
+id      = "partition-store-counts-a-large-partition"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/OrderedPartitionStore.cs"
+find    = "Interlocked.Add(ref _cacheBytes, -cached.Bytes);"
+replace = "Interlocked.Add(ref _cacheBytes, 0);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.OrderedPartitionStoreTests"
+expect  = "killed"
+
+# and its queue.
+[[mutant]]
+id      = "partition-store-counts-a-large-partitions-queue"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/OrderedPartitionStore.cs"
+find    = "Interlocked.Add(ref _cacheBytes, -queued.Bytes);"
+replace = "Interlocked.Add(ref _cacheBytes, 0);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.OrderedPartitionStoreTests"
 expect  = "killed"

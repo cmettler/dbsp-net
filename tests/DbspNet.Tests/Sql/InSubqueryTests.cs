@@ -69,8 +69,9 @@ public class InSubqueryTests
     [Fact]
     public void Resolver_WhereInSubquery_AndedWithScalar_LiftsBoth()
     {
-        // Mixed conjunct: IN-subquery + a scalar predicate. The semi-join
-        // wraps the input; the scalar predicate stays in a FilterPlan.
+        // Mixed conjunct: IN-subquery + a scalar predicate. The scalar
+        // predicate, which holds no subquery, filters first (as DuckDB pushes
+        // it below its joins); the semi-join wraps the filtered input.
         var plan = Plan(
             [
                 "CREATE TABLE t (id INT NOT NULL, x INT NOT NULL)",
@@ -78,10 +79,10 @@ public class InSubqueryTests
             ],
             "SELECT id FROM t WHERE id IN (SELECT uid FROM u) AND x > 0");
 
-        // ProjectPlan → FilterPlan(x>0) → SemiJoinPlan → ScanPlan(t)
+        // ProjectPlan → SemiJoinPlan → FilterPlan(x>0) → ScanPlan(t)
         var project = Assert.IsType<ProjectPlan>(plan);
-        var filter = Assert.IsType<FilterPlan>(project.Input);
-        Assert.IsType<SemiJoinPlan>(filter.Input);
+        var semi = Assert.IsType<SemiJoinPlan>(project.Input);
+        Assert.IsType<FilterPlan>(semi.Input);
     }
 
     [Fact]

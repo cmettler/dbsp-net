@@ -46,7 +46,7 @@ public class PersistenceConformanceTests : IDisposable
     {
         if (Directory.Exists(_dir))
         {
-            Directory.Delete(_dir, recursive: true);
+            TestDirectory.Delete(_dir);
         }
 
         GC.SuppressFinalize(this);
@@ -70,6 +70,13 @@ public class PersistenceConformanceTests : IDisposable
         ["join_inner"] = "SELECT t.k AS k, t.v AS v, u.w AS w FROM t JOIN u ON t.k = u.k",
         ["join_left"] = "SELECT t.k AS k, t.v AS v, u.w AS w FROM t LEFT JOIN u ON t.k = u.k",
         ["join_full"] = "SELECT t.k AS k, t.v AS v, u.w AS w FROM t FULL OUTER JOIN u ON t.k = u.k",
+        // A filter on a scalar subquery, run inside its join: the scalar goes on moving after the restore.
+        ["scalar_filter"] = "SELECT k, v FROM t WHERE v > (SELECT COUNT(*) FROM u)",
+        ["scalar_filter_corr"] = "SELECT k, v FROM t WHERE v > (SELECT COUNT(*) FROM u WHERE u.k = t.k)",
+
+        // ASOF joins (docs/design-asof-join.md): the stored matches are derived, rebuilt by the restore.
+        ["asof_left"] = "SELECT t.k AS k, t.v AS v, u.w AS w FROM t ASOF LEFT JOIN u ON t.g * 10 >= u.w",
+        ["asof_inner"] = "SELECT t.k AS k, u.w AS w FROM t ASOF JOIN u ON t.k = u.k AND t.v < u.w",
         ["window_agg"] = "SELECT k, g, SUM(v) OVER (PARTITION BY g ORDER BY k) AS rs FROM t",
         ["window_offset"] = "SELECT k, g, LAG(v) OVER (PARTITION BY g ORDER BY k, v) AS prv, " +
                             "LEAD(v) OVER (PARTITION BY g ORDER BY k, v) AS nxt FROM t",
@@ -78,6 +85,61 @@ public class PersistenceConformanceTests : IDisposable
         // whenever anything changes — the case where a failed retraction doubles the whole view.
         ["rank_global"] = "SELECT k, RANK() OVER (ORDER BY v DESC, k) AS r FROM t",
         ["topk_global"] = "SELECT k, v FROM t ORDER BY v DESC, k LIMIT 3",
+        // A recursive CTE: the nested circuit, its traces saved with their iterations.
+        ["recursive"] = "WITH RECURSIVE r AS (SELECT k, g FROM t UNION " +
+                        "SELECT r.k, t.g FROM r JOIN t ON r.g = t.k) SELECT k, g FROM r",
+        // MIN and a correlated NOT EXISTS on the recursion: the nested aggregate's traces.
+        ["recursive_min"] = "WITH RECURSIVE r AS (SELECT k AS n, 0 AS d FROM t UNION " +
+                            "SELECT t.g AS n, MIN(r.d + 1) AS d FROM r JOIN t ON r.n = t.k " +
+                            "WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.k = t.g) GROUP BY t.g) " +
+                            "SELECT n, MIN(d) AS d FROM r GROUP BY n",
+        // A LEFT JOIN of the recursion, padded where u has no next key.
+        ["recursive_left"] = "WITH RECURSIVE r AS (SELECT k AS n, 0 AS d FROM t UNION " +
+                             "SELECT r.n, COALESCE(u.k, -1) AS d FROM r LEFT JOIN u ON r.d = u.k - 1 WHERE r.d >= 0) " +
+                             "SELECT n, d FROM r",
+        // WITH MUTUALLY RECURSIVE: three relations of one loop, a set, a multiset and an aggregate.
+        ["recursive_mutual"] = "WITH MUTUALLY RECURSIVE " +
+                               "a (k INT, g INT) AS (SELECT k, g FROM t UNION SELECT b.k, t.g FROM b JOIN t ON b.g = t.k), " +
+                               "b (k INT, g INT) AS (SELECT a.k, a.g FROM a JOIN u ON a.g = u.k), " +
+                               "c (k INT, g INT) AS (SELECT k, MIN(g) FROM b GROUP BY k) " +
+                               "SELECT k, g FROM c",
+        // Trampolines (docs/design-trampoline.md): rows fed one by one past a join and an anti-join, and round by
+        // round into an aggregate, a rank and a DISTINCT, each an operator of the trampoline's own circuit.
+        ["trampoline"] = "WITH TRAMPOLINE w(b, n, k, at) BRANCH(b) AS (SELECT 1, 4, k, k FROM t " +
+                         "BRANCH 1: SELECT CASE WHEN w.n > 1 THEN 1 ELSE 0 END, w.n - 1, w.k, w.at + 1 FROM w JOIN u ON w.at = u.k " +
+                         "WHERE NOT EXISTS (SELECT 1 FROM t WHERE t.k = w.at + 1 AND t.g > 25) " +
+                         "UNION ALL SELECT 0, w.n, w.k, w.at FROM w) SELECT k, at, n FROM w",
+        // Lookups in a table that may hold nothing: a LEFT JOIN, a scalar subquery and the NULLs a NOT IN asks for.
+        ["trampoline_lookup"] = "WITH TRAMPOLINE w(b, n, k, at) BRANCH(b) AS (SELECT 1, 4, k, k FROM t " +
+                                "BRANCH 1: SELECT CASE WHEN w.n > 1 THEN 2 ELSE 0 END, w.n - 1, w.k, COALESCE(u.k, w.at) + 1 FROM w LEFT JOIN u ON w.at = u.k AND u.w > w.n " +
+                                "BRANCH 2: SELECT CASE WHEN w.at > (SELECT AVG(g) FROM t) THEN 0 ELSE 1 END, w.n, w.k, w.at FROM w " +
+                                "WHERE w.at NOT IN (SELECT NULLIF(k, 2) FROM u WHERE w > 90)) SELECT k, at, n FROM w",
+        ["trampoline_rounds"] = "WITH RECURSIVE w(b, n, g, v) USING TRAMPOLINE (b) AS ((SELECT 1 + k % 2, 3, g, v FROM t) " +
+                                "BRANCH 1: (SELECT 3, n, g, SUM(v) FROM w GROUP BY n, g) " +
+                                "BRANCH 2: (SELECT 3, n, g, v + RANK() OVER (PARTITION BY g ORDER BY v) FROM w) " +
+                                "BRANCH 3 MERGE: (SELECT CASE WHEN n > 0 THEN 1 + n % 2 ELSE 0 END, n - 1, g, v / 2 FROM w)) " +
+                                "SELECT g, v FROM w",
+        ["trampoline_distinct"] = "WITH RECURSIVE w(b, start, at) USING TRAMPOLINE (b) AS ((SELECT 1, k, k FROM t) " +
+                                  "BRANCH 1 DISTINCT: (SELECT 0, start, at FROM w UNION ALL SELECT 1, w.start, (w.at * 2) % 7 FROM w JOIN u ON w.at = u.k)) " +
+                                  "SELECT start, at FROM w",
+        // Loops in a branch, one of each round: a recursion and a trampoline.
+        ["trampoline_recursion"] = "WITH TRAMPOLINE w(b, n, k, at) BRANCH(b) AS (SELECT 1, 2, k, k FROM t " +
+                                   "BRANCH 1: WITH RECURSIVE r AS (SELECT n, k, at FROM w UNION " +
+                                   "SELECT r.n, r.k, r.at + 1 FROM r JOIN u ON u.k = r.at) " +
+                                   "SELECT CASE WHEN n > 1 THEN 1 ELSE 0 END, n - 1, k, MAX(at) FROM r GROUP BY n, k) SELECT k, at, n FROM w",
+        ["trampoline_trampoline"] = "WITH TRAMPOLINE w(b, n, k, at) BRANCH(b) AS (SELECT 1, 2, k, k FROM t " +
+                                    "BRANCH 1: WITH TRAMPOLINE x(c, n, k, at) BRANCH(c) AS (SELECT 1, n, k, at FROM w " +
+                                    "BRANCH 1: SELECT CASE WHEN u.k IS NULL THEN 0 ELSE 1 END, x.n, x.k, COALESCE(u.k + 1, x.at) FROM x LEFT JOIN u ON u.k = x.at) " +
+                                    "SELECT CASE WHEN n > 1 THEN 1 ELSE 0 END, n - 1, k, SUM(at) FROM x GROUP BY n, k) SELECT k, at, n FROM w",
+        // Loops for each row of a query around them (docs/design-decorrelation.md), and a FULL JOIN for each.
+        ["trampoline_for_each_row"] = "SELECT t.k, l.at, l.n FROM t, LATERAL (" +
+                                      "WITH TRAMPOLINE w(b, n, at) BRANCH(b) AS (SELECT 1, 0, t.k " +
+                                      "BRANCH 1: SELECT CASE WHEN w.n < 5 THEN 1 ELSE 0 END, w.n + 1, u.k + 1 FROM w JOIN u ON u.k = w.at AND u.w > t.g) " +
+                                      "SELECT at, n FROM w) l",
+        ["recursive_for_each_row"] = "SELECT t.k, t.g, (WITH RECURSIVE r AS (SELECT t.k AS at UNION SELECT r.at + 1 FROM r JOIN u ON u.k = r.at AND u.w > t.g) " +
+                                     "SELECT MAX(at) FROM r) AS far FROM t",
+        ["join_full_for_each_row"] = "SELECT t.k, l.a, l.b FROM t, LATERAL (SELECT x.k AS a, y.k AS b FROM (SELECT * FROM u WHERE u.k <= t.k) x " +
+                                     "FULL JOIN (SELECT * FROM t AS s WHERE s.g = t.g) y ON x.k = y.k) l",
         ["topk_partitioned"] = "SELECT k, g, v FROM (" +
                                "SELECT k, g, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY v DESC, k) AS rn FROM t" +
                                ") AS ranked WHERE rn <= 2",
@@ -267,10 +329,6 @@ public class PersistenceConformanceTests : IDisposable
         {
             ["LatenessOperator"] = "needs a LATENESS declaration; covered by LatenessSnapshotTests",
             ["TemporalFilterOp"] = "needs NOW()-relative predicates; covered by LogicalClockSnapshotTests",
-            ["FixpointOperator"] = "recursive-CTE machinery; RecursiveCteSnapshotTests asserts " +
-                                   "restore-then-step in both trace families",
-            ["SemiNaiveFixpointOperator"] = "recursive-CTE machinery; RecursiveCteSnapshotTests " +
-                                            "asserts restore-then-step in both trace families",
             ["PartitionedTopKNarrowOp"] = "a narrowed variant the planner picks by shape; not selectable from SQL directly",
             ["LinearAggregateOp"] = "typed single-query path only (the program path compiles structurally); " +
                                     "LinearAggregateTests restores it mid-stream and from a legacy-operator snapshot",
@@ -298,8 +356,9 @@ public class PersistenceConformanceTests : IDisposable
         {
             foreach (var family in Families)
             {
-                var program = Compile(shape, family);
-                foreach (var op in program.Circuit.Operators)
+                // Those in a trampoline's own circuit too.
+                var outer = Compile(shape, family).Circuit.Operators;
+                foreach (var op in outer.Concat(outer.OfType<Core.Operators.Trampoline.TrampolineOp>().SelectMany(t => t.Circuit.Operators)))
                 {
                     if (op is ISnapshotable)
                     {

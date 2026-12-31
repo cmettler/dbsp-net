@@ -67,10 +67,11 @@ public sealed class ParallelStructuralCompiledQuery : IDisposable
     /// <summary>Each source table's ingest errors and late rows so far.</summary>
     public IReadOnlyList<IngestErrorStat> IngestErrorStats() => ErrorSink?.Stats() ?? [];
 
-    /// <summary>Push the queued deltas on every replica, then commit one tick.</summary>
+    /// <summary>Push the queued deltas on every replica, then commit one tick. A failure is raised as the
+    /// serial query raises it (<see cref="ParallelStepErrors"/>).</summary>
     public void Step()
     {
-        Circuit.Step();
+        ParallelStepErrors.Step(Circuit);
         ErrorSink?.PublishLate();
     }
 
@@ -171,11 +172,27 @@ public sealed class ParallelCompiledProgram : IDisposable
     /// <summary>
     /// Commit queued input deltas and fire the whole circuit one tick. Output views
     /// are integrated in-circuit, per replica (§10.4), so there is no driver-side
-    /// per-tick view work here.
+    /// per-tick view work here. A failure is raised as the serial program raises it
+    /// (<see cref="ParallelStepErrors"/>).
     /// </summary>
     public void Step()
     {
-        Circuit.Step();
+        ParallelStepErrors.Step(Circuit);
+        AfterTick();
+    }
+
+    /// <summary>As <see cref="Step"/>, for a group of a cluster (<see cref="ParallelCircuit.RunTick"/>). A failure is raised as
+    /// the circuit raises it. The late rows' counts are the cluster's, and come with the next "go" (D8): this publishes those
+    /// of the ticks before.</summary>
+    internal TickDone RunTick(in TickGo go)
+    {
+        var done = Circuit.RunTick(go);
+        AfterTick();
+        return done;
+    }
+
+    private void AfterTick()
+    {
         ErrorSink.PublishLate();
         foreach (var output in Outputs.Values)
         {
@@ -208,7 +225,7 @@ public sealed class ParallelCompiledProgram : IDisposable
 public sealed class ParallelProgramOutput
 {
     private readonly ShardedOutputHandle<StructuralRow, Z64> _delta;
-    private readonly IReadOnlyList<IntegratedViewHandle<StructuralRow>> _shards;
+    private readonly IReadOnlyList<IntegratedViewHandle<StructuralRow>> _localShards;
     private readonly ParallelCircuit _circuit;
     private ZSet<StructuralRow, Z64>? _cached;
     private long _cachedTick = -1;
@@ -223,15 +240,27 @@ public sealed class ParallelProgramOutput
     {
         Schema = schema;
         _delta = delta;
-        _shards = shards;
+        _localShards = shards;
         _circuit = circuit;
     }
 
     public Schema Schema { get; }
 
+    private int Workers => _circuit.Workers;
+
+    /// <summary>Every worker's integral of the view. The view is their sum, so one process's share is not it.</summary>
+    private IReadOnlyList<IntegratedViewHandle<StructuralRow>> Shards
+    {
+        get
+        {
+            _circuit.Shape.RequireWhole("read a view");
+            return _localShards;
+        }
+    }
+
     /// <summary>Each worker's view held as blocks, or null unless every one is (§3h).</summary>
     internal IReadOnlyList<DbspNet.Core.Operators.Stateful.Blocks.BlockedIndexedTrace>? ShardTraces =>
-        _shards.All(s => s.ViewTrace is not null) ? [.. _shards.Select(s => s.ViewTrace!)] : null;
+        Shards.All(s => s.ViewTrace is not null) ? [.. Shards.Select(s => s.ViewTrace!)] : null;
 
     /// <summary>The view's bytes, in memory or spilled, summed over the workers (docs/design-memory-limits.md,
     /// D4 and D2): from counts, allocating nothing. Read between steps.</summary>
@@ -240,14 +269,24 @@ public sealed class ParallelProgramOutput
         get
         {
             long bytes = 0;
-            for (var w = 0; w < _shards.Count; w++)
+            for (var w = 0; w < Shards.Count; w++)
             {
-                bytes += _shards[w].Memory.TotalBytes;
+                bytes += Shards[w].Memory.TotalBytes;
             }
 
             return bytes;
         }
     }
+
+    /// <summary>Each worker's output delta of this tick, not summed.</summary>
+    internal IReadOnlyList<ZSet<StructuralRow, Z64>> ShardDeltas => _delta.ShardCurrents;
+
+    /// <summary>The deltas and views of this process's workers alone, in worker order: a group's share, which its cluster
+    /// sums.</summary>
+    internal IReadOnlyList<ZSet<StructuralRow, Z64>> LocalDeltas => _delta.LocalCurrents;
+
+    internal IReadOnlyList<IEnumerable<KeyValuePair<StructuralRow, Z64>>> LocalViews =>
+        [.. _localShards.Select(static s => s.EnumerateCurrent())];
 
     /// <summary>This tick's gathered output delta (summed across workers; cached per tick).</summary>
     public ZSet<StructuralRow, Z64> CurrentDelta
@@ -278,15 +317,15 @@ public sealed class ParallelProgramOutput
     {
         get
         {
-            if (_shards.Count > 1 && _shards.Any(static s => !s.TotalWeightTracked))
+            if (Workers > 1 && Shards.Any(static s => !s.TotalWeightTracked))
             {
                 // Workers are parked between steps; each sums its own shard.
-                var totals = new Int128[_shards.Count];
-                _circuit.RunDataParallel((w, _) => totals[w] = _shards[w].TotalWeightExact);
+                var totals = new Int128[Shards.Count];
+                _circuit.RunDataParallel((w, _) => totals[w] = Shards[w].TotalWeightExact);
             }
 
             Int128 total = 0; // #49: summed exactly, narrowed once (a shard's total may not fit alone)
-            foreach (var shard in _shards)
+            foreach (var shard in Shards)
             {
                 total += shard.TotalWeightExact;
             }
@@ -294,6 +333,10 @@ public sealed class ParallelProgramOutput
             return checked((long)total);
         }
     }
+
+    /// <summary>Whether this tick's view is formed and cached (tests: a full write must not leave it held until the
+    /// next step, issue #71).</summary>
+    internal bool ViewFormed => _cached is not null && _cachedTick == _circuit.TickCount;
 
     /// <summary>After a step: the formed view is stale; let it go rather than hold every row
     /// until the next read.</summary>
@@ -309,9 +352,9 @@ public sealed class ParallelProgramOutput
         get
         {
             // One shard: its integral *is* the view — no sum, no copy.
-            if (_shards.Count == 1)
+            if (Workers == 1)
             {
-                return _shards[0].Current;
+                return Shards[0].Current;
             }
 
             var tick = _circuit.TickCount;
@@ -330,9 +373,42 @@ public sealed class ParallelProgramOutput
     /// <see cref="CurrentView"/> if this tick's is formed, otherwise formed for the caller only, so
     /// a decoded copy of every row is not kept until the next step (docs/design-flat-trace-state.md §3.10).</summary>
     public IEnumerable<KeyValuePair<StructuralRow, Z64>> EnumerateView() =>
-        _shards.Count == 1 ? _shards[0].EnumerateCurrent()
+        Workers == 1 ? Shards[0].EnumerateCurrent()
         : _cached is not null && _cachedTick == _circuit.TickCount ? _cached
         : FormView();
+
+    /// <summary>Each worker's view, streamed as its integral enumerates (decoded from blocks as it is read), not
+    /// summed: a full write by rows merges them itself (issue #71, docs/design-memory-limits.md §7.7).</summary>
+    internal IReadOnlyList<IEnumerable<KeyValuePair<StructuralRow, Z64>>> ShardViews =>
+        [.. Shards.Select(static s => s.EnumerateCurrent())];
+
+    /// <summary>Each worker's view streamed from its runs, in ascending hash order with each row once, so a full write
+    /// by rows can sum equal rows across the workers (issue #150). Not <see cref="ShardViews"/>: a worker's view read
+    /// that way may be its cached set, in no particular order. Null unless every worker's view is held as blocks and
+    /// can be streamed (no GC floor on a waiting level, no pending sum past a long).</summary>
+    internal IReadOnlyList<IEnumerable<KeyValuePair<StructuralRow, Z64>>>? ShardViewsInHashOrder
+    {
+        get
+        {
+            if (Workers == 1 || ShardTraces is not { } traces)
+            {
+                return null;
+            }
+
+            var views = new IEnumerable<KeyValuePair<StructuralRow, Z64>>[traces.Count];
+            for (var w = 0; w < traces.Count; w++)
+            {
+                if (traces[w].StreamRows() is not { } rows)
+                {
+                    return null;
+                }
+
+                views[w] = rows;
+            }
+
+            return views;
+        }
+    }
 
     // The sum of the shard integrals, formed (W > 1).
     private ZSet<StructuralRow, Z64> FormView()
@@ -341,9 +417,9 @@ public sealed class ParallelProgramOutput
         // (increment 6) — the decoding is the expensive part, so the cold shards decode in
         // parallel first; the sum below is the same single pass either way.
         var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-        var decoded = new IEnumerable<KeyValuePair<StructuralRow, Z64>>[_shards.Count];
-        Parallel.For(0, _shards.Count, w =>
-            decoded[w] = _shards[w].EnumerationDecodes ? _shards[w].EnumerateCurrent().ToList() : _shards[w].EnumerateCurrent());
+        var decoded = new IEnumerable<KeyValuePair<StructuralRow, Z64>>[Shards.Count];
+        Parallel.For(0, Shards.Count, w =>
+            decoded[w] = Shards[w].EnumerationDecodes ? Shards[w].EnumerateCurrent().ToList() : Shards[w].EnumerateCurrent());
         var tDecoded = System.Diagnostics.Stopwatch.GetTimestamp();
 
         var builder = new ZSetBuilder<StructuralRow, Z64>();
@@ -358,7 +434,7 @@ public sealed class ParallelProgramOutput
         var view = builder.Build();
         if (OutputTrace is { } trace)
         {
-            DbspNet.Core.Configuration.DiagnosticFile.Append(trace, $"VIEW cold={_shards.Count(x => x.IsCold)} decode={System.Diagnostics.Stopwatch.GetElapsedTime(t0, tDecoded).TotalMilliseconds:F0} sum={System.Diagnostics.Stopwatch.GetElapsedTime(tDecoded).TotalMilliseconds:F0} rows={view.Count}\n");
+            DbspNet.Core.Configuration.DiagnosticFile.Append(trace, $"VIEW cold={Shards.Count(x => x.IsCold)} decode={System.Diagnostics.Stopwatch.GetElapsedTime(t0, tDecoded).TotalMilliseconds:F0} sum={System.Diagnostics.Stopwatch.GetElapsedTime(tDecoded).TotalMilliseconds:F0} rows={view.Count}\n");
         }
 
         return view;
@@ -414,6 +490,7 @@ public sealed class ShardedTableInput
     public void Push(IEnumerable<(object?[] Values, long Weight)> deltas)
     {
         ArgumentNullException.ThrowIfNull(deltas);
+        _handle.RequireReachable();
         var b = deltas.TryGetNonEnumeratedCount(out var n)
             ? new ZSetBuilder<StructuralRow, Z64>(n)
             : new ZSetBuilder<StructuralRow, Z64>();
@@ -494,6 +571,7 @@ public sealed class ShardedTableInput
         int rowCount, long[]? weights, Func<int, int, object?[][]> decode, bool decoded, RowFaults? faults)
     {
         ArgumentNullException.ThrowIfNull(decode);
+        _handle.RequireReachable();
         if (weights is not null && Array.IndexOf(weights, 0L, 0, rowCount) >= 0)
         {
             // Zero weights drop rows, so the built rows are not contiguous source rows; decode
@@ -538,7 +616,7 @@ public sealed class ShardedTableInput
             }
         }
 
-        if (_handle.Workers == 1 || rowCount < ShardedInputHandle<StructuralRow, Z64>.ParallelSplitThreshold)
+        if (_handle.LocalWorkers == 1 || rowCount < ShardedInputHandle<StructuralRow, Z64>.ParallelSplitThreshold)
         {
             Build(0, rowCount);
         }
@@ -547,8 +625,8 @@ public sealed class ShardedTableInput
             try
             {
                 Parallel.ForEach(
-                    System.Collections.Concurrent.Partitioner.Create(0, rowCount, Math.Max(4096, rowCount / (_handle.Workers * 4))),
-                    new ParallelOptions { MaxDegreeOfParallelism = _handle.Workers },
+                    System.Collections.Concurrent.Partitioner.Create(0, rowCount, Math.Max(4096, rowCount / (_handle.LocalWorkers * 4))),
+                    new ParallelOptions { MaxDegreeOfParallelism = _handle.LocalWorkers },
                     range => Build(range.Item1, range.Item2));
             }
             catch (AggregateException e) when (e.InnerExceptions.Any(x => x is InputContractException))
@@ -584,6 +662,7 @@ public sealed class ShardedTableInput
     private void PushColumns(object?[][] columns, long[]? weights, int rowCount, bool decoded, RowFaults? faults)
     {
         ArgumentNullException.ThrowIfNull(columns);
+        _handle.RequireReachable();
         if (columns.Length != Schema.Count)
         {
             throw new ArgumentException(
@@ -638,15 +717,15 @@ public sealed class ShardedTableInput
             }
         }
 
-        if (_handle.Workers == 1 || count < ShardedInputHandle<StructuralRow, Z64>.ParallelSplitThreshold)
+        if (_handle.LocalWorkers == 1 || count < ShardedInputHandle<StructuralRow, Z64>.ParallelSplitThreshold)
         {
             Build(0, count);
         }
         else
         {
             Parallel.ForEach(
-                System.Collections.Concurrent.Partitioner.Create(0, count, Math.Max(4096, count / (_handle.Workers * 4))),
-                new ParallelOptions { MaxDegreeOfParallelism = _handle.Workers },
+                System.Collections.Concurrent.Partitioner.Create(0, count, Math.Max(4096, count / (_handle.LocalWorkers * 4))),
+                new ParallelOptions { MaxDegreeOfParallelism = _handle.LocalWorkers },
                 range => Build(range.Item1, range.Item2));
         }
 
@@ -656,6 +735,7 @@ public sealed class ShardedTableInput
 
     private void PushSingle(object?[] values, long weight)
     {
+        _handle.RequireReachable();
         ValidateArity(values);
         var faults = Errors.NewFaults();
         if (!_contract.Check(values, weight, row: 0, faults))

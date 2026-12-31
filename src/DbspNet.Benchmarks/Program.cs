@@ -57,6 +57,24 @@ if (args.Length > 0 && args[0] == "starjoin")
     return DbspNet.Benchmarks.StarJoinStandIn.Run(args);
 }
 
+// Trampolines against the nested circuit: `dotnet run -c Release -- trampoline [rows] [programs] [arms] [W,W,..]`
+if (args.Length > 0 && args[0] == "trampoline")
+{
+    return DbspNet.Benchmarks.TrampolineBenchmark.Run(args);
+}
+
+// What it costs that workers meet: `dotnet run -c Release -- rendezvous [W,W,..]`
+if (args.Length > 0 && args[0] == "rendezvous")
+{
+    return DbspNet.Benchmarks.RendezvousBenchmark.Run(args);
+}
+
+// Small steps on one thread or on all: `dotnet run -c Release -- small-steps [programs] [W,W,..] [rows]`
+if (args.Length > 0 && args[0] == "small-steps")
+{
+    return DbspNet.Benchmarks.SmallStepsBenchmark.Run(args);
+}
+
 // State-variant census of an ivm-bench program spec: `dotnet run -- statecensus program.json`
 if (args.Length > 0 && args[0] == "statecensus")
 {
@@ -92,6 +110,13 @@ if (args.Length > 0 && args[0] == "parlat")
     int Arg(int i, int d) => args.Length > i ? int.Parse(args[i], System.Globalization.CultureInfo.InvariantCulture) : d;
     DbspNet.Benchmarks.ParallelLatenessBenchmark.Run(Arg(1, 12), Arg(2, 20_000), Arg(3, 100), Arg(4, 5));
     return 0;
+}
+
+// Parallel scalar subqueries and EXCEPT (docs/design-structural-parallel.md §9.6):
+// `dotnet run -- scalarpar [scale|prof|skip|proto|pairs|check] [programs] [Ws] [reps] [outer] [inner]`
+if (args.Length > 0 && args[0] == "scalarpar")
+{
+    return DbspNet.Benchmarks.ScalarSubqueryParallelBenchmark.Run(args);
 }
 
 // Parallel-scaling sub-command: `dotnet run -- parallel [maxWorkers]`
@@ -1437,7 +1462,7 @@ static void RunTransitiveClosureBenchmark(StringBuilder output)
     foreach (var n in new[] { 50, 100, 200, 500 })
     {
         // Path graph: 1→2→3→…→n. Closure has n(n−1)/2 pairs (quadratic
-        // output). The semi-naïve loop converges in O(n) iterations.
+        // output). The loop converges in O(n) iterations.
         var edgesDelta = new List<(object?[] Values, long Weight)>(n - 1);
         for (var i = 1; i < n; i++)
         {
@@ -1477,7 +1502,7 @@ static void RunTransitiveClosureBenchmark(StringBuilder output)
     }
 
     AppendTable(output, "Transitive closure — recursive CTE over a path graph",
-        "`WITH RECURSIVE reach AS (…)` over edges where the graph is a path `1→2→…→n`. Batch: fresh fixed-point, iterations × |R|. Incremental: the semi-naïve operator propagates only the rows newly reachable through the single added leaf edge (O(n) per update).",
+        "`WITH RECURSIVE reach AS (…)` over edges where the graph is a path `1→2→…→n`. Batch: fresh fixed-point, iterations × |R|. Incremental: the nested circuit propagates only the rows newly reachable through the single added leaf edge (O(n) per update).",
         rows);
 }
 

@@ -90,8 +90,10 @@ internal sealed class ExtractFunction : IScalarFunction
             throw new ResolveException($"EXTRACT field {field} is not valid for {args[1].Type.Display}");
         }
 
+        // SECOND is DuckDB's BIGINT of whole seconds under its dialect (SqlDialect.DuckDb), a DOUBLE with the
+        // fraction in the others.
         var nullable = args[1].Type.Nullable;
-        SqlType result = field is TemporalField.Second or TemporalField.Epoch
+        SqlType result = field is TemporalField.Epoch || (field is TemporalField.Second && !SqlDialectMode.IsDuckDb)
             ? new SqlDoubleType(nullable)
             : new SqlBigintType(nullable);
         return new ResolvedFunctionCall(Name, args, result);
@@ -100,10 +102,13 @@ internal sealed class ExtractFunction : IScalarFunction
     public Expression BuildStructural(ResolvedFunctionCall fn, Func<ResolvedExpression, Expression> buildArg)
     {
         var field = TemporalFunctionSupport.ConstField(fn.Arguments, "EXTRACT");
-        return Expression.Call(
+        var value = Expression.Call(
             TemporalFunctionSupport.Method(nameof(TemporalFunctions.Extract)),
             buildArg(fn.Arguments[1]),
             Expression.Constant(field));
+        return field is TemporalField.Second && fn.Type is SqlBigintType
+            ? Expression.Call(TemporalFunctionSupport.Method(nameof(TemporalFunctions.WholeSeconds)), value)
+            : value;
     }
 
     public Expression? BuildTyped(
@@ -355,14 +360,26 @@ internal sealed class DateDiffFunction : IScalarFunction
         TemporalFunctionSupport.RequireDurationUnit(unit, "DATEDIFF");
         TemporalFunctionSupport.RequireTemporal("DATEDIFF", args[1]);
         TemporalFunctionSupport.RequireTemporal("DATEDIFF", args[2]);
+
+        // A DATE beside a TIMESTAMP under DuckDB's dialect: DuckDB binds its TIMESTAMP overload, the DATE cast to a
+        // TIMESTAMP at midnight (2026-12-21; DATE + INTERVAL is a TIMESTAMP there).
+        if (SqlDialectMode.IsDuckDb && (args[1].Type, args[2].Type) is (SqlDateType, SqlTimestampType) or (SqlTimestampType, SqlDateType))
+        {
+            args = [args[0], TemporalFunctionSupport.DateAsTimestamp(args[1]), TemporalFunctionSupport.DateAsTimestamp(args[2])];
+        }
+
         if (args[1].Type.GetType() != args[2].Type.GetType())
         {
             throw new ResolveException(
                 $"DATEDIFF start and end must be the same temporal kind ({args[1].Type.Display} vs {args[2].Type.Display})");
         }
 
+        // DuckDB's weeks are whole weeks of days between the two dates, not Monday crossings: stamped on the call.
         var nullable = args[1].Type.Nullable || args[2].Type.Nullable;
-        return new ResolvedFunctionCall(Name, args, new SqlBigintType(nullable));
+        return new ResolvedFunctionCall(Name, args, new SqlBigintType(nullable))
+        {
+            Dialect = SqlDialectMode.IsDuckDb ? SqlDialect.DuckDb : default,
+        };
     }
 
     public Expression BuildStructural(ResolvedFunctionCall fn, Func<ResolvedExpression, Expression> buildArg)
@@ -372,7 +389,8 @@ internal sealed class DateDiffFunction : IScalarFunction
             TemporalFunctionSupport.Method(nameof(TemporalFunctions.DateDiff)),
             Expression.Constant(unit),
             buildArg(fn.Arguments[1]),
-            buildArg(fn.Arguments[2]));
+            buildArg(fn.Arguments[2]),
+            Expression.Constant(fn.Dialect == SqlDialect.DuckDb));
     }
 
     public Expression? BuildTyped(
@@ -385,6 +403,10 @@ internal sealed class DateDiffFunction : IScalarFunction
 
 internal static class TemporalFunctionSupport
 {
+    /// <summary><paramref name="e"/> as a TIMESTAMP if it is a DATE (midnight, DuckDB's implicit cast), else itself.</summary>
+    public static ResolvedExpression DateAsTimestamp(ResolvedExpression e) =>
+        e.Type is SqlDateType ? new ResolvedCast(e, new SqlTimestampType(e.Type.Nullable)) : e;
+
     public static System.Reflection.MethodInfo Method(string name) =>
         typeof(TemporalFunctions).GetMethod(name)!;
 
@@ -439,6 +461,10 @@ internal static class TemporalFunctions
         _ => throw new InvalidOperationException($"EXTRACT: unsupported source {src.GetType().Name}"),
     };
 
+    /// <summary>EXTRACT(SECOND …) as DuckDB's BIGINT: the whole seconds of the DOUBLE <see cref="Extract"/> gives
+    /// (never negative); NULL stays NULL.</summary>
+    public static object? WholeSeconds(object? seconds) => seconds is double s ? (long)Math.Truncate(s) : null;
+
     public static object? DateTrunc(object? src, TemporalField unit) => src switch
     {
         null => null,
@@ -465,11 +491,19 @@ internal static class TemporalFunctions
         };
     }
 
-    public static object? DateDiff(TemporalField unit, object? start, object? end)
+    /// <param name="duckDbWeeks">DuckDB's <c>date_diff('week', …)</c> (<see cref="SqlDialect.DuckDb"/>): the days
+    /// between the two dates divided by 7, truncated toward zero (DuckDB's <c>WeekOperator</c>: "weeks do not count
+    /// Monday crossings, just distance"); else the Monday boundaries crossed, as SQL Server counts them.</param>
+    public static object? DateDiff(TemporalField unit, object? start, object? end, bool duckDbWeeks)
     {
         if (start is null || end is null)
         {
             return null;
+        }
+
+        if (duckDbWeeks && unit == TemporalField.Week && (start, end) is (Date32 or Timestamp, Date32 or Timestamp))
+        {
+            return (DayNumber(AsTimestamp(end).ToDateTime()) - DayNumber(AsTimestamp(start).ToDateTime())) / 7;
         }
 
         return (start, end) switch
@@ -650,6 +684,8 @@ internal static class TemporalFunctions
     // ---- DATEDIFF ----
 
     private static Timestamp ToTs(Date32 d) => new(d.Days * Interval.MicrosPerDay);
+
+    private static Timestamp AsTimestamp(object v) => v is Date32 d ? ToTs(d) : (Timestamp)v;
 
     private static long DiffTimestamps(Timestamp s, Timestamp e, TemporalField unit)
     {

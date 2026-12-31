@@ -64,6 +64,9 @@ internal interface ITraceBlock
     /// once for a block restored from a file.</summary>
     int ValueHash(int i);
 
+    /// <summary>Every entry's <see cref="ValueHash"/>, to search them for one.</summary>
+    ReadOnlySpan<int> ValueHashes { get; }
+
     /// <summary>Whether entry <paramref name="i"/>'s value equals <paramref name="value"/> cell by
     /// cell (<c>object.Equals</c>), without decoding it. Row equality also needs equal hashes —
     /// compare <see cref="ValueHash"/> first.</summary>
@@ -96,6 +99,13 @@ internal interface ITraceBlock
 /// key and value schema.</summary>
 internal interface ITraceBlockFormat
 {
+    /// <summary>Names the layout: two formats with one id encode and read the same blocks, whichever process made
+    /// them. An exchange matches its spilled buckets by it (docs/design-distributed.md, D4).</summary>
+    string Id { get; }
+
+    /// <summary>Whether <paramref name="other"/> is this format, by <see cref="Id"/>.</summary>
+    bool SameAs(ITraceBlockFormat other) => ReferenceEquals(this, other) || string.Equals(Id, other.Id, StringComparison.Ordinal);
+
     /// <summary>Columns in a value row.</summary>
     int ValueColumns { get; }
 

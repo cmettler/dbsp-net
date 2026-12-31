@@ -309,7 +309,8 @@ scanned view blocks serve the output view's `WeightOf` probes. A scan here is no
 2. **Kept-open read handles** (`LocalReadHandles`). An LRU of 512 (`DBSPNET_READ_HANDLES`), with
    leases so an evicted handle closes only after its read. Every create, rename, write and delete
    through `LocalTableFileSystem` invalidates its path, which the test's mutant confirms. If
-   descriptors run out ("too many open files"), the idle handles close and the open is retried.
+   descriptors run out ("too many open files"), the idle handles close and the open is retried (a
+   missing file or directory fails at once, 2026-12-22).
    Since 2026-12-20 a handle shares its file for writing and deletion, so on Windows it no longer
    stops a file or its directory from being deleted or synced; a directory's handles can be dropped
    before it is removed, and invalidation ignores case (persistence.md, "Open read handles").
@@ -740,6 +741,10 @@ every row into a Z-set, which `RunFile.WriteZSetAsync` sorted by partition hash 
 - **Re-shard** (`IStoreSnapshot`) reads a worker's store files into a scratch store, takes its rows,
   and writes them in the old `trace.arrows` form at the new W. Restore reads either form, so
   snapshots from before this change still restore.
+- **Restore into an operator without a store** (blocks off, or the spine family, when they were on at
+  the checkpoint) reads the files the same way, through a scratch store, and keeps the rows. Until
+  2026-12-30 it looked only for `trace.arrows`, found none, and went on as if the operator had seen
+  no row (`WindowStoreSwitchTests`).
 - **Fallback:** without the runs layout, or without block formats, the operator writes its rows as
   before.
 
@@ -816,7 +821,8 @@ layout (INT, BIGINT, REAL, DOUBLE, BOOLEAN, VARCHAR, DATE, TIME, TIMESTAMP(us), 
 - **Batch size.** Batches are up to 1M rows (`DBSPNET_OUTPUT_BATCH_ROWS`). engineered-wood
   allocated 1.47 GB writing the same rows in 64K-row batches against 0.64 GB in one batch per view:
   its rolling file writer concatenates (copies) a row group's batches before encoding it
-  (engineered-wood#667).
+  (engineered-wood#667). *(Since engineered-wood 0.5.0 it does not, and since issue #71 the write is
+  streamed: see "Streamed" below.)*
 
 **Tests** (`OutputFromBlocksTests`): the same input written by two runners, block writes on and
 off, must leave identical Delta tables after every batch:
@@ -856,6 +862,61 @@ The block write never runs the row-to-Arrow builders (`ToArrowChanges`, `ArrowCo
 Per stage on the probe (one batch per view): forming 1.39 GB → 0, index 0.99 → 0.66 GB. The Arrow
 build's 0.8 GB is the output's own bytes.
 
+**engineered-wood 0.5.0 (2026-12-22, #111).** 0.5.0 encodes each batch as it arrives (#938/#939),
+so the #667 concatenation above is gone and batch size no longer prices the Parquet write. That
+frees the batch size for #71's streaming output. A/B (`~/tpcdi-ab/ew05-ab.sh`, TPC-DI SF=3 W=12,
+5 interleaved rounds per arm, ivm-bench limits; view digests identical in all 10, 28 files each):
+
+| batch 1, median | 0.4.0 | 0.5.0 |
+|---|---|---|
+| drain | 8.38 s | 8.32 s |
+| output | 1278 ms | 1251 ms |
+| Parquet write time (sum over views) | 490 ms | 470 ms |
+| Parquet write allocation | 577 MiB | 845 MiB (+47%) |
+| drain allocation | 30.0 GiB | 30.0 GiB |
+
+Batches 2 and 3 are level (output 33 / 19 ms in both). Peak working set is within noise.
+- **The #667 copy is not exercised at SF=3.** Every view is under one 1M-row batch (dim_trade is
+  982k rows), so no row group spans two batches. The win shows only at larger views or smaller
+  batches.
+- **The extra allocation is dictionary trials.** A file's first row group has no earlier verdict to
+  decide from, and a chunk under the 1 MiB first-page test is held, dictionary-encoded, until it is
+  finished. Every DbspNet output file is one row group, so every column pays a full trial. That is
+  the case engineered-wood#1227 left undone on purpose. A standalone probe with DbspNet's write
+  options at 15k rows: 7.1 → 20.7 MiB, and 3.4 → 5.2 MiB with dictionaries off. Every
+  dictionary-eligible column costs more, even a constant one; booleans don't.
+- **Not acted on.** #1227 judged changes on peak heap and hard-limit passes, not allocation, and here
+  time and peak are level. The extra is under 1% of the drain's allocation, and at 15k rows the
+  arrays are under the LOH threshold. Reopen #1227 if a DbspNet write shows it in peak heap or a hard
+  limit, e.g. once output streams under a heap limit (#71).
+
+**Streamed (issue #71, 2026-12-22).** The full write from blocks no longer builds the view: `ViewStream`
+builds one batch at a time (at most 1M rows or 64 MiB of Arrow buffers, validity included) into managed buffers reused batch after
+batch, and `DeltaOutputConnector` streams it through engineered-wood 0.5.0's `DeltaDataFileWriter`, one
+transaction and one commit as before. The row index gathers each batch's keys at once, so the view's
+blocks are not held past their batch; batches in hash order are concatenated, not merged. A gathered run is in
+canonical order (§5.24), so a row whose copies span two batches merges streaming, and that merge stays in memory so
+later batches still concatenate. A sink that cannot stream (engineered-wood refuses the table) declines, and the row
+path writes the view; a partitioned table is refused in Incremental mode. Design, decisions and tests:
+[design-memory-limits.md](design-memory-limits.md) §7 (second to fourth reviews: §7.6).
+
+**By rows and truncate, streamed too (issue #71's third PR, 2026-12-23).** Every truncate write now streams: from
+the view's blocks (`ViewStream`, entries unused) where it can, otherwise by rows; so does an Incremental first write
+by rows. The row source (`RowStream`) writes each batch's cells into the same managed buffers, at most 128K rows (a
+batch also holds its decoded rows) or 64 MiB, merging a parallel view's workers in row-hash order without summing
+them; the blocked row index takes each batch as a run at once. A truncate table the streamed append refuses writes
+one transactional write per batch. `IOutputConnector.BeginViewWriteAsync` makes the streamed write a public contract.
+Before it, both paths held the view decoded (8 to 10 times its Arrow bytes) plus the whole Arrow, natively. Design,
+measurements, decisions: [design-memory-limits.md](design-memory-limits.md) §7.7.
+
+**`PipelineRunner` too (issue #148, 2026-12-24).** The single-query runner's truncate writes stream through the same
+code, moved out of `ProgramRunner` into `FullViewWriter`, which both runners hold. Before this, it built every output's
+whole view as native Arrow, and its pipelined drain kept the previous tick's batches in flight while it built the
+next tick's. Decided (Curt): the pipelined drain no longer writes behind the next step, because a stream reads the view
+the step changes; the core is shared, not routed through `ProgramRunner`; and the runner is not deprecated. An
+out-of-memory in its write is now the output write's budget error, which poisons nothing.
+[design-memory-limits.md](design-memory-limits.md) §7.8.
+
 ## 3i. The GC heap hard limit, again (2026-11-04)
 
 With release on by default, window store files (§3g) and output from blocks (§3h), on
@@ -872,6 +933,8 @@ sampler, views identical in every completed run):
 
 **Now `ViewArrow` allocates from Arrow's native allocator when a heap hard limit is set**
 (`DOTNET_GCHeapHardLimit[Percent]` or runtimeconfig; `DBSPNET_OUTPUT_NATIVE=on|off` overrides).
+*(Superseded by issue #71, 2026-12-22: a streamed write holds one batch, which fits the managed heap, so
+output buffers are managed unless `DBSPNET_OUTPUT_NATIVE=on`; [design-memory-limits.md](design-memory-limits.md) §7.)*
 The buffers are freed as soon as the sink has written the view. Without a limit they stay managed,
 since managed garbage reuses heap the GC already holds. The harness prints `native_output`.
 
@@ -1192,6 +1255,17 @@ every run.
   counter would keep a dropped program's bytes, and every later program in the process would run
   over budget.
 - **`SpillSettings`** holds the knob, the first of §5.5's.
+- **The queue is summed on the way** (2026-12-28, #184). It took every change as it came, so rows that come and go in a small
+  partition left all their changes there until the next flush, and a partition that had emptied read them all with the next
+  change to it. Equal rows are now summed when the partition empties, and when its queue has doubled since it was last summed
+  (and has more than 64 entries). So it holds at most about twice what is left, at a constant cost for each change. Sums are
+  exact (#55): one past a `long` stays in parts. What is taken out of the queue, and a partition that leaves the cache, leave
+  the estimate too (`OrderedPartitionStoreTests`).
+- **The queue is written on its own when most of it is not cached** (2026-12-30, #221). A new partition's rows go straight to the
+  record (§5.52), so when it empties, only its deletions are queued, and nothing touches it again: a TOP-K whose partitions come
+  and go grew by ~430 bytes for each until a checkpoint or the budget. Once the queue has over 1,024 more partitions than the cache
+  holds, and over twice as many more, a step's end writes the partitions not cached to the record, where the two cancel.
+  A cached partition keeps its queue, which may be large.
 
 **Tests.** `WindowWriteBackBudgetTests` covers LAG, RANK and a framed SUM OVER, with small and
 large partitions:
@@ -3366,6 +3440,12 @@ never compiled twice. A folded output claims no partition (it may move the key c
 never did. The residual rewrite folds by projecting after it. `DBSPNET_JOIN_PROJECTION_FOLD=off` restores
 the two-row build. The plan shape changes, so checkpoints from before do not restore.
 
+**Corrected: its errors are held.** The fold runs the projection on every pair the join's terms form, before
+their weights cancel. A left row deleted in the tick that inserts a right row pairs with it at +1 and −1, and
+`12 / (o.amt + i.id - 4)` could fail a valid step on that pair. Such an error is now held with its weights
+(`DeferredResidualErrors`), as a residual's is, in the flat, blocked, residual, spine and star (§5.48) joins. The
+star also held none for its residuals. Tests: `FoldedProjectionErrorTests`.
+
 **A landmine found on the way.** The first build put `ctx.Codec` inside a lambda in
 `CompileLeftOuterJoin`. C# keeps one closure per scope, so every delegate the method made (the join's
 combine and pad among them) carried the compile context. The release planner (§5.10, `StreamRelease.
@@ -4108,7 +4188,7 @@ the work is spread, so choosing them is a performance decision that can be revis
 #### 5.50.3 The per-tick protocol
 
 One operator, `RangeRankOp`, replaces the `GatherToWorkerZero` exchange and the rank. It owns its
-exchange coordinators (`ParallelBuildContext.NextCoordinator`, like `ExchangeOp`). Every replica holds the
+exchanges (`ParallelBuildContext.OpenExchange`, like `ExchangeOp`). Every replica holds the
 same splitters and the same vector of W range counts.
 
 1. **Count barrier** (every tick, W longs). Each worker publishes its delta's net weight. Every replica
@@ -4227,7 +4307,7 @@ given an offset, plus routing, the protocol and the snapshot), compiler ~80, tes
 #### 5.50.8 Stage 1: the stand-in, measured
 
 `dotnet run -c Release -- globalrank [rows] [runs] [arms] [workers]` (`GlobalRankStandIn`; it needs the new
-internal hook `CircuitBuilder.Rendezvous<T>()`, a shared W×W coordinator for an operator that does its
+internal hook `CircuitBuilder.OpenExchange<T>()`, a port of a shared exchange for an operator that does its
 own all-gather). 15,159,841 rows, W = 12, Mac mini M4, server GC, one run per arm. **All three arms have
 identical output checksums on every tick**, in both settings below. A 200K-row W = 4 smoke run agreed too.
 
@@ -4286,7 +4366,7 @@ Built as §5.50.3–4 describe, default on. `DBSPNET_RANGE_RANK=off` gathers; `D
 (default 65,536) is `T_min`.
 
 - **`RangeRankOp`** (Core) does the routing and the three rendezvous itself. It gets its coordinators from
-  `CircuitBuilder.Rendezvous<T>()`: sizes every tick, samples on a re-split, route every tick. It steps a
+  `CircuitBuilder.OpenExchange<T>()`: sizes every tick, samples on a re-split, route every tick. It steps a
   private single-partition `PartitionedRankOp`, which is not registered with the circuit, with the
   gathered rank's constant key. Ranks are offset inside that operator: `SetOffsets(old, new)` shifts the
   old and new rankings in `EmitDiff` and `ComputeWindow`. A changed offset touches every partition, delta

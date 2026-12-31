@@ -152,9 +152,21 @@ public static partial class PlanToCircuit
                     foreach (var p in paths[j])
                     {
                         var below = cols;
+                        if (ExpressionRewriter.IsBetterApart(p.Projections.Select(i => i.Expression), below))
+                        {
+                            // What is computed between these two joins is better computed once: the run starts above it.
+                            runs = j;
+                            break;
+                        }
+
                         cols = p.Projections
                             .Select(item => new ProjectionItem(ExpressionRewriter.SubstituteViaProjection(item.Expression, below), item.Name, item.Qualifier))
                             .ToList();
+                    }
+
+                    if (runs < k)
+                    {
+                        break;
                     }
                 }
             }
@@ -168,15 +180,23 @@ public static partial class PlanToCircuit
             paths.RemoveRange(0, Math.Min(runs + 1, paths.Count));
         }
 
+        // Its errors would be the tick's.
+        if (builder.Held is not null
+            && keyExprs.SelectMany(e => e).Concat(residuals).Concat(topJoined.Select(i => i.Expression)).Any(e => e is not null && !ScalarPredicatePushdown.CannotRaise(e)))
+        {
+            return null;
+        }
+
         var codec = ctx.Codec;
         var workers = ctx.Workers;
 
         // The fact: the run's input, its own Filter/Project chain fused into the operator's pass.
         Stream<ZSet<StructuralRow, Z64>> factIn;
         Func<StructuralRow, StructuralRow?>? pre = null;
+        var projects = false;
         if (IndexFusionMode.Enabled)
         {
-            (factIn, pre, _) = CompileIndexInputCore(builder, input, ctx, nullKeyIndices: null);
+            (factIn, pre, projects, _) = CompileIndexInputCore(builder, input, ctx, nullKeyIndices: null);
         }
         else
         {
@@ -212,7 +232,7 @@ public static partial class PlanToCircuit
             var right = CompilePlan(builder, join.Right, ctx);
             var validKeyRight = builder.Filter(right, StarNoNullKey(rightIndices));
             var rightIndexed = builder.GroupProject(
-                workers > 1 ? builder.BroadcastExchange(validKeyRight) : validKeyRight,
+                workers > 1 ? builder.BroadcastExchange(ExchangeFormats.Attach(builder, validKeyRight, join.Right.Schema)) : validKeyRight,
                 StarRightKey(codec, rightKeySchema, rightIndices),
                 static row => row);
             IGroupTrace<StructuralRow, StructuralRow, Z64> rightTrace;
@@ -250,7 +270,14 @@ public static partial class PlanToCircuit
                 ? new BlockedGroupTrace(factFormat)
                 : new ManagedGroupTrace<StructuralRow, StructuralRow, Z64>();
         var factCodec = ctx.SnapshotCodecs?.CreateIndexedZSetTraceCodec(tupleSchema, input.Schema);
-        files.Insert(0, IZ(StarLeftJoinOp.FactFileName, workers <= 1 ? null : ReshardPlacement.Anywhere, factCodec));
+
+        // The fact rows live where their later deletes arrive (ReshardPlacement.Arrival). A chain that projects moves the
+        // hashed columns, but not gathered rows. The output claims no partition, so nothing is refused for sitting
+        // elsewhere, which an older re-shard may have left behind.
+        var factPartition = ctx.GetPartition(factIn);
+        var arrival = projects && !factPartition.Gathered ? null : ArrivalOf(factPartition, ctx.Arrival(factIn));
+        var factPlacement = arrival is null ? ReshardPlacement.Anywhere : new ReshardPlacement.Arrival(arrival);
+        files.Insert(0, IZ(StarLeftJoinOp.FactFileName, workers <= 1 ? null : factPlacement, factCodec));
 
         var result = Recorded(
             builder, ctx,
@@ -258,11 +285,20 @@ public static partial class PlanToCircuit
             [.. files]);
         AttachDeltaFormat(result, post?.OutSchema ?? top.Schema);
 
+        if (post is null && StarKeepsFact(topJoined, inCount))
+        {
+            ctx.SetArrival(result, arrival);
+        }
+
         // No partition claim: the projections inside the run (and a folded consumer) may move the
         // columns the input was partitioned by.
         Interlocked.Increment(ref StarJoinMode.Built);
         return result;
     }
+
+    // Whether each output row starts with its fact row, unchanged.
+    private static bool StarKeepsFact(List<ProjectionItem> output, int factColumns) =>
+        output.Take(factColumns).Select((item, i) => item.Expression is ResolvedColumn c && c.Index == i).All(kept => kept);
 
     // The operator's delegates are each made in a method of their own, closing over only what they
     // read: a lambda in TryCompileStarJoin would share its closure with the one that captures the

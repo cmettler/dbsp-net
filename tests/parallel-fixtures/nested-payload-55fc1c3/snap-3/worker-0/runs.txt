@@ -1,0 +1,16 @@
+op-1/trace.arrows	6	0	-1	r	runs/snap-3/worker-0/op-1/trace.arrows
+op-12/left.arrows	6	0	-1	r	runs/snap-3/worker-0/op-12/left.arrows
+op-12/right.arrows	6	0	-1	r	runs/snap-3/worker-0/op-12/right.arrows
+op-14/view.arrows	18	0	18	r	runs/snap-3/worker-0/op-14/view.arrows
+op-16/trace.arrows	6	0	-1	r	runs/snap-3/worker-0/op-16/trace.arrows
+op-19/view.arrows	2	0	2	r	runs/snap-3/worker-0/op-19/view.arrows
+op-22/left.arrows	6	0	2	r	runs/snap-3/worker-0/op-22/left.arrows
+op-22/right.arrows	2	0	2	r	runs/snap-3/worker-0/op-22/right.arrows
+op-23/view.arrows	6	0	6	r	runs/snap-3/worker-0/op-23/view.arrows
+op-25/trace.arrows	6	0	2	r	runs/snap-3/worker-0/op-25/trace.arrows
+op-27/view.arrows	2	0	-1	r	runs/snap-3/worker-0/op-27/view.arrows
+op-4/view.arrows	2	0	2	r	runs/snap-3/worker-0/op-4/view.arrows
+op-6/view.arrows	8	0	8	r	runs/snap-3/worker-0/op-6/view.arrows
+op-9/view.arrows	8	0	8	r	runs/snap-3/worker-0/op-9/view.arrows
+
+xxh3:32f489b648fec8e3

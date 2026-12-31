@@ -342,7 +342,17 @@ internal sealed class BlockedIndexedTrace
     /// (key, value) entries are summed and zero weights dropped. <paramref name="value"/> is called
     /// once per entry while its block is encoded, so values can be formed on the fly.
     /// </summary>
-    public void IntegrateEntries(int count, Func<int, StructuralRow> key, Func<int, StructuralRow> value, Func<int, long> weight)
+    public void IntegrateEntries(int count, Func<int, StructuralRow> key, Func<int, StructuralRow> value, Func<int, long> weight) =>
+        IntegrateEntries(count, key, value, weight, batchRun: false);
+
+    /// <summary>
+    /// As <see cref="IntegrateEntries(int, Func{int, StructuralRow}, Func{int, StructuralRow}, Func{int, long})"/>;
+    /// with <paramref name="batchRun"/>, the run is one batch of a streamed full write (issue #71,
+    /// docs/design-memory-limits.md §7.7), compacted as a gathered run is: concatenated with the run before where
+    /// their hashes do not overlap, any merge kept in memory, and nothing handed to the mid-batch spiller, so the
+    /// next batch's run can concatenate too. The caller spills the runs when the write commits.
+    /// </summary>
+    internal void IntegrateEntries(int count, Func<int, StructuralRow> key, Func<int, StructuralRow> value, Func<int, long> weight, bool batchRun)
     {
         ArgumentNullException.ThrowIfNull(key);
         ArgumentNullException.ThrowIfNull(value);
@@ -367,7 +377,14 @@ internal sealed class BlockedIndexedTrace
             BlockTraceProfile.Freeze(t0, entries);
         }
 
-        Compact();
+        if (batchRun)
+        {
+            Compact(spill: false, concatenate: true);
+        }
+        else
+        {
+            Compact();
+        }
     }
 
     // IntegrateEntries' sort and encode: the entries as blocks in hash order.
@@ -566,11 +583,12 @@ internal sealed class BlockedIndexedTrace
     /// already carry, cut into blocks by bytes and entries without splitting a hash, and copied
     /// without decoding. The
     /// entries must be distinct (key, value) pairs. False, with nothing changed, when the format
-    /// cannot gather: integrate rows instead.
+    /// cannot gather: integrate rows instead. The first <paramref name="count"/> entries of the arrays are
+    /// read (all of them by default); they are not kept, so the caller may reuse the arrays.
     /// </summary>
-    internal bool IntegrateGathered(ITraceBlock[] sources, int[] indexes, long[] values)
+    internal bool IntegrateGathered(ITraceBlock[] sources, int[] indexes, long[] values, int count = -1)
     {
-        var count = indexes.Length;
+        count = count < 0 ? indexes.Length : count;
         if (count == 0)
         {
             return true;
@@ -583,6 +601,8 @@ internal sealed class BlockedIndexedTrace
         }
 
         Array.Sort(order);
+        OrderGatheredHashes(order, sources, indexes, values, count);
+
         // Cut as a freeze cuts rows: once a block reaches the byte budget or the entry count, at the
         // next hash boundary (a hash is never split here).
         var blocks = new List<ITraceBlock>();
@@ -625,10 +645,104 @@ internal sealed class BlockedIndexedTrace
         }
 
         _materialized = null;
+
+        // Not handed to the mid-batch spiller: a spilled run could not be concatenated, and every later batch would
+        // merge with it, reading it back. An output row index spills its runs at Commit (design-memory-limits.md
+        // §7.2, decision 5). Gathered batches that arrive in ascending hash order (a streamed view write, issue #71)
+        // are concatenated rather than merged: see Compact.
         _runs.Insert(0, new Run([.. blocks], count));
-        Compact();
+        Compact(spill: false, concatenate: true);
         return true;
     }
+
+    // Within each hash of order (sorted by hash, then input position), the entries in canonical order (§5.24): a key's
+    // entries together, by value hash. A row whose copies span two gathered batches (a streamed view write, issue #71)
+    // then has its hash in both runs as one key in value-hash order, which their merge streams (TryMergeGiant) rather
+    // than decoding the whole group. Keys are told apart by their source entry, and only where two source entries
+    // share a hash by comparing keys (one decoded per distinct key).
+    private static void OrderGatheredHashes(ulong[] order, ITraceBlock[] sources, int[] indexes, long[] values, int count)
+    {
+        (ulong Sort, ulong Entry)[] scratch = [];
+        var keys = new List<(ITraceBlock Block, int Index, StructuralRow? Key)>();
+        for (var from = 0; from < count;)
+        {
+            var hash = order[from] >> 32;
+            var to = from + 1;
+            while (to < count && (order[to] >> 32) == hash)
+            {
+                to++;
+            }
+
+            if (to - from > 1)
+            {
+                var n = to - from;
+                if (scratch.Length < n)
+                {
+                    scratch = new (ulong, ulong)[Math.Max(n, 2 * scratch.Length)];
+                }
+
+                keys.Clear();
+                var group = 0;
+                ITraceBlock? lastBlock = null;
+                var lastIndex = -1;
+                for (var k = 0; k < n; k++)
+                {
+                    var i = (int)(uint)order[from + k];
+                    if (!ReferenceEquals(sources[i], lastBlock) || indexes[i] != lastIndex)
+                    {
+                        (lastBlock, lastIndex) = (sources[i], indexes[i]);
+                        group = GatheredKeyGroup(keys, lastBlock, lastIndex);
+                    }
+
+                    scratch[k] = (((ulong)(uint)group << 32) | (uint)StructuralRowHash.OneInt64(values[i]), order[from + k]);
+                }
+
+                Array.Sort(scratch, 0, n);
+                for (var k = 0; k < n; k++)
+                {
+                    order[from + k] = scratch[k].Entry;
+                }
+            }
+
+            from = to;
+        }
+    }
+
+    // The group of the key at block's entry index among a hash's keys so far (added if new).
+    private static int GatheredKeyGroup(List<(ITraceBlock Block, int Index, StructuralRow? Key)> keys, ITraceBlock block, int index)
+    {
+        for (var g = 0; g < keys.Count; g++)
+        {
+            if (ReferenceEquals(keys[g].Block, block) && keys[g].Index == index)
+            {
+                return g;
+            }
+        }
+
+        for (var g = 0; g < keys.Count; g++)
+        {
+            var (b, i, key) = keys[g];
+            if (key is null)
+            {
+                key = b.Key(i);
+                keys[g] = (b, i, key);
+            }
+
+            if (block.KeyEquals(index, key))
+            {
+                return g;
+            }
+        }
+
+        keys.Add((block, index, null));
+        return keys.Count - 1;
+    }
+
+    /// <summary>Runs Compact joined by concatenation instead of a merge (tests).</summary>
+    internal int Concatenations { get; private set; }
+
+    /// <summary>Block references copied by those concatenations (tests).</summary>
+    internal long ConcatenatedBlocks { get; private set; }
 
     // A batch below this many entries is sorted and encoded on the calling thread.
     private const int ParallelEntries = 1 << 16;
@@ -787,8 +901,8 @@ internal sealed class BlockedIndexedTrace
     }
 
     /// <summary>Throws unless every run is in canonical order (§5.24): a key's entries together and
-    /// in ascending value hash. Runs built by gathering (<see cref="IntegrateGathered"/>) or restored
-    /// from an older file need not be; tests call this where neither happens.</summary>
+    /// in ascending value hash. Runs restored from an older file need not be; tests call this where that
+    /// does not happen. Runs built by gathering (<see cref="IntegrateGathered"/>) are, since issue #71's review.</summary>
     internal void CheckValueOrder()
     {
         foreach (var run in _runs)
@@ -1027,6 +1141,50 @@ internal sealed class BlockedIndexedTrace
         }
     }
 
+    /// <summary>Whether a level has an entry of the key: the first one found answers, so a large group costs what a small
+    /// one does. A group whose entries cancel across levels has some.</summary>
+    public bool HasEntries(StructuralRow key)
+    {
+        ArgumentNullException.ThrowIfNull(key);
+        var projected = _monotoneKey is { } mk ? mk(key) : long.MaxValue;
+        foreach (var level in _managed)
+        {
+            if (projected >= level.Floor && !level.Group(key).IsEmpty)
+            {
+                return true;
+            }
+        }
+
+        if (_runs.Count == 0)
+        {
+            return false;
+        }
+
+        var hash = (uint)_hash(key);
+        foreach (var run in _runs)
+        {
+            if (projected < run.Floor || run.Find(hash) is var b && b < 0)
+            {
+                continue;
+            }
+
+            for (; b < run.Blocks.Length && run.FirstOf(b) <= hash; b++)
+            {
+                var block = run.Blocks[b].Body;
+                var hashes = block.Hashes;
+                for (var i = block.LowerBound(hash); i < hashes.Length && hashes[i] == hash; i++)
+                {
+                    if (block.KeyEquals(i, key))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+
     /// <summary>The key's group as a view that decodes nothing until asked to enumerate
     /// (<see cref="BlockedGroupView"/>): its managed groups and its entry ranges per run.</summary>
     public BlockedGroupView GroupView(StructuralRow key)
@@ -1058,12 +1216,7 @@ internal sealed class BlockedIndexedTrace
                     var block = run.Blocks[b].Body;
                     var hashes = block.Hashes;
                     var from = block.LowerBound(hash);
-                    var to = from;
-                    while (to < hashes.Length && hashes[to] == hash)
-                    {
-                        to++;
-                    }
-
+                    var to = hash == uint.MaxValue ? hashes.Length : block.LowerBound(hash + 1);
                     if (to > from)
                     {
                         ranges.Add((block, from, to));
@@ -1297,21 +1450,30 @@ internal sealed class BlockedIndexedTrace
     /// Every entry with its consolidated weight, as (block, index, weight), in hash order, without
     /// decoding (docs/design-bounded-memory.md §3h): an entry whose hash only one run holds passes
     /// through; the entries of a hash several runs hold are decoded only to sum equal rows, and the
-    /// first of each set of equals stands for them. Zero sums are dropped. Null when a managed level
-    /// waits or a run carries a GC floor (rows to drop are found by decoding): read rows instead.
+    /// first of each set of equals stands for them. Zero sums are dropped. A sum is exact (#49): runs
+    /// can sum past a long while the total over every worker still fits, so the reader checks the
+    /// bounds where it narrows. Null when a managed level waits or a run carries a GC floor (rows to
+    /// drop are found by decoding): read rows instead.
     /// </summary>
-    internal IEnumerable<(ITraceBlock Block, int Index, long Weight)>? StreamEntries()
+    internal IEnumerable<(ITraceBlock Block, int Index, Int128 Weight)>? StreamEntries()
     {
         if (_runs.Any(r => r.Floor != long.MinValue) || _managed.Any(l => l.Floor != long.MinValue || l.Rows is null))
         {
             return null;
         }
 
-        // Rows not yet frozen are encoded into one scratch run, as a freeze would, but the trace is
-        // left as it is: a reader must not change what the next tick or checkpoint sees.
+        return WithPendingRun() is { } runs ? StreamEntriesCore(Captured(runs)) : null;
+    }
+
+    // The runs, with the rows not yet frozen encoded into one scratch run before them, as a freeze would, but the
+    // trace left as it is: a reader must not change what the next tick or checkpoint sees. Null when the rows not yet
+    // frozen sum past a long on their own: only the total over every level and run need fit (ZSetBuilder), so a frozen
+    // weight may cancel the excess, and the caller reads the trace whole instead (MaterializeRows, exact).
+    private Run[]? WithPendingRun()
+    {
         if (_managed.Count == 0)
         {
-            return StreamEntriesCore(Captured([.. _runs]));
+            return [.. _runs];
         }
 
         var pending = new ZSetBuilder<StructuralRow, Z64>();
@@ -1323,7 +1485,17 @@ internal sealed class BlockedIndexedTrace
             }
         }
 
-        var rows = pending.Build().Where(e => e.Value.Value != 0).Select(e => (Hash: (uint)_hash(e.Key), e.Key, e.Value.Value)).ToArray();
+        ZSet<StructuralRow, Z64> built;
+        try
+        {
+            built = pending.Build();
+        }
+        catch (OverflowException)
+        {
+            return null;
+        }
+
+        var rows = built.Where(e => e.Value.Value != 0).Select(e => (Hash: (uint)_hash(e.Key), e.Key, e.Value.Value)).ToArray();
         Array.Sort(rows, static (a, b) => a.Hash.CompareTo(b.Hash));
         var builder = new RunBuilder(this);
         foreach (var (hash, row, weight) in rows)
@@ -1331,13 +1503,14 @@ internal sealed class BlockedIndexedTrace
             builder.Add(hash, row, NoValue, weight);
         }
 
-        return builder.Finish() is { } scratch ? StreamEntriesCore(Captured([scratch, .. _runs])) : StreamEntriesCore(Captured([.. _runs]));
+        return builder.Finish() is { } scratch ? [scratch, .. _runs] : [.. _runs];
     }
 
-    private static IEnumerable<(ITraceBlock Block, int Index, long Weight)> StreamEntriesCore(Run[] runs)
+    private static IEnumerable<(ITraceBlock Block, int Index, Int128 Weight)> StreamEntriesCore(Run[] runs)
     {
         var cursors = runs.Select(r => new Cursor(r)).ToArray();
-        var group = new List<(ITraceBlock Block, int Index, StructuralRow Row, long Weight)>();
+        var group = new List<(ITraceBlock Block, int Index, Int128 Weight)>();
+        var at = new Dictionary<StructuralRow, int>();
         while (true)
         {
             var hash = uint.MaxValue;
@@ -1379,43 +1552,46 @@ internal sealed class BlockedIndexedTrace
                 continue;
             }
 
+            // Equal rows summed exactly into the first holding them, found by a lookup: a hash many rows collide on
+            // costs one pass, not one per pair.
             group.Clear();
+            at.Clear();
             foreach (var c in cursors)
             {
                 while (!c.Done && c.Hash == hash)
                 {
-                    group.Add((c.Block, c.Index, c.Block.Key(c.Index), c.Block.Weight(c.Index)));
+                    var row = c.Block.Key(c.Index);
+                    if (at.TryGetValue(row, out var j))
+                    {
+                        group[j] = (group[j].Block, group[j].Index, group[j].Weight + c.Block.Weight(c.Index));
+                    }
+                    else
+                    {
+                        at[row] = group.Count;
+                        group.Add((c.Block, c.Index, c.Block.Weight(c.Index)));
+                    }
+
                     c.Advance();
                 }
             }
 
-            for (var i = 0; i < group.Count; i++)
+            foreach (var (block, index, sum) in group)
             {
-                if (group[i].Row is not { } row)
-                {
-                    continue;
-                }
-
-                var sum = group[i].Weight;
-                for (var j = i + 1; j < group.Count; j++)
-                {
-                    if (group[j].Row is { } other && other.Equals(row))
-                    {
-                        sum += group[j].Weight;
-                        group[j] = (group[j].Block, group[j].Index, null!, 0);
-                    }
-                }
-
                 if (sum != 0)
                 {
-                    yield return (group[i].Block, group[i].Index, sum);
+                    yield return (block, index, sum);
                 }
             }
         }
     }
 
+    /// <summary>Every row, decoded from the runs as it is read, in hash order; rows not yet frozen are encoded into a
+    /// scratch run first (issue #71: a full write by rows then streams rather than materializing the view). Null when
+    /// a managed level carries a GC floor or holds no rows: read the materialized set instead.</summary>
     public IEnumerable<KeyValuePair<StructuralRow, Z64>>? StreamRows() =>
-        _managed.Count > 0 ? null : StreamRunsCore(Captured([.. _runs]));
+        _managed.Any(l => l.Floor != long.MinValue || l.Rows is null) || WithPendingRun() is not { } runs
+            ? null
+            : StreamRunsCore(Captured(runs));
 
     private IEnumerable<KeyValuePair<StructuralRow, Z64>> StreamRunsCore(Run[] runs)
     {
@@ -1714,13 +1890,26 @@ internal sealed class BlockedIndexedTrace
     private bool Dropped(StructuralRow key, long floor) =>
         floor != long.MinValue && _monotoneKey!(key) < floor;
 
-    // Merge while the newest run is at least a quarter of the next: about log4 levels.
-    private void Compact()
+    // Merge while the newest run is at least a quarter of the next: about log4 levels. With concatenate (gathered
+    // batches), two in-memory runs whose hashes do not overlap, the newer above the older, are concatenated: their
+    // blocks are already in hash order and no hash is in both, so nothing would consolidate. The levels bound the
+    // copying of block references as they bound a merge's copying of entries; one run extended batch by batch would
+    // copy them all at every batch.
+    private void Compact(bool spill = true, bool concatenate = false)
     {
         while (_compact && _runs.Count >= 2 && _runs[0].Entries * 4 >= _runs[1].Entries)
         {
             var (newer, older) = (_runs[0], _runs[1]);
-            var merged = Merge(newer, older);
+            if (concatenate && Concatenable(older, newer))
+            {
+                _runs.RemoveAt(0);
+                _runs[0] = new Run([.. older.Blocks, .. newer.Blocks], older.Entries + newer.Entries);
+                Concatenations++;
+                ConcatenatedBlocks += older.Blocks.Length + newer.Blocks.Length;
+                continue;
+            }
+
+            var merged = Merge(newer, older, stream: spill);
             _runs.RemoveRange(0, 2);
             Retire(newer);
             Retire(older);
@@ -1730,7 +1919,7 @@ internal sealed class BlockedIndexedTrace
 
                 // A cascade of merges (adopted runs, §5.19) spills each output as it is made, so they
                 // do not all wait in memory for the cascade to end.
-                if (_runs.Count >= 2 && _runs[0].Entries * 4 >= _runs[1].Entries)
+                if (spill && _runs.Count >= 2 && _runs[0].Entries * 4 >= _runs[1].Entries)
                 {
                     BlockAccess.Spiller?.AfterCompact(this);
                 }
@@ -1738,12 +1927,23 @@ internal sealed class BlockedIndexedTrace
         }
 
         // Mid-batch spilling (docs/design-bounded-memory.md §5.9): large runs to files, evictable.
-        BlockAccess.Spiller?.AfterCompact(this);
+        if (spill)
+        {
+            BlockAccess.Spiller?.AfterCompact(this);
+        }
     }
 
+    private static bool Concatenable(Run older, Run newer) =>
+        older.Persisted is null && older.Lease is null && older.Floor == long.MinValue
+        && newer.Persisted is null && newer.Lease is null && newer.Floor == long.MinValue
+        && older.Blocks.Length > 0 && newer.Blocks.Length > 0
+        && newer.Blocks[0].FirstHash > older.Blocks[^1].LastHash;
+
     // A two-way merge in hash order. Entries of one hash from both runs are consolidated by key and
-    // value (weights summed, zeros dropped); entries under a floor are dropped.
-    private Run? Merge(Run newer, Run older)
+    // value (weights summed, zeros dropped); entries under a floor are dropped. Without stream the output stays in
+    // memory, whatever its size: a gathered batch's merge (Compact without spill), whose run a later batch must be
+    // able to concatenate with rather than read back from a file (issue #71).
+    private Run? Merge(Run newer, Run older, bool stream = true)
     {
         var t0 = BlockTraceProfile.Now();
         var maintenance = BlockAccess.InMaintenance;
@@ -1751,7 +1951,7 @@ internal sealed class BlockedIndexedTrace
         var m = StepSpillProfile.Enabled ? StepSpillProfile.Begin() : default;
         try
         {
-            return MergeCore(newer, older);
+            return MergeCore(newer, older, stream);
         }
         finally
         {
@@ -1839,11 +2039,11 @@ internal sealed class BlockedIndexedTrace
     private bool CanCopyFrom(Cursor? cursor) =>
         CopyMerges && cursor is not null && _format.CopiedEntryBytes(cursor.Block, cursor.Index) > 0;
 
-    private Run? MergeCore(Run newer, Run older)
+    private Run? MergeCore(Run newer, Run older, bool stream)
     {
         var a = new Cursor(newer);
         var b = new Cursor(older);
-        var output = new RunBuilder(this, stream: true);
+        var output = new RunBuilder(this, stream: stream);
         output.CopyMerge = CanCopyFrom(!a.Done ? a : !b.Done ? b : null);
         var scratch = new MergeScratch();
         var tied = new List<Cursor>(2);

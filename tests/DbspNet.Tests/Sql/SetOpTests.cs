@@ -60,6 +60,36 @@ public class SetOpTests
         Assert.Equal(SetOpKind.Intersect, inner.Kind);
     }
 
+    /// <summary>Parentheses make an operand of any query, with an order, a limit and CTEs of its own.</summary>
+    [Theory]
+    [InlineData("(SELECT a FROM t)", "(1)*1 (2)*1 (3)*2")]
+    [InlineData("((SELECT a FROM t)) UNION (SELECT b FROM u)", "(1)*1 (2)*1 (3)*1 (4)*1")]
+    // From left to right without them.
+    [InlineData("SELECT a FROM t EXCEPT SELECT b FROM u EXCEPT SELECT 1", "")]
+    [InlineData("SELECT a FROM t EXCEPT (SELECT b FROM u EXCEPT SELECT 3)", "(1)*1 (3)*1")]
+    [InlineData("(SELECT a FROM t UNION SELECT b FROM u) INTERSECT SELECT 4", "(4)*1")]
+    [InlineData("SELECT a FROM t UNION SELECT b FROM u INTERSECT SELECT 4", "(1)*1 (2)*1 (3)*1 (4)*1")]
+    [InlineData("SELECT a FROM t UNION ALL (SELECT b FROM u UNION SELECT b FROM u)", "(1)*1 (2)*2 (3)*3 (4)*1")]
+    [InlineData("(SELECT a FROM t ORDER BY a DESC LIMIT 1) UNION ALL SELECT b FROM u", "(2)*1 (3)*2 (4)*1")]
+    [InlineData("SELECT a FROM t UNION ALL (SELECT b FROM u ORDER BY b LIMIT 1)", "(1)*1 (2)*2 (3)*2")]
+    [InlineData("((SELECT a FROM t ORDER BY a LIMIT 2) ORDER BY a DESC LIMIT 1)", "(2)*1")]
+    [InlineData("(SELECT a FROM t UNION ALL SELECT b FROM u LIMIT 0) UNION ALL SELECT 7", "(7)*1")]
+    [InlineData("WITH c AS (SELECT 1 AS n) (WITH d AS (SELECT n + 1 AS n FROM c) SELECT n FROM d UNION ALL SELECT n FROM c)", "(1)*1 (2)*1")]
+    [InlineData("SELECT a FROM t WHERE a = 1 UNION ALL (WITH c AS (SELECT b FROM u) SELECT b FROM c)", "(1)*1 (2)*1 (3)*1 (4)*1")]
+    [InlineData("SELECT q.a FROM ((SELECT a FROM t) EXCEPT (SELECT b FROM u)) q", "(1)*1")]
+    public void Parentheses_MakeAnOperand(string query, string expected)
+    {
+        var q = Compile(["CREATE TABLE t (a INT NOT NULL)", "CREATE TABLE u (b INT NOT NULL)"], query);
+        foreach (var (table, value) in new[] { ("t", 1), ("t", 2), ("t", 3), ("t", 3), ("u", 2), ("u", 3), ("u", 4) })
+        {
+            // A query may read one of them, or none.
+            q.Inputs.GetValueOrDefault(table)?.Insert(value);
+        }
+
+        q.Step();
+        Assert.Equal(expected, TrampolineHarness.Show(q.Current));
+    }
+
     [Fact]
     public void Parser_SameKindChainsFlatten()
     {

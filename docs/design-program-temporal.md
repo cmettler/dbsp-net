@@ -157,6 +157,13 @@ that arrived on w.
 - The persisted `_accum` (`trace.arrows`) must go where the input stream will deliver that row's
   future deltas.
 
+**What a query gives must meet there too** (2026-12-28). The first point holds for the filter's input whatever made it, so an
+operator that makes a row on one worker and takes it back on another breaks it, though the two sum to nothing. The anti-join did:
+it gave the outer rows where they were and took the matched ones back at their key's worker. `NOT IN` or `NOT EXISTS` beside
+`NOW()` or `CURRENT_DATE` then kept rows on two workers or more that a match had removed, and an expression above it (`10 / k`)
+failed for a row that was not there. On several workers its outer rows now move to their key's worker first and the matched ones
+are taken back there (`AntiJoinOnWorkersTests`). A row whose key is NULL matches nothing and stays where it is.
+
 The filter's output also inherits its input's partition. This is new: today it records none, which is
 safe, but it forces a re-exchange downstream. A downstream aggregate on the same key can now elide
 its exchange. Once it does, a wrong placement is silently wrong, so the placement mapping is the
@@ -170,6 +177,13 @@ load-bearing part.
 | anything else (after a projection, a union, or a broadcast-join output) | **`Unsupported`** | the placement is not a reproducible hash, so the reshard refuses rather than guesses |
 
 Same-W restore works in every case. Only a reshard needs the placement.
+
+**What a query gives must meet there too** (2026-12-26). The first point holds for the filter's input whatever made it, so an
+operator that makes a row on one worker and takes it back on another breaks it, though the two sum to nothing. The anti-join did:
+it gave the outer rows where they were and took the matched ones back at their key's worker. `NOT IN` or `NOT EXISTS` beside
+`NOW()` or `CURRENT_DATE` then kept rows on two workers or more that a match had removed, and an expression above it (`10 / k`)
+failed for a row that was not there. On several workers its outer rows now move to their key's worker first and the matched ones
+are taken back there (`AntiJoinOnWorkersTests`). A row whose key is NULL matches nothing and stays where it is.
 
 - The base-table case needs to know the stream is whole-row-hashed. `PartitionInfo` cannot say so
   (`ShardDisjoint: true, PartitionKey: null` is also what a projection of a scan can carry). So the

@@ -276,7 +276,7 @@ expect  = "killed"
 [[mutant]]
 id      = "dataerrors-narrow-cast-seen-as-nullability-only"
 file    = "src/DbspNet.Sql/Compiler/TypedPlanCompiler.cs"
-find    = "e is ResolvedCast { Operand: ResolvedColumn c, NarrowIntegerBits: 0 } cast"
+find    = "e is ResolvedCast { Operand: ResolvedColumn c, NarrowIntegerBits: 0, NestedNarrowing: null } cast"
 replace = "e is ResolvedCast { Operand: ResolvedColumn c } cast"
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
 expect  = "killed"
@@ -322,8 +322,8 @@ expect  = "killed"
 [[mutant]]
 id      = "dataerrors-correlated-key-strips-a-raising-cast"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = "e is ResolvedCast { Safe: false, NarrowIntegerBits: 0 } c && IsNonRaisingWidening(c.Operand.Type, c.Type)"
-replace = "e is ResolvedCast { Safe: false, NarrowIntegerBits: 0 } c"
+find    = "e is ResolvedCast { Safe: false, NarrowIntegerBits: 0, NestedNarrowing: null } c && IsNonRaisingWidening(c.Operand.Type, c.Type)"
+replace = "e is ResolvedCast { Safe: false, NarrowIntegerBits: 0, NestedNarrowing: null } c"
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
 expect  = "killed"
 
@@ -332,7 +332,7 @@ id      = "dataerrors-correlated-key-refuses-a-truncating-cast"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
 find    = "(IsNonRaisingWidening(c.Operand.Type, c.Type) || (c.Operand.Type is SqlTimestampType && c.Type is SqlDateType))"
 replace = "IsNonRaisingWidening(c.Operand.Type, c.Type)"
-tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedExistsTests"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecorrelationTests"
 expect  = "killed"
 
 [[mutant]]

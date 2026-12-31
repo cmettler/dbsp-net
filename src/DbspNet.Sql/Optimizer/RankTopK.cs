@@ -192,9 +192,22 @@ internal static class RankTopK
 
         var (_, counts, recursive) = PlanToCircuit.CountReferences(root);
         var bodies = new Dictionary<CteRef, CteRef>(ReferenceEqualityComparer.Instance);
+        var walked = new Dictionary<LogicalPlan, LogicalPlan>(ReferenceEqualityComparer.Instance);
         return Walk(root);
 
+        // Each node once, by reference, so a shared node stays shared.
         LogicalPlan Walk(LogicalPlan p)
+        {
+            if (!walked.TryGetValue(p, out var result))
+            {
+                result = WalkOnce(p);
+                walked[p] = result;
+            }
+
+            return result;
+        }
+
+        LogicalPlan WalkOnce(LogicalPlan p)
         {
             switch (p)
             {
@@ -212,8 +225,8 @@ internal static class RankTopK
                     if (!bodies.TryGetValue(c.Cte, out var mapped))
                     {
                         var optimized = optimizeBody(c.Cte.Plan);
-                        var walked = Walk(optimized);
-                        mapped = ReferenceEquals(walked, optimized) ? c.Cte : new CteRef(c.Cte.Name, walked);
+                        var newBody = Walk(optimized);
+                        mapped = ReferenceEquals(newBody, optimized) ? c.Cte : new CteRef(c.Cte.Name, newBody);
                         bodies[c.Cte] = mapped;
                     }
 
@@ -282,7 +295,7 @@ internal static class RankTopK
     /// <paramref name="p"/> with <paramref name="map"/> applied to each child; <paramref name="p"/>
     /// itself when no child changes. CTE scans and recursive CTEs are leaves here.
     /// </summary>
-    private static LogicalPlan MapChildren(LogicalPlan p, Func<LogicalPlan, LogicalPlan> map)
+    internal static LogicalPlan MapChildren(LogicalPlan p, Func<LogicalPlan, LogicalPlan> map)
     {
         // Rebuild with mapped children; compare by reference to keep identity when unchanged.
         var changed = false;
@@ -308,6 +321,7 @@ internal static class RankTopK
         {
             FilterPlan f => f with { Input = M(f.Input) },
             TemporalFilterPlan tf => tf with { Input = M(tf.Input) },
+            UnnestPlan u => u with { Input = M(u.Input) },
             ProjectPlan pr => pr with { Input = M(pr.Input) },
             JoinPlan j => j with { Left = M(j.Left), Right = M(j.Right) },
             AggregatePlan a => a with { Input = M(a.Input) },
@@ -319,10 +333,11 @@ internal static class RankTopK
             PartitionedRankPlan prk => prk with { Input = M(prk.Input) },
             WindowAggregatePlan wa => wa with { Input = M(wa.Input) },
             WindowOffsetPlan wo => wo with { Input = M(wo.Input) },
+            AsofJoinPlan aj => aj with { Left = M(aj.Left), Right = M(aj.Right) },
             ScalarSubqueryJoinPlan s => s with { Input = M(s.Input), Subqueries = ML(s.Subqueries) },
             SemiJoinPlan sj => sj with { Input = M(sj.Input), Subquery = M(sj.Subquery) },
             CorrelatedScalarSubqueryJoinPlan csp => csp with { Input = M(csp.Input), Subquery = M(csp.Subquery) },
-            _ => p, // ScanPlan, CteScanPlan (handled by the caller), RecursiveCtePlan (left intact)
+            _ => p, // ScanPlan, CteScanPlan (handled by the caller), RecursivePlan (left intact)
         };
 
         return changed ? rebuilt : p;

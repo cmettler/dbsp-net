@@ -59,9 +59,18 @@ internal static class ResidualOuterJoin
         {
             foreach (var (rv, rw) in right)
             {
-                if (Passes(residual, key, lv, rv, lw, rw, errors))
+                if (!Passes(residual, key, lv, rv, lw, rw, errors))
+                {
+                    continue;
+                }
+
+                if (errors is null)
                 {
                     output.AddProduct(combine(key, lv, rv), lw, rw);
+                }
+                else
+                {
+                    errors.AddBuilt(output, combine, key, lv, rv, lw, rw);
                 }
             }
         }
@@ -77,6 +86,8 @@ internal static class ResidualOuterJoin
     /// that state, against that state's rows, so every pair it evaluates exists.
     /// </summary>
     /// <param name="residual">The residual oriented (key, preserved row, other row).</param>
+    /// <param name="errors">Those of the pairs. Where they are held on, a pair that raises is no match: in a trampoline's round
+    /// it exists, but maybe not at the step's end, and <see cref="JoinInto"/> has its error.</param>
     public static void PadInto<TKey, TP, TO, TOut, TWeight>(
         ZSetBuilder<TOut, TWeight> output,
         TKey key,
@@ -86,13 +97,30 @@ internal static class ResidualOuterJoin
         ZSet<TO, TWeight> dO,
         ZSet<TO, TWeight> newO,
         Func<TKey, TP, TO, bool> residual,
-        Func<TKey, TP, TOut> pad)
+        Func<TKey, TP, TOut> pad,
+        DeferredResidualErrors<TWeight>? errors = null)
         where TKey : notnull
         where TP : notnull
         where TO : notnull
         where TOut : notnull
         where TWeight : struct, IZRing<TWeight>
     {
+        if (errors?.HeldBy is not null)
+        {
+            var raising = residual;
+            residual = (k, p, o) =>
+            {
+                try
+                {
+                    return raising(k, p, o);
+                }
+                catch (Exception e) when (DeferredResidualErrors<TWeight>.IsDataError(e))
+                {
+                    return false;
+                }
+            };
+        }
+
         // Preserved rows whose padding may change.
         HashSet<TP>? candidates = null;
         foreach (var (p, _) in dP)

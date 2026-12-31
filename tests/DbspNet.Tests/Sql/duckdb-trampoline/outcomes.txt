@@ -1,0 +1,433 @@
+trampoline_active_domains.test:5: skip: SET default_null_order='nulls_first'
+trampoline_active_domains.test:9: skip: SET threads=1
+trampoline_active_domains.test:14: pass
+trampoline_active_domains.test:30: pass
+trampoline_active_domains.test:46: skip: CREATE SEQUENCE
+trampoline_active_domains.test:49: skip: unknown function 'nextval'
+trampoline_active_domains.test:54: skip: unsupported expression in aggregate query: FunctionCallExpression
+trampoline_active_domains.test:69: skip: unknown function 'currval'
+trampoline_active_domains.test:76: skip: SET max_execution_time=120000
+trampoline_active_domains.test:79: pass
+trampoline_active_domains.test:95: skip: SET max_execution_time=0
+trampoline_active_domains.test:99: pass
+trampoline_active_domains.test:113: pass
+trampoline_active_domains.test:128: pass
+trampoline_active_domains.test:149: pass
+trampoline_active_domains.test:163: pass
+trampoline_active_domains.test:177: pass
+trampoline_active_domains.test:193: skip: expected RParen, got ',' (at line 3, column 25)
+trampoline_active_domains.test:211: pass
+trampoline_active_domains.test:225: pass
+trampoline_active_domains.test:228: skip: SEMI JOIN is not supported: DbspNet has no SEMI or ANTI join (an EXISTS or NOT EXISTS subquery is one); to name a table semi, write AS semi (at line 4, column 35)
+trampoline_active_domains.test:241: skip: SET threads=8
+trampoline_active_domains.test:244: skip: expected RParen, got ',' (at line 3, column 25)
+trampoline_active_domains.test:263: skip: the table function 'range' is not supported in FROM: DbspNet has no table functions (UNNEST(range(…)) reads the elements of a list function of that name) (at line 4, column 14)
+trampoline_active_domains.test:276: skip: SET threads=1
+trampoline_active_domains.test:282: skip: SET threads=8
+trampoline_active_domains.test:285: skip: expected RParen, got ',' (at line 3, column 25)
+trampoline_active_domains.test:306: skip: SET threads=1
+trampoline_basic.test:6: pass
+trampoline_basic.test:16: pass
+trampoline_basic.test:26: pass
+trampoline_basic.test:37: pass
+trampoline_basic.test:47: pass
+trampoline_basic.test:58: pass
+trampoline_basic.test:69: pass
+trampoline_basic.test:80: pass
+trampoline_basic.test:90: pass
+trampoline_basic.test:101: pass
+trampoline_basic.test:111: pass
+trampoline_basic.test:121: pass
+trampoline_basic.test:131: pass
+trampoline_basic.test:141: pass
+trampoline_basic.test:152: skip: SET enable_caching_operators
+trampoline_basic.test:155: pass
+trampoline_basic.test:165: skip: SET enable_caching_operators
+trampoline_basic.test:169: skip: PREPARE p
+trampoline_basic.test:176: skip: expected WITH, CREATE, SELECT or VALUES, got identifier 'execute' (at line 1, column 1)
+trampoline_basic.test:181: skip: expected WITH, CREATE, SELECT or VALUES, got identifier 'execute' (at line 1, column 1)
+trampoline_basic.test:186: skip: expected WITH, CREATE, SELECT or VALUES, got identifier 'execute' (at line 1, column 1)
+trampoline_basic.test:191: skip: expected WITH, CREATE, SELECT or VALUES, got identifier 'execute' (at line 1, column 1)
+trampoline_basic.test:197: skip: expected As, got identifier 'f' (at line 1, column 22)
+trampoline_basic.test:205: skip: expected As, got identifier 'tm' (at line 1, column 22)
+trampoline_column_pruning.test:5: skip: SET explain_output='optimized_only'
+trampoline_column_pruning.test:9: skip: EXPLAIN
+trampoline_column_pruning.test:20: skip: EXPLAIN
+trampoline_column_pruning.test:30: skip: EXPLAIN
+trampoline_column_pruning.test:40: skip: EXPLAIN
+trampoline_column_pruning.test:50: skip: EXPLAIN
+trampoline_column_pruning.test:60: skip: EXPLAIN
+trampoline_column_pruning.test:69: skip: SET explain_output='all'
+trampoline_column_pruning.test:72: pass
+trampoline_column_pruning.test:82: pass
+trampoline_column_pruning.test:94: pass
+trampoline_column_pruning.test:105: pass
+trampoline_column_pruning.test:118: skip: SET explain_output='optimized_only'
+trampoline_column_pruning.test:121: skip: EXPLAIN
+trampoline_column_pruning.test:130: skip: SET explain_output='all'
+trampoline_column_pruning.test:133: pass
+trampoline_column_pruning.test:144: pass
+trampoline_column_pruning.test:154: pass
+trampoline_column_pruning.test:164: pass
+trampoline_column_pruning.test:179: pass
+trampoline_correlated_ctes.test:10: pass
+trampoline_correlated_ctes.test:14: pass
+trampoline_correlated_ctes.test:26: pass
+trampoline_correlated_ctes.test:39: pass
+trampoline_correlated_ctes.test:52: pass
+trampoline_correlated_ctes.test:71: pass
+trampoline_correlated_ctes.test:84: pass
+trampoline_correlated_ctes.test:98: pass
+trampoline_correlated_ctes.test:114: skip: unknown function 'error'
+trampoline_correlated_ctes.test:128: skip: unknown function 'error'
+trampoline_correlated_ctes.test:139: skip: unknown function 'error'
+trampoline_correlated_ctes.test:153: skip: the table function 'range' is not supported in FROM: DbspNet has no table functions (UNNEST(range(…)) reads the elements of a list function of that name) (at line 1, column 30)
+trampoline_correlated_ctes.test:156: skip: unknown table 'x'
+trampoline_correlated_ctes.test:170: skip: the table function 'range' is not supported in FROM: DbspNet has no table functions (UNNEST(range(…)) reads the elements of a list function of that name) (at line 1, column 39)
+trampoline_correlated_ctes.test:173: skip: unknown table 'cast_probe'
+trampoline_correlated_ctes.test:184: skip: unknown table 'cast_probe'
+trampoline_correlated_ctes.test:197: skip: EXPLAIN
+trampoline_correlated_ctes.test:208: skip: EXPLAIN
+trampoline_correlated_ctes.test:220: skip: EXPLAIN
+trampoline_correlated_ctes.test:231: skip: EXPLAIN
+trampoline_correlated_ctes.test:242: skip: unknown table 'cast_probe'
+trampoline_correlated_ctes.test:256: skip: unknown table 'cast_probe'
+trampoline_correlated_ctes.test:267: skip: unknown table 'cast_probe'
+trampoline_correlated_ctes.test:279: skip: unknown table 'cast_probe'
+trampoline_correlated_ctes.test:290: skip: unknown table 'cast_probe'
+trampoline_correlated_ctes.test:302: skip: SEMI JOIN is not supported: DbspNet has no SEMI or ANTI join (an EXISTS or NOT EXISTS subquery is one); to name a table semi, write AS semi (at line 5, column 33)
+trampoline_correlated_ctes.test:313: skip: ANTI JOIN is not supported: DbspNet has no SEMI or ANTI join (an EXISTS or NOT EXISTS subquery is one); to name a table anti, write AS anti (at line 5, column 33)
+trampoline_correlated_ctes.test:323: skip: unknown table 'cast_probe'
+trampoline_correlated_ctes.test:334: skip: unknown table 'cast_probe'
+trampoline_correlated_ctes.test:346: skip: unknown table 'cast_probe'
+trampoline_correlated_ctes.test:357: skip: unknown table 'cast_probe'
+trampoline_correlated_ctes.test:368: skip: unknown table 'cast_probe'
+trampoline_correlated_ctes.test:381: skip: the table function 'range' is not supported in FROM: DbspNet has no table functions (UNNEST(range(…)) reads the elements of a list function of that name) (at line 1, column 51)
+trampoline_correlated_ctes.test:384: skip: EXPLAIN
+trampoline_correlated_ctes.test:394: skip: EXPLAIN
+trampoline_correlated_ctes.test:404: skip: unknown table 'big'
+trampoline_correlated_ctes.test:417: skip: EXPLAIN
+trampoline_correlated_ctes.test:427: skip: unknown table 'big'
+trampoline_correlated_ctes.test:438: skip: EXPLAIN
+trampoline_correlated_ctes.test:448: skip: unknown table 'big'
+trampoline_correlated_ctes.test:460: skip: unknown table 'cast_probe'
+trampoline_correlated_ctes.test:471: skip: EXPLAIN
+trampoline_correlated_ctes.test:484: skip: CREATE SEQUENCE
+trampoline_correlated_ctes.test:487: skip: unknown function 'nextval'
+trampoline_correlated_ctes.test:498: skip: unknown function 'currval'
+trampoline_correlated_ctes.test:504: skip: EXPLAIN
+trampoline_correlated_ctes.test:514: skip: EXPLAIN
+trampoline_correlated_ctes.test:525: skip: EXPLAIN
+trampoline_correlated_ctes.test:533: skip: CREATE SEQUENCE
+trampoline_correlated_ctes.test:536: skip: unknown function 'nextval'
+trampoline_correlated_ctes.test:549: skip: unknown function 'currval'
+trampoline_correlated_ctes.test:556: skip: unknown function 'error'
+trampoline_correlated_ctes.test:572: skip: unknown function 'error'
+trampoline_correlated_ctes.test:586: skip: unknown function 'error'
+trampoline_correlated_ctes.test:600: skip: unknown function 'error'
+trampoline_correlated_ctes.test:614: skip: the table function 'range' is not supported in FROM: DbspNet has no table functions (UNNEST(range(…)) reads the elements of a list function of that name) (at line 4, column 54)
+trampoline_correlated_ctes.test:627: skip: unknown function 'error'
+trampoline_correlated_ctes.test:641: skip: unknown function 'error'
+trampoline_correlated_ctes.test:657: skip: unknown function 'error'
+trampoline_correlated_ctes.test:676: skip: SET max_execution_time=120000
+trampoline_correlated_ctes.test:679: pass
+trampoline_correlated_ctes.test:692: skip: recursive query 'r' did not converge after 10000 iterations
+trampoline_correlated_ctes.test:705: skip: RESET max_execution_time
+trampoline_correlated_ctes.test:709: pass
+trampoline_correlated_ctes.test:721: pass
+trampoline_correlated_ctes.test:736: pass
+trampoline_correlated_ctes.test:748: pass
+trampoline_correlated_ctes.test:761: skip: EXPLAIN
+trampoline_correlated_ctes.test:771: skip: EXPLAIN
+trampoline_correlated_ctes.test:782: skip: EXPLAIN
+trampoline_correlated.test:5: skip: SET default_null_order='nulls_first'
+trampoline_correlated.test:9: pass
+trampoline_correlated.test:22: pass
+trampoline_correlated.test:34: pass
+trampoline_correlated.test:48: pass
+trampoline_correlated.test:59: pass
+trampoline_correlated.test:74: pass
+trampoline_correlated.test:89: pass
+trampoline_correlated.test:108: pass
+trampoline_correlated.test:120: pass
+trampoline_correlated.test:135: pass
+trampoline_correlated.test:149: pass
+trampoline_correlated.test:167: pass
+trampoline_correlated.test:180: pass
+trampoline_correlated.test:191: pass
+trampoline_correlated.test:203: pass
+trampoline_correlated.test:222: pass
+trampoline_correlated.test:234: pass
+trampoline_correlated.test:249: skip: the table function 'range' is not supported in FROM: DbspNet has no table functions (UNNEST(range(…)) reads the elements of a list function of that name) (at line 4, column 38)
+trampoline_correlated.test:263: pass
+trampoline_correlated.test:274: pass
+trampoline_correlated.test:288: pass
+trampoline_correlated.test:301: pass
+trampoline_correlated.test:312: skip: expected RParen, got identifier 'sets' (at line 4, column 67)
+trampoline_correlated.test:328: pass
+trampoline_correlated.test:342: pass
+trampoline_correlated.test:354: pass
+trampoline_correlated.test:367: pass
+trampoline_correlated.test:378: skip: SET default_collation
+trampoline_correlated.test:381: skip: DbspNet accepts it: <REGEX>:Not implemented Error.*collated outer columns.*
+trampoline_correlated.test:391: skip: RESET default_collation
+trampoline_correlated.test:396: pass
+trampoline_correlated.test:409: pass
+trampoline_correlated.test:422: pass
+trampoline_correlated.test:435: pass
+trampoline_correlated.test:453: pass
+trampoline_correlated.test:470: skip: CREATE SEQUENCE
+trampoline_correlated.test:473: skip: unknown function 'nextval'
+trampoline_correlated.test:478: skip: unknown function 'nextval'
+trampoline_correlated.test:493: skip: unknown function 'currval'
+trampoline_correlated.test:500: skip: SET max_execution_time=120000
+trampoline_correlated.test:503: skip: expected RParen, got '.' (at line 9, column 28)
+trampoline_correlated.test:525: skip: expected RParen, got '.' (at line 5, column 49)
+trampoline_correlated.test:538: skip: RESET max_execution_time
+trampoline_correlated.test:542: skip: the table function 'summary' is not supported in FROM: DbspNet has no table functions (UNNEST(summary(…)) reads the elements of a list function of that name) (at line 5, column 38)
+trampoline_cte_pushdown.test:5: skip: the table function 'range' is not supported in FROM: DbspNet has no table functions (UNNEST(range(…)) reads the elements of a list function of that name) (at line 1, column 39)
+trampoline_cte_pushdown.test:9: skip: derived table (subquery in FROM) requires an alias (at line 2, column 15)
+trampoline_cte_pushdown.test:19: skip: derived table (subquery in FROM) requires an alias (at line 2, column 15)
+trampoline_cte_pushdown.test:29: skip: EXPLAIN
+trampoline_cte_pushdown.test:38: skip: derived table (subquery in FROM) requires an alias (at line 2, column 15)
+trampoline_cte_pushdown.test:49: pass
+trampoline_cte_pushdown.test:52: pass
+trampoline_cte_pushdown.test:55: pass
+trampoline_distinct.test:5: skip: SET default_null_order='nulls_first'
+trampoline_distinct.test:11: pass
+trampoline_distinct.test:21: pass
+trampoline_distinct.test:33: pass
+trampoline_distinct.test:44: pass
+trampoline_distinct.test:55: pass
+trampoline_distinct.test:67: pass
+trampoline_distinct.test:82: pass
+trampoline_distinct.test:94: pass
+trampoline_distinct.test:104: pass
+trampoline_distinct.test:115: pass
+trampoline_distinct.test:126: pass
+trampoline_distinct.test:137: pass
+trampoline_distinct.test:151: pass
+trampoline_distinct.test:162: skip: EXPLAIN
+trampoline_distinct.test:171: pass
+trampoline_distinct.test:176: pass
+trampoline_distinct.test:183: pass
+trampoline_distinct.test:193: pass
+trampoline_distinct.test:205: pass
+trampoline_distinct.test:216: pass
+trampoline_distinct.test:226: skip: EXPLAIN
+trampoline_distinct.test:234: pass
+trampoline_distinct.test:242: pass
+trampoline_distinct.test:252: skip: EXPLAIN
+trampoline_distinct.test:260: pass
+trampoline_distinct.test:272: pass
+trampoline_distinct.test:280: pass
+trampoline_distinct.test:289: skip: SET default_collation
+trampoline_distinct.test:292: skip: DbspNet accepts it: <REGEX>:Not implemented Error.*collated columns.*
+trampoline_distinct.test:300: skip: RESET default_collation
+trampoline_distinct.test:304: pass
+trampoline_distinct.test:314: pass
+trampoline_distinct.test:327: pass
+trampoline_distinct.test:340: pass
+trampoline_distinct.test:357: pass
+trampoline_distinct.test:365: pass
+trampoline_distinct.test:375: pass
+trampoline_distinct.test:383: skip: expected RParen, got identifier 'nocase' (at line 2, column 23)
+trampoline_domain_scope.test:5: pass
+trampoline_domain_scope.test:8: skip: CREATE VIEW
+trampoline_domain_scope.test:12: skip: EXPLAIN
+trampoline_domain_scope.test:19: skip: EXPLAIN
+trampoline_domain_scope.test:30: skip: EXPLAIN
+trampoline_domain_scope.test:39: skip: unknown table 'projected_fact'
+trampoline_empty_names.test:6: skip: expected CTE column name, got string '' (at line 1, column 18)
+trampoline_empty_names.test:11: skip: expected column name, got string '' (at line 1, column 21)
+trampoline_empty_names.test:19: skip: expected RParen, got 'with' (at line 1, column 35)
+trampoline_empty_names.test:29: skip: expected column name, got string '' (at line 1, column 18)
+trampoline_empty_names.test:41: skip: CREATE TEMP
+trampoline_empty_names.test:47: skip: unknown table 'v'
+trampoline_empty_names.test:52: skip: the table function 'duckdb_views' is not supported in FROM: DbspNet has no table functions (UNNEST(duckdb_views(…)) reads the elements of a list function of that name) (at line 1, column 69)
+trampoline_empty_names.test:58: pass
+trampoline_empty_names.test:66: pass
+trampoline_errors.test:6: pass
+trampoline_errors.test:16: pass
+trampoline_errors.test:26: pass
+trampoline_errors.test:35: pass
+trampoline_errors.test:45: pass
+trampoline_errors.test:56: pass
+trampoline_errors.test:65: pass
+trampoline_errors.test:74: skip: expected Select, got 'from' (at line 1, column 100)
+trampoline_errors.test:81: pass
+trampoline_errors.test:86: pass
+trampoline_errors.test:92: pass
+trampoline_errors.test:102: pass
+trampoline_errors.test:111: pass
+trampoline_errors.test:121: pass
+trampoline_errors.test:131: pass
+trampoline_errors.test:141: pass
+trampoline_errors.test:151: pass
+trampoline_errors.test:161: pass
+trampoline_errors.test:171: pass
+trampoline_errors.test:181: pass
+trampoline_errors.test:191: pass
+trampoline_errors.test:201: pass
+trampoline_errors.test:214: pass
+trampoline_errors.test:223: pass
+trampoline_errors.test:232: pass
+trampoline_errors.test:242: pass
+trampoline_errors.test:251: pass
+trampoline_errors.test:261: skip: DbspNet accepts it: <REGEX>:.*(Conversion|out of range|cast).*
+trampoline_errors.test:271: skip: trampoline 't' has no column 'BRANCH COL' to branch on (at line 1, column 53)
+trampoline_errors.test:281: skip: ATTACH '{TEST_DIR}/trampoline_old_storage.db'
+trampoline_errors.test:284: pass
+trampoline_errors.test:292: skip: DETACH old_db
+trampoline_frontier.test:5: skip: SET default_null_order='nulls_first'
+trampoline_frontier.test:10: pass
+trampoline_frontier.test:22: pass
+trampoline_frontier.test:33: pass
+trampoline_frontier.test:46: pass
+trampoline_frontier.test:59: pass
+trampoline_frontier.test:71: pass
+trampoline_frontier.test:83: skip: EXPLAIN
+trampoline_frontier.test:92: pass
+trampoline_frontier.test:102: pass
+trampoline_frontier.test:118: skip: DbspNet accepts it: <REGEX>:Not implemented Error.*frontier references across nested TRAMPOLINE.*
+trampoline_frontier.test:134: pass
+trampoline_frontier.test:141: pass
+trampoline_frontier.test:144: pass
+trampoline_frontier.test:147: skip: ALTER TABLE
+trampoline_frontier.test:150: skip: trampoline 't': the initial query reads 't', which only the branches can
+trampoline_frontier.test:158: pass
+trampoline_join_rewrites.test:5: pass
+trampoline_join_rewrites.test:8: skip: CREATE SEQUENCE
+trampoline_join_rewrites.test:12: skip: EXPLAIN
+trampoline_join_rewrites.test:20: pass
+trampoline_join_rewrites.test:29: skip: EXPLAIN
+trampoline_join_rewrites.test:37: pass
+trampoline_join_rewrites.test:47: skip: EXPLAIN
+trampoline_join_rewrites.test:55: skip: EXPLAIN
+trampoline_join_rewrites.test:64: skip: unknown function 'nextval'
+trampoline_nested.test:5: pass
+trampoline_nested.test:8: pass
+trampoline_nested.test:12: skip: derived table (subquery in FROM) requires an alias (at line 4, column 21)
+trampoline_nested.test:27: pass
+trampoline_nested.test:39: pass
+trampoline_nested.test:54: pass
+trampoline_nested.test:64: pass
+trampoline_nested.test:76: pass
+trampoline_nested.test:90: pass
+trampoline_nested.test:93: pass
+trampoline_nested.test:96: pass
+trampoline_nested.test:108: pass
+trampoline_nested.test:111: pass
+trampoline_nested.test:121: pass
+trampoline_nested.test:132: pass
+trampoline_programs.test:8: pass
+trampoline_programs.test:11: pass
+trampoline_programs.test:14: pass
+trampoline_programs.test:29: pass
+trampoline_programs.test:52: pass
+trampoline_programs.test:55: pass
+trampoline_programs.test:62: pass
+trampoline_routing_graph.test:5: skip: SET default_null_order='nulls_first'
+trampoline_routing_graph.test:10: skip: EXPLAIN
+trampoline_routing_graph.test:21: skip: EXPLAIN
+trampoline_routing_graph.test:32: skip: EXPLAIN
+trampoline_routing_graph.test:41: skip: EXPLAIN
+trampoline_routing_graph.test:52: skip: EXPLAIN
+trampoline_routing_graph.test:63: skip: EXPLAIN
+trampoline_routing_graph.test:75: pass
+trampoline_routing_graph.test:87: skip: EXPLAIN
+trampoline_routing_graph.test:100: pass
+trampoline_routing_graph.test:112: skip: EXPLAIN
+trampoline_routing_graph.test:125: skip: EXPLAIN
+trampoline_routing_graph.test:135: pass
+trampoline_set_operations.test:5: pass
+trampoline_set_operations.test:8: pass
+trampoline_set_operations.test:12: skip: EXCEPT ALL is not supported in v1; use plain EXCEPT (at line 3, column 41)
+trampoline_set_operations.test:20: skip: INTERSECT ALL is not supported in v1; use plain INTERSECT (at line 3, column 44)
+trampoline_set_operations.test:28: pass
+trampoline_set_operations.test:38: skip: EXCEPT ALL is not supported in v1; use plain EXCEPT (at line 3, column 41)
+trampoline_set_operations.test:48: skip: INTERSECT ALL is not supported in v1; use plain INTERSECT (at line 3, column 44)
+trampoline_set_operations.test:58: skip: derived table (subquery in FROM) requires an alias (at line 1, column 46)
+trampoline_sparse_labels.test:6: pass
+trampoline_sparse_labels.test:17: pass
+trampoline_sparse_labels.test:27: pass
+trampoline_sparse_labels.test:35: pass
+trampoline_sparse_labels.test:44: pass
+trampoline_sparse_labels.test:54: pass
+trampoline_sparse_labels.test:63: pass
+trampoline_sparse_labels.test:72: pass
+trampoline_sparse_labels.test:82: pass
+trampoline_sparse_labels.test:92: skip: DbspNet accepts it: <REGEX>:Binder Error: BRANCH label 1000 of TRAMPOLINE CTE "t" is out of range for the TINYINT selector column "b" \(at most 127\).*
+trampoline_sparse_labels.test:101: skip: DbspNet accepts it: <REGEX>:Binder Error: BRANCH label 32768 of TRAMPOLINE CTE "t" is out of range for the SMALLINT selector column "b" \(at most 32767\).*
+trampoline_sparse_labels.test:110: skip: expected SQL type, got identifier 'utinyint' (at line 2, column 15)
+trampoline_sparse_labels.test:118: pass
+trampoline_sparse_labels.test:127: pass
+trampoline_sparse_labels.test:136: pass
+trampoline_sparse_labels.test:146: skip: trampoline 't': the branch column 'b' has to be an INTEGER or BIGINT, it is HUGEINT NOT NULL
+trampoline_sparse_labels.test:154: pass
+trampoline_sparse_labels.test:163: pass
+trampoline_sparse_labels.test:173: pass
+trampoline_sparse_labels.test:183: skip: EXPLAIN
+trampoline_sparse_labels.test:193: skip: EXPLAIN
+trampoline_sparse_labels.test:202: pass
+trampoline_sparse_labels.test:212: pass
+trampoline_sparse_labels.test:223: pass
+trampoline_sparse_labels.test:234: pass
+trampoline_sparse_labels.test:246: pass
+trampoline_sparse_labels.test:255: pass
+trampoline_sparse_labels.test:264: skip: EXPLAIN
+trampoline_sparse_labels.test:275: pass
+trampoline_sparse_labels.test:286: pass
+trampoline_sparse_labels.test:301: skip: CREATE TEMP
+trampoline_sparse_labels.test:308: skip: the table function 'duckdb_views' is not supported in FROM: DbspNet has no table functions (UNNEST(duckdb_views(…)) reads the elements of a list function of that name) (at line 1, column 85)
+trampoline_sparse_labels.test:313: skip: unknown table 'sparse_view'
+trampoline_sparse_labels.test:318: skip: PREPARE sparse_prepared
+trampoline_sparse_labels.test:325: skip: expected WITH, CREATE, SELECT or VALUES, got identifier 'execute' (at line 1, column 1)
+trampoline_sparse_labels.test:330: skip: expected WITH, CREATE, SELECT or VALUES, got identifier 'execute' (at line 1, column 1)
+trampoline_sparse_labels.test:338: skip: ATTACH '{TEST_DIR}/trampoline_sparse_labels.db'
+trampoline_sparse_labels.test:341: skip: CREATE VIEW
+trampoline_sparse_labels.test:348: skip: DETACH sparse_db
+trampoline_sparse_labels.test:351: skip: ATTACH '{TEST_DIR}/trampoline_sparse_labels.db'
+trampoline_sparse_labels.test:354: skip: expected end of input, got '.' (at line 1, column 24)
+trampoline_sparse_labels.test:363: skip: SET storage_compatibility_version
+trampoline_sparse_labels.test:366: skip: SET VARIABLE
+trampoline_sparse_labels.test:369: skip: unknown function 'json_deserialize_sql'
+trampoline_sparse_labels.test:374: pass
+trampoline_sparse_labels.test:379: pass
+trampoline_sparse_labels.test:384: pass
+trampoline_sparse_labels.test:389: pass
+trampoline_sparse_labels.test:394: pass
+trampoline_sparse_labels.test:399: pass
+trampoline_sparse_labels.test:404: pass
+trampoline_sparse_labels.test:409: skip: the table function 'json_execute_serialized_sql' is not supported in FROM: DbspNet has no table functions (UNNEST(json_execute_serialized_sql(…)) reads the elements of a list function of that name) (at line 1, column 42)
+trampoline_tee.test:7: pass
+trampoline_tee.test:22: pass
+trampoline_tee.test:37: pass
+trampoline_tee.test:51: skip: EXPLAIN
+trampoline_tee.test:60: pass
+trampoline_tee.test:71: pass
+trampoline_tee.test:80: pass
+trampoline_tee.test:91: skip: derived table (subquery in FROM) requires an alias (at line 1, column 22)
+trampoline_waves.test:8: pass
+trampoline_waves.test:21: skip: ROW_NUMBER() OVER (...) requires an ORDER BY
+trampoline_waves.test:35: pass
+trampoline_waves.test:38: pass
+trampoline_waves.test:41: pass
+trampoline_waves.test:55: pass
+trampoline_waves.test:68: pass
+trampoline_waves.test:82: pass
+trampoline_waves.test:93: pass
+trampoline_waves.test:107: pass
+trampoline_waves.test:122: pass
+trampoline_waves.test:132: skip: CREATE SEQUENCE
+trampoline_waves.test:135: skip: unknown function 'nextval'
+trampoline_waves.test:147: pass
+trampoline_waves.test:160: pass
+trampoline_waves.test:171: pass
+trampoline_waves.test:184: pass
+trampoline_waves.test:196: pass
+trampoline_waves.test:210: pass
+trampoline_waves.test:224: pass
+trampoline_waves.test:240: pass
+trampoline_waves.test:252: pass
+trampoline_waves.test:262: pass

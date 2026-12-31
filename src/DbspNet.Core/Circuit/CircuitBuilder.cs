@@ -31,10 +31,10 @@ public sealed class CircuitBuilder
     internal DbspNet.Core.Operators.Stateful.IFrontier LogicalClock => _root.Clock;
 
     /// <summary>
-    /// Enter <paramref name="participant"/> into the global-max reduction at this build position
-    /// (docs/design-parallel-frontier.md): after every parallel step the driver takes the max over
-    /// the W replicas' participants and hands it back to each. A no-op on a serial build and at
-    /// W == 1, where the local value already is the global one.
+    /// Enter <paramref name="participant"/> into the global-max collective at this build position
+    /// (docs/design-parallel-frontier.md): after every parallel step the max over the W workers'
+    /// participants is handed back to each. A no-op on a serial build and at W == 1, where the local
+    /// value already is the global one.
     /// </summary>
     internal void JoinGlobalMax(IGlobalMaxParticipant participant)
     {
@@ -44,9 +44,40 @@ public sealed class CircuitBuilder
             return;
         }
 
-        var workers = _parallel.Workers;
-        _parallel.NextReduction(() => new GlobalMaxReduction(workers)).Join(_parallel.WorkerId, participant);
+        // A process folds the replicas it hosts, so the slots are local.
+        var local = _parallel.Shape.LocalWorkers;
+        _parallel.NextReduction(() => new GlobalMaxReduction(local)).Join(_parallel.Identity.LocalIndex, participant);
     }
+
+    /// <summary>Where the operators of this circuit hold the errors of the data until a step's end: in a trampoline with rounds,
+    /// null in any other circuit, where such an error is the tick's.</summary>
+    internal DbspNet.Core.Operators.Trampoline.HeldErrors? Held { get; set; }
+
+    /// <summary>
+    /// Enter <paramref name="counter"/>, a running total of this replica, into the sum at this build position, and return a
+    /// reader of it over the W workers, as of the last completed tick. The reader is the same in every replica. On a serial
+    /// build and at W == 1 it is <paramref name="counter"/> itself.
+    /// </summary>
+    internal Func<long> JoinGlobalSum(Func<long> counter)
+    {
+        ArgumentNullException.ThrowIfNull(counter);
+        if (_parallel is null || _parallel.Workers <= 1)
+        {
+            return counter;
+        }
+
+        var local = _parallel.Shape.LocalWorkers;
+        var reduction = _parallel.NextReduction(() => new GlobalSumReduction(local));
+        reduction.Join(_parallel.Identity.LocalIndex, counter);
+        return reduction.Total.Read;
+    }
+
+    /// <summary>The global worker count W this replica is built for; 1 outside a parallel build.</summary>
+    internal int Workers => _parallel?.Workers ?? 1;
+
+    /// <summary>Whether this is the first replica this process builds (or the only one): what the replicas share is
+    /// recorded once, while building it.</summary>
+    internal bool IsFirstReplica => _parallel is null || _parallel.Identity.LocalIndex == 0;
 
     /// <summary>Operators registered so far (for compilers that annotate what they just built).</summary>
     internal int OperatorCount => _root.Operators.Count;
@@ -179,6 +210,16 @@ public sealed class CircuitBuilder
     }
 
     /// <summary>
+    /// Build a circuit an operator of this one will own and step (<see cref="RootCircuit.BuildInner"/>).
+    /// Its exchanges are this worker's ports of ones the replicas share, like this builder's own.
+    /// </summary>
+    internal RootCircuit BuildInner(Action<CircuitBuilder> configure) => _root.BuildInner(configure, _parallel);
+
+    /// <summary>The exchanges this replica has been given so far; 0 outside a parallel build. Every replica counts
+    /// the same.</summary>
+    internal int Exchanges => _parallel?.Exchanges ?? 0;
+
+    /// <summary>
     /// Register a raw operator with the circuit in topological order.
     /// Internal hook used by stateful operators that need direct control
     /// over their inputs and outputs.
@@ -206,12 +247,18 @@ public sealed class CircuitBuilder
     /// A source that is <paramref name="first"/> on the circuit's first tick and <paramref name="rest"/>
     /// on every later one. In a parallel build only worker 0 emits <paramref name="first"/>; every other
     /// replica always sees <paramref name="rest"/>. The first tick is <see cref="RootCircuit.TickCount"/>
-    /// 0, and a restore restores the tick count, so a restored circuit does not emit it again.
+    /// 0, and a restore restores the tick count, so a restored circuit does not emit it again. A circuit inside an
+    /// operator (<see cref="BuildInner"/>) has no such source: its ticks are in no checkpoint.
     /// </summary>
     public Stream<T> FirstTick<T>(T first, T rest)
     {
+        if (_root.IsInner)
+        {
+            throw new InvalidOperationException("internal: a constant inside a trampoline's circuit; it has to be an import");
+        }
+
         var output = new Stream<T>(rest);
-        _root.AddOperator(new FirstTickOp<T>(_root, output, first, rest, _parallel is null || _parallel.WorkerId == 0));
+        _root.AddOperator(new FirstTickOp<T>(_root, output, first, rest, _parallel is null || _parallel.Identity.GlobalId == 0));
         return output;
     }
 
@@ -273,13 +320,12 @@ public sealed class CircuitBuilder
             return input;
         }
 
-        var workers = _parallel.Workers;
-        var coordinator = _parallel.NextCoordinator(
-            () => new ExchangeCoordinator<IReadOnlyList<KeyValuePair<TKey, TWeight>>>(workers, "exchange"));
+        var port = _parallel.OpenExchange<IReadOnlyList<KeyValuePair<TKey, TWeight>>>(
+            "exchange", HasTransport ? ExchangePayload.Bucket(input) : null, BuildLabel);
         // The shuffle keeps the rows' layout, so the output spills in-step as its input does (§5.27).
         var output = new Stream<ZSet<TKey, TWeight>>(ZSet<TKey, TWeight>.Empty) { DeltaFormat = input.DeltaFormat };
         _root.AddOperator(new ExchangeOp<TKey, TWeight>(
-            input, output, partition, coordinator, _parallel.WorkerId, _parallel.Abort));
+            input, output, partition, port));
         return output;
     }
 
@@ -320,31 +366,55 @@ public sealed class CircuitBuilder
             });
         }
 
-        var workers = _parallel.Workers;
-        var coordinator = _parallel.NextCoordinator(
-            () => new ExchangeCoordinator<IReadOnlyList<KeyValuePair<TKey, TWeight>>>(workers, "exchange-step"));
         var output = new Stream<ZSet<TKey, TWeight>>(ZSet<TKey, TWeight>.Empty);
+        var port = _parallel.OpenExchange<IReadOnlyList<KeyValuePair<TKey, TWeight>>>(
+            "exchange-step", HasTransport ? ExchangePayload.Bucket(output) : null, BuildLabel);
         _root.AddOperator(new ExchangeStepOp<TIn, TKey, TWeight>(
-            input, output, step, partition, coordinator, _parallel.WorkerId, _parallel.Abort));
+            input, output, step, partition, port));
         return output;
     }
 
     /// <summary>
-    /// A shared W×W rendezvous for an operator that coordinates across workers itself (a
-    /// range-partitioned rank's count all-gather, docs/design-bounded-memory.md §5.50), with this
-    /// replica's worker id and the circuit's abort signal. Null outside a parallel build or at
-    /// W ≤ 1. Like <see cref="Exchange{TKey,TWeight}"/>, every replica must ask at the same point
+    /// This replica's port of an exchange for an operator that coordinates across workers itself (a
+    /// range-partitioned rank's collectives, docs/design-bounded-memory.md §5.50). Null outside a parallel
+    /// build or at W ≤ 1. Like <see cref="Exchange{TKey,TWeight}"/>, every replica must ask at the same point
     /// of its build.
     /// </summary>
-    internal (ExchangeCoordinator<T> Coordinator, int Worker, CancellationToken Abort)? Rendezvous<T>(string label = "rendezvous")
+    /// <param name="payload">What it sends; null is refused in a circuit with a transport.</param>
+    internal ExchangePort<TBatch>? OpenExchange<TBatch>(string label, ExchangePayload? payload) =>
+        _parallel is null || _parallel.Workers <= 1 ? null : _parallel.OpenExchange<TBatch>(label, payload, BuildLabel);
+
+    /// <summary>Whether this circuit has exchanges that send bytes: the compiler then gives the streams they read a
+    /// <see cref="Stream{T}.RowFormat"/>.</summary>
+    internal bool HasTransport => _parallel is { Workers: > 1, HasTransport: true };
+
+    /// <summary>Says that another worker has failed; never in a circuit that is built alone.</summary>
+    internal CancellationToken Abort => _parallel?.Abort ?? CancellationToken.None;
+
+    /// <summary>
+    /// Something at which the replicas meet that is no exchange of rows: one object that all of them share, for so many
+    /// workers and with the circuit's abort signal, made by the first that asks, and this replica's worker. Null outside a
+    /// parallel build or at W ≤ 1. Like <see cref="Exchange{TKey,TWeight}"/>, every replica must ask at the same point of
+    /// its build. It is one process's: a build of only some of the workers is refused, and one whose exchanges cross a
+    /// transport, which knows of no meeting but theirs, once each tick.
+    /// </summary>
+    /// <param name="what">What cannot be done without it, for the refusal: "run …".</param>
+    /// <param name="create">Makes the object.</param>
+    internal (T Meeting, int Worker)? Shared<T>(string what, Func<int, CancellationToken, T> create)
+        where T : class, IExchange
     {
-        if (_parallel is null || _parallel.Workers <= 1)
+        if (_parallel is not { Workers: > 1 } parallel)
         {
             return null;
         }
 
-        var workers = _parallel.Workers;
-        return (_parallel.NextCoordinator(() => new ExchangeCoordinator<T>(workers, label)), _parallel.WorkerId, _parallel.Abort);
+        parallel.Shape.RequireWhole(what);
+        if (parallel.HasTransport)
+        {
+            throw new NotSupportedException($"cannot {what}: this circuit's exchanges cross a transport");
+        }
+
+        return (parallel.Shared(() => create(parallel.Workers, parallel.Abort)), parallel.Identity.LocalIndex);
     }
 
     /// <summary>
@@ -371,12 +441,48 @@ public sealed class CircuitBuilder
             return input;
         }
 
-        var workers = _parallel.Workers;
-        var coordinator = _parallel.NextCoordinator(
-            () => new ExchangeCoordinator<IReadOnlyList<KeyValuePair<TRow, TWeight>>>(workers, "broadcast"));
+        var port = _parallel.OpenExchange<IReadOnlyList<KeyValuePair<TRow, TWeight>>>(
+            "broadcast", HasTransport ? ExchangePayload.Bucket(input) : null, BuildLabel);
         var output = new Stream<ZSet<TRow, TWeight>>(ZSet<TRow, TWeight>.Empty);
         _root.AddOperator(new BroadcastExchangeOp<TRow, TWeight>(
-            input, output, coordinator, _parallel.WorkerId, _parallel.Abort));
+            input, output, port));
+        return output;
+    }
+
+    /// <summary>
+    /// The exchange of one side of a join without a key: each row goes to every worker of the line of
+    /// <paramref name="lines"/> that <paramref name="hash"/> gives. With one side by the rows and the other by the columns
+    /// of the same <see cref="WorkerGrid"/>, every pair of rows meets on one worker, so the sum of the workers' joins is the
+    /// join.
+    /// </summary>
+    /// <param name="input">The rows of this side.</param>
+    /// <param name="hash">A row's hash, the same in every process.</param>
+    /// <param name="lines">The lines the rows go to.</param>
+    /// <param name="placement">How the grid is chosen for any number of workers. With the kind of the lines (rows or columns)
+    /// it is part of a snapshot's fingerprint: one is only restored where the rows are placed in the same way.</param>
+    /// <remarks>
+    /// Outside a <see cref="ParallelCircuit"/>, or with a single worker, there is nothing to send, so this returns
+    /// <paramref name="input"/> unchanged and adds no operator.
+    /// </remarks>
+    public Stream<ZSet<TRow, TWeight>> GridExchange<TRow, TWeight>(
+        Stream<ZSet<TRow, TWeight>> input, Func<TRow, int> hash, WorkerLines lines, string placement)
+        where TRow : notnull
+        where TWeight : struct, IZRing<TWeight>
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        ArgumentNullException.ThrowIfNull(hash);
+        ArgumentException.ThrowIfNullOrEmpty(placement);
+
+        if (_parallel is null || _parallel.Workers <= 1)
+        {
+            return input;
+        }
+
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(lines.Grid.Size, _parallel.Workers);
+        var port = _parallel.OpenExchange<IReadOnlyList<KeyValuePair<TRow, TWeight>>>(
+            "grid", HasTransport ? ExchangePayload.Bucket(input) : null, BuildLabel);
+        var output = new Stream<ZSet<TRow, TWeight>>(ZSet<TRow, TWeight>.Empty) { DeltaFormat = input.DeltaFormat };
+        _root.AddOperator(new GridExchangeOp<TRow, TWeight>(input, output, hash, lines, placement, port));
         return output;
     }
 
@@ -411,13 +517,12 @@ public sealed class CircuitBuilder
             return this.GroupProject(input, keyOf, static row => row);
         }
 
-        var workers = _parallel.Workers;
-        var coordinator = _parallel.NextCoordinator(
-            () => new ExchangeCoordinator<IReadOnlyList<KeyValuePair<TRow, TWeight>>>(workers, "exchange-index"));
         var output = new Stream<IndexedZSet<TKey, TRow, TWeight>>(
             IndexedZSet<TKey, TRow, TWeight>.Empty);
+        var port = _parallel.OpenExchange<IReadOnlyList<KeyValuePair<TRow, TWeight>>>(
+            "exchange-index", HasTransport ? ExchangePayload.Bucket(input, keyOf, output) : null, BuildLabel);
         _root.AddOperator(new ExchangeIndexOp<TKey, TRow, TWeight>(
-            input, output, partition, keyOf, coordinator, _parallel.WorkerId, _parallel.Abort));
+            input, output, partition, keyOf, port));
         return output;
     }
 
@@ -449,13 +554,12 @@ public sealed class CircuitBuilder
             return this.StepGroupProject(input, step, keyOf);
         }
 
-        var workers = _parallel.Workers;
-        var coordinator = _parallel.NextCoordinator(
-            () => new ExchangeCoordinator<IReadOnlyList<KeyValuePair<TRow, TWeight>>>(workers, "exchange-index-step"));
         var output = new Stream<IndexedZSet<TKey, TRow, TWeight>>(
             IndexedZSet<TKey, TRow, TWeight>.Empty);
+        var port = _parallel.OpenExchange<IReadOnlyList<KeyValuePair<TRow, TWeight>>>(
+            "exchange-index-step", HasTransport ? ExchangePayload.Bucket(output, keyOf, output) : null, BuildLabel);
         _root.AddOperator(new ExchangeIndexStepOp<TKey, TIn, TRow, TWeight>(
-            input, output, step, partition, keyOf, coordinator, _parallel.WorkerId, _parallel.Abort));
+            input, output, step, partition, keyOf, port));
         return output;
     }
 
@@ -498,9 +602,8 @@ public sealed class CircuitBuilder
                 this.GroupProject(rightInput, rightKeyOf, static row => row));
         }
 
-        var workers = _parallel.Workers;
-        var coordinator = _parallel.NextCoordinator(
-            () => new ExchangeCoordinator<ExchangeIndexJoinOp<TKey, TLeftRow, TRightRow, TWeight>.DualBucket>(workers, "exchange-index-join"));
+        var port = _parallel.OpenExchange<ExchangeIndexJoinOp<TKey, TLeftRow, TRightRow, TWeight>.DualBucket>(
+            "exchange-index-join", HasTransport ? ExchangePayload.Pair(leftInput, rightInput) : null, BuildLabel);
         var leftOutput = new Stream<IndexedZSet<TKey, TLeftRow, TWeight>>(
             IndexedZSet<TKey, TLeftRow, TWeight>.Empty);
         var rightOutput = new Stream<IndexedZSet<TKey, TRightRow, TWeight>>(
@@ -508,7 +611,7 @@ public sealed class CircuitBuilder
         _root.AddOperator(new ExchangeIndexJoinOp<TKey, TLeftRow, TRightRow, TWeight>(
             leftInput, rightInput, leftOutput, rightOutput,
             leftPartition, rightPartition, leftKeyOf, rightKeyOf,
-            coordinator, _parallel.WorkerId, _parallel.Abort));
+            port));
         return (leftOutput, rightOutput);
     }
 }

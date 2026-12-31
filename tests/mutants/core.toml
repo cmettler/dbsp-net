@@ -325,10 +325,189 @@ replace = "NullPadInto(builder, key, dlK);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.IncrementalLeftJoinTests"
 expect  = "killed"
 
+# A projection folded into a LEFT join raises for a pair that cancels within the tick.
+[[mutant]]
+id      = "folded-projection-error-not-held"
+file    = "src/DbspNet.Core/Operators/Stateful/DeferredResidualErrors.cs"
+find    = '''
+            Defer((key, left, right), leftWeight, rightWeight, e);
+            return;'''
+replace = '''
+            throw;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.FoldedProjectionErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "star-output-error-at-unit-weight"
+file    = "src/DbspNet.Core/Operators/Stateful/StarLeftJoinOp.cs"
+find    = "_errors.Defer(new Expansion(r, [.. _matches], null), new Z64(w), new Z64(weight), e, negate: !fresh);"
+replace = "_errors.Defer(new Expansion(r, [.. _matches], null), Z64.One, Z64.One, e);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.FoldedProjectionErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "star-residual-error-at-unit-weight"
+file    = "src/DbspNet.Core/Operators/Stateful/StarLeftJoinOp.cs"
+find    = "_errors.Defer(new Expansion(r, _matches[..j], d), new Z64(w), new Z64(checked(weight * candidateWeight)), e, negate: !fresh);"
+replace = "_errors.Defer(new Expansion(r, _matches[..j], d), Z64.One, Z64.One, e);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.FoldedProjectionErrorTests"
+expect  = "killed"
+
+# Matches past a long wrap: to 0, which drops the row.
+[[mutant]]
+id      = "star-match-weights-wrap"
+file    = "src/DbspNet.Core/Operators/Stateful/StarLeftJoinOp.cs"
+find    = "Expand(output, r, tuple, w, fresh, j + 1, checked(weight * dw.Value));"
+replace = "Expand(output, r, tuple, w, fresh, j + 1, unchecked(weight * dw.Value));"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.FoldedProjectionErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "star-smallest-weight-not-retracted"
+file    = "src/DbspNet.Core/Operators/Stateful/StarLeftJoinOp.cs"
+find    = "output.AddExact(row, -((Int128)w * weight));"
+replace = "output.AddExact(row, (Int128)w * weight);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.FoldedProjectionErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "star-errors-swallowed"
+file    = "src/DbspNet.Core/Operators/Stateful/StarLeftJoinOp.cs"
+find    = "_errors.ThrowIfAny();"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.FoldedProjectionErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "filtered-scalar-join-scans-with-the-wrong-sign"
+file    = "src/DbspNet.Core/Operators/Stateful/FilteredScalarJoinOp.cs"
+find    = '''op.Emit(output, weight, after ? Z64.One : new Z64(-1));'''
+replace = '''op.Emit(output, weight, Z64.One);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarFilterFoldTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "filtered-scalar-join-errors-swallowed"
+file    = "src/DbspNet.Core/Operators/Stateful/FilteredScalarJoinOp.cs"
+find    = '''_errors.ThrowIfAny();'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarFilterFoldTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "filtered-scalar-join-new-rows-see-the-old-scalar"
+file    = "src/DbspNet.Core/Operators/Stateful/FilteredScalarJoinOp.cs"
+find    = '''if (Passes(now, w, Z64.One))'''
+replace = '''if (Passes(was, w, Z64.One))'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarFilterFoldTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "filtered-scalar-join-empty-value-is-null"
+file    = "src/DbspNet.Core/Operators/Stateful/FilteredScalarJoinOp.cs"
+find    = '''_emptyScalar = _empty();'''
+replace = '''_emptyScalar = null;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarFilterFoldTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "filtered-scalar-join-filter-error-not-held"
+file    = "src/DbspNet.Core/Operators/Stateful/FilteredScalarJoinOp.cs"
+find    = '''_errors.Defer((_row.Outer, scalar), weight, sign, e);
+            return false;'''
+replace = '''throw;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarFilterFoldTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "filtered-scalar-join-projection-error-not-held"
+file    = "src/DbspNet.Core/Operators/Stateful/FilteredScalarJoinOp.cs"
+find    = '''_errors.Defer(_row.Outer, weight, sign, e);
+            return;'''
+replace = '''throw;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarFilterFoldTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "filtered-scalar-join-retraction-negated-early"
+file    = "src/DbspNet.Core/Operators/Stateful/FilteredScalarJoinOp.cs"
+find    = '''output.AddProduct(projected, weight, sign);'''
+replace = '''output.Add(projected, Z64.Multiply(weight, sign));'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarFilterFoldTests"
+expect  = "killed"
+
+# A scalar that may raise (#183): it is computed for the keys of outer rows alone,
+[[mutant]]
+id      = "filtered-scalar-join-computes-for-every-key"
+file    = "src/DbspNet.Core/Operators/Stateful/FilteredScalarJoinOp.cs"
+find    = '''_scalarMayRaise && dlK.IsEmpty && !HasOuterRows(key)'''
+replace = '''_scalarMayRaise && dlK.IsEmpty && dl.IsEmpty && dr.IsEmpty'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarFilterFoldTests"
+expect  = "killed"
+
+# also for those of rows that are stored,
+[[mutant]]
+id      = "filtered-scalar-join-computes-for-new-rows-alone"
+file    = "src/DbspNet.Core/Operators/Stateful/FilteredScalarJoinOp.cs"
+find    = '''_scalarMayRaise && dlK.IsEmpty && !HasOuterRows(key)'''
+replace = '''_scalarMayRaise && dlK.IsEmpty'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarFilterFoldTests"
+expect  = "killed"
+
+# in a run of blocks,
+[[mutant]]
+id      = "blocked-trace-has-no-entries-in-runs"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
+find    = '''                    if (block.KeyEquals(i, key))
+                    {
+                        return true;'''
+replace = '''                    if (block.KeyEquals(i, key) && _runs.Count > 99)
+                    {
+                        return true;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarFilterFoldTests"
+expect  = "killed"
+
+# or not frozen yet,
+[[mutant]]
+id      = "blocked-trace-has-no-entries-in-levels"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
+find    = '''if (projected >= level.Floor && !level.Group(key).IsEmpty)'''
+replace = '''if (projected >= level.Floor && !level.Group(key).IsEmpty && _managed.Count > 99)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarFilterFoldTests"
+expect  = "killed"
+
+# its error is held until it is known who is left with it,
+[[mutant]]
+id      = "filtered-scalar-join-scalar-error-not-held"
+file    = "src/DbspNet.Core/Operators/Stateful/FilteredScalarJoinOp.cs"
+find    = '''            return new ScalarError(e);'''
+replace = '''            throw;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarFilterFoldTests"
+expect  = "killed"
+
+# and a view that shows it loses the row with the old value,
+[[mutant]]
+id      = "filtered-scalar-join-keeps-the-old-value"
+file    = "src/DbspNet.Core/Operators/Stateful/FilteredScalarJoinOp.cs"
+find    = '''                if (before)'''
+replace = '''                if (before && !after)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarFilterFoldTests"
+expect  = "killed"
+
+# not the new one.
+[[mutant]]
+id      = "filtered-scalar-join-takes-back-the-new-value"
+file    = "src/DbspNet.Core/Operators/Stateful/FilteredScalarJoinOp.cs"
+find    = '''                    op._row.Scalar = was;
+'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarFilterFoldTests"
+expect  = "killed"
+
 [[mutant]]
 id      = "left-join-residual-error-swallowed"
 file    = "src/DbspNet.Core/Operators/Stateful/IncrementalLeftJoinOp.cs"
-find    = "_residualErrors.ThrowIfAny();"
+find    = "_errors.ThrowIfAny();"
 replace = ""
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.IncrementalLeftJoinTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.RandomProgramFindingsTests|FullyQualifiedName~DbspNet.Tests.Sql.OuterJoinResidualTests"
 expect  = "killed"
@@ -360,8 +539,14 @@ expect  = "killed"
 [[mutant]]
 id      = "residual-outer-catches-nothing"
 file    = "src/DbspNet.Core/Operators/Stateful/ResidualOuterJoin.cs"
-find    = "catch (Exception e) when (DeferredResidualErrors<TWeight>.IsDataError(e))"
-replace = "catch (Exception e) when (Environment.ProcessorCount < 0 && e is not null)"
+find    = '''
+        catch (Exception e) when (DeferredResidualErrors<TWeight>.IsDataError(e))
+        {
+            errors.Defer('''
+replace = '''
+        catch (Exception e) when (Environment.ProcessorCount < 0 && e is not null)
+        {
+            errors.Defer('''
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.RandomProgramFindingsTests|FullyQualifiedName~DbspNet.Tests.Sql.OuterJoinResidualTests"
 expect  = "killed"
 
@@ -373,6 +558,166 @@ replace = "if (dO.IsEmpty)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OuterJoinResidualTests"
 expect  = "killed"
 
+
+# ---------------------------------------------------------------------------------------------
+# ASOF join (docs/design-asof-join.md): the best time, its greatest row, the reach of a right
+# change, a right row's presence, and the match each left row was emitted with.
+
+# Ties go to the greatest right row: ordered descending, the last of a tie is the least.
+[[mutant]]
+id      = "asof-tie-least"
+file    = "src/DbspNet.Core/Operators/Stateful/AsofJoinOp.cs"
+find    = "return c != 0 ? c : op._rightOrder.Compare(item.Row, row);"
+replace = "return c != 0 ? c : -op._rightOrder.Compare(item.Row, row);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.AsofJoinOpTests"
+expect  = "killed"
+
+# > and < exclude an equal time.
+[[mutant]]
+id      = "asof-strict-ignored"
+file    = "src/DbspNet.Core/Operators/Stateful/AsofJoinOp.cs"
+find    = "_strict = comparison is AsofComparison.Greater or AsofComparison.Less;"
+replace = "_strict = false;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.AsofJoinOpTests"
+expect  = "killed"
+
+# A flipped right time reaches the left rows up to the next present right time, not one past it.
+[[mutant]]
+id      = "asof-range-end-off-by-one"
+file    = "src/DbspNet.Core/Operators/Stateful/AsofJoinOp.cs"
+find    = "if (_strict ? c > 0 : c >= 0)"
+replace = "if (_strict ? c >= 0 : c > 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.AsofJoinOpTests"
+expect  = "killed"
+
+# A right row is present only while its weight is positive.
+[[mutant]]
+id      = "asof-negative-right-present"
+file    = "src/DbspNet.Core/Operators/Stateful/AsofJoinOp.cs"
+find    = "if (entry.Weight <= 0)"
+replace = "if (entry.Weight == 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.AsofJoinOpTests"
+expect  = "killed"
+
+# A re-matched left row keeps its new match, which its next retraction retracts.
+[[mutant]]
+id      = "asof-match-not-stored"
+file    = "src/DbspNet.Core/Operators/Stateful/AsofJoinOp.cs"
+find    = '''
+        entry.HasMatch = has;
+        entry.Match = match;
+        Emit(output, key, entry.Row, has, match, entry.Weight);'''
+replace = '''
+        Emit(output, key, entry.Row, has, match, entry.Weight);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.AsofJoinOpTests"
+expect  = "killed"
+
+# A changed left row has retracted its output already; a flipped range must not retract it again.
+[[mutant]]
+id      = "asof-marked-rematched"
+file    = "src/DbspNet.Core/Operators/Stateful/AsofJoinOp.cs"
+find    = """
+                if (entry.Marked == _tick)
+                {
+                    continue;
+                }
+
+                floor ??="""
+replace = """
+                floor ??="""
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.AsofJoinOpTests"
+expect  = "killed"
+
+# The flipped times are swept in order: a walk may start where the last one stopped only when that one began before it.
+[[mutant]]
+id      = "asof-flips-unsorted"
+file    = "src/DbspNet.Core/Operators/Stateful/AsofJoinOp.cs"
+find    = """
+        if (_flipped.Count > 1)
+        {
+            _flipped.Sort(_flipOrder);
+        }
+
+        var run = state.Left;
+        var walked = run.Start;"""
+replace = """
+        var run = state.Left;
+        var walked = run.Start;"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.AsofJoinOpTests"
+expect  = "killed"
+
+# A walk never starts behind its own flipped time.
+[[mutant]]
+id      = "asof-sweep-starts-behind"
+file    = "src/DbspNet.Core/Operators/Stateful/AsofJoinOp.cs"
+find    = "if (p.Precedes(walked))"
+replace = "if (walked.Precedes(p))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.AsofJoinOpTests"
+expect  = "killed"
+
+# Nested ranges are passed once (the rows would be re-matched to the same entry, so only the work shows it).
+[[mutant]]
+id      = "asof-sweep-goes-back"
+file    = "src/DbspNet.Core/Operators/Stateful/AsofJoinOp.cs"
+find    = """
+            if (p.Precedes(walked))
+            {
+                p = walked;
+            }
+"""
+replace = """
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.AsofJoinOpTests"
+expect  = "killed"
+
+# With a residual, a left row whose match turned absent is matched again.
+[[mutant]]
+id      = "asof-residual-absent-match-kept"
+file    = "src/DbspNet.Core/Operators/Stateful/AsofJoinOp.cs"
+find    = "if (matchTime is not null && IsFlipped(_removed, matchTime, entry.Match!))"
+replace = "if (matchTime is not null && IsFlipped(_added, matchTime, entry.Match!))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.AsofJoinOpTests"
+expect  = "killed"
+
+# The rows turned present that a left row may take are within its prefix: before its time when strict.
+[[mutant]]
+id      = "asof-residual-added-not-strict"
+file    = "src/DbspNet.Core/Operators/Stateful/AsofJoinOp.cs"
+find    = "if (_strict ? c < 0 : c <= 0)"
+replace = "if (c <= 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.AsofJoinOpTests"
+expect  = "killed"
+
+# Among the rows turned present, the last that passes the residual wins.
+[[mutant]]
+id      = "asof-residual-added-first"
+file    = "src/DbspNet.Core/Operators/Stateful/AsofJoinOp.cs"
+find    = "for (var i = lo - 1; i >= 0; i--)"
+replace = "for (var i = 0; i < lo; i++)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.AsofJoinOpTests"
+expect  = "killed"
+
+# A restore recomputes the matches: they are derived, never written.
+[[mutant]]
+id      = "asof-restore-without-matches"
+file    = "src/DbspNet.Core/Operators/Stateful/AsofJoinOp.cs"
+find    = "run.InsertAt(p, new LeftEntry(row, time, w.Value) { HasMatch = has, Match = match });"
+replace = "run.InsertAt(p, new LeftEntry(row, time, w.Value));"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.PersistenceConformanceTests"
+expect  = "killed"
+
+# A left row with a NULL time never matches, and is padded under LEFT.
+[[mutant]]
+id      = "asof-null-time-not-padded"
+file    = "src/DbspNet.Core/Operators/Stateful/AsofJoinOp.cs"
+find    = '''
+            // Never matches: padded (LEFT) or dropped (INNER), as the delta comes.
+            Emit(output, key, row, false, default, w);
+            return;'''
+replace = '''
+            return;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.AsofJoinOpTests"
+expect  = "killed"
 
 # ---------------------------------------------------------------------------------------------
 # Aggregates
@@ -491,7 +836,9 @@ id      = "ptopk-row-number-keeps-all-duplicates"
 file    = "src/DbspNet.Core/Operators/Stateful/PartitionedTopKCompactOp.cs"
 find    = "var take = Math.Min(weight, _limit - _rowsBefore);"
 replace = "var take = weight;"
-tests   = "FullyQualifiedName~DbspNet.Tests.Sql.PartitionedTopKTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.PartitionedTopKCompactPbtTests"
+# Not the test with a row of weight 2^40: this mutant keeps every copy, and numbering them takes all the memory
+# there is, which stops the CI runner before the other tests' failures are reported.
+tests   = "(FullyQualifiedName~DbspNet.Tests.Sql.PartitionedTopKTests&FullyQualifiedName!~HeavyRow_IsCutBeforeItIsNumbered)|FullyQualifiedName~DbspNet.Tests.EndToEnd.PartitionedTopKCompactPbtTests"
 expect  = "killed"
 
 [[mutant]]
@@ -536,6 +883,54 @@ file    = "src/DbspNet.Core/Operators/Stateful/PartitionedWindowAggregateOp.cs"
 find    = "if (_orderValueOf(row) >= threshold)"
 replace = "if (_orderValueOf(row) > threshold)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.WindowAggregateTests|FullyQualifiedName~DbspNet.Tests.Sql.LatenessSqlTests|FullyQualifiedName~DbspNet.Tests.Persistence.WindowAggregateSnapshotTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "window-restore-ignores-the-store"
+file    = "src/DbspNet.Core/Operators/Stateful/PartitionedWindowAggregateOp.cs"
+find    = "var rows = _store is null && await"
+replace = "var rows = _store is not null && await"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WindowStoreSwitchTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rank-restore-ignores-the-store"
+file    = "src/DbspNet.Core/Operators/Stateful/PartitionedRankOp.cs"
+find    = "var rows = _store is null && await"
+replace = "var rows = _store is not null && await"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WindowStoreSwitchTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "offset-restore-ignores-the-store"
+file    = "src/DbspNet.Core/Operators/Stateful/PartitionedOffsetOp.cs"
+find    = "var rows = _store is null && await"
+replace = "var rows = _store is not null && await"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WindowStoreSwitchTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "ptopk-restore-ignores-the-store"
+file    = "src/DbspNet.Core/Operators/Stateful/PartitionedTopKCompactOp.cs"
+find    = "var rows = _store is null && await"
+replace = "var rows = _store is not null && await"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WindowStoreSwitchTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "window-holds-blocks-when-off"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "TraceBlocksMode.Window && ctx.Options.TraceFamily != TraceFamily.Spine;"
+replace = "ctx.Options.TraceFamily != TraceFamily.Spine;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WindowStoreSwitchTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "window-holds-blocks-in-the-spine-family"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "TraceBlocksMode.Window && ctx.Options.TraceFamily != TraceFamily.Spine;"
+replace = "TraceBlocksMode.Window;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WindowStoreSwitchTests"
 expect  = "killed"
 
 
@@ -611,36 +1006,1008 @@ tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LogicalClockSnapshotTest
 expect  = "killed"
 
 # ---------------------------------------------------------------------------------------------
-# Recursion: semi-naive inserts and DRED deletes
+# The nested circuit (Operators/Nested/Nested*.cs, docs/design-nested-circuit.md): every stream
+# carries the change in both dimensions, outer step and iteration. Each mutant undoes one rule of
+# the two-dimensional calculus or of the loop driver.
 
+# A pair of a change and an earlier step's update at a later iteration belongs to that iteration
+# (the upper bound of their times), not to the current one; on both sides.
 [[mutant]]
-id      = "dred-no-rederive"
-file    = "src/DbspNet.Core/Operators/Nested/SemiNaiveFixpointOperator.cs"
-find    = "_r = SetUnion(survivors, rederived);"
-replace = "_r = survivors;"
-tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.FixpointOperatorTests|FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.RecursiveCtePbtTests"
+id      = "nested-join-left-pair-at-current-iteration"
+file    = "src/DbspNet.Core/Operators/Nested/NestedJoinOp.cs"
+find    = 'Ahead(entries[j].Iteration, row, entries[j].Value, wl, entries[j].Weight);'
+replace = 'Emit(ref changes, iteration, row, entries[j].Value, wl, entries[j].Weight);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedOperatorDefinitionTests|FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
+expect  = "killed"
+
+# ...
+[[mutant]]
+id      = "nested-join-right-pair-at-current-iteration"
+file    = "src/DbspNet.Core/Operators/Nested/NestedJoinOp.cs"
+find    = 'Ahead(entries[j].Iteration, entries[j].Value, row, entries[j].Weight, wr);'
+replace = 'Emit(ref changes, iteration, entries[j].Value, row, entries[j].Weight, wr);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedOperatorDefinitionTests|FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
+expect  = "killed"
+
+# Rows computed ahead for one iteration by several changes add up; replacing them loses all but the
+# last (Feldera's commit 7c164303d).
+[[mutant]]
+id      = "nested-join-ahead-replaced"
+file    = "src/DbspNet.Core/Operators/Nested/NestedJoinOp.cs"
+find    = 'if (!_future.TryGetValue(at, out var later))'
+replace = 'if (!_future.TryGetValue(at, out var later) || at > 0)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedOperatorDefinitionTests|FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
+expect  = "killed"
+
+# A side summed from a retraction on meets the other side's updates of earlier steps where they lie:
+# its rows must not be dropped, nor the pairs at the scheduled iteration, nor the schedule.
+[[mutant]]
+id      = "nested-join-left-summed-rows-dropped"
+file    = "src/DbspNet.Core/Operators/Nested/NestedJoinOp.cs"
+find    = 'state.SumLeftFrom(iteration);'
+replace = '_ = iteration;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedOperatorDefinitionTests|FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
+expect  = "killed"
+
+# ...
+[[mutant]]
+id      = "nested-join-right-summed-rows-dropped"
+file    = "src/DbspNet.Core/Operators/Nested/NestedJoinOp.cs"
+find    = 'state.SumRightFrom(iteration);'
+replace = '_ = iteration;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedOperatorDefinitionTests|FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
+expect  = "killed"
+
+# ...
+[[mutant]]
+id      = "nested-join-due-left-pairs-skipped"
+file    = "src/DbspNet.Core/Operators/Nested/NestedJoinOp.cs"
+find    = 'if (state.LeftSummedFrom >= 0 && l.SummedSince(leftEntries, state.LeftSummedFrom) is { } leftSum)'
+replace = 'if (state.LeftSummedFrom < -1 && l.SummedSince(leftEntries, state.LeftSummedFrom) is { } leftSum)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedOperatorDefinitionTests|FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
+expect  = "killed"
+
+# ...
+[[mutant]]
+id      = "nested-join-due-right-pairs-skipped"
+file    = "src/DbspNet.Core/Operators/Nested/NestedJoinOp.cs"
+find    = 'if (state.RightSummedFrom >= 0 && r.SummedSince(rightEntries, state.RightSummedFrom) is { } rightSum)'
+replace = 'if (state.RightSummedFrom < -1 && r.SummedSince(rightEntries, state.RightSummedFrom) is { } rightSum)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedOperatorDefinitionTests|FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
+expect  = "killed"
+
+# ...
+[[mutant]]
+id      = "nested-join-schedule-lost"
+file    = "src/DbspNet.Core/Operators/Nested/NestedJoinOp.cs"
+find    = '_scheduled.Schedule(next, k);'
+replace = '_ = next;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedOperatorDefinitionTests|FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
+expect  = "killed"
+
+# ...
+[[mutant]]
+id      = "nested-join-scheduled-a-iteration-late"
+file    = "src/DbspNet.Core/Operators/Nested/NestedJoinOp.cs"
+find    = 'FoldedEarlier < CurrentStart ? entries[FoldedEarlier].Iteration : int.MaxValue;'
+replace = 'FoldedEarlier < CurrentStart ? entries[FoldedEarlier].Iteration + 1 : int.MaxValue;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedOperatorDefinitionTests|FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
+expect  = "killed"
+
+# The scheduled pairs are those of the earlier step's updates at exactly the iteration...
+[[mutant]]
+id      = "nested-join-scheduled-pairs-empty"
+file    = "src/DbspNet.Core/Operators/Nested/NestedJoinOp.cs"
+find    = 'while (j > 0 && entries[j - 1].Iteration == iteration)'
+replace = 'while (j < 0 && entries[j - 1].Iteration == iteration)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedOperatorDefinitionTests|FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
+expect  = "killed"
+
+# ...with the rows summed since the switch only: the rows before it met them ahead already.
+[[mutant]]
+id      = "nested-join-summed-rows-before-the-switch"
+file    = "src/DbspNet.Core/Operators/Nested/NestedJoinOp.cs"
+find    = 'if (entries[_summedSince].Iteration >= from)'
+replace = 'if (entries[_summedSince].Iteration >= 0)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedOperatorDefinitionTests|FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
+expect  = "killed"
+
+# A cursor's first move takes in the earlier steps' updates at the iteration itself.
+[[mutant]]
+id      = "nested-join-first-move-excludes-the-iteration"
+file    = "src/DbspNet.Core/Operators/Nested/NestedJoinOp.cs"
+find    = 'if (entries[mid].Iteration <= iteration)'
+replace = 'if (entries[mid].Iteration < iteration)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedOperatorDefinitionTests|FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
+expect  = "killed"
+
+# A change meets the other side's updates of earlier steps up to the iteration, all of them.
+[[mutant]]
+id      = "nested-join-earlier-update-missed"
+file    = "src/DbspNet.Core/Operators/Nested/NestedJoinOp.cs"
+find    = 'for (var j = 0; j < r.FoldedEarlier; j++)'
+replace = 'for (var j = 1; j < r.FoldedEarlier; j++)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedOperatorDefinitionTests|FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
+expect  = "killed"
+
+# Cost: a part that retracts rows is read as its sum, not update by update (the counter's join
+# was quadratic in its iterations); a side that retracts is summed for pairs 3 and 4 rather than
+# meeting the earlier step's updates ahead with each change.
+[[mutant]]
+id      = "nested-join-sum-never-read"
+file    = "src/DbspNet.Core/Operators/Nested/NestedJoinOp.cs"
+find    = 'sum.Count * 2 <= updates ? sum : null;'
+replace = 'sum.Count < 0 ? sum : null;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedOperatorDefinitionTests|FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
+expect  = "killed"
+
+# ...
+[[mutant]]
+id      = "nested-join-current-retractions-unseen"
+file    = "src/DbspNet.Core/Operators/Nested/NestedJoinOp.cs"
+find    = '_currentRetracts |= entries[_scannedCurrent].Weight.Value < 0;'
+replace = '_ = entries[_scannedCurrent];'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedOperatorDefinitionTests|FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
+expect  = "killed"
+
+# ...
+[[mutant]]
+id      = "nested-join-earlier-retractions-unseen"
+file    = "src/DbspNet.Core/Operators/Nested/NestedJoinOp.cs"
+find    = '_earlierRetracts |= entries[_scannedEarlier].Weight.Value < 0;'
+replace = '_ = entries[_scannedEarlier];'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedOperatorDefinitionTests|FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
+expect  = "killed"
+
+# ...
+[[mutant]]
+id      = "nested-join-left-never-summed"
+file    = "src/DbspNet.Core/Operators/Nested/NestedJoinOp.cs"
+find    = 'var leftRetracts = Retracts(a);'
+replace = 'var leftRetracts = a.Count < 0;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedOperatorDefinitionTests|FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
+expect  = "killed"
+
+# Without the corners of earlier steps, DISTINCT is differentiated along the iterations only.
+[[mutant]]
+id      = "nested-distinct-past-corners-ignored"
+file    = "src/DbspNet.Core/Operators/Nested/NestedDistinctOp.cs"
+find    = "var change = Set(now) - Set(nowBefore) - Set(past) + Set(pastBefore);"
+replace = "var change = Set(now) - Set(nowBefore);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedOperatorDefinitionTests|FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
+expect  = "killed"
+
+# A row touched in this step must be re-evaluated where its history from earlier steps changes.
+[[mutant]]
+id      = "nested-distinct-no-keys-of-interest"
+file    = "src/DbspNet.Core/Operators/Nested/NestedDistinctOp.cs"
+find    = "_scheduled.Schedule(TimedTrace<T, NoValue>.NextAfter(entries, iteration), row);"
+replace = "_ = entries;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedOperatorDefinitionTests|FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
 expect  = "killed"
 
 [[mutant]]
-id      = "dred-rederives-over-deleted-edges"
-file    = "src/DbspNet.Core/Operators/Nested/SemiNaiveFixpointOperator.cs"
-find    = "rfront = SetIntersection(StepOnly(SetUnion(survivors, rederived), surviving), overDeleted);"
-replace = "rfront = SetIntersection(StepOnly(SetUnion(survivors, rederived), old), overDeleted);"
-tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.FixpointOperatorTests|FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.RecursiveCtePbtTests"
+id      = "nested-aggregate-no-keys-of-interest"
+file    = "src/DbspNet.Core/Operators/Nested/NestedAggregateOp.cs"
+find    = "_scheduled.Schedule(cursor.NextInput(entries), k);"
+replace = "_ = entries;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedOperatorDefinitionTests|FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
+expect  = "killed"
+
+# The aggregate retracts what the output holds at the current time, earlier steps' rows included.
+[[mutant]]
+id      = "nested-aggregate-retracts-only-this-step"
+file    = "src/DbspNet.Core/Operators/Nested/NestedAggregateOp.cs"
+find    = "Hold(entries[_foldedOutput].Value, entries[_foldedOutput].Weight);"
+replace = "_ = entries[_foldedOutput];"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedOperatorDefinitionTests|FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
+expect  = "killed"
+
+# Within an outer step a group's cursor walks forward: the group is folded once, then by its changes.
+[[mutant]]
+id      = "nested-aggregate-refolds-each-evaluation"
+file    = "src/DbspNet.Core/Operators/Nested/NestedAggregateOp.cs"
+find    = "            _cursors[k] = cursor;"
+replace = "            _ = cursor;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedOperatorDefinitionTests|FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
+expect  = "killed"
+
+# The cursor needs each key's earlier steps sorted by iteration, after a restore too.
+[[mutant]]
+id      = "nested-aggregate-trace-unordered"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'order[i] = ((ulong)(uint)all[i].Iteration << 32) | (uint)i;'
+replace = 'order[i] = (uint)i;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# A long history takes in a step's updates: an earlier one is found by its iteration,
+[[mutant]]
+id      = "nested-merge-in-the-next-iteration-too"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'to = Reaching(earlier, from, iteration + 1);'
+replace = 'to = Reaching(earlier, from, iteration + 2);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# its hash code's last bits,
+[[mutant]]
+id      = "nested-merge-tag-unset"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'Tag = (byte)((uint)e.Value.GetHashCode() % 64) }'
+replace = 'Tag = 0 }'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# those of any of the step's updates,
+[[mutant]]
+id      = "nested-merge-one-tag"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'tags |= 1UL << (int)(rank % 64);'
+replace = 'tags = 1UL << (int)(rank % 64);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# and its value; the search goes on until all of the step's are found.
+[[mutant]]
+id      = "nested-merge-stops-at-the-first"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'left -= taken;'
+replace = 'left = 0;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# Its weight counts,
+[[mutant]]
+id      = "nested-merge-loses-the-earlier-weight"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'Int128 total = earlier[from].Weight.Value;'
+replace = 'Int128 total = 0;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# and a sum of 0 takes it out.
+[[mutant]]
+id      = "nested-merge-keeps-zeros"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'edits[edited++] = (2 * from) + 1;'
+replace = 'earlier[from] = earlier[from] with { Weight = Z64.Zero };'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# Values with one hash code are told apart.
+[[mutant]]
+id      = "nested-merge-by-hash-code"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'if (!Z64.IsZero(e.Weight) && EqualityComparer<TValue>.Default.Equals(e.Value, value))'
+replace = 'if (!Z64.IsZero(e.Weight))'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# Updates of the step for one value are added up where no earlier one is,
+[[mutant]]
+id      = "nested-merge-new-ones-apart"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'if (ranks[k + 1] == ranks[k] && step[places[k]] is var e'
+replace = 'if (ranks[k + 1] < ranks[k] && step[places[k]] is var e'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# and are of an earlier step from then on.
+[[mutant]]
+id      = "nested-merge-keeps-them-current"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = "step[put++] = step[k];"
+replace = "step[put++] = step[k] with { Current = true };"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# Only the step's own updates are read: added up with the whole history, one update costs as much as all.
+[[mutant]]
+id      = "nested-fold-adds-the-whole-history"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = "_more.Count > Short ? FirstCurrent(Entries) : 0"
+replace = "_more.Count > Short ? 0 : 0"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# New ones go behind those of their iteration.
+[[mutant]]
+id      = "nested-merge-puts-in-at-the-front"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'edits[edited++] = 2 * to;'
+replace = 'edits[edited++] = 2 * 0;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# What moves to the front moves from the front on, what moves to the back from the back on.
+[[mutant]]
+id      = "nested-edit-nothing-moves-back"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'if (by < 0)'
+replace = 'if (by < -1)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# (the other half)
+[[mutant]]
+id      = "nested-edit-nothing-moves-on"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'if (by > 0)'
+replace = 'if (by > 1)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# A short history of an unordered trace lies in any order: it can't be searched when it gets long.
+[[mutant]]
+id      = "nested-merge-short-one-taken-as-sorted"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'if (first > Short && (step'
+replace = 'if (first > 0 && (step'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# Added up with all of it, the updates keep their order: those that were there come first,
+[[mutant]]
+id      = "nested-sort-new-ones-first"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'all[e].Iteration > tail[t].Iteration ?'
+replace = 'all[e].Iteration >= tail[t].Iteration ?'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# one that is no longer there is gone,
+[[mutant]]
+id      = "nested-add-up-keeps-zeros"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = """
+            if (total != 0)
+            {
+                list.Add("""
+replace = """
+            if (total >= Int128.MinValue)
+            {
+                list.Add("""
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# and a sum that fits no weight fails.
+[[mutant]]
+id      = "nested-add-up-sum-wraps"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'current: false, ExactWeights.Narrow(total))'
+replace = 'current: false, new Z64(unchecked((long)total)))'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# A restored history is as one that was folded: with tags, by which the next step finds its updates, and sorted.
+[[mutant]]
+id      = "nested-restored-without-tags"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = '                    e = Tagged(e);'
+replace = '                    e = e with { Current = false };'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
 expect  = "killed"
 
 [[mutant]]
-id      = "dred-over-delete-not-transitive"
-file    = "src/DbspNet.Core/Operators/Nested/SemiNaiveFixpointOperator.cs"
-find    = "frontier = SetIntersection(StepOnly(frontier, old), _r);"
-replace = "frontier = ZSet<TRow, Z64>.Empty;"
-tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.FixpointOperatorTests|FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.RecursiveCtePbtTests"
+id      = "nested-restored-unsorted"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'if (ordered || _more.Count > Short)'
+replace = 'if (ordered && _more.Count > Short)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# A short history is added up in place: by value and iteration,
+[[mutant]]
+id      = "nested-short-fold-forgets-iteration"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = '!(list[at].Iteration == e.Iteration && EqualityComparer'
+replace = '!(list[at].Iteration <= e.Iteration && EqualityComparer'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# both weights,
+[[mutant]]
+id      = "nested-short-fold-loses-a-weight"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'totals[at] += e.Weight.Value;'
+replace = 'totals[at] = e.Weight.Value;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# as updates of an earlier step,
+[[mutant]]
+id      = "nested-short-fold-keeps-them-current"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'var e = list[i] with { Current = false };'
+replace = 'var e = list[i];'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# without the ones that cancel.
+[[mutant]]
+id      = "nested-short-fold-keeps-zeros"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'if (totals[i] != 0)'
+replace = 'if (totals[i] >= Int128.MinValue)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# A key with updates of earlier steps is folded again when it gets another.
+[[mutant]]
+id      = "nested-fold-only-new-keys"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'if (entries.IsEmpty || !entries[^1].Current)'
+replace = 'if (entries.IsEmpty)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# A key's single update lies in the dictionary: it is of an earlier step after the step's end too,
+[[mutant]]
+id      = "nested-trace-one-update-stays-current"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = '                _one = _one with { Current = false };'
+replace = ''
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# it goes along when a second one makes a list,
+[[mutant]]
+id      = "nested-trace-second-update-loses-the-first"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = '                _more = [_one, entry];'
+replace = '                _more = [entry];'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# and what is left of a list when one update is left is that one.
+[[mutant]]
+id      = "nested-trace-last-of-a-list-lost"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = '                _one = _more[0];'
+replace = ''
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# An error of the data that a pair raises is held until its iteration's pairs are added up,
+[[mutant]]
+id      = "nested-join-error-thrown-at-once"
+file    = "src/DbspNet.Core/Operators/Nested/NestedJoinOp.cs"
+find    = 'when (DeferredResidualErrors<Z64>.IsDataError(e))'
+replace = 'when (DeferredResidualErrors<Z64>.IsDataError(e) && iteration < 0)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests"
+expect  = "killed"
+
+# the iteration the pair belongs to,
+[[mutant]]
+id      = "nested-join-error-held-for-iteration-0"
+file    = "src/DbspNet.Core/Operators/Nested/NestedJoinOp.cs"
+find    = 'Emit(ref later, at, left, right, leftWeight, rightWeight);'
+replace = 'Emit(ref later, 0, left, right, leftWeight, rightWeight);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests"
+expect  = "killed"
+
+# and thrown then if the pair is left.
+[[mutant]]
+id      = "nested-join-error-lost"
+file    = "src/DbspNet.Core/Operators/Nested/NestedJoinOp.cs"
+find    = '            errors.ThrowIfAny();'
+replace = '            _ = errors;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests"
+expect  = "killed"
+
+# A row made of cells is a row of its own: the array is written again for the next pair.
+[[mutant]]
+id      = "row-cells-kept-by-the-row"
+file    = "src/DbspNet.Core/Collections/RowCells.cs"
+find    = 'new StructuralRow([.. cells], hash)'
+replace = 'new StructuralRow(cells, hash)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.RowCellsTests"
+expect  = "killed"
+
+# Its weights are multiplied without a check only where the product fits: the left one,
+[[mutant]]
+id      = "row-cells-left-weight-unchecked"
+file    = "src/DbspNet.Core/Collections/RowCells.cs"
+find    = 'if ((int)a.Value == a.Value'
+replace = 'if (a.Value != 0'
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.RowCellsTests"
+expect  = "killed"
+
+# and the right one.
+[[mutant]]
+id      = "row-cells-right-weight-unchecked"
+file    = "src/DbspNet.Core/Collections/RowCells.cs"
+find    = '&& (int)b.Value == b.Value'
+replace = '&& b.Value != 0'
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.RowCellsTests"
+expect  = "killed"
+
+# A row whose weight becomes zero leaves the builder.
+[[mutant]]
+id      = "row-cells-zero-kept"
+file    = "src/DbspNet.Core/Collections/ZSetBuilder.cs"
+find    = '&& TryCombine(had, weight, out var total) && !TWeight.IsZero(total))'
+replace = '&& TryCombine(had, weight, out var total))'
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.RowCellsTests"
+expect  = "killed"
+
+# The probe compares every cell.
+[[mutant]]
+id      = "row-cells-first-cell-only"
+file    = "src/DbspNet.Core/Collections/RowCells.cs"
+find    = 'for (var i = 0; i < cells.Length; i++)'
+replace = 'for (var i = 0; i < 1; i++)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.RowCellsTests"
+expect  = "killed"
+
+# The loop ends only when no definition changed and no operator has work scheduled.
+[[mutant]]
+id      = "nested-loop-ignores-scheduled-work"
+file    = "src/DbspNet.Core/Operators/Nested/NestedCircuitOperator.cs"
+find    = "next = changed ? iteration + 1 : NextScheduled();"
+replace = "next = changed ? iteration + 1 : int.MaxValue;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedOperatorDefinitionTests|FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
 expect  = "killed"
 
 [[mutant]]
-id      = "fixpoint-restore-drops-result"
-file    = "src/DbspNet.Core/Operators/Nested/SemiNaiveFixpointOperator.cs"
-find    = "_r = await _resultCodec!.LoadAsync(reader, ResultFileName, cancellationToken).ConfigureAwait(false);"
-replace = "_ = await _resultCodec!.LoadAsync(reader, ResultFileName, cancellationToken).ConfigureAwait(false);"
-tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.RecursiveCteSnapshotTests"
+id      = "nested-loop-ignores-rounds"
+file    = "src/DbspNet.Core/Operators/Nested/NestedCircuitOperator.cs"
+find    = "while (next < _rounds && next != int.MaxValue)"
+replace = "while (next != int.MaxValue)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
+expect  = "killed"
+
+# Each outer step starts the variables from the empty set (matters when rounds end a loop whose
+# definitions still change).
+[[mutant]]
+id      = "nested-variable-not-reset"
+file    = "src/DbspNet.Core/Operators/Nested/NestedStream.cs"
+find    = "void INestedFeedback.Reset() => _captured = ZSet<T, Z64>.Empty;"
+replace = "void INestedFeedback.Reset() { }"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
+expect  = "killed"
+
+# An import's change enters at iteration 0 only (δ₀).
+[[mutant]]
+id      = "nested-import-every-iteration"
+file    = "src/DbspNet.Core/Operators/Nested/NestedStream.cs"
+find    = "inner.Current = iteration == 0 ? outer.Current : ZSet<T, Z64>.Empty;"
+replace = "inner.Current = outer.Current;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitTests"
+expect  = "killed"
+
+# Snapshots of the nested circuit (NestedCircuitSnapshotTests): the traces are saved with their
+# iterations and restored as updates of earlier steps, and the fingerprint names the body.
+
+# A restored entry is an update of an earlier step: read as one of the current step, the four
+# corners of distinct and the pairs of join count it in the wrong dimension.
+[[mutant]]
+id      = "nested-snapshot-restores-as-current"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'Add(new(value, iteration, current: false, weight));'
+replace = 'Add(new(value, iteration, current: true, weight));'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitSnapshotTests"
+expect  = "killed"
+
+# Every saved entry keeps the iteration of its update.
+[[mutant]]
+id      = "nested-snapshot-drops-iteration"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = "entries.Add(new(key, e.Value, e.Iteration, e.Weight));"
+replace = "entries.Add(new(key, e.Value, 0, e.Weight));"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitSnapshotTests"
+expect  = "killed"
+
+# The aggregate retracts what it emitted: without its output trace a restored aggregate retracts
+# nothing and its old rows stay.
+[[mutant]]
+id      = "nested-snapshot-aggregate-output-lost"
+file    = "src/DbspNet.Core/Operators/Nested/NestedAggregateOp.cs"
+find    = 'await _outputTrace.LoadAsync(outputStorage.Codec!, reader, prefix + "output.arrows", cancellationToken).ConfigureAwait(false);'
+replace = 'await Task.CompletedTask.ConfigureAwait(false);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitSnapshotTests"
+expect  = "killed"
+
+# Over SQL rows the iteration is a column of its own, read back on load.
+[[mutant]]
+id      = "nested-snapshot-sql-iteration-lost"
+file    = "src/DbspNet.Sql/Compiler/NestedSqlCodecs.cs"
+find    = "return (new StructuralRow(values), Iteration(stored));"
+replace = "return (new StructuralRow(values), 0);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitSnapshotTests"
+expect  = "killed"
+
+# A loop's traces in blocks once they are large (TimedTraceTests, LoopInBlocksTests).
+
+# A trace moves at the end of the step that brings it over the limit.
+[[mutant]]
+id      = "loop-trace-never-in-blocks"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'if (blocks is not null && _count > _limit)'
+replace = 'if (blocks is not null && _count > _limit && _limit < 0)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LoopInBlocksTests"
+expect  = "killed"
+
+# A key the step asks for is read: what earlier steps left of it is in the blocks.
+[[mutant]]
+id      = "loop-trace-blocks-unread"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'if (_asked.Add(key))'
+replace = 'if (_asked.Add(key) && !ordered)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# Only the step's own updates are written: the others are in the blocks already.
+[[mutant]]
+id      = "loop-trace-writes-earlier-updates-again"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'while (first > 0 && entries[first - 1].Current)'
+replace = 'while (first > 0)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# What two runs hold of one value and iteration is one update.
+[[mutant]]
+id      = "loop-trace-earlier-updates-not-added-up"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = '            Consolidate(earlier, ordered);'
+replace = ''
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# The runs hold a key's values in no order of their iterations, and a reader walks them by iteration.
+[[mutant]]
+id      = "loop-trace-earlier-updates-unsorted"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'if (second == all.Length)'
+replace = 'if (second <= all.Length)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# The estimate counts what is in blocks.
+[[mutant]]
+id      = "loop-trace-forgets-its-blocks-in-memory"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'MemoryEstimate.Managed(_count) + (_inBlocks ? blocks!.Memory : default)'
+replace = 'MemoryEstimate.Managed(_count)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# A trace given its entries back holds nothing else.
+[[mutant]]
+id      = "loop-trace-restored-beside-its-blocks"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = '''        blocks?.Clear();
+        _inBlocks = false;'''
+replace = '        _inBlocks = false;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# A large trace stays in the blocks of its file.
+[[mutant]]
+id      = "loop-trace-loaded-into-its-dictionary"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'if (blocks.Entries <= _limit)'
+replace = 'if (blocks.Entries <= _limit || _limit >= 0)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LoopInBlocksTests"
+expect  = "killed"
+
+# Saved as they are, blocks that an earlier checkpoint has are not written again.
+[[mutant]]
+id      = "loop-trace-saved-by-entries"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = '_inBlocks && (codec as INestedBlockCodec)?.Blocks is { } blockCodec'
+replace = '_inBlocks && _limit < 0 && (codec as INestedBlockCodec)?.Blocks is { } blockCodec'
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LoopInBlocksTests"
+expect  = "killed"
+
+# Iterations past the boxed ones are kept.
+[[mutant]]
+id      = "loop-blocks-large-iteration-cut"
+file    = "src/DbspNet.Core/Operators/Nested/TimedBlocks.cs"
+find    = 'entry.Iteration < Iterations.Length ? Iterations[entry.Iteration] : entry.Iteration;'
+replace = 'Iterations[Math.Min(entry.Iteration, Iterations.Length - 1)];'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# A large write goes another way, with the weights.
+[[mutant]]
+id      = "loop-blocks-large-write-without-weights"
+file    = "src/DbspNet.Core/Operators/Nested/TimedBlocks.cs"
+find    = 'i => entries[i].Weight.Value);'
+replace = 'i => 1L);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# Under a key that is its own value nothing but the iteration is stored.
+[[mutant]]
+id      = "loop-blocks-key-is-not-its-value"
+file    = "src/DbspNet.Core/Operators/Nested/TimedBlocks.cs"
+find    = '=> key;'
+replace = '=> new([]);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# A key that only gets updates is not read: a large key's whole history at every step is what a changed row would cost.
+[[mutant]]
+id      = "loop-trace-read-for-an-update"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = '''_byKey, key, out _);
+        var entries = history.Entries;'''
+replace = '''_byKey, key, out _);
+        history = ref (_inBlocks ? ref Asked(key) : ref history);
+        var entries = history.Entries;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# What was asked for in one step is read again in the next.
+[[mutant]]
+id      = "loop-trace-asked-for-ever"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = '            _asked.Clear();'
+replace = '            _ = _asked;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# A key's long history goes with the step: the list it was read into is not used again.
+[[mutant]]
+id      = "loop-trace-keeps-the-list-it-read"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'var whole = earlier.Count > Kept;'
+replace = 'var whole = false;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# Sums are exact, those of a short history
+[[mutant]]
+id      = "nested-short-fold-sum-wraps"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'ExactWeights.Narrow(totals[i])'
+replace = 'new Z64(unchecked((long)totals[i]))'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# and of a long one.
+[[mutant]]
+id      = "nested-fold-sum-wraps"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'earlier[from] = earlier[from] with { Weight = ExactWeights.Narrow(total) };'
+replace = 'earlier[from] = earlier[from] with { Weight = new Z64(unchecked((long)total)) };'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "nested-merge-new-sum-wraps"
+file    = "src/DbspNet.Core/Operators/Nested/TimedTrace.cs"
+find    = 'step[places[k]] = e with { Weight = ExactWeights.Narrow(total) };'
+replace = 'step[places[k]] = e with { Weight = new Z64(unchecked((long)total)) };'
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.TimedTraceTests"
+expect  = "killed"
+
+# Blocks that are loaded hold nothing else.
+[[mutant]]
+id      = "loop-blocks-loaded-beside-others"
+file    = "src/DbspNet.Core/Operators/Nested/TimedBlocks.cs"
+find    = '''        _trace.Clear();
+        return codec'''
+replace = '        return codec'
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LoopInBlocksTests"
+expect  = "killed"
+
+# A circuit that asks for spines gets no blocks in its loops.
+[[mutant]]
+id      = "loop-blocks-beside-spines"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = 'ofItsKind && ctx.Options.TraceFamily != TraceFamily.Spine;'
+replace = 'ofItsKind;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LoopInBlocksTests"
+expect  = "killed"
+
+# Nor one whose traces have their blocks switched off.
+[[mutant]]
+id      = "loop-blocks-switched-off-ignored"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = 'ofItsKind && ctx.Options.TraceFamily != TraceFamily.Spine;'
+replace = '(ofItsKind || !ofItsKind) && ctx.Options.TraceFamily != TraceFamily.Spine;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LoopInBlocksTests"
+expect  = "killed"
+
+# The traces of a bounded loop hold the iterations of its rounds: other rounds are another body.
+[[mutant]]
+id      = "nested-snapshot-fingerprint-without-rounds"
+file    = "src/DbspNet.Core/Operators/Nested/NestedCircuitOperator.cs"
+find    = "sb.Append(_roundsOption?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? \"fixpoint\").Append(')');"
+replace = "sb.Append(')');"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitSnapshotTests"
+expect  = "killed"
+
+# The fingerprint names each inner operator's kind, not only how many there are.
+[[mutant]]
+id      = "nested-snapshot-fingerprint-without-kinds"
+file    = "src/DbspNet.Core/Operators/Nested/NestedCircuitOperator.cs"
+find    = "sb.Append(\";o\").Append(i).Append(':').Append(StableTypeName.Of(_operators[i].GetType()))"
+replace = "sb.Append(\";o\").Append(i).Append(':')"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitSnapshotTests"
+expect  = "killed"
+
+# A trace without a codec fails the snapshot rather than leave the state out.
+[[mutant]]
+id      = "nested-snapshot-missing-codec-unchecked"
+file    = "src/DbspNet.Core/Operators/Nested/NestedCircuitOperator.cs"
+find    = "if (_operators[i].MissingCodec is { } missing)"
+replace = "if (_operators[i].MissingCodec is { } missing && i < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.NestedCircuitSnapshotTests"
+expect  = "killed"
+
+# A STRUCT value orders field by field, a NULL field last (DuckDB)...
+[[mutant]]
+id      = "struct-order-null-field-first"
+file    = "src/DbspNet.Core/Collections/SqlValueOrder.cs"
+find    = "return x is null ? 1 : -1;"
+replace = "return x is null ? -1 : 1;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.StructTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.StructsDuckDbTests"
+expect  = "killed"
+
+# ...and the spine's storage order recurses into it.
+[[mutant]]
+id      = "struct-storage-order-missing"
+file    = "src/DbspNet.Core/Collections/StructuralRowComparer.cs"
+find    = "            return Instance.Compare(ra, rb);"
+replace = "            return ((IComparable)a).CompareTo(b);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.StructTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.StructsDuckDbTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# HUGEINT (docs/design-hugeint.md): an Int128 cell's row hash is its content's, by both halves.
+
+# Int128.GetHashCode is seeded per process: a HUGEINT cell is named in the boxed hash...
+[[mutant]]
+id      = "hugeint-row-hash-opaque"
+file    = "src/DbspNet.Core/Collections/StructuralRowHash.cs"
+find    = "        Int128 h => Cell(h),"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"
+
+# ...and seeded by both halves, the high one multiplied (a value and its complement apart).
+[[mutant]]
+id      = "hugeint-row-hash-xor-halves"
+file    = "src/DbspNet.Core/Collections/StructuralRowHash.cs"
+find    = "(ulong)value ^ (((ulong)(value >> 64) - (ulong)((long)value >> 63)) * Prime);"
+replace = "(ulong)value ^ (ulong)(value >> 64);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"
+
+# ...the high half less the low half's sign extension, so a value that fits a long seeds as the long does.
+[[mutant]]
+id      = "hugeint-row-hash-no-sign-extension"
+file    = "src/DbspNet.Core/Collections/StructuralRowHash.cs"
+find    = "(ulong)value ^ (((ulong)(value >> 64) - (ulong)((long)value >> 63)) * Prime);"
+replace = "(ulong)value ^ ((ulong)(value >> 64) * Prime);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HugeintTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Checkpoints of nested circuits and trampolines name types without their assembly's version
+
+[[mutant]]
+id      = "nested-checkpoint-names-the-build"
+file    = "src/DbspNet.Core/Operators/Nested/NestedCircuitOperator.cs"
+find    = 'StableTypeName.Of(_operators[i].GetType())'
+replace = '_operators[i].GetType().FullName'
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.StateVersioningTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "trampoline-checkpoint-names-the-build"
+file    = "src/DbspNet.Core/Operators/Trampoline/TrampolineOp.cs"
+find    = 'StableTypeName.Of(type)'
+replace = 'type.FullName'
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.StateVersioningTests"
+expect  = "killed"
+
+# The copies of a broadcast join's right side are then never collected.
+[[mutant]]
+id      = "lateness-frontier-never-agreed"
+file    = "src/DbspNet.Core/Operators/Stateful/LatenessOperator.cs"
+find    = '''
+        _frontier.Agree();
+    }
+'''
+replace = '''
+    }
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "managed-zset-chain-names-swept-runs"
+file    = "src/DbspNet.Persistence/Runs/RunCheckpoint.cs"
+find    = "session.Holds(prev) && prev.CanExtend(ctx.FileSystem, pending.Count, partitionOrder)"
+replace = "prev.CanExtend(ctx.FileSystem, pending.Count, partitionOrder)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LayoutSwitchTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "managed-indexed-chain-names-swept-runs"
+file    = "src/DbspNet.Persistence/Runs/RunCheckpoint.cs"
+find    = "session.Holds(prev) && prev.CanExtend(ctx.FileSystem, Entries(pending))"
+replace = "prev.CanExtend(ctx.FileSystem, Entries(pending))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LayoutSwitchTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "run-names-come-again"
+file    = "src/DbspNet.Persistence/Snapshot.cs"
+find    = "return (tick, SnapshotNames.Take(fs, tick, generation));"
+replace = "return (tick, generation);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LayoutSwitchTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "blocked-trace-names-swept-runs"
+file    = "src/DbspNet.Persistence/Blocks/BlockedTraceCheckpoint.cs"
+find    = " && session.Holds(p.Path)"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LayoutSwitchTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "block-set-names-swept-manifest"
+file    = "src/DbspNet.Persistence/Blocks/BlockedTraceCheckpoint.cs"
+find    = " && session.Holds(last.Item2)"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LayoutSwitchTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "window-queue-never-written-alone"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/OrderedPartitionStore.cs"
+find    = "_pending.Count - _small.Count > Math.Max(QueuedAlone, 2L * _small.Count)"
+replace = "_pending.Count < 0"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.OrderedPartitionStoreTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "window-queue-written-whatever-the-cache"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/OrderedPartitionStore.cs"
+find    = "Math.Max(QueuedAlone, 2L * _small.Count)"
+replace = "QueuedAlone - (2L * _small.Count)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.OrderedPartitionStoreTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "window-queue-written-still-counted"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/OrderedPartitionStore.cs"
+find    = "Interlocked.Add(ref _cacheBytes, -bytes);"
+replace = "Interlocked.Add(ref _cacheBytes, -bytes * 0);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.OrderedPartitionStoreTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "window-queue-written-with-cached-partitions"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/OrderedPartitionStore.cs"
+find    = "            if (_small.ContainsKey(key))"
+replace = "            if (_pending.Count < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.OrderedPartitionStoreTests"
+expect  = "killed"
+
+# The first step after a restore then drops nothing, and copies that differed still do after it.
+[[mutant]]
+id      = "lateness-frontier-restored-not-agreed"
+file    = "src/DbspNet.Core/Operators/Stateful/LatenessOperator.cs"
+find    = '''            _frontier.Agree();
+'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests"
+expect  = "killed"
+
+# The frontier is agreed, but the join drops nothing below it.
+[[mutant]]
+id      = "blocked-join-collects-nothing"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedJoinOp.cs"
+find    = "if (frontier == long.MinValue || frontier <= _lastGcFrontier)"
+replace = "if (frontier <= _lastGcFrontier || frontier != long.MinValue)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests.A_join_on_a_lateness_key"
 expect  = "killed"

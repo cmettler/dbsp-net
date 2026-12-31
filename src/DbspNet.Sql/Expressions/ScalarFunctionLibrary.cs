@@ -43,9 +43,9 @@ internal sealed class LengthFunction : IScalarFunction
     public ResolvedFunctionCall Resolve(IReadOnlyList<ResolvedExpression> args) =>
         BuiltinScalarFunctions.ResolveLength(args);
     public Expression BuildStructural(ResolvedFunctionCall fn, Func<ResolvedExpression, Expression> buildArg) =>
-        BuiltinScalarFunctions.BuildLength(BuiltinScalarFunctions.CompileArgs(fn, buildArg)[0]);
+        BuiltinScalarFunctions.BuildLength(BuiltinScalarFunctions.CompileArgs(fn, buildArg)[0], fn.Type);
     public Expression? BuildTyped(ResolvedFunctionCall fn, IReadOnlyList<ResolvedExpression> a, Expression[] t) =>
-        TypedBuiltinScalarFunctions.BuildLength(t[0]);
+        TypedBuiltinScalarFunctions.BuildLength(t[0], fn.Type);
 }
 
 internal sealed class ConcatFunction : IScalarFunction
@@ -90,8 +90,12 @@ internal sealed class Md5Function : IScalarFunction
 internal sealed class ConcatStrictFunction : IScalarFunction
 {
     public string Name => "||";
+
+    // On lists, `||` concatenates them (NULL if either is, unlike list_concat).
     public ResolvedFunctionCall Resolve(IReadOnlyList<ResolvedExpression> args) =>
-        BuiltinScalarFunctions.ResolveConcatStrict(args);
+        args.Any(a => a.Type is DbspNet.Sql.TypeSystem.SqlListType)
+            ? ListFunctions.Concat("$list_concat_strict", args)
+            : BuiltinScalarFunctions.ResolveConcatStrict(args);
     public Expression BuildStructural(ResolvedFunctionCall fn, Func<ResolvedExpression, Expression> buildArg) =>
         BuiltinScalarFunctions.BuildConcatStrict(BuiltinScalarFunctions.CompileArgs(fn, buildArg));
     public Expression? BuildTyped(ResolvedFunctionCall fn, IReadOnlyList<ResolvedExpression> a, Expression[] t) =>
@@ -115,9 +119,9 @@ internal sealed class FloorCeilFunction(string name, bool floor) : IScalarFuncti
     public ResolvedFunctionCall Resolve(IReadOnlyList<ResolvedExpression> args) =>
         BuiltinScalarFunctions.ResolveFloorCeil(name, args);
     public Expression BuildStructural(ResolvedFunctionCall fn, Func<ResolvedExpression, Expression> buildArg) =>
-        BuiltinScalarFunctions.BuildFloorCeil(BuiltinScalarFunctions.CompileArgs(fn, buildArg)[0], fn.Arguments[0].Type, floor);
+        BuiltinScalarFunctions.BuildFloorCeil(BuiltinScalarFunctions.CompileArgs(fn, buildArg)[0], fn.Arguments[0].Type, fn.Type, floor);
     public Expression? BuildTyped(ResolvedFunctionCall fn, IReadOnlyList<ResolvedExpression> a, Expression[] t) =>
-        TypedBuiltinScalarFunctions.BuildFloorCeil(t[0], a[0].Type, floor);
+        TypedBuiltinScalarFunctions.BuildFloorCeil(t[0], a[0].Type, fn.Type, floor);
 }
 
 internal sealed class RoundFunction : IScalarFunction
@@ -126,9 +130,9 @@ internal sealed class RoundFunction : IScalarFunction
     public ResolvedFunctionCall Resolve(IReadOnlyList<ResolvedExpression> args) =>
         BuiltinScalarFunctions.ResolveRound("round", args);
     public Expression BuildStructural(ResolvedFunctionCall fn, Func<ResolvedExpression, Expression> buildArg) =>
-        BuiltinScalarFunctions.BuildRound(BuiltinScalarFunctions.CompileArgs(fn, buildArg), fn.Arguments);
+        BuiltinScalarFunctions.BuildRound(BuiltinScalarFunctions.CompileArgs(fn, buildArg), fn);
     public Expression? BuildTyped(ResolvedFunctionCall fn, IReadOnlyList<ResolvedExpression> a, Expression[] t) =>
-        TypedBuiltinScalarFunctions.BuildRound(t, a);
+        TypedBuiltinScalarFunctions.BuildRound(t, fn);
 }
 
 internal sealed class PowerFunction : IScalarFunction
@@ -246,7 +250,7 @@ internal sealed class PositionFunction(string name, bool swapped) : IScalarFunct
     public ResolvedFunctionCall Resolve(IReadOnlyList<ResolvedExpression> args) =>
         BuiltinScalarFunctions.ResolvePosition(name, args);
     public Expression BuildStructural(ResolvedFunctionCall fn, Func<ResolvedExpression, Expression> buildArg) =>
-        BuiltinScalarFunctions.BuildPosition(BuiltinScalarFunctions.CompileArgs(fn, buildArg), swapped);
+        BuiltinScalarFunctions.BuildPosition(BuiltinScalarFunctions.CompileArgs(fn, buildArg), swapped, fn.Type);
     public Expression? BuildTyped(ResolvedFunctionCall fn, IReadOnlyList<ResolvedExpression> a, Expression[] t) => null;
 }
 
@@ -324,9 +328,9 @@ internal sealed class SignFunction : IScalarFunction
     public ResolvedFunctionCall Resolve(IReadOnlyList<ResolvedExpression> args) =>
         BuiltinScalarFunctions.ResolveSign(args);
     public Expression BuildStructural(ResolvedFunctionCall fn, Func<ResolvedExpression, Expression> buildArg) =>
-        BuiltinScalarFunctions.BuildSign(BuiltinScalarFunctions.CompileArgs(fn, buildArg)[0], fn.Arguments[0].Type);
+        BuiltinScalarFunctions.BuildSign(BuiltinScalarFunctions.CompileArgs(fn, buildArg)[0], fn.Arguments[0].Type, fn.Type);
     public Expression? BuildTyped(ResolvedFunctionCall fn, IReadOnlyList<ResolvedExpression> a, Expression[] t) =>
-        TypedBuiltinScalarFunctions.BuildSign(t[0], a[0].Type);
+        TypedBuiltinScalarFunctions.BuildSign(t[0], a[0].Type, fn.Type);
 }
 
 internal sealed class LnExpFunction(string name, bool isExp) : IScalarFunction

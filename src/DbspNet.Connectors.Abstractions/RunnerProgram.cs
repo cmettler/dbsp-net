@@ -84,7 +84,7 @@ internal abstract class RunnerProgram
 
     /// <summary>An out-of-memory while writing <paramref name="view"/>'s output: the budget error, which poisons
     /// nothing (docs/design-memory-limits.md §6.3); null if even that could not be allocated.</summary>
-    public abstract DbspMemoryBudgetException? OutputBudgetExceeded(OutOfMemoryException oom, string view, long viewBytes);
+    public abstract DbspMemoryBudgetException? OutputBudgetExceeded(OutOfMemoryException oom, string view, long viewBytes, (int Batch, int Rows, long Bytes) writingBatch);
 
     /// <summary>The circuit's fault, once it has poisoned itself; otherwise null.</summary>
     public abstract Exception? CircuitFault { get; }
@@ -114,8 +114,9 @@ internal abstract class RunnerProgram
 
         public override IReadOnlyList<OperatorMemory> CollectMemory() => program.Circuit.CollectMemory();
 
-        public override DbspMemoryBudgetException? OutputBudgetExceeded(OutOfMemoryException oom, string view, long viewBytes) =>
-            program.Circuit.OutputBudgetExceeded(oom, view, viewBytes);
+        public override DbspMemoryBudgetException? OutputBudgetExceeded(
+            OutOfMemoryException oom, string view, long viewBytes, (int Batch, int Rows, long Bytes) writingBatch) =>
+            program.Circuit.OutputBudgetExceeded(oom, view, viewBytes, writingBatch);
 
         public override Exception? CircuitFault => program.Circuit.Fault;
 
@@ -181,8 +182,9 @@ internal abstract class RunnerProgram
 
         public override IReadOnlyList<OperatorMemory> CollectMemory() => program.Circuit.CollectMemory();
 
-        public override DbspMemoryBudgetException? OutputBudgetExceeded(OutOfMemoryException oom, string view, long viewBytes) =>
-            program.Circuit.OutputBudgetExceeded(oom, view, viewBytes);
+        public override DbspMemoryBudgetException? OutputBudgetExceeded(
+            OutOfMemoryException oom, string view, long viewBytes, (int Batch, int Rows, long Bytes) writingBatch) =>
+            program.Circuit.OutputBudgetExceeded(oom, view, viewBytes, writingBatch);
 
         public override Exception? CircuitFault => program.Circuit.Fault;
 
@@ -297,6 +299,10 @@ internal abstract class RunnerProgram
 
         internal override IReadOnlyList<DbspNet.Core.Operators.Stateful.Blocks.BlockedIndexedTrace>? ViewTraces => output.ShardTraces;
 
+        internal override IReadOnlyList<IEnumerable<KeyValuePair<StructuralRow, Z64>>> EnumerateShards() => output.ShardViews;
+
+        internal override IReadOnlyList<IEnumerable<KeyValuePair<StructuralRow, Z64>>>? EnumerateShardsInHashOrder() => output.ShardViewsInHashOrder;
+
         internal override long ViewBytes => output.TotalBytes;
     }
 }
@@ -334,6 +340,16 @@ internal abstract class RunnerOutput
     /// <summary>Every row of the view, for a full write — streamed without reading a lazily
     /// restored view into memory where the program can (docs/design-durable-state.md §1f, increment 6).</summary>
     public virtual IEnumerable<KeyValuePair<StructuralRow, Z64>> EnumerateView() => CurrentView;
+
+    /// <summary>Every row of the view as one enumeration per worker, not summed across them (a full write by rows,
+    /// issue #71): a row may come from several, with counts that sum.</summary>
+    internal virtual IReadOnlyList<IEnumerable<KeyValuePair<StructuralRow, Z64>>> EnumerateShards() => [EnumerateView()];
+
+    /// <summary>As <see cref="EnumerateShards"/>, but each worker's rows in ascending hash order, each row once, so a
+    /// full write by rows sums equal rows across the workers (issue #150). Null when some worker cannot be read so
+    /// (a view not held as blocks, or one a GC floor or a long overflow keeps from streaming), and for one worker,
+    /// which needs no sum.</summary>
+    internal virtual IReadOnlyList<IEnumerable<KeyValuePair<StructuralRow, Z64>>>? EnumerateShardsInHashOrder() => null;
 
     /// <summary>Each worker's view held as blocks, when every one is (docs/design-bounded-memory.md
     /// §3h): a full write builds its Arrow from them. Null otherwise.</summary>

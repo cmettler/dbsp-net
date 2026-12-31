@@ -1,5 +1,6 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
+using DbspNet.Core.Circuit.Operators;
 using DbspNet.Core.Collections;
 using DbspNet.Core.Operators.Stateful;
 using DbspNet.Core.Operators.Stateful.Blocks;
@@ -12,13 +13,15 @@ namespace DbspNet.Core.Circuit;
 /// <see cref="Step"/>, read results via <see cref="OutputHandle{T}"/>s.
 /// </summary>
 /// <remarks>
-/// v1 supports only the <em>root</em> (non-nested, non-feedback) circuit.
-/// Nested/child circuits for recursive queries are deferred — see
-/// <c>docs/skipped.md</c>.
+/// The circuit is the <em>root</em> (non-nested, non-feedback) circuit. A nested
+/// circuit for recursion runs as one operator of it, its loop on an inner clock
+/// within each step (<c>Operators/Nested</c>, docs/design-nested-circuit.md).
 ///
 /// A circuit is single-threaded per <see cref="Step"/>. External threads may
 /// <see cref="InputHandle{T}.Push"/> at any time; pushes are serialized with
-/// step execution by a single lock at the root (<see cref="SyncRoot"/>).
+/// step execution by a single lock at the root (<see cref="SyncRoot"/>). A step
+/// that one thread runs for all replicas of a <see cref="ParallelCircuit"/> holds
+/// it only while it takes the inputs: a row pushed later is the next step's.
 /// </remarks>
 public sealed class RootCircuit
 {
@@ -32,6 +35,22 @@ public sealed class RootCircuit
     /// operator to its view. <see langword="null"/> = unlabeled.
     /// </summary>
     internal string? CurrentBuildLabel { get; set; }
+
+    /// <summary>
+    /// Identifies the whole plan the circuit was compiled from, constants included
+    /// (<c>DbspNet.Sql.Plan.PlanFingerprint</c>). A snapshot records it and a restore refuses one whose
+    /// value differs: the operator types alone cannot tell two queries apart. The SQL compilers set
+    /// it, to the same value whatever the worker count; a circuit built by hand has none (recorded and
+    /// compared as absent).
+    /// </summary>
+    internal string? PlanFingerprint { get; set; }
+
+    /// <summary>
+    /// The release stamps of other builds whose state this circuit's was restored from under the
+    /// development override (<c>DBSPNET_ACCEPT_STAMP</c>), oldest first. Its own snapshots carry them
+    /// on, so the origin of the state is not lost at the next checkpoint.
+    /// </summary>
+    internal IReadOnlyList<string> AcceptedStamps { get; set; } = [];
 
     // Per-operator compile tags (docs/research-shared-arrangements-delta-joins.md §5 Phase 0): null
     // until a compiler first sets CurrentBuildTag, so an untagged build allocates nothing.
@@ -220,14 +239,15 @@ public sealed class RootCircuit
     /// Operators registered with this circuit, in topological-/registration-
     /// order. Exposed for the persistence layer to enumerate snapshottable
     /// operators; operator positions in this list serve as stable ids
-    /// (paired with a plan fingerprint that catches structural drift).
+    /// (paired with an operator fingerprint that catches structural drift).
     /// </summary>
     internal IReadOnlyList<IOperator> Operators => _operators;
 
     /// <summary>
     /// Wall-clock duration of the most recent <see cref="Step"/> (the operator
     /// firing loop only, not input commit), for per-tick throughput tracking.
-    /// <see cref="TimeSpan.Zero"/> before the first step.
+    /// <see cref="TimeSpan.Zero"/> before the first step. Not of a step that one thread runs for all replicas of a
+    /// <see cref="ParallelCircuit"/>.
     /// </summary>
     public TimeSpan LastStepDuration =>
         new(Interlocked.Read(ref _lastStepTicks) * TimeSpan.TicksPerSecond / System.Diagnostics.Stopwatch.Frequency);
@@ -277,6 +297,28 @@ public sealed class RootCircuit
     /// </summary>
     public static RootCircuit Build(Action<CircuitBuilder> configure) => Build(configure, parallel: null);
 
+    // The circuit whose operator owns and steps this one (BuildInner); null for a circuit of its own.
+    private RootCircuit? _owner;
+
+    /// <summary>Whether an operator of another circuit owns and steps it.</summary>
+    internal bool IsInner => _owner is not null;
+
+    /// <summary>
+    /// Build a circuit that an operator of this one owns and steps, any number of times within a step of its
+    /// own (a trampoline, docs/design-trampoline.md). It is one of the owner's workers' circuits: its
+    /// exchanges share <paramref name="parallel"/>'s coordinators, it shares the owner's pressure relief,
+    /// and a failure in it is the owner's to report.
+    /// </summary>
+    internal RootCircuit BuildInner(Action<CircuitBuilder> configure, ParallelBuildContext? parallel)
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        var circuit = new RootCircuit { _owner = this, _relief = _relief, IsReplica = true };
+        circuit.Progress = new WorkerProgress(circuit, parallel?.Identity ?? default);
+        circuit._self = [circuit];
+        configure(new CircuitBuilder(circuit, parallel));
+        return circuit;
+    }
+
     /// <summary>
     /// Build a circuit replica for a <see cref="ParallelCircuit"/>, threading the
     /// per-replica <paramref name="parallel"/> context so the builder can wire
@@ -288,7 +330,7 @@ public sealed class RootCircuit
     {
         ArgumentNullException.ThrowIfNull(configure);
         var circuit = new RootCircuit();
-        circuit.Progress = new WorkerProgress(circuit, parallel?.WorkerId ?? 0);
+        circuit.Progress = new WorkerProgress(circuit, parallel?.Identity ?? default);
         circuit.IsReplica = parallel is not null;
         circuit._self = [circuit];
         configure(new CircuitBuilder(circuit, parallel));
@@ -371,7 +413,7 @@ public sealed class RootCircuit
 
     /// <summary>Record where this circuit's step is, as its own thread last wrote it, for a fault's report:
     /// before anything resets the position.</summary>
-    internal void CaptureFaultSite(Exception fault)
+    internal void CaptureFaultSite(Exception? fault)
     {
         var op = Progress.OperatorIndex;
         FaultSite.Capture(op, op >= 0 ? TickCount + 1 : TickCount, fault);
@@ -395,8 +437,9 @@ public sealed class RootCircuit
     /// budget error naming the view, its estimate and the largest operators, without poisoning this circuit or
     /// dropping its stream values. Null when even the exception could not be allocated.
     /// </summary>
-    internal DbspMemoryBudgetException? OutputBudgetExceeded(OutOfMemoryException oom, string view, long viewBytes) =>
-        MemoryBudget.OutputExceeded(oom, view, viewBytes, _self, _budgetReport);
+    internal DbspMemoryBudgetException? OutputBudgetExceeded(
+        OutOfMemoryException oom, string view, long viewBytes, (int Batch, int Rows, long Bytes) writingBatch = default) =>
+        MemoryBudget.OutputExceeded(oom, view, viewBytes, writingBatch, _self, _budgetReport);
 
     /// <summary>Poison this circuit with <paramref name="fault"/> (the first fault wins).</summary>
     internal void Poison(Exception fault) => Interlocked.CompareExchange(ref _fault, fault, null);
@@ -504,13 +547,22 @@ public sealed class RootCircuit
 
     // High pressure's push (docs/design-bounded-memory.md §5.28): the traces this circuit's operators
     // left managed levels in, frozen at an operator boundary once per pressure epoch.
-    private readonly PressureRelief _relief = new();
+    // An inner circuit shares its owner's, so a worker waiting in either relieves both.
+    private PressureRelief _relief = new();
 
     /// <summary>This circuit's pressure relief (tests).</summary>
     internal PressureRelief Relief => _relief;
 
     private void StepOperators()
     {
+        if (_owner is not null)
+        {
+            // Within a step of the owner, on its thread: its relief is current, and its operator keeps
+            // what the diagnostics count.
+            StepOperatorsCore();
+            return;
+        }
+
         var outerRelief = PressureRelief.Current;
         PressureRelief.Current = _relief;
         try
@@ -545,11 +597,12 @@ public sealed class RootCircuit
 
         var release = StreamRelease.Enabled;
         var plan = release ? _release : null;
-        var first = release && plan is null && !_learning
+        var first = IsFirstTick
             ? new StreamRelease.FirstTick(StreamRelease.ScanReaders(_operators), _operators.Count)
             : null;
         first?.QueueInputs();
         var outerFirst = StreamRelease.CurrentFirstTick;
+        var outerOp = StreamRelease.CurrentOp;
         if (release)
         {
             StreamRelease.CurrentFirstTick = first;
@@ -565,7 +618,7 @@ public sealed class RootCircuit
                     StreamRelease.CurrentOp = i;
                 }
 
-                if (StepSpillProfile.Enabled)
+                if (StepSpillProfile.Enabled && _owner is null)
                 {
                     StepSpillProfile.CurrentOp = i;
                 }
@@ -601,7 +654,7 @@ public sealed class RootCircuit
         {
             if (release)
             {
-                StreamRelease.CurrentOp = -1;
+                StreamRelease.CurrentOp = outerOp;
                 StreamRelease.CurrentFirstTick = outerFirst;
             }
         }
@@ -622,6 +675,283 @@ public sealed class RootCircuit
             _learning = true;
             _release = StreamRelease.Plan(_operators, first?.Readers);
         }
+    }
+
+    // Whether the next tick is the one that says who writes each stream.
+    private bool IsFirstTick => StreamRelease.Enabled && _release is null && !_learning;
+
+    // ---- Replicas stepped by one thread (docs/design-trampoline.md, Small ticks on one thread) ----
+
+    // How far a tick has come that one thread began for all replicas: this one is at operator _at.
+    private int _at;
+    private Meeting _meeting;
+
+    // The operators at which the replicas meet.
+    private int[]? _meetings;
+
+    private enum Meeting
+    {
+        /// <summary>Not in one: the operator is still to be stepped.</summary>
+        None,
+
+        /// <summary>This replica has sent, others may not have.</summary>
+        Sent,
+
+        /// <summary>All have sent.</summary>
+        Met,
+    }
+
+    /// <summary>How often the replicas meet in a tick.</summary>
+    internal int Meetings => _operators.Count(o => o is IMeetingOperator { Exchanges: > 0 });
+
+    /// <summary>About how many rows the next tick begins with: those of every value pushed. Counted by the inputs, under
+    /// <see cref="SyncRoot"/>.</summary>
+    internal long PendingRows { get => Interlocked.Read(ref _pendingRows); set => Interlocked.Exchange(ref _pendingRows, value); }
+
+    private long _pendingRows;
+
+    /// <summary>
+    /// Whether <see cref="StepTogether"/> can step this circuit's replicas now. Not on the first tick, which learns the
+    /// release plan on each replica's own; not while its operators are timed; and not if its build has made other
+    /// <paramref name="exchanges"/> than its operators own up to, since some operator would then wait for the other
+    /// replicas in the middle of its step, and for ever.
+    /// </summary>
+    internal bool CanStepTogether(int exchanges)
+    {
+        if (_meetings is null)
+        {
+            var meetings = Enumerable.Range(0, _operators.Count).Where(i => _operators[i] is IMeetingOperator { Exchanges: > 0 }).ToArray();
+            _meetings = meetings.Sum(i => ((IMeetingOperator)_operators[i]).Exchanges) == exchanges ? meetings : [-1];
+        }
+
+        return _meetings is not [-1] && !IsFirstTick && !IsTimed;
+    }
+
+    // Whether operators are timed, its own or the one it is in.
+    private bool IsTimed => ProfileOperators || _owner is { IsTimed: true };
+
+    /// <summary>
+    /// Advance all <paramref name="replicas"/> of a circuit by one tick on this thread, one after the other from
+    /// meeting to meeting, while their own threads wait and may free memory in the others
+    /// (<see cref="PressureRelief.Borrow"/>). What a replica computes, and from what, is the same as on its own thread.
+    /// False when the <paramref name="clock"/> was up on the way: then every replica has to <see cref="GoOn"/> on its own
+    /// thread from where it is.
+    /// </summary>
+    internal static bool StepTogether(RootCircuit[] replicas, TogetherClock clock, CancellationToken abort)
+    {
+        var outerRelief = PressureRelief.Current;
+        var outerFirst = StreamRelease.CurrentFirstTick;
+        var outerOp = StreamRelease.CurrentOp;
+        StreamRelease.CurrentFirstTick = null;
+        var at = 0;
+        try
+        {
+            for (; at < replicas.Length; at++)
+            {
+                replicas[at].BeginTogether();
+            }
+
+            var meetings = replicas[0]._meetings!;
+            for (var m = 0; m <= meetings.Length; m++)
+            {
+                var until = m < meetings.Length ? meetings[m] : replicas[0]._operators.Count;
+                for (at = 0; at < replicas.Length; at++)
+                {
+                    // What one replica does up to its next meeting is one thread's in any case.
+                    if (at + m > 0 && clock.IsUp)
+                    {
+                        return false;
+                    }
+
+                    using var _ = replicas[at]._relief.Borrow(abort);
+                    replicas[at].Advance(until);
+                }
+
+                at = 0;
+                if (m < meetings.Length)
+                {
+                    // All of them are in it: a trampoline runs its ticks there.
+                    foreach (var replica in replicas)
+                    {
+                        replica.Progress.Turn(here: true);
+                    }
+
+                    if (!clock.MeetHere((IMeetingOperator)replicas[0]._operators[until]))
+                    {
+                        return false;
+                    }
+
+                    foreach (var replica in replicas)
+                    {
+                        ((IMeetingOperator)replica._operators[until]).HasMet();
+                        replica._meeting = Meeting.Met;
+                        replica.Progress.Turn(here: false);
+                    }
+                }
+            }
+
+            foreach (var replica in replicas)
+            {
+                replica.EndTogether();
+            }
+
+            return true;
+        }
+        catch (Exception e)
+        {
+            // Where each is, before that is reset: the others were stopped by this one's fault.
+            for (var w = 0; w < replicas.Length; w++)
+            {
+                replicas[w].CaptureFaultSite(w == at ? e : null);
+                replicas[w].Poison(e);
+                replicas[w].Progress.End();
+            }
+
+            throw;
+        }
+        finally
+        {
+            PressureRelief.Current = outerRelief;
+            StreamRelease.CurrentFirstTick = outerFirst;
+            StreamRelease.CurrentOp = outerOp;
+            replicas[0].ProfileSpillsOf(-1);
+            StepFaults.EndStep();
+        }
+    }
+
+    /// <summary>The rest of a tick that <see cref="StepTogether"/> has begun, on this replica's own thread.</summary>
+    internal void GoOn()
+    {
+        var outerRelief = PressureRelief.Current;
+        var outerFirst = StreamRelease.CurrentFirstTick;
+        var outerOp = StreamRelease.CurrentOp;
+        PressureRelief.Current = _relief;
+        StreamRelease.CurrentFirstTick = null;
+        try
+        {
+            if (_meeting == Meeting.Sent)
+            {
+                Before(_at);
+                ((IMeetingOperator)_operators[_at]).Meet();
+                _meeting = Meeting.Met;
+            }
+
+            ReceiveIfMet();
+            for (; _at < _operators.Count; _at++)
+            {
+                Before(_at);
+                _operators[_at].Step();
+                After(_at);
+            }
+
+            EndTogether();
+        }
+        catch (Exception e)
+        {
+            CaptureFaultSite(e);
+            Poison(e);
+            throw;
+        }
+        finally
+        {
+            PressureRelief.Current = outerRelief;
+            StreamRelease.CurrentFirstTick = outerFirst;
+            StreamRelease.CurrentOp = outerOp;
+            ProfileSpillsOf(-1);
+            StepFaults.EndStep();
+        }
+    }
+
+    private void BeginTogether()
+    {
+        ThrowIfPoisoned();
+        Progress.Begin();
+        lock (SyncRoot)
+        {
+            foreach (var input in _inputs)
+            {
+                input.Commit();
+            }
+        }
+
+        _at = 0;
+        _meeting = Meeting.None;
+        Progress.Turn(here: false);
+    }
+
+    private void EndTogether()
+    {
+        Interlocked.Increment(ref _tickCount);
+        Progress.End();
+    }
+
+    // On to the meeting at operator `until`, and into it, or to the end.
+    private void Advance(int until)
+    {
+        Progress.Turn(here: true);
+        PressureRelief.Current = _relief;
+        ReceiveIfMet();
+        for (; _at < until; _at++)
+        {
+            Before(_at);
+            _operators[_at].Step();
+            After(_at);
+        }
+
+        if (until < _operators.Count)
+        {
+            Before(until);
+            ((IMeetingOperator)_operators[until]).Send();
+            _meeting = Meeting.Sent;
+            StepFaults.InExchange();
+        }
+
+        Progress.Turn(here: false);
+    }
+
+    private void ReceiveIfMet()
+    {
+        if (_meeting != Meeting.Met)
+        {
+            return;
+        }
+
+        Before(_at);
+        ((IMeetingOperator)_operators[_at]).Receive();
+        After(_at);
+        _meeting = Meeting.None;
+        _at++;
+    }
+
+    private void Before(int op)
+    {
+        StreamRelease.CurrentOp = op;
+        ProfileSpillsOf(op);
+        Progress.Operator(op);
+        StepFaults.BeforeOperator(this, op);
+    }
+
+    // An inner circuit's operators count for the one of the owner that steps them (StepOperators).
+    private void ProfileSpillsOf(int op)
+    {
+        if (StepSpillProfile.Enabled && _owner is null)
+        {
+            StepSpillProfile.CurrentOp = op;
+        }
+    }
+
+    private void After(int op)
+    {
+        if (StreamRelease.Enabled && _release is { } plan)
+        {
+            foreach (var stream in plan[op])
+            {
+                stream.Release();
+            }
+        }
+
+        _relief.AtBoundary();
+        AfterOperatorStep?.Invoke(this, op);
     }
 
     // One operator's step, measured — one GetTimestamp each side, accumulated into _opCumTicks (and

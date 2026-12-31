@@ -23,17 +23,27 @@ public sealed class ShardedInputHandle<TKey, TWeight>
     where TKey : notnull
     where TWeight : struct, IZRing<TWeight>
 {
+    private readonly ExecutionShape _shape;
     private readonly InputHandle<ZSet<TKey, TWeight>>[] _shards;
     private readonly Func<TKey, int> _partition;
 
-    internal ShardedInputHandle(InputHandle<ZSet<TKey, TWeight>>[] shards, Func<TKey, int> partition)
+    internal ShardedInputHandle(ExecutionShape shape, InputHandle<ZSet<TKey, TWeight>>[] shards, Func<TKey, int> partition)
     {
+        _shape = shape;
         _shards = shards;
         _partition = partition;
     }
 
     /// <summary>The replica count <c>W</c> this input is split across.</summary>
-    public int Workers => _shards.Length;
+    public int Workers => _shape.Workers;
+
+    /// <summary>The workers in this process: how many threads to split a large input over.</summary>
+    internal int LocalWorkers => _shape.LocalWorkers;
+
+    /// <summary>Throw unless every worker gets its rows: here, or in another group of the cluster, which is given the same push
+    /// and queues its own share. An input that checks its rows first asks before it does: a row the check rejects
+    /// never reaches <see cref="Push"/>.</summary>
+    internal void RequireReachable() => _shape.RequireReachable("push an input");
 
     /// <summary>Drop every value queued on any replica since the last step
     /// (<see cref="InputHandle{T}.Discard"/>).</summary>
@@ -52,7 +62,8 @@ public sealed class ShardedInputHandle<TKey, TWeight>
     public void Push(ZSet<TKey, TWeight> delta)
     {
         ArgumentNullException.ThrowIfNull(delta);
-        var workers = _shards.Length;
+        RequireReachable();
+        var workers = _shape.Workers;
         if (workers == 1)
         {
             _shards[0].Push(delta);
@@ -64,25 +75,25 @@ public sealed class ShardedInputHandle<TKey, TWeight>
         // resize on the heavy bucket, which is what growing from empty already
         // paid on every bucket.
         var perBucket = (delta.Count / workers) + 1;
-        var buckets = new ZSetBuilder<TKey, TWeight>[workers];
-        for (var j = 0; j < workers; j++)
+        var buckets = new ZSetBuilder<TKey, TWeight>?[workers]; // null: another group queues that worker's rows
+        for (var i = 0; i < _shards.Length; i++)
         {
-            buckets[j] = new ZSetBuilder<TKey, TWeight>(perBucket);
+            buckets[_shape.GlobalId(i)] = new ZSetBuilder<TKey, TWeight>(perBucket);
         }
 
         foreach (var (key, weight) in delta)
         {
             // Non-negative modulo: partition() may return a negative hash.
             var j = ((_partition(key) % workers) + workers) % workers;
-            buckets[j].Add(key, weight);
+            buckets[j]?.Add(key, weight);
         }
 
-        for (var j = 0; j < workers; j++)
+        for (var i = 0; i < _shards.Length; i++)
         {
-            var shard = buckets[j].Build();
+            var shard = buckets[_shape.GlobalId(i)]!.Build();
             if (!shard.IsEmpty)
             {
-                _shards[j].Push(shard);
+                _shards[i].Push(shard);
             }
         }
     }
@@ -108,7 +119,8 @@ public sealed class ShardedInputHandle<TKey, TWeight>
             throw new ArgumentOutOfRangeException(nameof(count));
         }
 
-        var workers = _shards.Length;
+        RequireReachable();
+        var workers = _shape.Workers;
         if (workers == 1 || count < ParallelSplitThreshold)
         {
             var b = new ZSetBuilder<TKey, TWeight>(count);
@@ -122,7 +134,7 @@ public sealed class ShardedInputHandle<TKey, TWeight>
         }
 
         var target = new int[count];
-        var options = new ParallelOptions { MaxDegreeOfParallelism = workers };
+        var options = new ParallelOptions { MaxDegreeOfParallelism = _shape.LocalWorkers };
         Parallel.ForEach(
             System.Collections.Concurrent.Partitioner.Create(0, count, Math.Max(4096, count / (workers * 4))),
             options,
@@ -135,8 +147,9 @@ public sealed class ShardedInputHandle<TKey, TWeight>
             });
 
         var perBucket = (count / workers) + 1;
-        Parallel.For(0, workers, options, j =>
+        Parallel.For(0, _shards.Length, options, local =>
         {
+            var j = _shape.GlobalId(local);
             var b = new ZSetBuilder<TKey, TWeight>(perBucket);
             for (var i = 0; i < count; i++)
             {
@@ -149,7 +162,7 @@ public sealed class ShardedInputHandle<TKey, TWeight>
             var shard = b.Build();
             if (!shard.IsEmpty)
             {
-                _shards[j].Push(shard);
+                _shards[local].Push(shard);
             }
         });
     }

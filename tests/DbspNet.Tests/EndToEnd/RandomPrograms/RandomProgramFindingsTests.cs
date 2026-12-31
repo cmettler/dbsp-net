@@ -158,16 +158,19 @@ public sealed class RandomProgramFindingsTests
     /// DOUBLE and REAL division followed IEEE, so <c>1 / x</c> was -Infinity for -0.0 and +Infinity for
     /// 0.0. The two are one value under row equality and a Z-set keeps whichever it saw first, so the
     /// batch oracle (whose table held (1, -0.0) twice) and the incremental program (each tick divided on
-    /// its own) disagreed, as CAST did before the test above. A -0.0 divisor now divides as +0.0 (#23).
+    /// its own) disagreed, as CAST did before the test above. A -0.0 divisor now divides as +0.0 (#23), also
+    /// where POWER divides: with a negative exponent.
     /// </summary>
     [Theory]
     [InlineData("1e0 / x")]
     [InlineData("CAST(-2 AS REAL) / CAST(x AS REAL)")]
+    [InlineData("POWER(x, -1)")]
+    [InlineData("POWER(x, -3e0)")]
     public void NegativeZeroDivisor_DividesAsZero_SoTheQuotientIsTheSameForEqualValues(string expression)
     {
         string[] ddl = ["CREATE TABLE a (k INT, x DOUBLE)"];
         var sql = $"SELECT k, {expression} AS e FROM a";
-        var isDouble = expression.StartsWith("1e0", StringComparison.Ordinal);
+        var isDouble = !expression.Contains("REAL", StringComparison.Ordinal);
         var inf = isDouble ? "dInfinity" : "f-Infinity";
         var results = RunAll(ddl, sql, "a", [([1, -0.0], 1), ([1, 0.0], 1)]);
         Assert.Equal(isDouble, results.ContainsKey("typed")); // the typed compiler takes no REAL cast
@@ -657,5 +660,46 @@ public sealed class RandomProgramFindingsTests
         var o = ProgramOracle.Run(program, workers: 3);
         Assert.True(o.Divergence is null, o.Divergence);
         Assert.StartsWith("OverflowException", o.AgreedError, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// A view over a view with a filter the optimizer pushes below an outer join whose key raises: no engine
+    /// evaluates the key of the filtered row, so none raises, and the oracle's optimized evaluation must agree.
+    /// It optimized the outer plan only, not the CTE body the first view becomes, so it raised and the program
+    /// was reported as diverging. Found by nightly edge-text programs (seeds 51361900698 and 51361899517,
+    /// issue #142).
+    /// </summary>
+    [Theory]
+    [InlineData(
+        "edge-text",
+        "SELECT a.k, a.x, b.x AS bx FROM a LEFT JOIN b ON a.k = b.k AND JSON_EXTRACT_STRING(a.x, '$.a') = b.x WHERE (SAFE_CAST(a.x AS DATE) IS NOT NULL)",
+        "SELECT k, COUNT(*) AS n FROM ",
+        " GROUP BY k",
+        "a", "abc")]
+    [InlineData(
+        "edge-text-feldera",
+        "SELECT a.k, a.x, b.x AS bx FROM a RIGHT JOIN b ON a.k = b.k AND CAST(a.x AS INT) = CAST(b.x AS INT) WHERE b.k IS NULL",
+        "SELECT COUNT(*) AS k, COUNT(DISTINCT k) AS dk FROM ",
+        "",
+        "b", "123.456")]
+    public void RaisingJoinKey_BelowAPushedFilter_InAViewOverAView_IsOrderDependent_NotADivergence(
+        string family, string v1, string v2Head, string v2Tail, string table, string x)
+    {
+        object?[] row = table == "a" ? [2, x, 7L, 0] : [2, x, 1];
+        var program = new RandomProgram(
+            TypeFamily.ByName(family),
+            0,
+            false,
+            [
+                new ProgramView("v1", v1, v1),
+                new ProgramView("v2", v2Head + "v1" + v2Tail, "WITH v1 AS (" + v1 + ") " + v2Head + "v1" + v2Tail),
+            ],
+            [[new Push(table, [(row, 1L)])]]);
+
+        var outcome = ProgramOracle.Run(program, workers: 2);
+
+        Assert.Null(outcome.Divergence);
+        Assert.Null(outcome.AgreedError);
+        Assert.Equal(1, outcome.OrderDependent); // the unoptimized plan does raise
     }
 }

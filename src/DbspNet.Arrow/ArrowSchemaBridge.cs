@@ -33,6 +33,9 @@ public static class ArrowSchemaBridge
         return builder.Build();
     }
 
+    /// <summary>A HUGEINT's Arrow type: DuckDB's, <c>Decimal128(38, 0)</c>.</summary>
+    public static readonly Decimal128Type HugeintArrowType = new(38, 0);
+
     /// <summary>
     /// Map a single SQL column type to its corresponding Arrow data type.
     /// Layout is identical to Arrow in every case: integer widths match,
@@ -45,7 +48,12 @@ public static class ArrowSchemaBridge
         return type switch
         {
             SqlIntegerType => Int32Type.Default,
+            // The type of NULL AS x or of the elements of a list of NULLs, as DuckDB stores them.
+            SqlNullType => Int32Type.Default,
             SqlBigintType => Int64Type.Default,
+            // As DuckDB exports a HUGEINT: a Decimal128 of scale 0, whose 128 bits hold every value (an export
+            // refuses one past 38 digits, ArrowColumns.CheckExport; a snapshot keeps it).
+            SqlHugeintType => HugeintArrowType,
             SqlRealType => FloatType.Default,
             SqlDoubleType => DoubleType.Default,
             SqlDecimalType d => new Decimal128Type(d.Precision, d.Scale),
@@ -54,6 +62,10 @@ public static class ArrowSchemaBridge
             SqlDateType => Date32Type.Default,
             SqlTimeType => new Time64Type(TimeUnit.Microsecond),
             SqlTimestampType => new TimestampType(TimeUnit.Microsecond, (string?)null),
+            // A STRUCT is an Arrow struct of its fields, every one nullable.
+            SqlStructType s => new StructType(s.Fields.Select(f => new Field(f.Name, ToArrowType(f.Type), nullable: true)).ToList()),
+            // A LIST is an Arrow list of its (nullable) elements.
+            SqlListType l => new ListType(new Field("item", ToArrowType(l.Element), nullable: true)),
             _ => throw new NotSupportedException(
                 $"no Arrow mapping for SQL type {type.Display}"),
         };

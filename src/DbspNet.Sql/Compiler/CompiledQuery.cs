@@ -47,6 +47,10 @@ public sealed class CompiledQuery : ICompiledCircuit
     /// </summary>
     public bool HasStoredOutput => _view is not null;
 
+    /// <summary>The stored view's handle (null without <see cref="CompileOptions.StoredOutput"/>): a full write streams
+    /// from its blocks or rows (docs/design-memory-limits.md §7.8).</summary>
+    internal IntegratedViewHandle<StructuralRow>? View => _view;
+
     /// <summary>
     /// Convenience: push the queued deltas on every input, then commit one tick.
     /// </summary>
@@ -156,6 +160,19 @@ internal static class BoundaryEncoder
         object?[]? encoded = null;
         for (var i = 0; i < values.Length; i++)
         {
+            if (values[i] is StructuralRow row && schema[i].Type is SqlStructType or SqlListType)
+            {
+                // A STRUCT's fields and a LIST's elements as text are encoded as the columns of their types are.
+                var fields = EncodeNested(schema[i].Type, row);
+                if (!ReferenceEquals(fields, row))
+                {
+                    encoded ??= (object?[])values.Clone();
+                    encoded[i] = fields;
+                }
+
+                continue;
+            }
+
             if (values[i] is not string s)
             {
                 continue;
@@ -176,6 +193,21 @@ internal static class BoundaryEncoder
         }
 
         return encoded ?? values;
+    }
+
+    private static StructuralRow EncodeNested(SqlType type, StructuralRow row)
+    {
+        var cells = new object?[row.Count];
+        for (var i = 0; i < cells.Length; i++)
+        {
+            cells[i] = row[i];
+        }
+
+        var schema = type is SqlStructType structType
+            ? new Schema(structType.Fields.Select(f => new SchemaColumn(f.Name, f.Type)).ToList())
+            : new Schema(Enumerable.Range(0, cells.Length).Select(i => new SchemaColumn("$" + i, ((SqlListType)type).Element)).ToList());
+        var encoded = Encode(schema, cells);
+        return ReferenceEquals(encoded, cells) ? row : new StructuralRow(encoded);
     }
 }
 

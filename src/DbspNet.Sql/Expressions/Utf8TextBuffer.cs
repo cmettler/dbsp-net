@@ -105,7 +105,7 @@ internal sealed class Utf8TextBuffer
     /// booleans <c>True</c>/<c>False</c>); false for NULL. A <paramref name="safe"/> cast (<c>TRY_CAST</c>)
     /// that fails is NULL, as the cast's own handler makes it.
     /// </summary>
-    public bool AppendCast(object? value, bool safe)
+    public bool AppendCast(object? value, bool safe, bool duckDbText)
     {
         var mark = _length;
         try
@@ -124,14 +124,15 @@ internal sealed class Utf8TextBuffer
                     Format(l, default);
                     return true;
                 case float f:
-                    // As CAST writes it (FloatText: Feldera's layout, -0.0 as 0.0).
-                    WriteFloat(f);
+                    // As CAST writes it (FloatText: Feldera's layout, or DuckDB's under SqlDialect.DuckDb; -0.0 as 0.0).
+                    WriteFloat(f, duckDbText);
                     return true;
                 case double d:
-                    WriteFloat(d);
+                    WriteFloat(d, duckDbText);
                     return true;
                 case bool b:
-                    Write(b ? "TRUE"u8 : "FALSE"u8); // as CAST (SqlCasts.BoolToUtf8)
+                    // As CAST (SqlCasts.BoolToText).
+                    Write(duckDbText ? (b ? "true"u8 : "false"u8) : (b ? "TRUE"u8 : "FALSE"u8));
                     return true;
                 case Date32 date:
                     Format(date.ToDateOnly(), "yyyy-MM-dd");
@@ -149,6 +150,10 @@ internal sealed class Utf8TextBuffer
                         _length--;
                     }
 
+                    return true;
+                case Time64 time when duckDbText:
+                    // As CAST writes it under SqlDialect.DuckDb (SqlCasts.DuckDbTimeText).
+                    Write(System.Text.Encoding.ASCII.GetBytes(SqlCasts.DuckDbTimeText(time.Microseconds)));
                     return true;
                 case Time64 time:
                     Format(time.ToTimeOnly(), "HH:mm:ss.ffffff");
@@ -218,16 +223,16 @@ internal sealed class Utf8TextBuffer
         _length += written;
     }
 
-    private void WriteFloat(double d)
+    private void WriteFloat(double d, bool duckDb)
     {
         Span<byte> buf = stackalloc byte[FloatText.MaxLength];
-        Write(buf[..FloatText.Format(d, buf)]);
+        Write(buf[..(duckDb ? FloatText.FormatDuckDb(d, buf) : FloatText.Format(d, buf))]);
     }
 
-    private void WriteFloat(float f)
+    private void WriteFloat(float f, bool duckDb)
     {
         Span<byte> buf = stackalloc byte[FloatText.MaxLength];
-        Write(buf[..FloatText.Format(f, buf)]);
+        Write(buf[..(duckDb ? FloatText.FormatDuckDb(f, buf) : FloatText.Format(f, buf))]);
     }
 
     private void Write(ReadOnlySpan<byte> bytes)

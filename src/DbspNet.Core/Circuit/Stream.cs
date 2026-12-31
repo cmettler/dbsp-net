@@ -7,7 +7,7 @@ namespace DbspNet.Core.Circuit;
 /// Every step of the circuit writes a new current value; consumers read it
 /// in topological order during the same step.
 /// </summary>
-public sealed class Stream<T> : IReleasableStream
+public sealed class Stream<T> : IReleasableStream, IFormattedStream
 {
     internal T Current = default!;
 
@@ -16,6 +16,14 @@ public sealed class Stream<T> : IReleasableStream
     /// (docs/design-bounded-memory.md §5.14): an operator writing this stream builds its delta with
     /// <c>DeltaSpill.Rows(DeltaFormat, …)</c>. Null: the plain builder.</summary>
     internal object? DeltaFormat;
+
+    /// <summary>How this stream's rows (an indexed stream's values) become bytes, set by the compiler where an exchange sends
+    /// them, and only in a circuit whose exchanges have a transport (docs/design-distributed.md, D3).</summary>
+    internal ExchangeRows? RowFormat;
+
+    ExchangeRows? IFormattedStream.RowFormat => RowFormat;
+
+    object? IFormattedStream.DeltaFormat => DeltaFormat;
 
     int IReleasableStream.Producer { get; set; } = -2;
 
@@ -29,13 +37,16 @@ public sealed class Stream<T> : IReleasableStream
 
     void IReleasableStream.Release()
     {
-        _releasedCount = Current is null || CountOf is null ? 0 : CountOf(Current);
+        _releasedCount = Rows(Current);
         Current = default!;
     }
 
     /// <summary>The current value's <c>Count</c>, or the count it had when release dropped it
     /// (docs/design-bounded-memory.md §3b); 0 for no value or a type without <c>Count</c>.</summary>
-    internal long LastCount => Current is { } v ? (CountOf is null ? 0 : CountOf(v)) : Math.Max(_releasedCount, 0);
+    internal long LastCount => Current is { } v ? Rows(v) : Math.Max(_releasedCount, 0);
+
+    /// <summary><paramref name="value"/>'s <c>Count</c>; 0 for no value or a type without <c>Count</c>.</summary>
+    internal static long Rows(T value) => value is null || CountOf is null ? 0 : CountOf(value);
 
     // T's public int or long Count property, read through a compiled delegate; null if it has none.
     private static readonly Func<T, long>? CountOf = BuildCountOf();

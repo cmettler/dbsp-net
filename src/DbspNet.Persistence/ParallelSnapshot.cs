@@ -103,6 +103,7 @@ public static class ParallelSnapshot
                 nameof(retainCount), retainCount, "retainCount must be at least 1");
         }
 
+        circuit.Shape.RequireWhole("write a checkpoint");
         var replicas = circuit.Replicas;
         var (tick, generation) = await Snapshot.NextSnapDirAsync(fs, circuit.TickCount, cancellationToken)
             .ConfigureAwait(false);
@@ -113,12 +114,12 @@ public static class ParallelSnapshot
         // parallel.json, so one sync over the whole directory before it is enough, and costs one
         // device flush instead of two per worker. Each worker goes on the pool so the writes run
         // concurrently whether or not the file system's calls yield (see ReadAsync: they often don't).
-        var session = Runs.StateLayout.Runs ? new Runs.CheckpointSession() : null;
+        var session = await Runs.CheckpointSession.BeginAsync(fs, cancellationToken).ConfigureAwait(false);
         var tasks = new Task<(int Count, ulong ManifestChecksum)>[replicas.Count];
         for (var w = 0; w < replicas.Count; w++)
         {
             var replica = replicas[w];
-            var dir = WorkerDir(snapName, w);
+            var dir = WorkerDir(snapName, circuit.Shape.GlobalId(w));
             tasks[w] = Task.Run(
                 async () => await Snapshot.WriteDirAsync(
                     replica, fs, dir, metadata: null, durable: null, cancellationToken, session).ConfigureAwait(false),
@@ -150,7 +151,7 @@ public static class ParallelSnapshot
 
         var manifestKey = snapName + "/" + ParallelManifestFile;
         var manifest = new ParallelSnapshotManifest(
-            ParallelSnapshotManifest.CurrentSchemaVersion, replicas.Count, tick, metadata,
+            ParallelSnapshotManifest.CurrentSchemaVersion, circuit.Workers, tick, metadata,
             circuit.PartitionFingerprint, [.. counts.Select(c => ContentChecksum.Format(c.ManifestChecksum))]);
         var manifestChecksum = await manifest.WriteAsync(fs, manifestKey, cancellationToken).ConfigureAwait(false);
         if (durable is not null)
@@ -273,7 +274,14 @@ public static class ParallelSnapshot
         using var gcMode = CheckpointGcMode.Enter();
         ArgumentNullException.ThrowIfNull(circuit);
         ArgumentNullException.ThrowIfNull(fs);
+
+        // Before anything is read: whatever the store holds, a partial circuit cannot restore it.
+        circuit.Shape.RequireWhole("restore a checkpoint");
         await CheckpointCleanup.WaitAsync(fs).ConfigureAwait(false);
+
+        // As Snapshot.ReadAsync: the store's files are read as they are now, not through a handle kept on a
+        // file replaced since.
+        LocalReadHandles.InvalidateStore(fs);
 
         var pointer = await Snapshot.TryReadPointerAsync(fs, cancellationToken).ConfigureAwait(false);
         if (pointer is not var (current, markerChecksum))
@@ -308,20 +316,21 @@ public static class ParallelSnapshot
             .ConfigureAwait(false);
         manifest.EnsureSchemaVersion(current);
         manifest.EnsurePartitionHash(current, circuit.PartitionFingerprint);
-        var replicas = circuit.Replicas;
-        if (manifest.Workers != replicas.Count)
+        if (manifest.Workers != circuit.Workers)
         {
             throw new InvalidDataException(
                 $"parallel snapshot was written with {manifest.Workers} workers but this circuit " +
-                $"has {replicas.Count}. The worker count is fixed across a run and its recovery " +
+                $"has {circuit.Workers}. The worker count is fixed across a run and its recovery " +
                 "(the hash partition depends on W); rebuild the circuit with the recorded worker count.");
         }
+
+        var replicas = circuit.Replicas;
 
         // Validate every worker before restoring any, so a mismatch leaves the circuit untouched.
         var workerManifests = new SnapshotManifest[replicas.Count];
         for (var w = 0; w < replicas.Count; w++)
         {
-            var m = await Snapshot.ReadManifestAsync(replicas[w], fs, WorkerDir(current, w), cancellationToken, manifest.WorkerChecksum(current, w))
+            var m = await Snapshot.ReadManifestAsync(replicas[w], fs, WorkerDir(current, circuit.Shape.GlobalId(w)), cancellationToken, manifest.WorkerChecksum(current, circuit.Shape.GlobalId(w)))
                 .ConfigureAwait(false);
             if (m.Tick != manifest.Tick)
             {
@@ -332,6 +341,8 @@ public static class ParallelSnapshot
 
             workerManifests[w] = m;
         }
+
+        EngineStamp.LogIfAccepted(workerManifests[0].Stamp, current);
 
         // The replicas are already W-way concurrent, so each one restores its own operators with a
         // SHARE of Snapshot.DefaultRestoreParallelism rather than all of it: the product is what
@@ -347,7 +358,7 @@ public static class ParallelSnapshot
         for (var w = 0; w < replicas.Count; w++)
         {
             var replica = replicas[w];
-            var dir = WorkerDir(current, w);
+            var dir = WorkerDir(current, circuit.Shape.GlobalId(w));
             var workerManifest = workerManifests[w];
             tasks[w] = Task.Run(
                 async () => await Snapshot.LoadDirAsync(
@@ -465,18 +476,55 @@ public sealed record ParallelSnapshotManifest(
     /// (<see cref="ParallelCircuit.PartitionFingerprint"/>; for SQL,
     /// <see cref="DbspNet.Sql.Compiler.StablePartitionHash.Fingerprint"/>). Each worker's state
     /// holds the keys that function routed to it; under another, a later change to a key could
-    /// go to a worker that doesn't hold it.
+    /// go to a worker that doesn't hold it. One exception (<see cref="PlacedAlike"/>): a program without a LIST or
+    /// STRUCT key restores a snapshot that recorded the nested fingerprint.
     /// </summary>
     internal void EnsurePartitionHash(string snapshot, int? expected)
     {
-        if (PartitionHash != expected)
+        if (PartitionHash != expected && !PlacedAlike(PartitionHash, expected))
         {
             throw new InvalidDataException(
                 $"parallel snapshot '{snapshot}' was partitioned by a different hash than this circuit's " +
-                $"(recorded {PartitionHash?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "none"}, expected {expected?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "none"}; " +
-                "for SQL, every NaN now hashes alike, docs/input-contract.md row K), so its keys may be on " +
-                "the wrong workers; it cannot be restored. Start the program from empty state.");
+                $"(recorded {Show(PartitionHash)}, expected {Show(expected)}: {PartitionHashChange(PartitionHash, expected)}), " +
+                "so its keys may be on the wrong workers; it cannot be restored. Start the program from empty state.");
         }
+
+        static string Show(int? hash) => hash?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "none";
+    }
+
+    /// <summary>
+    /// Whether a snapshot that recorded <paramref name="recorded"/> holds its keys where a circuit that records
+    /// <paramref name="expected"/> would place them although the two differ: the snapshot recorded the nested
+    /// fingerprint (<see cref="DbspNet.Sql.Compiler.StablePartitionHash.FingerprintFor"/>) and the circuit, a program
+    /// that places no row by the hash of a LIST or STRUCT value, the flat one. Such a circuit computes no nested hash, and
+    /// its flat hash is the one the nested fingerprint combines, so every key it places goes where the snapshot's
+    /// program placed it. 964d651 and 55fc1c3 recorded the nested fingerprint for every program with a LIST or STRUCT
+    /// column anywhere, a payload too (docs/design-structural-parallel.md §11.2); a program that has such a key under
+    /// this build records it too, so a snapshot of one restored by a program without one is a different program, which
+    /// the workers' plan and schema fingerprints refuse.
+    /// </summary>
+    internal static bool PlacedAlike(int? recorded, int? expected) =>
+        recorded == DbspNet.Sql.Compiler.StablePartitionHash.FingerprintFor(nested: true)
+        && expected == DbspNet.Sql.Compiler.StablePartitionHash.FingerprintFor(nested: false);
+
+    /// <summary>What differs between the partition function a snapshot recorded and the restoring circuit's, by the
+    /// fingerprints the SQL compilers record (<see cref="DbspNet.Sql.Compiler.StablePartitionHash.FingerprintFor"/>).
+    /// A snapshot with the nested fingerprint restored by a program with the flat one is no difference
+    /// (<see cref="PlacedAlike"/>).</summary>
+    internal static string PartitionHashChange(int? recorded, int? expected)
+    {
+        var flat = DbspNet.Sql.Compiler.StablePartitionHash.FingerprintFor(nested: false);
+        var nested = DbspNet.Sql.Compiler.StablePartitionHash.FingerprintFor(nested: true);
+        return (recorded, expected) switch
+        {
+            (null, _) or (_, null) => "one of the two circuits records no partition function (a circuit built by hand)",
+            _ when recorded == flat && expected == nested =>
+                "this program places rows by the hash of a LIST or STRUCT key; the snapshot's program placed none so, " +
+                "or was written by a build that could not hash one",
+            _ when expected == flat || expected == nested =>
+                "the snapshot was written by a build or a circuit whose partition hash differs from this build's SQL hash",
+            _ => "this circuit was built by hand with a partition function of its own",
+        };
     }
 
     /// <summary>4: content checksums — sealed, and each worker manifest's checksum recorded
@@ -515,6 +563,7 @@ public sealed record ParallelSnapshotManifest(
             throw;
         }
 
+        json = Migration.MigrationRead.Upgrade(Migration.ManifestFormat.Parallel, CurrentSchemaVersion, json);
         var manifest = JsonSerializer.Deserialize<ParallelSnapshotManifest>(json.Span, JsonOptions)
             ?? throw new InvalidDataException($"parallel snapshot manifest at '{key}' is empty");
 

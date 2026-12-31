@@ -17,6 +17,7 @@ using DbspNet.Core.Operators.Linear;
 using DbspNet.Persistence;
 using DbspNet.Persistence.IO;
 using DbspNet.Sql.Compiler;
+using DbspNet.Tests.Persistence;
 
 namespace DbspNet.Tests.Connectors;
 
@@ -39,7 +40,7 @@ public sealed class HangDetectionTests : IDisposable
         _harness.Dispose();
         if (Directory.Exists(_root))
         {
-            Directory.Delete(_root, recursive: true);
+            TestDirectory.Delete(_root);
         }
     }
 
@@ -50,6 +51,7 @@ public sealed class HangDetectionTests : IDisposable
     {
         var versions = new List<IReadOnlyList<(object?[] Row, long Weight)>>();
         Assert.True(SqlProgram.TryCompileParallel(FailStopTests.ProgramSql, FailStopTests.Views, workers, out var p, ArrowSqlSnapshotCodecs.Instance));
+        p!.Circuit.Together = null; // one thread that steps for all waits for nobody
         var store = policy == "none" ? null : new SnapshotCheckpointStore(new InMemoryTableFileSystem());
         var checkpointPolicy = policy switch
         {
@@ -164,7 +166,7 @@ public sealed class HangDetectionTests : IDisposable
             HangWatch.StallTimeoutOverride = TimeSpan.FromSeconds(30);
             var batch = Task.Run(async () => await r.RunBatchAsync());
             block.WaitEntered();
-            HangHarness.WaitUntil(() => p.Circuit.Progress.Take(workers - 1).All(HangHarness.Waiting), "the peers to wait");
+            HangHarness.WaitForPeers(p.Circuit, Enumerable.Range(0, workers - 1), "the peers to wait");
             _harness.MoveClock();
 
             var e = await Assert.ThrowsAnyAsync<Exception>(() => HangHarness.Bounded(batch));
@@ -205,7 +207,7 @@ public sealed class HangDetectionTests : IDisposable
             HangWatch.StallTimeoutOverride = TimeSpan.FromSeconds(5);
             var batch = Task.Run(async () => await r.RunBatchAsync());
             block.WaitEntered();
-            HangHarness.WaitUntil(() => HangHarness.Waiting(p.Circuit.Progress[0]), "the peer to wait");
+            HangHarness.WaitForPeers(p.Circuit, [0], "the peer to wait");
             _harness.MoveClock();
             Assert.IsType<DbspHangException>(Root(await Assert.ThrowsAnyAsync<Exception>(() => HangHarness.Bounded(batch))));
 
@@ -237,7 +239,7 @@ public sealed class HangDetectionTests : IDisposable
             block.Arm(tick: 0, FirstExchange(p.Circuit.Replicas[0]), worker: 1, StepFaultPoint.BeforeOperator);
             var batch = Task.Run(async () => await r.RunBatchAsync());
             block.WaitEntered();
-            HangHarness.WaitUntil(() => HangHarness.Waiting(p.Circuit.Progress[0]), "the peer to wait");
+            HangHarness.WaitForPeers(p.Circuit, [0], "the peer to wait");
             _harness.MoveClock();
             var looks = HangWatch.Looks;
             HangHarness.WaitUntil(() => HangWatch.Looks >= looks + 5, "the watch to look several times");
@@ -270,7 +272,7 @@ public sealed class HangDetectionTests : IDisposable
             HangWatch.StallTimeoutOverride = TimeSpan.FromSeconds(1);
             var batch = Task.Run(async () => await r.RunBatchAsync());
             block.WaitEntered();
-            HangHarness.WaitUntil(() => HangHarness.Waiting(p.Circuit.Progress[0]), "the peer to wait");
+            HangHarness.WaitForPeers(p.Circuit, [0], "the peer to wait");
             var looks = HangWatch.Looks;
             HangHarness.WaitUntil(() => HangWatch.Looks >= looks + 5, "the watch to look several times");
             Assert.False(batch.IsCompleted);
@@ -288,6 +290,147 @@ public sealed class HangDetectionTests : IDisposable
     }
 
     /// <summary>
+    /// Issue #144: the watch looks while the workers run, so with the heap full its own look can run out of memory.
+    /// The driver must wait on all the same: leaving "done" early, it would report over (and drop the streams of)
+    /// replicas still running, and a later dispose would meet the workers one rendezvous off and never return. Here a
+    /// look throws while a worker is blocked: the step still waits for it, completes, and the program disposes.
+    /// </summary>
+    [Fact]
+    public async Task ALookOutOfMemory_IsNotTheSteps_TheDriverWaitsOn()
+    {
+        var (r, p, versions) = await ParallelRunner(2, "none");
+        using var block = new HangHarness.Block();
+        try
+        {
+            versions.AddRange(FailStopTests.Versions());
+            block.Arm(tick: 0, FirstExchange(p.Circuit.Replicas[0]), worker: 1, StepFaultPoint.BeforeOperator);
+            HangWatch.StallTimeoutOverride = TimeSpan.FromHours(1); // so each look reads the clock, which throws
+            var batch = Task.Run(async () => await r.RunBatchAsync());
+            block.WaitEntered();
+            HangHarness.WaitForPeers(p.Circuit, [0], "the peer to wait");
+
+            // Past the wait's first clock read, which is not part of a look (the real clock cannot throw).
+            var looks = HangWatch.Looks;
+            HangHarness.WaitUntil(() => HangWatch.Looks > looks, "the watch to look");
+            var clock = HangWatch.Now;
+            var thrown = 0;
+#pragma warning disable CA2201 // the runtime's own exception is what is injected
+            HangWatch.Now = () => Interlocked.Increment(ref thrown) <= 3 ? throw new OutOfMemoryException("injected: a look") : clock();
+#pragma warning restore CA2201
+            HangHarness.WaitUntil(() => Volatile.Read(ref thrown) >= 5 || batch.IsCompleted, "the watch to look past its failures");
+            Assert.False(batch.IsCompleted, "the driver left while a worker was running");
+
+            block.Release();
+            await HangHarness.Bounded(batch);
+            Assert.False(r.Poisoned);
+            AssertOracle(r);
+        }
+        finally
+        {
+            block.Release();
+            await HangHarness.Bounded(Task.Run(() => r.ParallelProgram?.Dispose()));
+        }
+    }
+
+    /// <summary>A hang whose reporting runs out of memory still releases the peers and gives up on the stalled
+    /// worker: the step fails with the hang, and does not wait for ever.</summary>
+    [Fact]
+    public async Task AHangReportOutOfMemory_StillFailsTheStep()
+    {
+        var abandonedBefore = ParallelCircuit.AbandonedWorkers;
+        var (r, p, versions) = await ParallelRunner(2, "none");
+        using var block = new HangHarness.Block();
+        try
+        {
+            versions.AddRange(FailStopTests.Versions());
+            block.Arm(tick: 0, FirstExchange(p.Circuit.Replicas[0]), worker: 1, StepFaultPoint.BeforeOperator);
+            HangWatch.StallTimeoutOverride = TimeSpan.FromSeconds(5);
+            var detected = HangWatch.Detected;
+            HangWatch.Detected = h =>
+            {
+                detected!(h); // stops the clock, or a peer not yet running again looks stalled too
+#pragma warning disable CA2201 // the runtime's own exception is what is injected
+                throw new OutOfMemoryException("injected: reporting a hang");
+#pragma warning restore CA2201
+            };
+            var batch = Task.Run(async () => await r.RunBatchAsync());
+            block.WaitEntered();
+            HangHarness.WaitForPeers(p.Circuit, [0], "the peer to wait");
+            _harness.MoveClock();
+            var hang = Assert.IsType<DbspHangException>(Root(await Assert.ThrowsAnyAsync<Exception>(() => HangHarness.Bounded(batch))));
+            Assert.Equal([1], hang.Abandoned);
+            Assert.True(r.Poisoned);
+
+            block.Release();
+            HangHarness.WaitUntil(() => ParallelCircuit.AbandonedWorkers == abandonedBefore, "the abandoned worker to exit");
+        }
+        finally
+        {
+            block.Release();
+            await HangHarness.Bounded(Task.Run(() => r.ParallelProgram?.Dispose()));
+        }
+    }
+
+    /// <summary>A hang whose dump can never be allocated (its blocked workers hold the heap, and free nothing) fails
+    /// the step all the same, with the exception allocated up front: a deadlock, and a stall. So does one whose
+    /// failures cannot be gathered into an aggregate (an abandoned worker holds the heap still): the hang is thrown
+    /// alone, not hidden by the out-of-memory.</summary>
+    [Theory]
+    [InlineData(false, true, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, true)]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, true)]
+    public async Task AHangAlwaysOutOfMemory_StillFailsTheStep(bool stall, bool inDump, bool inAggregate)
+    {
+        var abandonedBefore = ParallelCircuit.AbandonedWorkers;
+        var (r, p, versions) = await ParallelRunner(2, "none");
+        using var block = new HangHarness.Block();
+        try
+        {
+            versions.AddRange(FailStopTests.Versions());
+#pragma warning disable CA2201 // the runtime's own exception is what is injected
+            HangWatch.Dumping = inDump ? () => throw new OutOfMemoryException("injected: a hang's dump") : null;
+            HangWatch.Aggregating = inAggregate ? () => throw new OutOfMemoryException("injected: a hang's aggregate") : null;
+#pragma warning restore CA2201
+            var exchange = FirstExchange(p.Circuit.Replicas[0]);
+            Task batch;
+            if (stall)
+            {
+                block.Arm(tick: 0, exchange, worker: 1, StepFaultPoint.BeforeOperator);
+                HangWatch.StallTimeoutOverride = TimeSpan.FromSeconds(5);
+                batch = Task.Run(async () => await r.RunBatchAsync());
+                block.WaitEntered();
+                HangHarness.WaitForPeers(p.Circuit, [0], "the peer to wait");
+                _harness.MoveClock();
+            }
+            else
+            {
+                HangHarness.SkipOnce(tick: 0, exchange, worker: 1, StepFaultPoint.InExchange);
+                batch = Task.Run(async () => await r.RunBatchAsync());
+            }
+
+            var e = await Assert.ThrowsAnyAsync<Exception>(() => HangHarness.Bounded(batch));
+            var hang = Assert.IsType<DbspHangException>(Root(e));
+            Assert.Equal(inAggregate, ReferenceEquals(hang, e));
+            Assert.Equal(inDump, hang.Message == HangWatch.OutOfMemoryMessage);
+            Assert.Equal(stall ? [1] : [], hang.Abandoned);
+            Assert.Same(hang, Root(r.Fault!));
+            Assert.Same(hang, Root(p.Circuit.Fault!));
+
+            block.Release();
+            HangHarness.WaitUntil(() => ParallelCircuit.AbandonedWorkers == abandonedBefore, "the abandoned worker to exit");
+        }
+        finally
+        {
+            HangWatch.Dumping = null;
+            HangWatch.Aggregating = null;
+            block.Release();
+            await HangHarness.Bounded(Task.Run(() => r.ParallelProgram?.Dispose()));
+        }
+    }
+
+    /// <summary>
     /// The deadlock rule itself, on recorded waits: every worker waiting at one barrier is no deadlock
     /// (the barrier will complete), at two barriers is one, and a worker whose barrier has moved on since
     /// it arrived (released, not yet back) is not waiting at all.
@@ -296,9 +439,11 @@ public sealed class HangDetectionTests : IDisposable
     public void DeadlockRule_OnRecordedWaits()
     {
         var circuits = Enumerable.Range(0, 3).Select(_ => RootCircuit.Build(_ => { })).ToArray();
-        WorkerProgress[] Fresh() => circuits.Select((c, w) => new WorkerProgress(c, w)).ToArray();
-        using var one = new Barrier(4);
-        using var other = new Barrier(4);
+        WorkerProgress[] Fresh() => circuits.Select((c, w) => new WorkerProgress(c, new WorkerIdentity(w, w))).ToArray();
+        using var oneBarrier = new Barrier(4);
+        using var otherBarrier = new Barrier(4);
+        var one = new BarrierWait(oneBarrier);
+        var other = new BarrierWait(otherBarrier);
 
         var same = Fresh();
         foreach (var w in same)
@@ -307,6 +452,12 @@ public sealed class HangDetectionTests : IDisposable
         }
 
         Assert.Null(HangWatch.Deadlock(same));
+
+        // The rule allocates nothing over the caller's slots: it runs while the workers may hold the whole heap (#144).
+        var versions = new int[same.Length];
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        HangWatch.Deadlock(same, versions);
+        Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
 
         var mixed = Fresh();
         mixed[0].EnterWait(WorkerState.AtExchange, one);
@@ -362,11 +513,49 @@ public sealed class HangDetectionTests : IDisposable
         Assert.Null(HangWatch.Deadlock(mixed)); // one worker is running: no deadlock yet
 
         using var single = new Barrier(1);
-        var released = new WorkerProgress(circuits[0], 0);
-        released.EnterWait(WorkerState.AtExchange, single);
+        var released = new WorkerProgress(circuits[0], default);
+        released.EnterWait(WorkerState.AtExchange, new BarrierWait(single));
         Assert.NotNull(released.LiveWait());
         single.SignalAndWait(); // the barrier completes; the worker has not said so yet
         Assert.Null(released.LiveWait());
+    }
+
+    /// <summary>A failed worker is Running for a moment when it relieves the pressure at "done". If that begins as the rule's second
+    /// pass has just read it, its peers, released by the abort, are no deadlock either.</summary>
+    [Fact]
+    public void AFailedWorkerThatRelievesAsTheRuleLooks_IsNoDeadlock()
+    {
+        var workers = Enumerable.Range(0, 2).Select(w => new WorkerProgress(RootCircuit.Build(_ => { }), new WorkerIdentity(w, w))).ToArray();
+        var status = new[] { WorkerProgress.Failed, WorkerProgress.Running };
+        workers[0].Status = workers[1].Status = status;
+        using var done = new Barrier(3);
+        Action read = () => { };
+        workers[0].EnterWait(WorkerState.AtDone, new BarrierWait(done));
+        workers[1].EnterWait(WorkerState.AtExchange, new Observed(() => read()));
+        HangWatch.BetweenPasses = () => read = () =>
+        {
+            workers[0].ExitWait();
+            status[0] = WorkerProgress.Running;
+        };
+        Assert.Null(HangWatch.Deadlock(workers));
+        HangWatch.BetweenPasses = null;
+    }
+
+    // A place to wait at that says when somebody looks whether it has moved on.
+    private sealed class Observed(Action read) : WaitPoint
+    {
+        internal override long Phase
+        {
+            get
+            {
+                read();
+                return 0;
+            }
+        }
+
+        internal override void Wait(CancellationToken abort) => throw new NotSupportedException();
+
+        internal override bool Wait(int milliseconds, CancellationToken abort) => throw new NotSupportedException();
     }
 
     /// <summary>
@@ -410,7 +599,7 @@ public sealed class HangDetectionTests : IDisposable
         var weak = p.Circuit.Replicas.Select(c => new WeakReference(c)).ToArray();
         var batch = Task.Run(async () => await r.RunBatchAsync());
         block.WaitEntered();
-        HangHarness.WaitUntil(() => p.Circuit.Progress.Take(2).All(HangHarness.Waiting), "the peers to wait");
+        HangHarness.WaitForPeers(p.Circuit, Enumerable.Range(0, 2), "the peers to wait");
         _harness.MoveClock();
         Assert.IsType<DbspHangException>(Root(await Assert.ThrowsAnyAsync<Exception>(() => HangHarness.Bounded(batch))));
         await HangHarness.Bounded(r.RecoverAsync().AsTask());
@@ -463,7 +652,7 @@ public sealed class HangDetectionTests : IDisposable
             var batch = Task.Run(async () => await r.RunBatchAsync());
             stuck.WaitEntered();
             later.WaitEntered();
-            HangHarness.WaitUntil(() => HangHarness.Waiting(p.Circuit.Progress[0]), "worker 0 to wait");
+            HangHarness.WaitForPeers(p.Circuit, [0], "worker 0 to wait");
             _harness.MoveClock();
             Assert.True(first.Wait(TimeSpan.FromMinutes(2)), "the first stall was never detected");
             Assert.False(batch.IsCompleted); // worker 1 is still in its operator
@@ -523,7 +712,7 @@ public sealed class HangDetectionTests : IDisposable
             slow.WaitEntered();
             spill.WaitEntered();
             slow.Release();
-            HangHarness.WaitUntil(() => HangHarness.Waiting(p.Circuit.Progress[1]), "worker 1 to wait");
+            HangHarness.WaitForPeers(p.Circuit, [1], "worker 1 to wait");
             _harness.MoveClock();
 
             var hang = Assert.IsType<DbspHangException>(Root(await Assert.ThrowsAnyAsync<Exception>(() => HangHarness.Bounded(batch))));
@@ -827,6 +1016,7 @@ public sealed class HangDetectionTests : IDisposable
             await Append(1);
             var exchange = FirstExchange(engine.DeployedParallel!.Circuit.Replicas[0]);
             Assert.True(exchange >= 0, "no exchange in the deployed program: " + string.Join(", ", engine.DeployedParallel!.Circuit.Replicas[0].Operators.Select(o => o.GetType().Name)));
+            engine.DeployedParallel.Circuit.Together = null; // the workers' threads, which wait for each other
             var fired = HangHarness.SkipOnce(stats.TickCount, exchange, worker: 1, StepFaultPoint.InExchange);
             engine.Resume();
             var done = await Record.ExceptionAsync(() => HangHarness.Bounded(engine.WaitAsync()));
@@ -883,18 +1073,22 @@ internal sealed class HangHarness : IDisposable
         HangWatch.Now = Stopwatch.GetTimestamp;
         HangWatch.StallTimeoutOverride = null;
         HangWatch.Detected = null;
+        HangWatch.Dumping = null;
+        HangWatch.Aggregating = null;
         HangWatch.BetweenPasses = null;
     }
 
     /// <summary>Throw <see cref="StepFaults.SkipRest"/> once, at <paramref name="point"/> of operator
     /// <paramref name="op"/>, in the step that starts at <paramref name="tick"/>, on worker
-    /// <paramref name="worker"/>: it leaves its step, its peers wait. Returns whether it fired.</summary>
-    public static Func<bool> SkipOnce(long tick, int op, int worker, StepFaultPoint point)
+    /// <paramref name="worker"/>: it leaves its step, its peers wait. Returns whether it fired. A step also runs the
+    /// circuits of its trampolines: with <paramref name="operators"/>, only a circuit of so many operators is meant.</summary>
+    public static Func<bool> SkipOnce(long tick, int op, int worker, StepFaultPoint point, int? operators = null)
     {
         var fired = 0;
         StepFaults.Hook = (c, i, at) =>
         {
             if (at == point && c.TickCount == tick && i == op && c.Progress.Worker == worker
+                && (operators is null || c.Operators.Count == operators)
                 && Interlocked.Exchange(ref fired, 1) == 0)
             {
                 throw new StepFaults.SkipRest();
@@ -913,10 +1107,27 @@ internal sealed class HangHarness : IDisposable
 
     public static async Task<T> Bounded<T>(Task<T> task) => await task.WaitAsync(TimeSpan.FromMinutes(2));
 
-    /// <summary>The worker waits at a rendezvous (an exchange, or "done"): it will not move again until
-    /// its peers do. Move the test clock only when every peer of a stuck worker is here, or a peer still
-    /// working (a first step's JIT) looks stalled too.</summary>
-    public static bool Waiting(WorkerPosition p) => p.State is WorkerState.AtExchange or WorkerState.AtDone;
+    /// <summary>Wait until each of <paramref name="workers"/> waits at a rendezvous (an exchange, or "done")
+    /// that its peers have not completed: it will not move again until they do. Move the test clock only when
+    /// every peer of a stuck worker is here, or a peer still working (a first step's JIT) looks stalled too.
+    /// This reads the live wait, not <see cref="ParallelCircuit.Progress"/>: a peer released from an earlier
+    /// exchange shows AtExchange there until its thread runs again, and then looks stalled (#127).</summary>
+    public static void WaitForPeers(ParallelCircuit circuit, IEnumerable<int> workers, string what)
+    {
+        var peers = workers.Select(w => circuit.Replicas[w].Progress).ToArray();
+        WaitUntil(() => peers.All(p => p.LiveWait() is { State: WorkerState.AtExchange or WorkerState.AtDone }), what);
+    }
+
+    /// <summary>The one worker that does not wait, once all others do for one that has not come: one whose peers have come,
+    /// and which has yet to say so, is about to move.</summary>
+    public static int OnlyOneNotWaiting(ParallelCircuit circuit, string what)
+    {
+        List<int> others = [];
+        WaitUntil(
+            () => (others = [.. Enumerable.Range(0, circuit.Replicas.Count).Where(w => circuit.Replicas[w].Progress.LiveWait() is null)]).Count == 1,
+            what);
+        return others[0];
+    }
 
     /// <summary>Collect until <paramref name="done"/> (a few rounds at most).</summary>
     public static void Collect(Func<bool> done)
@@ -935,7 +1146,7 @@ internal sealed class HangHarness : IDisposable
         private readonly ManualResetEventSlim _entered = new();
         private readonly ManualResetEventSlim _release = new();
 
-        public void Arm(long tick, int op, int worker, StepFaultPoint point)
+        public void Arm(long tick, int op, int worker, StepFaultPoint point, int? operators = null)
         {
             var fired = 0;
             var entered = _entered;
@@ -945,6 +1156,7 @@ internal sealed class HangHarness : IDisposable
             {
                 previous?.Invoke(c, i, at);
                 if (at == point && c.TickCount == tick && i == op && c.Progress.Worker == worker
+                    && (operators is null || c.Operators.Count == operators)
                     && Interlocked.Exchange(ref fired, 1) == 0)
                 {
                     entered.Set();

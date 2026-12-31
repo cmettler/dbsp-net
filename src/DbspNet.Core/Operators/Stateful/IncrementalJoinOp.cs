@@ -3,6 +3,7 @@
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Circuit;
 using DbspNet.Core.Collections;
+using DbspNet.Core.Operators.Trampoline;
 
 namespace DbspNet.Core.Operators.Stateful;
 
@@ -59,6 +60,12 @@ internal sealed class IncrementalJoinOp<TKey, TLeft, TRight, TOut, TWeight> : IO
     private readonly Func<TKey, long>? _monotoneKey;
     private long _lastGcFrontier = long.MinValue;
     private long _gcDropped;
+
+    /// <summary>What holds the residual's errors beyond a tick (<see cref="DeferredResidualErrors{TWeight}.HeldBy"/>).</summary>
+    internal HeldErrors? Held
+    {
+        init => _residualErrors.HeldBy = value;
+    }
 
     public IncrementalJoinOp(
         Stream<IndexedZSet<TKey, TLeft, TWeight>> leftIn,

@@ -150,6 +150,24 @@ public sealed class ZSetBuilder<TKey, TWeight>
         }
     }
 
+    /// <summary><see cref="Add"/> for the key a <paramref name="probe"/> stands for, if the builder has it and it stays: else false,
+    /// nothing changed, and the caller makes the key and adds it.</summary>
+    internal bool TryAddToExisting<TProbe>(in TProbe probe, TWeight weight)
+        where TProbe : struct, IMapProbe<TKey>
+    {
+        if (_chunked is { } m)
+        {
+            ref var had = ref m.Find(probe);
+            if (!Unsafe.IsNullRef(ref had) && TryCombine(had, weight, out var total) && !TWeight.IsZero(total))
+            {
+                had = total;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     // The add, for settling refused adds: false, changing nothing, if a Z64 sum would overflow.
     private bool TryAddCore(TKey key, TWeight weight)
     {

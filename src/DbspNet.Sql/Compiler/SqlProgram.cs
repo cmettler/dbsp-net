@@ -2,6 +2,7 @@
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using System;
 using System.Collections.Generic;
+using DbspNet.Core.Circuit;
 using DbspNet.Sql.Plan;
 using DbspNet.Sql.TypeSystem;
 using SqlParser = DbspNet.Sql.Parser.Parser;
@@ -28,7 +29,7 @@ public static class SqlProgram
         ISqlSnapshotCodecs? snapshotCodecs = null,
         CompileOptions? options = null,
         bool numericStringCoercion = false,
-        NullCollation nullCollation = NullCollation.High,
+        NullCollation? nullCollation = null,
         SqlDialect dialect = SqlDialect.Default)
     {
         // The ingest-error policy is read once and pinned: a recovery rebuilds under the same one.
@@ -82,21 +83,41 @@ public static class SqlProgram
         ISqlSnapshotCodecs? snapshotCodecs = null,
         CompileOptions? options = null,
         bool numericStringCoercion = false,
-        NullCollation nullCollation = NullCollation.High,
+        NullCollation? nullCollation = null,
+        SqlDialect dialect = SqlDialect.Default) =>
+        TryCompileParallel(
+            statements, outputViews, ExecutionShape.OfWorkers(workers), out compiled, snapshotCodecs, options,
+            numericStringCoercion, nullCollation, dialect);
+
+    internal static bool TryCompileParallel(
+        IReadOnlyList<string> statements,
+        ISet<string> outputViews,
+        ExecutionShape shape,
+        out ParallelCompiledProgram? compiled,
+        ISqlSnapshotCodecs? snapshotCodecs = null,
+        CompileOptions? options = null,
+        bool numericStringCoercion = false,
+        NullCollation? nullCollation = null,
         SqlDialect dialect = SqlDialect.Default)
     {
         options = PinIngestErrors(options);
         var resolved = Resolve(statements, outputViews, numericStringCoercion, nullCollation, dialect);
         if (!PlanToCircuit.TryCompileProgramParallel(
-                resolved.Tables, resolved.Views, workers, out compiled, snapshotCodecs, options, resolved.ErrorViewOutput))
+                resolved.Tables, resolved.Views, shape, out compiled, snapshotCodecs, options, resolved.ErrorViewOutput))
         {
             return false;
+        }
+
+        if (shape.Cluster is not null)
+        {
+            compiled!.Circuit.BuildSettings =
+                [.. CompileSettings.Resolve(numericStringCoercion, nullCollation ?? NullCollationMode.DefaultFor(dialect), dialect), .. compiled.Circuit.BuildSettings];
         }
 
         var sql = statements.ToArray();
         var views = OutputNames(resolved);
         compiled!.Rebuild = () =>
-            TryCompileParallel(sql, views, workers, out var again, snapshotCodecs, options, numericStringCoercion, nullCollation, dialect)
+            TryCompileParallel(sql, views, shape, out var again, snapshotCodecs, options, numericStringCoercion, nullCollation, dialect)
                 ? again!
                 : throw new InvalidOperationException("the program no longer compiles in parallel");
         return true;
@@ -113,7 +134,7 @@ public static class SqlProgram
         ISet<string> outputViews,
         CompileOptions? options = null,
         bool numericStringCoercion = false,
-        NullCollation nullCollation = NullCollation.High,
+        NullCollation? nullCollation = null,
         SqlDialect dialect = SqlDialect.Default)
     {
         var resolved = Resolve(statements, outputViews, numericStringCoercion, nullCollation, dialect);
@@ -124,11 +145,15 @@ public static class SqlProgram
     /// Resolve (without compiling) — parse each statement against a shared catalog,
     /// registering each view's schema so later views resolve references to it. Exposed so
     /// callers (and tests) can inspect the resolved plans before / instead of compiling.
-    /// <paramref name="numericStringCoercion"/> enables implicit numeric↔string comparison
-    /// coercion for the whole program (the ivm-bench / Spark / DuckDB / Feldera behaviour;
-    /// off = PostgreSQL-faithful). <paramref name="nullCollation"/> selects the default NULL
-    /// placement for a bare <c>ORDER BY</c> key (<see cref="NullCollation.High"/> =
-    /// PostgreSQL/DuckDB default; <see cref="NullCollation.Low"/> = Calcite/Feldera).
+    /// <paramref name="numericStringCoercion"/> enables implicit numeric↔string coercion for the
+    /// whole program, in every comparison and common type (the ivm-bench / Spark / Feldera
+    /// behaviour; off = PostgreSQL-faithful). <see cref="SqlDialect.DuckDb"/> casts text to a
+    /// number where DuckDB 2.0.1 does without it: in an equality, and a string literal in any
+    /// comparison (<see cref="SqlDialect"/>'s remarks). <paramref name="nullCollation"/> selects the default NULL
+    /// placement for an <c>ORDER BY</c> key without <c>NULLS FIRST</c>/<c>LAST</c>; left out, the
+    /// dialect's: <see cref="NullCollation.Last"/> under <see cref="SqlDialect.DuckDb"/> (DuckDB's
+    /// <c>NULLS_LAST</c>), else <see cref="NullCollation.High"/> (PostgreSQL's;
+    /// <see cref="NullCollation.Low"/> is Calcite's and Feldera's, which their callers pass).
     /// <paramref name="dialect"/> selects the implementation-defined behaviours (epoch-cast
     /// unit, DECIMAL division rounding, AVG of an integer); see <see cref="SqlDialect"/>.
     /// </summary>
@@ -136,7 +161,7 @@ public static class SqlProgram
         IReadOnlyList<string> statements,
         ISet<string> outputViews,
         bool numericStringCoercion = false,
-        NullCollation nullCollation = NullCollation.High,
+        NullCollation? nullCollation = null,
         SqlDialect dialect = SqlDialect.Default)
     {
         ArgumentNullException.ThrowIfNull(statements);
@@ -146,7 +171,7 @@ public static class SqlProgram
         var previousCollation = NullCollationMode.Collation;
         var previousDialect = SqlDialectMode.Dialect;
         NumericStringCoercionMode.Enabled = numericStringCoercion;
-        NullCollationMode.Collation = nullCollation;
+        NullCollationMode.Collation = nullCollation ?? NullCollationMode.DefaultFor(dialect);
         SqlDialectMode.Dialect = dialect;
         try
         {
@@ -191,7 +216,7 @@ public static class SqlProgram
                 case CreateViewPlan viewPlan:
                     // Register the view's output schema so downstream views resolve
                     // `FROM <view>` (the resolver treats it as a table).
-                    catalog.Register(viewPlan.ViewName, viewPlan.Query.Schema);
+                    catalog.RegisterView(viewPlan.ViewName, viewPlan.Query);
                     views.Add(new ProgramView(
                         viewPlan.ViewName, viewPlan.Query, outputViews.Contains(viewPlan.ViewName)));
                     break;

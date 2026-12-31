@@ -117,15 +117,76 @@ internal static class DecimalRuntime
 
     /// <summary>
     /// Convert a <see cref="Decimal128"/> to <see cref="double"/> at
-    /// <paramref name="scale"/> — <c>CAST(DECIMAL(p, s) AS DOUBLE/REAL)</c>.
-    /// Divides the mantissa by <c>10^s</c> so the fractional digits are
-    /// preserved: <c>CAST(60.7834 AS DOUBLE)</c> yields <c>60.7834</c>, not
-    /// the integer part. Only the double's ~15–16 significant digits survive
-    /// (a 38-digit decimal never fit), the same lossy contract as
-    /// Spark / DuckDB / Feldera and the inverse of <see cref="FromDouble"/>.
+    /// <paramref name="scale"/> — <c>CAST(DECIMAL(p, s) AS DOUBLE)</c>: the
+    /// double nearest the decimal's value, ties to even, rounded once, as
+    /// PostgreSQL and DuckDB convert it. <c>CAST(60.7834 AS DOUBLE)</c> is
+    /// <c>60.7834</c>. Only the double's ~15–16 significant digits survive (a
+    /// 38-digit decimal never fit). A mantissa past 2^53 is not rounded to a
+    /// double and then divided, which rounds twice:
+    /// <c>CAST(53916259696419.7995 AS DOUBLE)</c> is 53916259696419.8, not
+    /// 53916259696419.805. <see cref="SqlDialect.Feldera"/> divides
+    /// (<see cref="ToDoubleByDivision"/>).
     /// </summary>
-    public static double ToDouble(Decimal128 value, int scale) =>
+    public static double ToDouble(Decimal128 value, int scale)
+    {
+        var m = value.Mantissa;
+
+        // Both exact doubles (|m| <= 2^53, 10^s <= 10^22): one division, one rounding.
+        if (scale <= 22 && m >= -(1L << 53) && m <= 1L << 53)
+        {
+            return (long)m / DoublePowersOfTen[scale];
+        }
+
+        // Otherwise the decimal's digits, which parsing rounds once (IEEE 754).
+        Span<char> text = stackalloc char[ScientificLength];
+        return double.Parse(Scientific(m, scale, text), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>
+    /// <c>CAST(DECIMAL(p, s) AS REAL)</c>: the REAL nearest the decimal's value,
+    /// ties to even, rounded once. Not through <see cref="ToDouble"/>, which would
+    /// round twice: <c>16777217.000000001</c> is 16777218, where the DOUBLE
+    /// 16777217 is a tie that rounds to 16777216. <see cref="SqlDialect.Feldera"/>
+    /// rounds <see cref="ToDoubleByDivision"/> to a REAL.
+    /// </summary>
+    public static float ToSingle(Decimal128 value, int scale)
+    {
+        var m = value.Mantissa;
+
+        // Both exact REALs (|m| <= 2^24, 10^s <= 10^10): one division, one rounding.
+        if (scale <= 10 && m >= -(1 << 24) && m <= 1 << 24)
+        {
+            return (int)m / SinglePowersOfTen[scale];
+        }
+
+        Span<char> text = stackalloc char[ScientificLength];
+        return float.Parse(Scientific(m, scale, text), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>
+    /// <c>CAST(DECIMAL(p, s) AS DOUBLE)</c> as Feldera computes it
+    /// (<see cref="SqlDialect.Feldera"/>; the <c>fxp</c> crate): the mantissa as a
+    /// double divided by <c>10^s</c> as a double. Past 2^53 that rounds twice; a
+    /// REAL rounds this quotient once more.
+    /// </summary>
+    public static double ToDoubleByDivision(Decimal128 value, int scale) =>
         (double)value.Mantissa / Math.Pow(10, scale);
+
+    /// <summary>A sign, 39 digits, <c>E-</c> and two digits.</summary>
+    private const int ScientificLength = 48;
+
+    /// <summary><paramref name="mantissa"/><c>E-</c><paramref name="scale"/>, in <paramref name="buffer"/>.</summary>
+    private static ReadOnlySpan<char> Scientific(Int128 mantissa, int scale, Span<char> buffer)
+    {
+        mantissa.TryFormat(buffer, out var n, default, System.Globalization.CultureInfo.InvariantCulture);
+        buffer[n++] = 'E';
+        buffer[n++] = '-';
+        scale.TryFormat(buffer[n..], out var k, default, System.Globalization.CultureInfo.InvariantCulture);
+        return buffer[..(n + k)];
+    }
+
+    /// <summary>10^0 … 10^10, each an exact REAL.</summary>
+    private static readonly float[] SinglePowersOfTen = [1e0f, 1e1f, 1e2f, 1e3f, 1e4f, 1e5f, 1e6f, 1e7f, 1e8f, 1e9f, 1e10f];
 
     /// <summary>DECIMAL → VARCHAR formatted straight to UTF-8 bytes; no intermediate string.</summary>
     public static Utf8String ToUtf8(Decimal128 value, DecimalType type)
@@ -179,6 +240,77 @@ internal static class DecimalRuntime
         }
 
         return new Decimal128(narrowed);
+    }
+
+    /// <summary>
+    /// A DECIMAL <c>SUM</c>'s value from its exact sum of mantissas: under <see cref="SqlDialect.DuckDb"/>
+    /// (<paramref name="duckDb"/>) DuckDB 2.0.1's <c>DECIMAL(38, s)</c> (<see cref="NarrowDuckDbSum"/>), else the
+    /// argument's <c>DECIMAL(p, s)</c> (<see cref="NarrowSumToDecimal"/>). Only the total is checked, so whether a
+    /// SUM raises does not depend on the order its rows come in.
+    /// </summary>
+    public static Decimal128 NarrowSum(Int256 value, int precision, int scale, bool duckDb) =>
+        duckDb ? NarrowDuckDbSum(value) : NarrowSumToDecimal(value, precision, scale);
+
+    /// <summary>
+    /// DuckDB 2.0.1's <c>SUM</c> of a DECIMAL: a <c>DECIMAL(38, s)</c>. A total past the 128-bit range is DuckDB's
+    /// <c>Overflow in HUGEINT addition</c> (its running sum raises it there), one of 39 digits its
+    /// <c>Overflow in SUM of DECIMAL: the result does not fit in DECIMAL(38)</c>.
+    /// </summary>
+    public static Decimal128 NarrowDuckDbSum(Int256 value)
+    {
+        var narrowed = HugeintSum.Result(value);
+        if (narrowed >= Pow10[38] || narrowed <= -Pow10[38])
+        {
+            throw new OverflowException("Overflow in SUM of DECIMAL: the result does not fit in DECIMAL(38)");
+        }
+
+        return new Decimal128(narrowed);
+    }
+
+    /// <summary>
+    /// An <c>AVG</c> of a DECIMAL(p, <paramref name="scale"/>) from the exact sum of its mantissas and its count
+    /// (not 0), as <paramref name="mean"/> says: a DECIMAL of the argument's type (boxed <see cref="Decimal128"/>)
+    /// or one of DuckDB's DOUBLEs (boxed <see cref="double"/>).
+    /// </summary>
+    public static object Mean(Int256 sum, long count, int scale, DecimalMean mean) => mean switch
+    {
+        DecimalMean.Native => DuckDbNativeMean(sum, count, scale),
+        DecimalMean.SumOverCount => DuckDbSumOverCount(sum, count, scale),
+        _ => NarrowToDecimal128(sum / (Int256)count),
+    };
+
+    /// <summary>
+    /// DuckDB 2.0.1's <c>avg</c> function of a DECIMAL (<c>IntegerAverageOperationHugeint</c> and its kin, built with
+    /// MSVC, where <c>long double</c> is a DOUBLE): the sum, which must be within the 128-bit range (DuckDB's
+    /// <c>Overflow in HUGEINT addition</c>), as the nearest DOUBLE, divided by the count times <c>10^s</c>, each a
+    /// DOUBLE and their product rounded: <c>double(Σ) / (double(n) · double(10^s))</c>.
+    /// </summary>
+    public static double DuckDbNativeMean(Int256 sum, long count, int scale) =>
+        HugeintRuntime.ToDouble(HugeintSum.Result(sum)) / (count * DoublePowersOfTen[scale]);
+
+    /// <summary>
+    /// DuckDB 2.0.1's <c>AVG</c> of a DECIMAL where its optimizer rewrites it to <c>SUM(x) / COUNT(x)</c>
+    /// (<c>AvgRewriteRule</c>): the sum as <see cref="NarrowDuckDbSum"/> gives it (so a total of 39 digits raises),
+    /// cast to the nearest DOUBLE (<see cref="ToDouble"/>), divided by the count as a DOUBLE.
+    /// </summary>
+    public static double DuckDbSumOverCount(Int256 sum, long count, int scale) =>
+        ToDouble(NarrowDuckDbSum(sum), scale) / count;
+
+    /// <summary>10^0 … 10^38, each the nearest DOUBLE (exact to 10^22), as DuckDB casts its powers of ten.</summary>
+    private static readonly double[] DoublePowersOfTen = BuildDoublePowersOfTen();
+
+    private static double[] BuildDoublePowersOfTen()
+    {
+        // From its own powers: the static fields initialise in textual order, and Pow10 comes after.
+        var p = new double[39];
+        Int128 power = 1;
+        for (var i = 0; i < p.Length; i++)
+        {
+            p[i] = HugeintRuntime.ToDouble(power);
+            power = i < p.Length - 1 ? power * 10 : power;
+        }
+
+        return p;
     }
 
     // 10^0 .. 10^38: every power a DECIMAL precision needs. 10^38 < Int128.MaxValue.
@@ -294,6 +426,43 @@ internal static class DecimalRuntime
     }
 
     /// <summary>
+    /// DuckDB's <c>FLOOR</c> or <c>CEIL</c> of a <c>DECIMAL(w, s)</c> (<see cref="SqlDialect.DuckDb"/>): the value rounded
+    /// toward −∞ or +∞, as a <c>DECIMAL(w, 0)</c>, which always holds it (a carry adds a digit, and s is at least 1 where
+    /// one can happen).
+    /// </summary>
+    public static Decimal128 DuckDbFloorCeil(Decimal128 v, byte scale, bool floor) =>
+        new((floor ? Floor(v, scale) : Ceil(v, scale)).Mantissa / Pow10[scale]);
+
+    /// <summary>
+    /// DuckDB's <c>ROUND(x, digits)</c> of a <c>DECIMAL(w, s)</c> (<see cref="SqlDialect.DuckDb"/>), half away from zero, at
+    /// the result's scale (<see cref="BuiltinScalarFunctions.DuckDbRoundType"/>): digits at or past s leave the value; a
+    /// negative number reaching past the w − s digits before the point gives 0; past 38 digits the result raises.
+    /// </summary>
+    public static Decimal128 DuckDbRound(Decimal128 v, byte scale, int precision, int digits, int resultScale, int resultPrecision)
+    {
+        if (digits >= scale)
+        {
+            return v;
+        }
+
+        if (digits < -(precision - scale))
+        {
+            return new Decimal128(Int128.Zero);
+        }
+
+        // Only a DECIMAL(38, 0) rounded to fewer digits can carry past its type, which DuckDB cannot widen: its error.
+        var rounded = Round(v, scale, digits).Mantissa / Pow10[scale - resultScale];
+        return Int128.Abs(rounded) < Pow10[resultPrecision]
+            ? new Decimal128(rounded)
+            : throw new OverflowException($"Overflow in ROUND of DECIMAL({resultPrecision})");
+    }
+
+    /// <summary>The integer a DECIMAL of <paramref name="scale"/> rounds to, half away from zero, as DuckDB rounds one it
+    /// casts to an integer (<c>1000.5</c> is 1001).</summary>
+    public static Int128 RoundToInteger(Decimal128 v, int scale) =>
+        scale == 0 ? v.Mantissa : Round(v, (byte)scale, 0).Mantissa / Pow10[scale];
+
+    /// <summary>
     /// <c>ROUND</c> to <paramref name="digits"/> decimal places, rounding half
     /// away from zero (<c>ROUND(2.5) = 3</c>, <c>ROUND(-2.5) = -3</c>) — the SQL
     /// convention (Calcite/PostgreSQL-numeric/SQL Server/Oracle/DuckDB/Spark).
@@ -302,13 +471,19 @@ internal static class DecimalRuntime
     /// the same as input — dropped digits are filled back with trailing zeros so
     /// <c>ROUND(1.236, 2)</c> at scale 3 returns mantissa 1240 (= 1.240).
     /// Negative <paramref name="digits"/> rounds before the decimal point
-    /// (e.g. <c>ROUND(123.4, -1)</c> → <c>120.0</c> at scale 1).
+    /// (e.g. <c>ROUND(123.4, -1)</c> → <c>120.0</c> at scale 1). Dropping more than 38
+    /// digits leaves 0: every mantissa is below 10^38, less than half of 10^39.
     /// </summary>
     public static Decimal128 Round(Decimal128 v, byte scale, int digits)
     {
         if (digits >= scale)
         {
             return v;
+        }
+
+        if ((long)scale - digits > 38)
+        {
+            return new Decimal128(Int128.Zero);
         }
 
         // Drop precision from `scale` to `digits`, rounding half away from zero.
@@ -328,4 +503,20 @@ internal static class DecimalRuntime
         // Pad zeros back to the column's scale so the result type matches.
         return new Decimal128(q * pow);
     }
+}
+
+/// <summary>How an <c>AVG</c> of a DECIMAL makes its value from the exact sum and the count
+/// (<see cref="DecimalRuntime.Mean"/>).</summary>
+internal enum DecimalMean : byte
+{
+    /// <summary>A DECIMAL of the argument's type, the quotient truncated to its scale: <see cref="SqlDialect.Default"/>
+    /// and <see cref="SqlDialect.Feldera"/>.</summary>
+    Decimal,
+
+    /// <summary>DuckDB's <c>avg</c> function, a DOUBLE (<see cref="DecimalRuntime.DuckDbNativeMean"/>).</summary>
+    Native,
+
+    /// <summary>DuckDB's <c>SUM(x) / COUNT(x)</c>, a DOUBLE, where its optimizer rewrites the <c>AVG</c>
+    /// (<see cref="DecimalRuntime.DuckDbSumOverCount"/>).</summary>
+    SumOverCount,
 }

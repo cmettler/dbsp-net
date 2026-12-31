@@ -86,31 +86,53 @@ public class CorrelatedInSubqueryTests
     }
 
     [Fact]
-    public void Resolver_NonEquiCorrelation_Rejected()
+    public void Resolver_NonEquiCorrelation_ComparesTheOuterValuesWithEveryRow()
     {
-        // Inequality correlation (outer.col > inner.col) is not supported in v1.
-        var ex = Assert.Throws<ResolveException>(() => Plan(
+        var plan = Plan(
             [
                 "CREATE TABLE t (id INT NOT NULL, k INT NOT NULL)",
                 "CREATE TABLE u (uid INT NOT NULL, k INT NOT NULL)",
             ],
-            "SELECT id FROM t WHERE id IN (SELECT uid FROM u WHERE u.k > t.k)"));
-        Assert.Contains("equi-correlation", ex.Message);
+            "SELECT id FROM t WHERE id IN (SELECT uid FROM u WHERE u.k > t.k)");
+
+        // The value and t.k.
+        var semi = Assert.IsType<SemiJoinPlan>(Assert.IsType<ProjectPlan>(plan).Input);
+        Assert.Equal(2, semi.EquiKeys.Count);
+        Assert.Contains("Spread=true", PlanFingerprint.Describe(semi.Subquery), StringComparison.Ordinal);
     }
 
     [Fact]
-    public void Resolver_BareCorrelationWithoutEqui_Rejected()
+    public void Resolver_BareCorrelationWithoutEqui_ComparesTheOuterValuesWithEveryRow()
     {
-        // Correlation reference appearing without an equi-predicate (here, in
-        // an arithmetic expression) is rejected — the decorrelator needs a
-        // clean (outer.col = inner.col) to lift.
-        var ex = Assert.Throws<ResolveException>(() => Plan(
+        // An outer column in an expression that is no equality links nothing.
+        var plan = Plan(
             [
                 "CREATE TABLE t (id INT NOT NULL, k INT NOT NULL)",
                 "CREATE TABLE u (uid INT NOT NULL, n INT NOT NULL)",
             ],
-            "SELECT id FROM t WHERE id IN (SELECT uid FROM u WHERE u.n + t.k > 0)"));
-        Assert.Contains("equi-correlation", ex.Message);
+            "SELECT id FROM t WHERE id IN (SELECT uid FROM u WHERE u.n + t.k > 0)");
+        Assert.Contains("Spread=true", PlanFingerprint.Describe(plan), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ACorrelationWithoutEquality_IsEvaluatedForEachOuterValue()
+    {
+        // u.n + t.k > 0: the correlation sits in arithmetic, so no key exists; each t.k gets its own
+        // evaluation of the subquery.
+        var q = Compile(
+            [
+                "CREATE TABLE t (id INT NOT NULL, k INT NOT NULL)",
+                "CREATE TABLE u (uid INT NOT NULL, n INT NOT NULL)",
+            ],
+            "SELECT id FROM t WHERE id IN (SELECT uid FROM u WHERE u.n + t.k > 0)");
+        q.Table("t").Insert(1, 5);
+        q.Table("t").Insert(1, -5);
+        q.Table("t").Insert(2, 5);
+        q.Table("u").Insert(1, -3);
+        q.Step();
+        // (1, 5): -3 + 5 > 0 and uid 1 = id 1; (1, -5): no u row passes; (2, 5): uid 1 is not 2.
+        Assert.Equal(1, WeightOf(q.Current, 1));
+        Assert.Equal(1, q.Current.Count);
     }
 
     // ---------- End-to-end ----------

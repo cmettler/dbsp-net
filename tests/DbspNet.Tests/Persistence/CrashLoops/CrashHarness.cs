@@ -292,11 +292,13 @@ internal sealed class CrashHarness : IDisposable
 
         var sw = Stopwatch.StartNew();
         using var process = Process.Start(psi) ?? throw new InvalidOperationException("could not start a crash-loop child");
-        var stdout = process.StandardOutput.ReadToEndAsync();
-        var stderr = process.StandardError.ReadToEndAsync();
+        var (outText, errText) = (new StringBuilder(), new StringBuilder());
+        var stdout = PumpAsync(process.StandardOutput, outText, ChildWrote);
+        var stderr = PumpAsync(process.StandardError, errText, null);
         var killedByParent = false;
-        using (var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3)))
+        using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(GiveUp))
         {
+            timeout.CancelAfter(TimeSpan.FromMinutes(3));
             if (killAfter is { } delay)
             {
                 var exited = process.WaitForExitAsync(timeout.Token);
@@ -320,15 +322,38 @@ internal sealed class CrashHarness : IDisposable
             }
             catch (OperationCanceledException)
             {
-                process.Kill(entireProcessTree: true);
-                throw new TimeoutException($"a crash-loop child ran for 3 minutes\n{Log}");
+                // What it was doing, for a failure nobody can rerun: the processes while they live, then all it wrote.
+                var pid = process.Id;
+                var processes = await ProcessesAsync();
+                var kill = string.Empty;
+                try
+                {
+                    process.Kill(entireProcessTree: true);
+                }
+                catch (Exception e) when (e is AggregateException or System.ComponentModel.Win32Exception or InvalidOperationException)
+                {
+                    // A child under sudo is root's, and may not be ours to kill: still report what there is.
+                    kill = $"  the kill failed: {e.Message}\n";
+                }
+
+                try
+                {
+                    await Task.WhenAll(stdout, stderr).WaitAsync(TimeSpan.FromSeconds(10));
+                }
+                catch (TimeoutException)
+                {
+                    // A process that outlived the kill holds the pipes: what was read so far will do.
+                }
+
+                _log.Append(CultureInfo.InvariantCulture, $"  pid {pid} killed after {sw.Elapsed.TotalSeconds:F0} s, having written:\n{Text(outText)}\n  stderr: {Text(errText)}\n{kill}{processes}");
+                throw new TimeoutException($"a crash-loop child ran for {sw.Elapsed.TotalSeconds:F0} s without ending\n{Log}");
             }
         }
 
         var launch = new Launch(
             process.ExitCode,
-            (await stdout).Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
-            await stderr,
+            (await Finished(stdout, outText)).Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
+            await Finished(stderr, errText),
             sw.Elapsed,
             killedByParent);
         _log.Append(CultureInfo.InvariantCulture, $"  exit {launch.ExitCode} after {launch.Elapsed.TotalMilliseconds:F0} ms: {string.Join(" | ", launch.Lines.Where(l => !l.StartsWith("count ", StringComparison.Ordinal) && !l.StartsWith("drained ", StringComparison.Ordinal)))}\n");
@@ -347,6 +372,81 @@ internal sealed class CrashHarness : IDisposable
 
         Check(launch, spec);
         return launch;
+    }
+
+    /// <summary>Tests: ends a launch as its 3-minute limit would.</summary>
+    internal CancellationToken GiveUp { get; set; }
+
+    /// <summary>Tests: called with all a child has written to stdout so far, each time it writes; null: nothing.</summary>
+    internal Action<string>? ChildWrote { get; set; }
+
+    // Read a child's pipe to its end into text, so that what it wrote is there even if it never ends.
+    private static async Task PumpAsync(StreamReader from, StringBuilder text, Action<string>? wrote)
+    {
+        var buffer = new char[4096];
+        int n;
+        while ((n = await from.ReadAsync(buffer)) > 0)
+        {
+            lock (text)
+            {
+                text.Append(buffer, 0, n);
+            }
+
+            wrote?.Invoke(Text(text));
+        }
+    }
+
+    private static string Text(StringBuilder text)
+    {
+        lock (text)
+        {
+            return text.ToString();
+        }
+    }
+
+    private static async Task<string> Finished(Task pump, StringBuilder text)
+    {
+        await pump;
+        return Text(text);
+    }
+
+    // Every process that may be the child's: its state and its CPU time tell one that is stuck from one that is slow,
+    // and from a wrapper (sudo, systemd-run) that never started it. Unix only; best effort, and bounded: the child is
+    // not killed until this returns.
+    private static async Task<string> ProcessesAsync()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return string.Empty;
+        }
+
+        try
+        {
+            var lines = (await OutputAsync(TimeSpan.FromSeconds(10), "ps", "-eo", "pid,ppid,stat,etime,time,rss,comm")).Split('\n')
+                .Where((l, i) => i == 0 || l.Contains("dotnet", StringComparison.Ordinal) || l.Contains("sudo", StringComparison.Ordinal)
+                    || l.Contains("systemd-run", StringComparison.Ordinal) || l.Contains("bash", StringComparison.Ordinal));
+            return "  processes when it was killed:\n" + string.Join('\n', lines) + "\n";
+        }
+        catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException or IOException or TimeoutException)
+        {
+            return $"  processes: ps failed ({e.Message})\n";
+        }
+    }
+
+    /// <summary>All a command writes to stdout; one that has not closed it within <paramref name="limit"/> is killed,
+    /// and a <see cref="TimeoutException"/> thrown.</summary>
+    internal static async Task<string> OutputAsync(TimeSpan limit, string command, params string[] args)
+    {
+        using var process = Process.Start(new ProcessStartInfo(command, args) { RedirectStandardOutput = true, UseShellExecute = false })!;
+        try
+        {
+            return await process.StandardOutput.ReadToEndAsync().WaitAsync(limit);
+        }
+        catch (TimeoutException)
+        {
+            process.Kill();
+            throw;
+        }
     }
 
     /// <summary>
@@ -625,7 +725,8 @@ internal sealed class CrashHarness : IDisposable
                 var report = await CheckpointVerifier.VerifyAsync(store);
                 if (report.Problems.Count > 0)
                 {
-                    Fail($"the finished store {Path.GetFileName(store)} does not verify: " + string.Join("; ", report.Problems));
+                    var state = await StoreStateAsync(store);
+                    Fail($"the finished store {Path.GetFileName(store)} does not verify: {string.Join("; ", report.Problems)}\n{state}");
                 }
             }
         }
@@ -636,6 +737,38 @@ internal sealed class CrashHarness : IDisposable
         {
             Fail("spill directories left behind: " + string.Join(", ", left.Select(Path.GetFileName)));
         }
+    }
+
+    /// <summary>A store that did not verify, looked at again: <c>verify</c> sees only what one listing of the directory
+    /// returned, so a file it calls missing may be gone, or only left out of that listing (issue #185).</summary>
+    private static async Task<string> StoreStateAsync(string store)
+    {
+        var sb = new StringBuilder();
+        try
+        {
+            // By name before anything lists the directory again.
+            var pointer = Path.Combine(store, "current.txt");
+            sb.Append(CultureInfo.InvariantCulture, $"  current.txt by name: {(File.Exists(pointer) ? "exists" : "does not exist")}\n");
+            var top = new DirectoryInfo(store).EnumerateFileSystemInfos().OrderBy(f => f.Name, StringComparer.Ordinal).ToList();
+            sb.Append(CultureInfo.InvariantCulture, $"  listed again: {(top.Any(f => f.Name == "current.txt") ? "current.txt is there" : "no current.txt")}; ");
+            sb.AppendJoin(", ", top.Select(f => string.Create(
+                CultureInfo.InvariantCulture, $"{f.Name}{(f is FileInfo file ? $" ({file.Length} bytes)" : "/")} {f.LastWriteTimeUtc:HH:mm:ss.fff}")));
+            sb.Append(CultureInfo.InvariantCulture, $" (now {DateTime.UtcNow:HH:mm:ss.fff})\n");
+            var again = await CheckpointVerifier.VerifyAsync(store);
+            sb.Append("  verified again: ").Append(again.Ok ? "ok" : string.Join("; ", again.Problems)).Append('\n');
+            if (File.Exists(pointer))
+            {
+                sb.Append("  current.txt holds: ").Append(Convert.ToHexString(await File.ReadAllBytesAsync(pointer))).Append('\n');
+            }
+
+            sb.Append(CultureInfo.InvariantCulture, $"  on {new DriveInfo(store).DriveFormat}, {System.Runtime.InteropServices.RuntimeInformation.OSDescription}\n");
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            sb.Append(CultureInfo.InvariantCulture, $"  could not look further: {e.GetType().Name}: {e.Message}\n");
+        }
+
+        return sb.ToString();
     }
 
     /// <summary>A fresh store (and spill directory), as before the first launch.</summary>
@@ -720,23 +853,35 @@ internal sealed class CrashLoopException(string message) : Exception(message);
 /// <summary>
 /// A small real volume for the full-disk test, made without root where the platform allows: a disk
 /// image on macOS (<c>hdiutil</c>), a tmpfs on Linux when <c>sudo -n</c> works (as on the GitHub
-/// runners). Null where neither does.
+/// runners). Null where neither does. Disposal unmounts it (retrying, then forcing) and deletes its
+/// directory, never through a mount that is still there. Volumes are made in this user's private root
+/// (<see cref="PrivateRoot"/>), and what an earlier run left there (a killed test host, a detach that
+/// failed) is swept when the next volume is made.
 /// </summary>
 internal sealed class SmallVolume : IDisposable
 {
-    private readonly string _image;
+    private const string Prefix = "dbspnet-vol-";
 
-    private SmallVolume(string mount, string image)
-    {
-        Mount = mount;
-        _image = image;
-    }
+    // A volume's directory this old is no running test's: the full-disk tests hold one for minutes.
+    private static readonly TimeSpan StaleAfter = TimeSpan.FromHours(12);
+
+    private const UnixFileMode OwnerOnly = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+
+    private SmallVolume(string mount) => Mount = mount;
 
     public string Mount { get; }
 
     public static SmallVolume? TryCreate(int mib, out string why)
     {
-        var dir = Path.Combine(Path.GetTempPath(), "dbspnet-vol-" + Guid.NewGuid().ToString("N")[..12]);
+        // In this user's private root, swept of what earlier runs left; without one (not made, or not safe), in the
+        // temp folder, unswept.
+        var root = PrivateRoot(Path.GetTempPath());
+        if (root is not null)
+        {
+            SweepStale(root, DateTime.UtcNow);
+        }
+
+        var dir = Path.Combine(root ?? Path.GetTempPath(), Prefix + Guid.NewGuid().ToString("N")[..12]);
         Directory.CreateDirectory(dir);
         var mount = Path.Combine(dir, "mnt");
         Directory.CreateDirectory(mount);
@@ -746,14 +891,14 @@ internal sealed class SmallVolume : IDisposable
             if (Run("hdiutil", out why, "create", "-size", $"{mib}m", "-fs", "HFS+", "-volname", "dbspnetcrash", "-o", image)
                 && Run("hdiutil", out why, "attach", "-nobrowse", "-mountpoint", mount, image))
             {
-                return new SmallVolume(mount, image);
+                return new SmallVolume(mount);
             }
         }
         else if (OperatingSystem.IsLinux())
         {
             if (Run("sudo", out why, "-n", "mount", "-t", "tmpfs", "-o", $"size={mib}m,mode=0777", "tmpfs", mount))
             {
-                return new SmallVolume(mount, string.Empty);
+                return new SmallVolume(mount);
             }
         }
         else
@@ -782,24 +927,246 @@ internal sealed class SmallVolume : IDisposable
 
     public void Dispose()
     {
+        if (!Release(Path.GetDirectoryName(Mount)!, out var why))
+        {
+            Console.Error.WriteLine($"SmallVolume: {why}; the next volume made sweeps it once it is {StaleAfter.TotalHours:F0} h old");
+        }
+    }
+
+    /// <summary>Unmounts the volume in <paramref name="dir"/> if it is mounted, then deletes the directory. False,
+    /// with the reason, if either is still there after the retries, or if whether it is mounted cannot be told.
+    /// <paramref name="mounted"/> and <paramref name="wait"/> stand in for the mount query and the backoff (tests).</summary>
+    internal static bool Release(string dir, out string why, Func<string, string, bool?>? mounted = null, Action<int>? wait = null)
+    {
+        var mount = Path.Combine(dir, "mnt");
+        var image = Path.Combine(dir, "vol.dmg");
+        mounted ??= Mounted;
+        wait ??= Thread.Sleep;
+
+        // A detach right after the test can find the volume busy (the child's files just closed, Spotlight): retry,
+        // forcing after the first try. Never delete through a mount: that would delete the volume's files and fail.
+        // A mount query that fails counts as mounted, so the directory is deleted only once it is known unmounted.
+        why = string.Empty;
+        for (var attempt = 0; mounted(mount, image) is not false; attempt++)
+        {
+            if (attempt == 5)
+            {
+                why = $"{dir} is still mounted, or its mount state is unknown ({why})";
+                return false;
+            }
+
+            if (attempt > 0)
+            {
+                wait(250 << attempt);
+            }
+
+            var force = attempt > 0;
+            _ = OperatingSystem.IsMacOS()
+                ? Run("hdiutil", out why, force ? ["detach", mount, "-force"] : ["detach", mount])
+                : Run("sudo", out why, force ? ["-n", "umount", "-l", mount] : ["-n", "umount", mount]);
+        }
+
+        // The image can stay open a moment after its detach returns.
+        for (var attempt = 0; Directory.Exists(dir); attempt++)
+        {
+            try
+            {
+                Directory.Delete(dir, recursive: true);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                if (attempt == 4)
+                {
+                    why = $"{dir} could not be deleted: {e.Message}";
+                    return false;
+                }
+
+                wait(250 << attempt);
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// This user's directory for volumes in <paramref name="temp"/> (<c>dbspnet-vols-&lt;user&gt;</c>), made owner-only,
+    /// or null where there is none to trust (Windows, which makes no volume; or a path that is a link, is open to
+    /// others, or is not writable). The temp folder can be shared (Linux <c>/tmp</c>), and the sweep unmounts with
+    /// sudo and deletes: it trusts only a directory no one else can have put anything in. A directory that is not a
+    /// link, has mode 0700 and that this process can write in is its user's (or root's).
+    /// </summary>
+    internal static string? PrivateRoot(string temp, Func<string, bool?>? ownedByMe = null)
+    {
+        ownedByMe ??= OwnedByMe;
+        if (OperatingSystem.IsWindows())
+        {
+            return null;
+        }
+
+        var user = string.Concat(System.Environment.UserName.Select(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.' ? c : '_'));
+        var root = Path.Combine(temp, "dbspnet-vols-" + user);
+        try
+        {
+            if (!Directory.Exists(root))
+            {
+                Directory.CreateDirectory(root, OwnerOnly); // fails, as it should, on a dangling link or a file
+            }
+
+            var info = new DirectoryInfo(root);
+            // The mode and the write probe do not show who made it: root can write a 0700 directory another user
+            // made, so its owner must be this process's effective user too.
+            if (info.LinkTarget is not null || info.UnixFileMode != OwnerOnly || ownedByMe(root) is not true)
+            {
+                return null;
+            }
+
+            var probe = Path.Combine(root, ".probe-" + Guid.NewGuid().ToString("N"));
+            File.WriteAllBytes(probe, []);
+            File.Delete(probe);
+            return root;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>Releases the volumes earlier runs left in <paramref name="root"/> (a <see cref="PrivateRoot"/>):
+    /// directories older than <see cref="StaleAfter"/> at <paramref name="now"/> by their last write (set when their
+    /// entries were made, with the volume; creation times are not kept everywhere). One that cannot be released is
+    /// passed over and the sweep goes on, in name order. Returns how many it released. <paramref name="wait"/> stands
+    /// in for the release's backoff (tests).</summary>
+    internal static int SweepStale(string root, DateTime now, Action<int>? wait = null)
+    {
+        string[] dirs;
+        try
+        {
+            dirs = Directory.GetDirectories(root, Prefix + "*");
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return 0;
+        }
+
+        Array.Sort(dirs, StringComparer.Ordinal);
+        var released = 0;
+        foreach (var dir in dirs)
+        {
+            try
+            {
+                if (now - Directory.GetLastWriteTimeUtc(dir) > StaleAfter && Release(dir, out _, wait: wait))
+                {
+                    released++;
+                }
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                // Gone or unreadable meanwhile: the next sweep tries again.
+            }
+        }
+
+        return released;
+    }
+
+    // Whether the volume is mounted, or null when that cannot be told: macOS lists an attached image's path in
+    // `hdiutil info`, Linux lists mounts in /proc/mounts. No small volume is made elsewhere.
+    internal static bool? Mounted(string mount, string image)
+    {
+        // Only a mount point known to be absent is known to be unmounted: Directory.Exists also says false when the
+        // path cannot be inspected (a permission or I/O error), and that state is unknown.
+        try
+        {
+            if ((File.GetAttributes(mount) & FileAttributes.Directory) == 0)
+            {
+                return false;
+            }
+        }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return false;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+
         if (OperatingSystem.IsMacOS())
         {
-            Run("hdiutil", out _, "detach", Mount, "-force");
+            return Output("hdiutil", "info") is { } info ? info.Contains(image, StringComparison.Ordinal) : null;
         }
-        else
+
+        if (!OperatingSystem.IsLinux())
         {
-            Run("sudo", out _, "-n", "umount", Mount);
+            return false;
         }
 
         try
         {
-            Directory.Delete(Path.GetDirectoryName(Mount)!, recursive: true);
+            return File.ReadLines("/proc/mounts").Any(l => l.Split(' ') is [_, var at, ..] && UnescapeMountField(at) == mount);
         }
-        catch (IOException)
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
+            return null;
+        }
+    }
+
+    /// <summary>A /proc/mounts field as the path it names: the kernel writes space, tab, newline and backslash as
+    /// three-digit octal escapes (<c>\040</c>, <c>\011</c>, <c>\012</c>, <c>\134</c>).</summary>
+    internal static string UnescapeMountField(string field)
+    {
+        if (!field.Contains('\\', StringComparison.Ordinal))
+        {
+            return field;
         }
 
-        _ = _image;
+        var text = new StringBuilder(field.Length);
+        for (var i = 0; i < field.Length; i++)
+        {
+            if (field[i] == '\\' && i + 3 < field.Length && IsOctal(field[i + 1]) && IsOctal(field[i + 2]) && IsOctal(field[i + 3]))
+            {
+                text.Append((char)(((field[i + 1] - '0') << 6) | ((field[i + 2] - '0') << 3) | (field[i + 3] - '0')));
+                i += 3;
+            }
+            else
+            {
+                text.Append(field[i]);
+            }
+        }
+
+        return text.ToString();
+
+        static bool IsOctal(char c) => c is >= '0' and <= '7';
+    }
+
+    // Whether the path's owner is this process's effective user, or null when either cannot be told.
+    private static bool? OwnedByMe(string path)
+    {
+        // macOS: the system's BSD stat, not a GNU one on PATH, where -f means something else.
+        var owner = (OperatingSystem.IsMacOS() ? Output("/usr/bin/stat", "-f", "%u", path) : Output("stat", "-c", "%u", path))?.Trim();
+        var me = Output("id", "-u")?.Trim();
+        return owner is { Length: > 0 } && me is { Length: > 0 } ? owner == me : null;
+    }
+
+    private static string? Output(string file, params string[] args)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo(file) { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
+            foreach (var a in args)
+            {
+                psi.ArgumentList.Add(a);
+            }
+
+            using var p = Process.Start(psi)!;
+            var stdout = p.StandardOutput.ReadToEnd();
+            p.StandardError.ReadToEnd();
+            p.WaitForExit();
+            return p.ExitCode == 0 ? stdout : null;
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            return null;
+        }
     }
 
     private static bool Run(string file, out string why, params string[] args)

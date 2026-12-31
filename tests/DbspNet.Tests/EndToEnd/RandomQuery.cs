@@ -365,7 +365,26 @@ internal static class RandomQuery
 
         // 60. Comma-join (implicit cross join) filtered by WHERE — the classic
         // pre-ANSI inner-join spelling.
-        Gen.Const("SELECT a.k, a.v, b.v FROM t a, u b WHERE a.k = b.k"));
+        Gen.Const("SELECT a.k, a.v, b.v FROM t a, u b WHERE a.k = b.k"),
+
+        // 61. ASOF join (docs/design-asof-join.md): each comparison, INNER and LEFT, with a key or without,
+        // over the nullable table or not; the right side's rows tie at the best time.
+        Gen.Select(Gen.OneOfConst(">=", ">", "<=", "<"), Gen.Bool, Gen.OneOfConst("t", "n"), Gen.Bool)
+            .Select(p => $"SELECT a.k, a.v, b.k, b.v FROM {p.Item3} a ASOF {(p.Item2 ? "LEFT " : "")}JOIN u b " +
+                $"ON {(p.Item4 ? "a.k = b.k AND " : "")}a.v {p.Item1} b.v"),
+
+        // 62. Comma-joins of two or three tables, of the nullable one too, under equalities between any two of them, with
+        // a residual before, between or after them or none: the equalities are keys where a join has none.
+        Gen.Select(Gen.OneOfConst("t", "u", "n"), Gen.OneOfConst("t", "u", "n"), Gen.Bool, GenLink.Array[1, 3])
+            .Select(p => $"SELECT a.k, a.v, b.v{(p.Item3 ? ", c.v" : "")} FROM {p.Item1} a, {p.Item2} b{(p.Item3 ? ", t c" : "")} " +
+                $"WHERE {string.Join(" AND ", p.Item4.Select(link => p.Item3 ? link : link.Replace("c.", "b.", StringComparison.Ordinal)))}"));
+
+    // An equality of two columns or expressions of a, b and c, or a comparison.
+    private static Gen<string> GenLink => Gen.Select(
+        Gen.OneOfConst("a.k", "a.v", "b.k", "a.v + 1", "COALESCE(a.k, 2)"),
+        Gen.OneOfConst("=", "=", "=", "<"),
+        Gen.OneOfConst("b.k", "b.v", "c.k", "c.v", "COALESCE(b.v, 2)", "c.k * 2"))
+        .Select(p => $"{p.Item1} {p.Item2} {p.Item3}");
 
     /// <summary>
     /// True when <paramref name="sql"/> aggregates SUM over the NULLable table

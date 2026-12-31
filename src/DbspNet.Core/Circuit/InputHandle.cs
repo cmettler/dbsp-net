@@ -40,6 +40,9 @@ public sealed class InputHandle<T> : IInputCommit, IDetachablePort
     // the pushes a tick takes (a bulk load pushes a table as many record batches).
     private List<T>? _queued;
 
+    // This input's part of the circuit's PendingRows.
+    private long _pendingRows;
+
     internal InputHandle(
         RootCircuit root, Stream<T> stream, T zero, Func<T, T, T> merge, Func<IReadOnlyList<T>, T>? mergeMany = null)
     {
@@ -61,6 +64,7 @@ public sealed class InputHandle<T> : IInputCommit, IDetachablePort
     {
         lock (_root.SyncRoot)
         {
+            CountPending(Stream<T>.Rows(value));
             if (_mergeMany is not null)
             {
                 (_queued ??= []).Add(value);
@@ -84,6 +88,7 @@ public sealed class InputHandle<T> : IInputCommit, IDetachablePort
             _queued?.Clear();
             _pending = _zero;
             _hasPending = false;
+            CountPending(-_pendingRows);
         }
     }
 
@@ -94,12 +99,24 @@ public sealed class InputHandle<T> : IInputCommit, IDetachablePort
             _queued = null;
             _pending = _zero;
             _hasPending = false;
+            CountPending(-_pendingRows);
             _stream.Current = _zero;
+        }
+    }
+
+    // Under the circuit's lock.
+    private void CountPending(long rows)
+    {
+        if (rows != 0)
+        {
+            _pendingRows += rows;
+            _root.PendingRows += rows;
         }
     }
 
     void IInputCommit.Commit()
     {
+        CountPending(-_pendingRows);
         if (_mergeMany is not null)
         {
             _stream.SetCurrent(_queued is not { Count: > 0 } queued

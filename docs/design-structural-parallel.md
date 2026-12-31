@@ -228,6 +228,163 @@ a small change, but it falls back to serial for batch-1 today because (a) whole-
 `ProgramRunner`, LEFT/semi-join coverage, and a story for the 5 global-rank views (gather-on-one-worker /
 mixed regions) or accept they cap the single-circuit approach.
 
+### 9.6 Scalar subqueries and EXCEPT (2026-12-24, #115 step 1)
+
+A scalar subquery used to keep its whole program serial, and with it every construct that lowers to
+one: IN and EXISTS outside a top-level AND, NOT IN over nullable operands, an uncorrelated EXISTS.
+
+| node | at W > 1 | output partition | re-shard |
+|---|---|---|---|
+| `ScalarSubqueryJoinPlan` | the subquery's row is broadcast, the outer rows stay | the outer side's | left: as the outer side claims (`BroadcastLeftPlacement`, #145); right: replicated |
+| `CorrelatedScalarSubqueryJoinPlan` | a keyed LEFT JOIN: the whole outer side, NULL keys included, and the subquery both go by the key tuple | the key columns, when each key is a bare outer column | both traces by the key |
+| `DifferencePlan` (EXCEPT) | nothing exchanged: the difference is linear | none | stateless |
+
+The subquery side of the correlated join is exchanged even though its aggregate groups by the same
+keys. The aggregate skips its own exchange when its input is already partitioned on some of them, and
+then its groups are not where the key tuple hashes to (`c_elided` in the tests). Only a key of a type
+without a hash and a join type with no parallel form still force the serial program, and SQL has neither
+today (a recursion does not since 2026-12-28: its loop runs on worker 0). A checkpoint written by the serial fallback records one worker and keeps running serially.
+Tests: `ParallelOuterSemiJoinTests`, `ReshardBroadcastJoinTests`, `InputContractTests`.
+
+#### Measured (2026-12-24, M4 Pro 10P+4E, native macOS, Server GC, DATAS off)
+
+`dotnet run --project src/DbspNet.Benchmarks -c Release -- scalarpar scale`, with
+`DOTNET_GCDynamicAdaptationMode=0 DOTNET_TC_CallCountingDelayMs=0`. Speedup of the step over the serial
+program each shape used to fall back to; 1M rows per table (100k outer rows for "one row per group"); a tick's
+size is the rows it changes over both tables. Bulk is the median of 5 runs, a tick the median over runs of the
+mean tick (3 runs for the two shapes with no 10-row column). Every arm's final view was identical, and W=1
+matched serial to within a few percent, bar one noisy EXCEPT bulk (0.91×).
+
+| program | serial bulk | bulk W=4 / 8 / 12 | 10-row tick W=4 / 12 | 1k-row tick W=4 / 12 | 10k-row tick W=4 / 12 |
+|---|--:|--:|--:|--:|--:|
+| correlated, 5 rows per group | 1878 ms | 3.1 / 5.3 / 6.2× | 1.2 / 0.23× | 2.0 / 1.7× | 3.0 / 2.9× |
+| correlated, one row per group | 1618 ms | 2.4 / 4.2 / 4.7× | 0.96 / 0.13× | 2.0 / 2.0× | 2.7 / 3.3× |
+| uncorrelated, value never moves | 340 ms | 3.1 / 5.3 / 4.6× | 0.49 / 0.04× | 1.4 / 1.1× | 2.2 / 2.4× |
+| uncorrelated, value moves each tick | 386 ms | 2.3 / 2.9 / 2.6× | – | – | 3.4 / 5.3× |
+| NOT IN, nullable | 1182 ms | 2.6 / 4.9 / 5.4× | – | – | 2.8 / 4.0× |
+| EXCEPT | 1394 ms | 2.4 / 3.5 / 3.9× | 0.78 / 0.10× | 1.9 / 1.5× | 2.2 / 2.4× |
+
+- **Tiny ticks lose at high W.** A 10-row tick costs 280–370 µs at W=12 whatever the query (10–83 µs serial):
+  that is coordination, not rows. W=4 is best or close to it up to 1,000 rows a tick.
+- **Some small ticks rewrite the whole outer side.** A 100-row tick that moves an uncorrelated scalar takes
+  0.94 s serial and 0.18 s at W=12; NOT IN over nullable operands takes 1.8 s and 0.47 s, more than its bulk
+  load, and its profile points to the hidden counts, which move on most ticks. Both come from the lowering, not
+  from the parallel compile.
+  *Fixed for NOT IN (2026-12-24).* The subquery's row count was joined to every outer row, so a tick that moved
+  it by one re-emitted about 2M rows to change 40–49 view rows. The hidden counts of `IN`, `NOT IN` and `EXISTS`
+  are now joined as their sign (`Resolver.SignOfCount`): only a count reaching or leaving zero rewrites the outer
+  side. The mean 100-row tick went from 1.8 s to 0.18 ms serial and from 0.47 s to 0.7 ms at W=12; a 10k-row
+  tick is 9.7 ms and 3.9 ms. Bulk is unchanged. The table above is from before the fix, and the moving scalar
+  still rewrites the outer side.
+  *Fixed for a scalar compared with no outer column (2026-12-24, #165 option 3).* The predicate of
+  `WHERE (SELECT SUM(i.qty) FROM i) > 0` now runs in the subquery, and its boolean is joined
+  (`ScalarPredicatePushdown`, which lists what may move). `scalarpar scale uncorr_cmp,corr_cmp`, two sessions of 3
+  runs per build, mean tick before → after:
+
+  | program | 100 rows, serial | 100 rows, W=12 | 10k rows, serial | 10k rows, W=12 |
+  |---|--:|--:|--:|--:|
+  | `WHERE (SELECT SUM(…)) > 0` | 311 → 0.14 ms | 40 → 0.45 ms | 321 → 4.3 ms | 46 → 2.2 ms |
+  | correlated `(SELECT SUM(…)) > 1000` in SELECT | 0.37 → 0.23 ms | 0.43 → 0.40 ms | 31 → 16.6 ms | 5.9 → 4.4 ms |
+
+  Serial bulk is unchanged. At W=12 the first program's bulk step read 143 → 179 ms, because one 32 ms collection
+  falls inside it that did not before; it allocates 4% less. A scalar compared with an outer column
+  (`amt > (SELECT …)`) or selected still rewrites the outer side; for the comparison, see
+  [design-scalar-comparison-join.md](design-scalar-comparison-join.md).
+  *One status column for the nullable forms (2026-12-25, #164).* `IN` and `NOT IN` with a nullable operand joined
+  the subquery's row count and its NULL count separately, each join with its own copy of the outer rows. They
+  now join one status (no rows / no NULL / a NULL, and a fourth for a negative NULL count under signed inputs)
+  from one aggregate (`Resolver.LayerSubqueryStatus`). The aggregate reads the value as TRUE or NULL: over the
+  value itself it kept the subquery's distinct values and rescanned them each tick, 0.49 ms instead of 0.14 ms.
+  `scalarpar scale notin,notin_corr,in_select 12`, three processes of 5 runs per build, alternated:
+
+  | program | live state, serial | live, W=12 | bulk step, serial | bulk, W=12 | 100-row tick, serial | 100 rows, W=12 |
+  |---|--:|--:|--:|--:|--:|--:|
+  | `NOT IN` in WHERE | 510 → 387 MiB | 733 → 610 | 1141 → 925 ms | 252 → 216 ms | 0.19 → 0.14 ms | 0.74 → 0.51 ms |
+  | the same, correlated | 628 → 489 MiB | 724 → 584 | 1431 → 1156 ms | 637 → 479 ms | 0.19 → 0.14 ms | 0.70 → 0.52 ms |
+  | `IN` in SELECT | 598 → 474 MiB | 645 → 522 | 1805 → 1460 ms | 333 → 246 ms | 0.26 → 0.19 ms | 0.77 → 0.55 ms |
+
+  The match count of `IN` outside WHERE is joined on the value too, so it stays a join of its own.
+- Bulk is the step alone. The benchmark pushes rows on the driver, which costs ~110 ms more at W>1 for 1M rows
+  a table; the column push that connectors use is not measured. GC-sensitive numbers are not confirmed on Linux.
+
+**The correlated join's subquery-side exchange is not worth skipping.** When the subquery's aggregate exchanged
+on exactly the join's key tuple, every group is already where the join wants it. `scalarpar skip` checks that,
+and replaces the exchange in the built circuit with one that indexes the rows in place:
+
+| step time saved, W=4 / 8 / 12 | bulk | 10-row tick | 100-row tick | 1k-row tick | 10k-row tick |
+|---|--:|--:|--:|--:|--:|
+| correlated, 5 rows per group | 1 / 2 / 3% | 5 / 10 / 13% | 1 / 5 / 9% | 0 / 1 / 2% | 0 / 1 / 1% |
+| correlated, one row per group | 4 / 2 / 3% | 6 / 8 / 17% | 2 / 8 / 14% | 1 / 3 / 5% | 1 / −2 / 3% |
+| EXCEPT, both inputs of its matching join | 7 / 6 / 6% | 6 / 6 / 18% | 7 / 14 / 21% | 3 / 7 / 9% | 2 / 2 / 1% |
+
+The exchange's own work is 2.4% of the bulk step's with 5 rows per group and 15–16% with one, but most of it is
+the index the join needs anyway. The larger savings are on tiny ticks at high W, where fewer workers wins by
+more. Not built. A skip would need the subquery stream's `PartitionInfo` to name the correlation columns in key
+order with the same types; `c_elided` would not match and would keep its exchange.
+
+### 9.7 The pairs of a subquery without an equality (2026-12-28, #115 step 4)
+
+`(SELECT COUNT(*) FROM b WHERE b.v < a.v)` compares every value D of the outer rows with every row L the subquery
+reads. There is no key to exchange by. An ordinary join without a key gathers both sides on worker 0; here the pairs are
+the whole work, so they are spread (`JoinPlan.Spread`, set only by `Resolver.Decorrelation.cs`: a cross join
+that a query writes stays where it is, and so does its state).
+
+**The grid.** The W workers are laid out in r rows of c (`WorkerGrid`): r is the largest divisor of W up to √W, 2 × 4 for
+8, 1 × 7 for 7. A row of D goes to all c workers of one grid row, a row of L to all r workers of one grid column
+(`GridExchangeOp`). Each pair meets on the one worker where the two lines cross, so the sum of the workers' joins
+is the join. A row's line is the one through the worker that a hash exchange of the whole row would send it to.
+
+The other ways to place such a join are grids too, which is why there is one operator and one re-shard placement for all:
+
+| placement | grid | rows held | rows sent for a change | when |
+|---|---|---|---|---|
+| grid | r × c | c·D + r·L | c·ΔD + r·ΔL | neither side is known to be small |
+| L on every worker | W × 1 | D + W·L | ΔD + W·ΔL | L is small, or one row |
+| D on every worker | 1 × W | W·D + L | W·ΔD + ΔL | the outer rows are few |
+| one worker | 1 × 1 | D + L | ΔD + ΔL | `DBSPNET_SUBQUERY_PAIRS=gather`, or a column type without a stable hash |
+
+"Small" is the rule of broadcast joins (`BroadcastMaxRows` over the recorded row counts). D has at most as many values
+as the outer rows, so their count is the bound. Of two small sides L is sent everywhere: D then stays
+partitioned by its columns, and the aggregate by them needs no exchange. That claim is carried past the
+projection between the two, which leaves them in their places, for these joins only: for others the exchange it would save is in the snapshots there
+are. A grid claims no partition. The choice depends on the sizes and not on W, so a program has the same
+operators for every W ≥ 2.
+
+**State.** Both sides are kept, one copy per worker of the line. A checkpoint records the setting
+(`compile.subquery_pairs`) beside the row counts, and a restore compiles with what was recorded. The placement's name is in
+the operator fingerprint, so a host that compiles with other options or fresh row counts is refused. The re-shard
+placement is `ReshardPlacement.OnLine`: the hash and, as a function of W, the grid. A re-shard takes each line's rows from its first
+worker (the others must have as many), checks that they belong to the line at the old W, and writes them to the workers of
+their line at the new one. A re-shard cannot turn one placement into another.
+
+Open: an ordinary join without a key could use the grid too, but its state would move. COUNT and SUM could be computed for
+each worker's pairs before the exchange, so that a group is one row per worker.
+
+Tests: `WorkerGridTests`, `SubqueriesWithoutEqualityDuckDbTests` (every step against DuckDB, serial and in six placements),
+`ReshardSubqueryPairsTests`, `SubqueryPairsTests`.
+
+#### Measured (2026-12-28, Intel i9-10900, 10 cores and 20 threads, Windows, nothing else running)
+
+`dotnet run --project src/DbspNet.Benchmarks -c Release -- scalarpar pairs all 4,8 5`, with
+`DOTNET_GCDynamicAdaptationMode=0 DOTNET_TC_CallCountingDelayMs=0`. About 3M pairs each, half of which match, but for
+`lt_near`, where 1 in 200 does. Every arm's final view was identical. Bulk is the median of 5 runs, a tick the median
+over runs of the mean tick.
+
+First step / a tick of 40 changed rows, in ms:
+
+| query | outer × inner rows | serial | 4: grid | outer on every | inner on every | one worker | 8: grid | outer on every | inner on every | one worker |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `lt_even` | 1,800 × 1,800 | 1,287 / 299 | 405 / 127 | 411 / 123 | 368 / 125 | 1,262 / 295 | 249 / 92 | 236 / 88 | 266 / 89 | 1,334 / 311 |
+| `lt_few` | 30,000 × 3,000 | 1,088 / 129 | 354 / 40 | 373 / 42 | 346 / 40 | 1,153 / 107 | 230 / 26 | 272 / 25 | 218 / 26 | 1,134 / 101 |
+| `lt_many` | 10,000 × 300 | 1,246 / 347 | 379 / 108 | 398 / 110 | 353 / 98 | 1,314 / 316 | 256 / 76 | 225 / 79 | 217 / 76 | 1,353 / 325 |
+| `lt_near` | 30,000 × 3,000 | 225 / 7.7 | 74 / 4.2 | 82 / 4.2 | 78 / 3.7 | 235 / 4.7 | 60 / 2.8 | 49 / 3.2 | 53 / 2.6 | 231 / 3.7 |
+
+- On 8 workers the first step is 3.8 to 5.2 times as fast as on one. On one worker of the 8 it gains nothing.
+- The grid is within 23 % of the better broadcast on the first step and within 13 % on a tick. Which broadcast is the better
+  one changes from query to query, and mostly by less than that.
+- What is held after the first step differs by less than 3 MiB between the placements (87 to 88 MiB for `lt_even`): in one
+  process the workers of a line share the rows. Between processes the table of placements above is what counts.
+
 ## 10. Per-batch state persistence (2026-07-21)
 
 §9.5 left the program path **stateless across batches**: `DeployAsync` compiled with
@@ -523,9 +680,89 @@ replica's shard from the gathered delta fails every incremental case; dropping o
 from the view fails every case; keeping only a batch's last tick fails every incremental case (serial
 and parallel). `DbspNetEngineTests` covers the server: W=4 runs a shardable program in parallel; an
 `EXCEPT` view falls back to serial and names itself; a snapshot directory forces serial. All three
-stay equal to a batch re-computation over three Delta batches.
+stay equal to a batch re-computation over three Delta batches. (`EXCEPT` shards since 2026-12-23, with
+scalar subqueries and constant relations, and recursions since 2026-12-28. No SQL falls back any more, so
+no test of the server's does; the blockers are tested with a type made for it, `RecursiveCteTests`.)
 
 **For a newly-shardable construct:** nothing in the runner changes. It needs only what every view
 already gets from `TryCompileProgramParallel`: a view whose gathered delta and summed integral equal
 the serial program's. Add it to `ParallelProgramRunnerTests.ProgramSql`, which checks exactly that
 through the runner.
+
+## 11. Fixes of 2026-12-20
+
+### 11.1 The blockers walk and recursive loops
+
+`SqlProgram.ParallelBlockers` (and `PlanToCircuit.ParallelBlockers`) overflowed the stack on any program with a
+`WITH RECURSIVE` or `WITH MUTUALLY RECURSIVE` loop, whatever its column types; a stack overflow ends the process.
+The walk that collects every blocker went on into a refused node's children: into a loop's bodies, whose scans
+of the loop's bindings lead back to the loop, round and round. The walk now keeps the verdict of each CTE and
+each loop it has walked (`CollectParallelBlockers`' `seen`): a CTE read in several places is walked once, a scan
+that leads back into a loop being walked adds nothing, and a loop's bodies are walked once, however many
+of its bindings are read. `CanCompileParallel`, which stops at the first blocker, gives the same answers.
+`MutuallyRecursiveTests.ParallelBlockers_WalkALoopOnce` holds it for a loop of one binding, of two that read
+each other, and for `WITH RECURSIVE`. (A loop was itself a blocker then; since 2026-12-28 it runs on worker 0.)
+
+### 11.2 Nested values: LIST and STRUCT keys
+
+A parallel program shards LIST and STRUCT values. Before, `StablePartitionHash` had no hash for them, so a
+parallel program could not read a table with such a column (its rows are split by a hash of the whole row), and
+a GROUP BY, join key, DISTINCT or partition over one was a blocker.
+
+- **The hash.** `StablePartitionHash.OfNested` hashes a list or struct (a `StructuralRow` of its elements or
+  fields) by its content: its arity, then each element, recursively, through `StableHash.Combine`. It is
+  consistent with the value's equality (a row's, element by element): an element hashes by its value, not by
+  which CLR type holds it where two can hold one value, so an INTEGER, a BIGINT and a HUGEINT of one value hash
+  alike, a REAL as the DOUBLE it widens to, -0.0 as 0.0 and every NaN as one. An element of the untyped NULL
+  literal is NULL. `IsHashableType` accepts a list or struct whose element types are hashable.
+- **The fingerprint.** Every parallel snapshot records `StablePartitionHash.Fingerprint`
+  (`ParallelSnapshotManifest.PartitionHash`; the checkpoint corpus pins it at 1117521462), and a restore refuses a
+  snapshot whose fingerprint differs. A program that places rows by the hash of a LIST or STRUCT value records
+  `FingerprintFor(nested: true)`, the fingerprint combined with `NestedFingerprint` (the nested hash of a few
+  values); every other program records the fingerprint as before. A hash places rows by a nested value where one
+  of its key columns is a LIST or STRUCT: a GROUP BY, join, semi-join or PARTITION BY key, a DISTINCT row, an outer
+  join's preserved side shuffled by its whole row, a table's rows (split by the whole row) or a view's rows a
+  temporal filter shuffles. Every partition hash a compile builds comes from `StablePartitionHash.Key` or
+  `WholeRow`, which tell the compile's `Watch` when a key column is nested (`OfRow` and `OfWholeRow` are private,
+  so no hash bypasses them). A LIST or STRUCT that no hash reads (an aggregate's result such as `list(x)`, a
+  projected `[k, x]`, a struct made in a view and read field by field, a join's payload) does not count: such a
+  program compiled in parallel before nested values could be hashed, and keeps its fingerprint, so its snapshots
+  still restore and re-shard. (964d651 counted a nested column anywhere, and refused those snapshots; fixed
+  2026-12-21.) A later change of the nested hash refuses the snapshots of the programs it placed rows for, instead
+  of putting their keys on other workers. A refusal names what differs: a nested key in this program and none in
+  the snapshot's (or a snapshot of a build that could not hash one), or another partition hash
+  (`ParallelSnapshotManifest.PartitionHashChange`).
+- **The compatibility rule** (2026-12-21, `ParallelSnapshotManifest.PlacedAlike`). A restore and
+  `ParallelReshard.RewriteAsync` accept a snapshot whose fingerprint is the circuit's, and one more: a program that
+  records the flat fingerprint (no nested key) accepts a snapshot that recorded the nested one. Such a program never
+  computes a nested hash, and the flat hash it places every key by is the one the nested fingerprint combines, so
+  its keys are where the snapshot's program put them. That covers the snapshots 964d651 and 55fc1c3 wrote of programs
+  whose LIST and STRUCT values are only payloads: those builds labelled such a program nested, but placed its rows
+  by flat keys, by the same hashes as this build. A program with a nested key under this build was one under those
+  builds too, so it records the nested fingerprint and restores their snapshots as before. A snapshot that recorded
+  the nested fingerprint because its program has a nested key, read by a program without one, is another program:
+  the workers' plan and schema fingerprints refuse it. The other way round stays refused: a program with a nested
+  key does not read a snapshot that recorded the flat fingerprint, since a build before 964d651 could not hash a
+  nested key and this build records the flat one only for a program without one. A re-shard writes the restoring
+  program's fingerprint.
+- **Tests.** `NestedPartitionHashTests` runs a program over two tables with INTEGER, BIGINT and HUGEINT lists,
+  a struct of a list and a struct, at two and three workers, against the serial program after every step of
+  random inserts and deletes: the tables themselves, GROUP BY a list and a struct, DISTINCT, joins on a list,
+  on a struct and on an INTEGER list against a BIGINT one, a LEFT join with a residual (whose preserved side is
+  shuffled by its whole row), COUNT(DISTINCT) of a list and of a struct, and keys of nested lists and structs.
+  A checkpoint of it restores and continues equal, and a program without nested columns keeps the fingerprint.
+  `StablePartitionHashTests` pins the nested hash and checks its consistency with equality.
+  `NestedPayloadSnapshotTests` (2026-12-21) pins the fingerprint of seven programs whose LIST and STRUCT values are
+  no key, and checks that five with a nested key record the nested one. A snapshot written by a6c4eb4 (the
+  build before nested values could be hashed; `tests/parallel-fixtures/nested-payload-a6c4eb4`, bytes, never
+  edited) of a program with lists and structs as aggregates, projections, a view's struct and a join's payload
+  restored at its two workers and re-sharded to three, and so did the same program's snapshot
+  written by 55fc1c3 (`tests/parallel-fixtures/nested-payload-55fc1c3`, recorded -130195167, the nested
+  fingerprint) under the compatibility rule. Since manifest 9 (docs/persistence.md) both are refused, as every
+  snapshot of an older build is, and the test holds that.
+
+### 11.3 A failed step raises the serial error
+
+A data error in a parallel step raises the exception itself, as the serial step does, not the
+`AggregateException` the parallel circuit gathers: [design-data-errors.md](design-data-errors.md), "Parallel
+steps".

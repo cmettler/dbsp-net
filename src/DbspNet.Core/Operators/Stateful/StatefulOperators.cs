@@ -46,8 +46,9 @@ public static class StatefulOperators
 
     /// <summary>
     /// <see cref="EnforceLateness{TRow}"/> that also returns a reader of how many rows it has dropped
-    /// so far and, when <paramref name="withRows"/>, the rows it drops each tick, with their weights
-    /// (<c>error_view</c>'s late rows); without, it keeps no copy of them and the stream is null.
+    /// so far (on a parallel build, all workers together, as of the last completed tick) and, when
+    /// <paramref name="withRows"/>, the rows it drops each tick, with their weights (<c>error_view</c>'s
+    /// late rows); without, it keeps no copy of them and the stream is null.
     /// </summary>
     internal static (Stream<ZSet<TRow, Z64>> Output, Stream<ZSet<TRow, Z64>>? Late, Func<long> Dropped) EnforceLatenessWithLate<TRow>(
         this CircuitBuilder builder,
@@ -64,7 +65,7 @@ public static class StatefulOperators
         var op = new LatenessOperator<TRow>(input, output, monotone, lateness, frontier, late);
         builder.AddRawOperator(op);
         builder.JoinGlobalMax(op);
-        return (output, late, () => op.DroppedCount);
+        return (output, late, builder.JoinGlobalSum(() => op.DroppedCount));
     }
 
     /// <summary>
@@ -204,7 +205,8 @@ public static class StatefulOperators
         bool orderDescending,
         bool orderNullsFirst,
         Blocks.ITraceBlockFormat? chunkFormat,
-        Blocks.ITraceBlockFormat? blockFormat)
+        Blocks.ITraceBlockFormat? blockFormat,
+        bool holdBlocks = true)
         where TRow : notnull
         where TKey : notnull
     {
@@ -227,7 +229,7 @@ public static class StatefulOperators
                 ? typeof(PartitionedTopKNarrowOp<TRow, StructuralRow>)
                 : typeof(PartitionedTopKOp<TRow, StructuralRow>);
             builder.AddRawOperator(new PartitionedTopKCompactOp<TRow, TKey>(
-                input, output, partitionOf, order, sortKeyOnly, function, limit, partitionComparer, snapshotCodec, chunkFormat, blockFormat)
+                input, output, partitionOf, order, sortKeyOnly, function, limit, partitionComparer, snapshotCodec, chunkFormat, blockFormat, holdBlocks)
             {
                 FingerprintAliasType = legacy,
             });
@@ -288,7 +290,8 @@ public static class StatefulOperators
         IEqualityComparer<TKey>? partitionComparer,
         IZSetTraceCodec<StructuralRow, Z64>? snapshotCodec,
         Blocks.ITraceBlockFormat? chunkFormat,
-        Blocks.ITraceBlockFormat? blockFormat)
+        Blocks.ITraceBlockFormat? blockFormat,
+        bool holdBlocks = true)
         where TKey : notnull
     {
         ArgumentNullException.ThrowIfNull(builder);
@@ -313,7 +316,7 @@ public static class StatefulOperators
 
         var output = new Stream<ZSet<StructuralRow, Z64>>(ZSet<StructuralRow, Z64>.Empty);
         builder.AddRawOperator(new PartitionedRankOp<StructuralRow, StructuralRow, TKey>(
-            input, output, partitionOf, order, sortKeyOnly, function, Widen, partitionComparer, snapshotCodec, chunkFormat, blockFormat));
+            input, output, partitionOf, order, sortKeyOnly, function, Widen, partitionComparer, snapshotCodec, chunkFormat, blockFormat, holdBlocks));
         return output;
     }
 
@@ -335,17 +338,17 @@ public static class StatefulOperators
     {
         ArgumentNullException.ThrowIfNull(builder);
         if (function == RankFunction.DenseRank
-            || builder.Rendezvous<long[]>("range-rank-sizes") is not { } sizes)
+            || builder.OpenExchange<RangeRankOp.NoBatch>("range-rank-sizes", ExchangePayload.Nothing) is not { } sizes)
         {
             return null;
         }
 
-        var samples = builder.Rendezvous<(List<StructuralRow> Rows, long Population)>("range-rank-samples")!.Value;
-        var route = builder.Rendezvous<(List<KeyValuePair<StructuralRow, Z64>>? Rows, Int128[] Nets)>("range-rank-route")!.Value;
+        var samples = builder.OpenExchange<List<StructuralRow>>("range-rank-samples", builder.HasTransport ? ExchangePayload.Rows(input) : null)!;
+        var route = builder.OpenExchange<List<KeyValuePair<StructuralRow, Z64>>>("range-rank-route", builder.HasTransport ? ExchangePayload.WeightedRows(input) : null)!;
         var output = new Stream<ZSet<StructuralRow, Z64>>(ZSet<StructuralRow, Z64>.Empty);
         builder.AddRawOperator(new RangeRankOp(
             input, output, partitionOf, order, sortKeyOnly, function, WidenRank, snapshotCodec,
-            sizes.Coordinator, samples.Coordinator, route.Coordinator, sizes.Worker, minRows, sizes.Abort));
+            sizes, samples, route, minRows));
         return output;
     }
 
@@ -406,7 +409,8 @@ public static class StatefulOperators
         IFrontier? frontier,
         Blocks.ITraceBlockFormat? blockFormat,
         Blocks.ITraceBlockFormat? chunkFormat = null,
-        Func<StructuralRow, bool>? orderIsNull = null)
+        Func<StructuralRow, bool>? orderIsNull = null,
+        bool holdBlocks = true)
         where TKey : notnull
     {
         ArgumentNullException.ThrowIfNull(builder);
@@ -442,7 +446,7 @@ public static class StatefulOperators
 
         return builder.AddPartitionedWindowAggregate<StructuralRow, StructuralRow, StructuralRow, TKey>(
             input, partitionOf, order, orderValueOf, preceding, descending,
-            aggregator, Widen, partitionComparer, snapshotCodec, frontier, blockFormat, chunkFormat, orderIsNull);
+            aggregator, Widen, partitionComparer, snapshotCodec, frontier, blockFormat, chunkFormat, orderIsNull, holdBlocks);
     }
 
     /// <summary>
@@ -491,7 +495,8 @@ public static class StatefulOperators
         IFrontier? frontier,
         Blocks.ITraceBlockFormat? blockFormat,
         Blocks.ITraceBlockFormat? chunkFormat,
-        Func<TInRow, bool>? orderIsNull = null)
+        Func<TInRow, bool>? orderIsNull = null,
+        bool holdBlocks = true)
         where TInRow : notnull
         where TAgg : notnull
         where TOutRow : notnull
@@ -507,7 +512,7 @@ public static class StatefulOperators
         var output = new Stream<ZSet<TOutRow, Z64>>(ZSet<TOutRow, Z64>.Empty);
         builder.AddRawOperator(new PartitionedWindowAggregateOp<TInRow, TAgg, TOutRow, TKey>(
             input, output, partitionOf, order, orderValueOf, preceding, descending,
-            aggregator, widen, partitionComparer, snapshotCodec, frontier, blockFormat, chunkFormat, orderIsNull));
+            aggregator, widen, partitionComparer, snapshotCodec, frontier, blockFormat, chunkFormat, orderIsNull, holdBlocks));
         return output;
     }
 
@@ -541,7 +546,8 @@ public static class StatefulOperators
         IZSetTraceCodec<StructuralRow, Z64>? snapshotCodec,
         Blocks.ITraceBlockFormat? chunkFormat,
         Func<StructuralRow, long>? orderPrefix,
-        Blocks.ITraceBlockFormat? coldFormat = null)
+        Blocks.ITraceBlockFormat? coldFormat = null,
+        bool holdBlocks = true)
         where TKey : notnull
     {
         ArgumentNullException.ThrowIfNull(builder);
@@ -573,7 +579,7 @@ public static class StatefulOperators
         ArgumentNullException.ThrowIfNull(input);
         var output = new Stream<ZSet<StructuralRow, Z64>>(ZSet<StructuralRow, Z64>.Empty);
         builder.AddRawOperator(new PartitionedOffsetOp<StructuralRow, StructuralRow, TKey>(
-            input, output, partitionOf, order, specs, Widen, partitionComparer, snapshotCodec, chunkFormat, orderPrefix, coldFormat));
+            input, output, partitionOf, order, specs, Widen, partitionComparer, snapshotCodec, chunkFormat, orderPrefix, coldFormat, holdBlocks));
         return output;
     }
 
@@ -796,7 +802,7 @@ public static class StatefulOperators
         var output = new Stream<ZSet<TOut, TWeight>>(ZSet<TOut, TWeight>.Empty);
         builder.AddRawOperator(
             new IncrementalJoinOp<TKey, TLeft, TRight, TOut, TWeight>(
-                left, right, output, combine, leftSnapshotCodec, rightSnapshotCodec, frontier, monotoneKey, residual));
+                left, right, output, combine, leftSnapshotCodec, rightSnapshotCodec, frontier, monotoneKey, residual) { Held = builder.Held });
         return output;
     }
 
@@ -822,7 +828,7 @@ public static class StatefulOperators
         ArgumentNullException.ThrowIfNull(builder);
         var output = new Stream<ZSet<StructuralRow, Z64>>(ZSet<StructuralRow, Z64>.Empty);
         builder.AddRawOperator(new Blocks.BlockedJoinOp(
-            left, right, output, leftFormat, rightFormat, row, leftSnapshotCodec, rightSnapshotCodec, frontier, monotoneKey, residual, outputMode));
+            left, right, output, leftFormat, rightFormat, row, leftSnapshotCodec, rightSnapshotCodec, frontier, monotoneKey, residual, outputMode) { Held = builder.Held });
         return output;
     }
 
@@ -883,7 +889,7 @@ public static class StatefulOperators
         var output = new Stream<ZSet<TOut, TWeight>>(ZSet<TOut, TWeight>.Empty);
         builder.AddRawOperator(
             new IncrementalJoinSharedRightOp<TKey, TLeft, TRight, TOut, TWeight>(
-                left, rightDelta, rightArrangement, output, combine, residual));
+                left, rightDelta, rightArrangement, output, combine, residual) { Held = builder.Held });
         return output;
     }
 
@@ -922,6 +928,51 @@ public static class StatefulOperators
             new IncrementalLeftJoinOp<TKey, TLeft, TRight, TOut, TWeight>(
                 left, right, output, joinCombine, nullPadCombine,
                 leftSnapshotCodec, rightSnapshotCodec, frontier, monotoneKey));
+        return output;
+    }
+
+    /// <summary>
+    /// Incremental ASOF join of two indexed Z-set streams (docs/design-asof-join.md): each left row of a key
+    /// with the right row of that key whose time (<paramref name="rightTime"/>) is the closest one
+    /// <paramref name="comparison"/> admits against the left row's (<paramref name="leftTime"/>), among those
+    /// <paramref name="residual"/> passes; ties go to the greatest right row in <paramref name="rightOrder"/>.
+    /// A left row without one is padded by <paramref name="pad"/> (LEFT) or dropped (INNER, <paramref name="pad"/>
+    /// null). A right row counts once whatever its weight. Times compare in SQL's order unless
+    /// <paramref name="timeOrder"/> says otherwise; both orders must be total.
+    /// </summary>
+    public static Stream<ZSet<TOut, Z64>> AsofJoin<TKey, TLeft, TRight, TOut>(
+        this CircuitBuilder builder,
+        Stream<IndexedZSet<TKey, TLeft, Z64>> left,
+        Stream<IndexedZSet<TKey, TRight, Z64>> right,
+        AsofComparison comparison,
+        Func<TLeft, object?> leftTime,
+        Func<TRight, object?> rightTime,
+        IComparer<TLeft> leftOrder,
+        IComparer<TRight> rightOrder,
+        Func<TKey, TLeft, TRight, TOut> combine,
+        Func<TKey, TLeft, TOut>? pad,
+        Func<TKey, TLeft, TRight, bool>? residual = null,
+        IComparer<object>? timeOrder = null,
+        IIndexedZSetTraceCodec<TKey, TLeft, Z64>? leftSnapshotCodec = null,
+        IIndexedZSetTraceCodec<TKey, TRight, Z64>? rightSnapshotCodec = null)
+        where TKey : notnull
+        where TLeft : notnull
+        where TRight : notnull
+        where TOut : notnull
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        ArgumentNullException.ThrowIfNull(left);
+        ArgumentNullException.ThrowIfNull(right);
+        ArgumentNullException.ThrowIfNull(leftTime);
+        ArgumentNullException.ThrowIfNull(rightTime);
+        ArgumentNullException.ThrowIfNull(leftOrder);
+        ArgumentNullException.ThrowIfNull(rightOrder);
+        ArgumentNullException.ThrowIfNull(combine);
+
+        var output = new Stream<ZSet<TOut, Z64>>(ZSet<TOut, Z64>.Empty);
+        builder.AddRawOperator(new AsofJoinOp<TKey, TLeft, TRight, TOut>(
+            left, right, output, comparison, leftTime, rightTime, leftOrder, rightOrder, combine, pad, residual,
+            timeOrder, keyComparer: null, leftSnapshotCodec, rightSnapshotCodec));
         return output;
     }
 
@@ -1005,7 +1056,7 @@ public static class StatefulOperators
             canonicalOrder: StructuralRowComparer.Instance));
 
         // The flatten's slot: the circuit keeps the unfused shape (operator indexes, and the snapshot's
-        // plan fingerprint), so a checkpoint restores across fused and unfused circuits.
+        // operator fingerprint), so a checkpoint restores across fused and unfused circuits.
         var output = new Stream<ZSet<StructuralRow, Z64>>(ZSet<StructuralRow, Z64>.Empty) { DeltaFormat = rowFormat };
         builder.AddRawOperator(new Circuit.Operators.FusedSlotOp<ZSet<StructuralRow, Z64>>(
             rows, output, typeof(Circuit.Operators.ApplyOp<ZSet<(StructuralRow, StructuralRow), Z64>, ZSet<StructuralRow, Z64>>)));
@@ -1033,7 +1084,7 @@ public static class StatefulOperators
         builder.AddRawOperator(
             new IncrementalLeftJoinOp<StructuralRow, StructuralRow, StructuralRow, StructuralRow, Z64>(
                 left, right, output, joinCombine, nullPadCombine, leftSnapshotCodec, rightSnapshotCodec, frontier, monotoneKey,
-                new Blocks.BlockedGroupTrace(leftFormat), new Blocks.BlockedGroupTrace(rightFormat), residual));
+                new Blocks.BlockedGroupTrace(leftFormat), new Blocks.BlockedGroupTrace(rightFormat), residual) { Held = builder.Held });
         return output;
     }
 
@@ -1074,7 +1125,7 @@ public static class StatefulOperators
         builder.AddRawOperator(
             new IncrementalLeftJoinOp<StructuralRow, StructuralRow, StructuralRow, StructuralRow, Z64>(
                 left, right, output, joinCombine, nullPadCombine, leftSnapshotCodec, rightSnapshotCodec, frontier, monotoneKey,
-                residual: residual));
+                residual: residual) { Held = builder.Held });
         return output;
     }
 
@@ -1099,7 +1150,7 @@ public static class StatefulOperators
         builder.AddRawOperator(
             new IncrementalFullJoinOp<StructuralRow, StructuralRow, StructuralRow, StructuralRow, Z64>(
                 left, right, output, joinCombine, nullPadRightCombine, nullPadLeftCombine, leftSnapshotCodec, rightSnapshotCodec,
-                frontier, monotoneKey, new Blocks.BlockedGroupTrace(leftFormat), new Blocks.BlockedGroupTrace(rightFormat), residual));
+                frontier, monotoneKey, new Blocks.BlockedGroupTrace(leftFormat), new Blocks.BlockedGroupTrace(rightFormat), residual) { Held = builder.Held });
         return output;
     }
 
@@ -1123,7 +1174,7 @@ public static class StatefulOperators
         builder.AddRawOperator(
             new IncrementalFullJoinOp<StructuralRow, StructuralRow, StructuralRow, StructuralRow, Z64>(
                 left, right, output, joinCombine, nullPadRightCombine, nullPadLeftCombine, leftSnapshotCodec, rightSnapshotCodec,
-                frontier, monotoneKey, residual: residual));
+                frontier, monotoneKey, residual: residual) { Held = builder.Held });
         return output;
     }
 

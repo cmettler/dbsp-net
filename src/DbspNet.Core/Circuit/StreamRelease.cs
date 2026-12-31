@@ -5,6 +5,16 @@ using System.Reflection;
 
 namespace DbspNet.Core.Circuit;
 
+/// <summary>
+/// A connection into a circuit an operator owns and steps itself (docs/design-trampoline.md): the walk over
+/// an operator's fields stops here, as it does at a <see cref="RootCircuit"/>, since the streams behind it
+/// are the inner circuit's to release.
+/// </summary>
+internal interface IInnerCircuitPort;
+
+/// <summary>What an operator holds that holds no stream, however much it leads to: the walk stops here.</summary>
+internal interface IHoldsNoStream;
+
 /// <summary>A stream as the release planner sees it (docs/design-bounded-memory.md §3b).</summary>
 internal interface IReleasableStream
 {
@@ -282,7 +292,7 @@ internal static class StreamRelease
             return;
         }
 
-        if (depth > 0 && (state.Ops.Contains(o) || o is RootCircuit))
+        if (depth > 0 && (state.Ops.Contains(o) || o is RootCircuit or IInnerCircuitPort or IHoldsNoStream))
         {
             return;
         }
@@ -416,12 +426,18 @@ internal static class StreamRelease
             // the process-wide spiller, whose leases other threads' traces change while this walks.
             result = false;
         }
-        else if (t == typeof(ParallelBuildContext) || typeof(IStepBoundaryReduction).IsAssignableFrom(t))
+        else if (t == typeof(ParallelBuildContext) || typeof(IStepBoundaryReduction).IsAssignableFrom(t) || t == typeof(StepBoundary))
         {
             // Registries shared by every replica of a ParallelCircuit: a closure that captured the
             // CircuitBuilder reaches them, and through a global-max reduction every OTHER replica's
             // operators and streams — which this replica's plan would then release from its own
             // thread, racing the replica that owns them (docs/design-parallel-frontier.md).
+            result = false;
+        }
+        else if (typeof(IExchangePort).IsAssignableFrom(t) || typeof(IExchange).IsAssignableFrom(t))
+        {
+            // An exchange is shared by every replica, like the registries above, and holds batches in flight, never
+            // a stream.
             result = false;
         }
         else if (typeof(DbspNet.Core.Operators.Stateful.Blocks.ITraceBlock).IsAssignableFrom(t))

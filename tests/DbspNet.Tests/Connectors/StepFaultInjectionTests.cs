@@ -8,6 +8,7 @@ using DbspNet.Connectors.Abstractions;
 using DbspNet.Core.Circuit;
 using DbspNet.Core.Collections;
 using DbspNet.Core.Operators.Stateful.Blocks;
+using DbspNet.Core.Operators.Trampoline;
 using DbspNet.Persistence;
 using DbspNet.Persistence.IO;
 using DbspNet.Sql.Compiler;
@@ -32,7 +33,7 @@ public sealed class StepFaultInjectionTests : IDisposable
     public void Dispose() => StepFaults.Hook = null;
 
     private const long Sec = 1_000_000L;
-    private const long ClockAt = 1_000 * Sec;
+    internal const long ClockAt = 1_000 * Sec;
     private const int Batches = 5;
     private const int FaultBatch = 2;
 
@@ -60,6 +61,17 @@ public sealed class StepFaultInjectionTests : IDisposable
             "CREATE VIEW lj AS SELECT t.k AS k, t.v AS v, u.w AS w FROM t LEFT JOIN u ON t.k = u.k",
             "CREATE VIEW fj AS SELECT t.k AS k, t.v AS v, u.w AS w FROM t FULL OUTER JOIN u ON t.k = u.k",
             "CREATE VIEW un AS SELECT k FROM t UNION SELECT k FROM u",
+            "CREATE VIEW asof AS SELECT t.k AS k, t.v AS v, u.w AS w FROM t ASOF LEFT JOIN u ON t.k = u.k AND t.g * 10 >= u.w",
+        ]),
+        new("scalar_filter", TU,
+        [
+            "CREATE VIEW sf AS SELECT k, v FROM t WHERE v > (SELECT COUNT(*) FROM u)",
+            "CREATE VIEW sfc AS SELECT k, v FROM t WHERE v > (SELECT COUNT(*) FROM u WHERE u.k = t.k)",
+        ]),
+        // No equality links the subquery to the outer row: its pairs go through the grid exchange at W=2.
+        new("pairs", TU,
+        [
+            "CREATE VIEW pc AS SELECT k, v, (SELECT COUNT(*) FROM u WHERE u.k < t.k) AS n FROM t",
         ]),
         new("windows", ["CREATE TABLE t (k INT NOT NULL, g INT NOT NULL, v DOUBLE NOT NULL)"],
         [
@@ -112,15 +124,34 @@ public sealed class StepFaultInjectionTests : IDisposable
         [
             "CREATE VIEW reach AS WITH RECURSIVE r AS (SELECT src, dst FROM edges UNION ALL SELECT r.src, e.dst FROM r JOIN edges e ON r.dst = e.src) SELECT src, dst FROM r",
         ]),
+
+        // Rows one by one past a join, round by round past a barrier, and without looking anything up. With so few of
+        // them one thread runs the ticks of all workers.
+        new("trampoline", ["CREATE TABLE edges (src INT NOT NULL, dst INT NOT NULL)"],
+        [
+            "CREATE VIEW walk AS WITH RECURSIVE t(b, x) USING TRAMPOLINE (b) AS (SELECT 1, src FROM edges BRANCH 1: SELECT 0, x FROM t UNION ALL SELECT 1, e.dst FROM t JOIN edges e ON t.x = e.src) SELECT x FROM t",
+            "CREATE VIEW ends AS WITH RECURSIVE t(b, x) USING TRAMPOLINE (b) AS (SELECT 1, src FROM edges BRANCH 1: SELECT CASE WHEN e.dst IS NULL THEN 0 ELSE 1 END, COALESCE(e.dst, t.x) FROM t LEFT JOIN edges e ON t.x = e.src) SELECT x FROM t",
+            "CREATE VIEW paths AS WITH RECURSIVE t(b, x, n) USING TRAMPOLINE (b) AS (SELECT 2, src, 1::BIGINT FROM edges BRANCH 1: SELECT 2, e.dst, t.n FROM t JOIN edges e ON t.x = e.src " +
+                "BRANCH 2 MERGE TEE: SELECT 1, x, COUNT(*) FROM t GROUP BY x) SELECT x, n FROM t",
+            // One lookup for both branches, and each groups what is found for its own rows.
+            "CREATE VIEW each_groups AS WITH RECURSIVE t(b, x, n) USING TRAMPOLINE (b) AS (SELECT 1 + src % 2, src, 1::BIGINT FROM edges " +
+                "BRANCH 1: SELECT e.dst % 3, e.dst, COUNT(*) FROM t JOIN edges e ON t.x = e.src GROUP BY e.dst " +
+                "BRANCH 2: SELECT e.dst % 3, e.dst, MAX(t.n) FROM t JOIN edges e ON t.x = e.src GROUP BY e.dst) SELECT x, n FROM t",
+            "CREATE VIEW down AS WITH RECURSIVE t(b, x) USING TRAMPOLINE (b) AS (SELECT 1, src FROM edges BRANCH 1: SELECT CASE WHEN x > 0 THEN 1 ELSE 0 END, x - 1 FROM t) SELECT x FROM t",
+        ]),
     ];
 
-    // The relational and window cases again in the other trace families.
-    private static IEnumerable<Case> AllCases() =>
+    // The relational and window cases again in the other trace families, the trampolines with every worker at its part.
+    internal static IEnumerable<Case> AllCases() =>
         Cases.Concat(Cases.Where(c => c.Name is "relational" or "windows" or "shared").SelectMany(c => new[]
         {
             c with { Name = c.Name + "/spine", Family = "spine" },
             c with { Name = c.Name + "/blocks", Family = "blocks" },
-        })).Concat(Cases.Where(c => c.Name is "relational").Select(c => c with { Name = c.Name + "/spill", Family = "spill" }));
+        })).Concat(Cases.Where(c => c.Name is "relational" or "pairs").Select(c => c with { Name = c.Name + "/spill", Family = "spill" }))
+        .Concat(Cases.Where(c => c.Name is "trampoline").Select(c => c with { Name = c.Name + "/apart", Options = new CompileOptions { TrampolineTogether = null } }));
+
+    /// <summary>Whether one thread steps the circuits in trampolines for all workers, which then do not meet in them.</summary>
+    private static bool Together(string name) => name == "trampoline";
 
     public static TheoryData<string, int> Runs()
     {
@@ -134,11 +165,11 @@ public sealed class StepFaultInjectionTests : IDisposable
         return data;
     }
 
-    private static Case Named(string name) => AllCases().Single(c => c.Name == name);
+    internal static Case Named(string name) => AllCases().Single(c => c.Name == name);
 
     // Blocks: traces held as blocks, frozen and cut tiny. Spill: blocks, and mid-step spilling at a few
     // rows, so a fault can land between spills (docs/design-bounded-memory.md).
-    private static IDisposable Mode(Case c) => c.Family switch
+    internal static IDisposable Mode(Case c) => c.Family switch
     {
         "blocks" => TraceBlocksMode.Use(join: true, freezeEntries: 4, blockEntries: 2, window: true),
         "spill" => new Both(
@@ -165,7 +196,7 @@ public sealed class StepFaultInjectionTests : IDisposable
     private static CompiledProgram Serial(Case c) =>
         SqlProgram.Compile([.. c.Tables, .. c.Views], ViewNames(c), c.Codecs ? ArrowSqlSnapshotCodecs.Instance : null, Options(c));
 
-    private static ParallelCompiledProgram? Parallel(Case c, int workers) =>
+    internal static ParallelCompiledProgram? Parallel(Case c, int workers) =>
         SqlProgram.TryCompileParallel([.. c.Tables, .. c.Views], ViewNames(c), workers, out var p, c.Codecs ? ArrowSqlSnapshotCodecs.Instance : null, Options(c))
             ? p
             : null;
@@ -213,7 +244,7 @@ public sealed class StepFaultInjectionTests : IDisposable
         return data;
     }
 
-    private static object? Value(string table, SchemaColumn col, int batch, Random rng) => col.Type switch
+    internal static object? Value(string table, SchemaColumn col, int batch, Random rng) => col.Type switch
     {
         SqlIntegerType => rng.Next(0, 5),
         SqlBigintType when table == "l" => (long)(batch * 10 + rng.Next(0, 25)),
@@ -259,10 +290,16 @@ public sealed class StepFaultInjectionTests : IDisposable
 
         public HashSet<string> Views { get; }
 
-        public static async Task<Driver> CreateAsync(Case c, int workers, string policy)
+        /// <param name="apart">Every worker runs its part of every step on its own thread; else one thread all of them.</param>
+        public static async Task<Driver> CreateAsync(Case c, int workers, string policy, bool apart = false)
         {
             var serial = workers == 1 ? Serial(c) : null;
             var parallel = workers > 1 ? Parallel(c, workers) ?? throw new InvalidOperationException("does not shard") : null;
+            if (parallel is not null)
+            {
+                parallel.Circuit.Together = apart ? null : Circuit.SmallStepsTests.Always;
+            }
+
             var data = Data(c, serial ?? Serial(c));
             var visible = data.Keys.ToDictionary(k => k, _ => new List<IReadOnlyList<(object?[] Row, long Weight)>>(), StringComparer.Ordinal);
             var schemas = (serial ?? Serial(c)).Inputs.ToDictionary(kv => kv.Key, kv => kv.Value.Schema, StringComparer.Ordinal);
@@ -328,13 +365,33 @@ public sealed class StepFaultInjectionTests : IDisposable
         return tick >= 0 ? name[..tick] : name;
     }
 
+    // The circuits a step of `circuit` runs, itself first: a trampoline (its operator's index) steps one of its own.
+    private static IEnumerable<int> CircuitsOf(RootCircuit circuit) =>
+        [-1, .. circuit.Operators.Select((o, i) => (o, i)).Where(x => x.o is TrampolineOp).Select(x => x.i)];
+
+    private static RootCircuit CircuitAt(RootCircuit circuit, int trampoline) =>
+        trampoline < 0 ? circuit : ((TrampolineOp)circuit.Operators[trampoline]).Circuit;
+
+    /// <summary>The first operator of each kind in each of the circuits that a step runs.</summary>
+    private static List<(int In, int Op, string Kind)> Kinds(RootCircuit circuit) =>
+        [.. CircuitsOf(circuit).SelectMany(t => CircuitAt(circuit, t).Operators
+            .Select((o, i) => (In: t, Op: i, Kind: Strip(o.GetType().Name)))
+            .GroupBy(x => x.Kind).Select(g => g.First()))];
+
+    /// <summary>Whether the workers meet in such an operator: at an exchange, and at a trampoline, which they run together.</summary>
+    private static bool Meets(string kind) => kind == nameof(TrampolineOp) || kind.Contains("Exchange", StringComparison.Ordinal);
+
+    /// <summary>Whether they wait for each other there, every worker on its own thread.</summary>
+    private static bool Waits(string name, int @in, string kind) => Meets(kind) && !(@in >= 0 && Together(name));
+
     private static readonly string[] PolicyCycle = ["batch", "journal", "none"];
 
     /// <summary>
     /// For each operator kind in the case's circuit (its first instance), and at W&gt;1 for each
-    /// exchange kind inside the exchange too: worker W−1 (or the serial circuit) throws in the first
-    /// step of batch <see cref="FaultBatch"/>. The run must refuse the next batch, recover, finish,
-    /// and equal the uninterrupted serial run. Checkpoint policies rotate over the kinds.
+    /// kind at which workers meet inside the meeting too: worker W−1 (or the serial circuit) throws in the first
+    /// step of batch <see cref="FaultBatch"/>, on its own thread and on the one that steps for all workers. The run must
+    /// refuse the next batch, recover, finish, and equal the uninterrupted serial run. Checkpoint policies rotate over the
+    /// kinds.
     /// </summary>
     [Theory]
     [MemberData(nameof(Runs))]
@@ -342,40 +399,36 @@ public sealed class StepFaultInjectionTests : IDisposable
     {
         var c = Named(name);
         using var mode = Mode(c);
-        if (workers > 1)
-        {
-            using var probe = Parallel(c, workers);
-            if (probe is null)
-            {
-                return; // a serial-only program (EXCEPT, recursion): the serial run covers it
-            }
-        }
-
         var oracle = await OracleAsync(c);
-        IReadOnlyList<(int Op, string Kind, StepFaultPoint Point)> targets;
+        IReadOnlyList<(int In, int Op, string Kind, StepFaultPoint Point)> targets;
         await using (var shape = await Driver.CreateAsync(c, workers, "none"))
         {
-            var ops = shape.Circuits()[0].Operators;
-            var first = ops.Select((o, i) => (Kind: Strip(o.GetType().Name), Op: i)).GroupBy(x => x.Kind).Select(g => g.First()).ToList();
-            targets = [.. first.Select(x => (x.Op, x.Kind, StepFaultPoint.BeforeOperator)),
-                .. first.Where(x => workers > 1 && x.Kind.Contains("Exchange", StringComparison.Ordinal))
-                    .Select(x => (x.Op, x.Kind, StepFaultPoint.InExchange))];
+            var first = Kinds(shape.Circuits()[0]);
+            targets = [.. first.Select(x => (x.In, x.Op, x.Kind, StepFaultPoint.BeforeOperator)),
+                .. first.Where(x => workers > 1 && Meets(x.Kind))
+                    .Select(x => (x.In, x.Op, x.Kind, StepFaultPoint.InExchange))];
         }
 
         Assert.NotEmpty(targets);
+        Assert.True(name != "trampoline/apart" || workers == 1 || targets.Any(t => t.In >= 0 && t.Point == StepFaultPoint.InExchange), "no exchange in a trampoline");
         var k = 0;
-        foreach (var (op, kind, point) in targets)
+        foreach (var ((@in, op, kind, point), apart) in targets.SelectMany(t => workers > 1 ? new[] { (t, true), (t, false) } : [(t, true)]))
         {
+            if (apart && point == StepFaultPoint.InExchange && !Waits(name, @in, kind))
+            {
+                continue;
+            }
+
             var policy = c.Codecs ? PolicyCycle[k++ % PolicyCycle.Length] : "none";
-            var what = $"{name} W={workers} {kind} (op {op}, {point}, policy {policy})";
-            await using var d = await Driver.CreateAsync(c, workers, policy);
+            var what = $"{name} W={workers} {kind} (op {op}{(@in < 0 ? "" : $" in trampoline {@in}")}, {point}, policy {policy}{(apart ? ", apart" : "")})";
+            await using var d = await Driver.CreateAsync(c, workers, policy, apart);
             for (var b = 0; b < FaultBatch; b++)
             {
                 await d.NextAsync();
             }
 
-            var victim = d.Circuits()[^1];
-            var fired = FailStopTests.FaultOnce(d.Runner.TickCount, op, only: x => ReferenceEquals(x, victim), point);
+            var victim = CircuitAt(d.Circuits()[^1], @in);
+            var fired = FailStopTests.FaultOnce(victim.TickCount, op, only: x => ReferenceEquals(x, victim), point);
             var e = await Record.ExceptionAsync(d.NextAsync);
             StepFaults.Hook = null;
             Assert.True(fired(), $"{what}: the fault did not fire");
@@ -413,7 +466,8 @@ public sealed class StepFaultInjectionTests : IDisposable
     /// Hang detection (docs/design-robustness.md, Phase 3) at every exchange kind the case builds (its
     /// first instance; a global rank's exchanges are inside its operator): worker W−1 deadlocks (it leaves
     /// its step inside the exchange, its peers waiting there) and, separately, stalls (it blocks before the
-    /// exchange operator, with a stall timeout on the test's clock). Each fails the batch with
+    /// exchange operator, with a stall timeout on the test's clock; in a trampoline whichever worker steps the circuit
+    /// for all blocks there, and there is no deadlock). Each fails the batch with
     /// <see cref="DbspHangException"/>, recovers, and ends equal to the uninterrupted serial run; a stalled
     /// worker is abandoned, and exits once released. Checkpoint policies rotate.
     /// </summary>
@@ -432,13 +486,12 @@ public sealed class StepFaultInjectionTests : IDisposable
         }
 
         var oracle = await OracleAsync(c);
-        List<(int Op, string Kind)> exchanges;
+        List<(int In, int Op, string Kind)> exchanges;
         await using (var shape = await Driver.CreateAsync(c, workers, "none"))
         {
-            exchanges = shape.Circuits()[0].Operators
-                .Select((o, i) => (Op: i, Kind: Strip(o.GetType().Name)))
-                .Where(x => x.Kind.Contains("Exchange", StringComparison.Ordinal) || x.Kind == "RangeRankOp")
-                .GroupBy(x => x.Kind).Select(g => g.First()).ToList();
+            exchanges = Kinds(shape.Circuits()[0])
+                .Where(x => x.Kind.Contains("Exchange", StringComparison.Ordinal) || x.Kind is "RangeRankOp" or nameof(TrampolineOp))
+                .ToList();
         }
 
         if (exchanges.Count == 0)
@@ -447,43 +500,58 @@ public sealed class StepFaultInjectionTests : IDisposable
         }
 
         var k = 0;
-        foreach (var (op, kind) in exchanges)
+        foreach (var (@in, op, kind) in exchanges)
         {
-            foreach (var stall in new[] { false, true })
+            foreach (var stall in Waits(name, @in, kind) || kind == "RangeRankOp" ? new[] { false, true } : [true])
             {
                 var policy = c.Codecs ? PolicyCycle[k++ % PolicyCycle.Length] : "none";
-                var what = $"{name} W={workers} {kind} (op {op}, {(stall ? "stall" : "deadlock")}, policy {policy})";
+                var what = $"{name} W={workers} {kind} (op {op}{(@in < 0 ? "" : $" in trampoline {@in}")}, {(stall ? "stall" : "deadlock")}, policy {policy})";
                 var abandonedBefore = ParallelCircuit.AbandonedWorkers;
                 using var harness = new HangHarness();
                 using var block = new HangHarness.Block();
-                await using var d = await Driver.CreateAsync(c, workers, policy);
+                await using var d = await Driver.CreateAsync(c, workers, policy, apart: true);
                 for (var b = 0; b < FaultBatch; b++)
                 {
                     await d.NextAsync();
                 }
 
                 Exception? e;
+                var stuck = workers - 1;
+                var victim = CircuitAt(d.Circuits()[^1], @in);
+                var (tick, operators) = (victim.TickCount, victim.Operators.Count);
                 if (stall)
                 {
-                    block.Arm(d.Runner.TickCount, op, workers - 1, StepFaultPoint.BeforeOperator);
+                    block.Arm(tick, op, workers - 1, StepFaultPoint.BeforeOperator, operators);
                     HangWatch.StallTimeoutOverride = TimeSpan.FromSeconds(60);
                     var batch = Task.Run(d.NextAsync);
-                    block.WaitEntered();
-                    var circuit = d.Runner.ParallelProgram!.Circuit;
-                    HangHarness.WaitUntil(() => circuit.Progress.Take(workers - 1).All(HangHarness.Waiting), what + ": the peers to wait");
+                    try
+                    {
+                        block.WaitEntered();
+                        var circuit = d.Runner.ParallelProgram!.Circuit;
+                        stuck = HangHarness.OnlyOneNotWaiting(circuit, what + ": the peers to wait");
+                        Assert.True(stuck == workers - 1 || (@in >= 0 && Together(name)), $"{what}: worker {stuck} is stuck");
+                    }
+                    catch
+                    {
+                        // A program cannot be disposed of while it steps.
+                        block.Release();
+                        await Record.ExceptionAsync(() => batch);
+                        throw;
+                    }
+
                     harness.MoveClock();
                     e = await Record.ExceptionAsync(() => HangHarness.Bounded(batch));
                 }
                 else
                 {
-                    var fired = HangHarness.SkipOnce(d.Runner.TickCount, op, workers - 1, StepFaultPoint.InExchange);
+                    var fired = HangHarness.SkipOnce(tick, op, workers - 1, StepFaultPoint.InExchange, operators);
                     e = await Record.ExceptionAsync(() => HangHarness.Bounded(d.NextAsync()));
                     Assert.True(fired(), $"{what}: the skip did not fire");
                 }
 
                 var hang = e is null ? null : Root(e) as DbspHangException;
                 Assert.True(hang is not null, $"{what}: threw {e}");
-                Assert.Equal(stall ? [workers - 1] : [], hang.Abandoned);
+                Assert.Equal(stall ? [stuck] : [], hang.Abandoned);
                 Assert.True(d.Runner.Poisoned, what);
                 StepFaults.Hook = null;
 
@@ -619,8 +687,6 @@ public sealed class StepFaultInjectionTests : IDisposable
             ["LinearAggregateOp"] = "typed single-query path only; the program path (what a runner drives) compiles structurally",
             ["PartitionedTopKOp"] = "the Legacy state arm of PartitionedTopKStateMode, off by default; its step and state are the compact op's",
             ["PartitionedTopKNarrowOp"] = "a narrowed variant the planner picks by shape, not selectable from SQL directly",
-            ["FixpointOperator"] = "the naive fixpoint; the SQL compiler builds the semi-naive one (covered here), and the " +
-                                   "naive one is built only by Core's own tests",
             ["DelayOp"] = "the z^-1 primitive; no SQL plan builds it (integration and differentiation are their own operators)",
         };
 
@@ -634,11 +700,11 @@ public sealed class StepFaultInjectionTests : IDisposable
         foreach (var c in AllCases())
         {
             using var mode = Mode(c);
-            covered.UnionWith(Serial(c).Circuit.Operators.Select(o => Strip(o.GetType().Name)));
+            covered.UnionWith(Kinds(Serial(c).Circuit).Select(k => k.Kind));
             using var parallel = Parallel(c, 2);
             if (parallel is not null)
             {
-                covered.UnionWith(parallel.Circuit.Replicas[0].Operators.Select(o => Strip(o.GetType().Name)));
+                covered.UnionWith(Kinds(parallel.Circuit.Replicas[0]).Select(k => k.Kind));
             }
         }
 

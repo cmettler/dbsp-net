@@ -7,11 +7,12 @@ Three GitHub Actions workflows gate the repository (docs/design-robustness.md, P
 | `ci.yml` (every push to main, every PR) | `build-test (x64, arm64)` | Release build with analyzers as errors, the full test suite (with the sqllogictest PR slice and the cgroup memory tests, below), the Nexmark B/ev gate ([benchmarks-bev-gate.md](benchmarks-bev-gate.md)) |
 | | `ci-scripts` | the tests for `scripts/ci` (the flake reporter, the quarantine list, the mutation runner), including that every checked-in mutant still applies to the source |
 | | `record-flakes` | push to main only: files the failed tests as issues (below) |
-| `nightly.yml` (07:17 UTC, manual, PRs that change it) | `bounded-memory (forced, forced-critical)` | the full suite under forced spilling ([design-bounded-memory.md](design-bounded-memory.md)) |
+| `nightly.yml` (07:17 UTC, manual, PRs that change it) | `bounded-memory (forced, forced-critical, each also -programs)` | the full suite under forced spilling, `ClusterProgramTests` and `CodecExchangeProgramTests` in jobs of their own ([design-bounded-memory.md](design-bounded-memory.md)) |
+| | `exchange-codec` | the full suite with every parallel SQL circuit's exchanges encoding each batch (below) |
 | | `quarantined (x64, arm64)` | the quarantined tests, alone (below) |
 | | `nexmark-bev (x64, arm64)` | the B/ev gate on the newest 10.0.x runtime |
 | | `tpcdi-gold` | TPC-DI SF=3 gold output ([benchmarks-tpcdi-gate.md](benchmarks-tpcdi-gate.md)) |
-| | `random-programs (x64, arm64) × 4 shards` | the random-program oracles at nightly size, split by theory across four jobs per arch (below) |
+| | `random-programs (x64, arm64) × 5 shards` | the random-program oracles at nightly size, split by theory across four jobs per arch, and the oracle tests at twice their full depth in a fifth (below) |
 | | `corruption (x64, arm64)` | the checkpoint corruption sweep at nightly size (below) |
 | | `crash-loops (x64, arm64) × 5 shards` | the real-process crash loops at nightly size, split across five jobs per arch (below) |
 | | `sqllogictest (x64, arm64)` | select4, select5 and the day's rotation of the sqllogictest corpus (below) |
@@ -22,6 +23,22 @@ Three GitHub Actions workflows gate the repository (docs/design-robustness.md, P
 CI builds and tests in **Release**. A plain local `dotnet test` runs **Debug**, where the JIT keeps
 locals alive to the end of their method. A test about object lifetimes has to pass in both
 configurations: see the GcSurvival case below.
+
+## Exchange codec
+
+In one process an exchange hands over objects, so nothing would show that a batch survives being sent as bytes. With
+`DBSPNET_EXCHANGE_CODEC_STATS` set to a file, the test assembly gives every parallel circuit that the public SQL entry points compile
+a backend that encodes each batch in Send and decodes it in Receive (`tests/DbspNet.Tests/Circuit/CodecExchange.cs`;
+[design-distributed.md](design-distributed.md), D14). Every test's own assertions then judge the result. An
+exchange without a codec fails the build and is named. The nightly `exchange-codec` job runs the default suite this way, and
+fails if no batch was encoded. Before a push that touches the compiler's exchanges or the codec:
+
+```bash
+DBSPNET_EXCHANGE_CODEC_STATS=$PWD/TestResults/codec-stats.txt dotnet test tests/DbspNet.Tests -c Release
+```
+
+The file gets the counts by exchange and kind of bucket. Not covered: typed plans, circuits a test builds by hand, and those it
+compiles with an `ExecutionShape` of its own.
 
 ## Random programs
 
@@ -38,26 +55,30 @@ runs the same engine oracle over six boundary-value families (`edge-text`, `edge
 `edge-decimal`, each in both dialects), at the same counts: every program must end in the batch
 oracle's value or one clean data error, and the oracle range-checks each DATE, TIMESTAMP and
 DECIMAL it produces, so a silently wrapped value fails even when every engine agrees.
+`ClusterRandomProgramTests` runs programs of every family in the groups of a simulated cluster
+([design-distributed.md](design-distributed.md), D14); the seed also picks the worker count, the
+placement, the order in which a worker hears its sources, and which messages its network delays or repeats.
 The tests carry `[Trait("Category", "RandomPrograms")]`.
 
 - **PR CI** runs a fixed-seed subset in `build-test`, as part of the full suite: 30 programs per
   family and stream mode, and 30 runner programs per family; for checkpoint chaos, 15 engine
   programs per family and stream mode and 15 runner programs per family; and for the DuckDB
-  reference, 30 programs per family and stream mode. It takes a few seconds.
+  reference, 30 programs per family and stream mode; and 15 per family and stream mode through a simulated cluster. It takes a few seconds.
 - **The nightly `random-programs` job** sets `DBSPNET_RANDOM_PROGRAMS=4000` (per family and stream
   mode, as does the DuckDB reference; the runner test takes a quarter of that, engine checkpoint
-  chaos a quarter, runner checkpoint chaos an eighth) and `DBSPNET_RANDOM_SEED` to the run id. The seed
+  chaos a quarter, the simulated cluster a quarter, runner checkpoint chaos an eighth) and `DBSPNET_RANDOM_SEED` to the run id. The seed
   is the same on x64 and arm64, so a failure on one only is an architecture difference. The step
   summary records the seed. A failure is red, and `record-flakes` files it like any failed test.
   Triage relabels a real divergence `bug`.
-- **Shards.** The job runs as four shards per arch, `random-programs (<arch>, k/4)`, split by theory
+- **Shards.** The job runs as six shards per arch, `random-programs (<arch>, k/6)`, split by theory
   with a test filter: 1, every theory the others don't name (the engine, DuckDB, runner and
   checkpoint-chaos oracles, about 20 minutes on the runners); 2, `DataErrors_*` and
   `WeightArithmetic_*` (about 17); 3, `IngestErrors_AreRejectedCleanly_*` (about 13); 4,
-  `IngestErrors_AreQuarantined_*` and the ingest facts (about 13). One job of 40 minutes held all
+  `IngestErrors_AreQuarantined_*` and the ingest facts (about 13); 5, `ClusterRandomProgramTests`, which
+  took shard 1 past 25 minutes; 6, the oracle tests (below, `Category=Oracles`). One job of 40 minutes held all
   of it until the data-error gates (#48, #50, #52) and the weight-order gate (#57) took it to about
   63 (issues #53, #54). A new theory runs in shard 1 unless a shard names it; if that takes shard 1
-  past about 25 minutes, give it a shard of its own (the matrix, the `/4` and the filter) rather
+  past about 25 minutes, give it a shard of its own (the matrix, the `/6` and the filter) rather
   than minutes. Each shard uploads `nightly-random-programs-<arch>-shard<k>`, and an aborted shard
   files under `Nightly / nightly (random-programs-<arch>) aborted`, one issue per arch.
 - **A failure message** starts with the failing program's seed, family and stream mode, then a
@@ -83,6 +104,29 @@ The tests carry `[Trait("Category", "RandomPrograms")]`.
   `RandomProgramOracleTests` that needs it. Never widen the comparison to make one pass. The comparison is
   exact under the engine's own row equality: a double's -0.0 is 0.0 and every NaN is one value.
 
+## Oracle tests
+
+The classes that compare every compile path with DuckDB 2.0.1 over random histories of inserts and
+deletes (`tests/DbspNet.Tests/EndToEnd/*DuckDbTests.cs`), the recursion shapes of
+`RecursiveCtePbtTests` (`Shape_*`, `ProgramShape_*`) and the trampolines
+(`Trampoline*PbtTests`, against their definition) are CsCheck properties. They carry
+`[Trait("Category", "Oracles")]`, and `OracleDepth.Iterations(n)` sizes each one from its full
+depth `n`:
+
+- **PR CI** runs a quarter of each test's iterations (at least two) in `build-test`, as part of the
+  full suite, with CsCheck's random seeds, so the samples differ from run to run.
+- **The nightly `random-programs` job's shard 6** runs `Category=Oracles` at twice the full depth
+  (`DBSPNET_ORACLE_DEPTH=2`; `n` runs `n` times it).
+- **The weekly mutation run** sets `DBSPNET_ORACLE_DEPTH=1`, so a mutant whose tests are oracle tests
+  meets the depth they were written at (below, "Mutation testing").
+- **Their DuckDB** is `DuckDbOracle`'s: one in-memory database per thread with one DuckDB thread
+  (the tests and their samples already run in parallel), kept across iterations and tests; each use
+  starts with every table and view an earlier one made dropped, and a table's rows go in as one
+  INSERT, whose VALUES DuckDB casts to the columns as one INSERT per row does. Opening a database
+  per iteration and an INSERT per row were most of these tests' time.
+- **A failure message** has CsCheck's seed; `CsCheck_Seed=<seed>` with the test's filter replays it,
+  at either depth.
+
 ## Corruption sweep
 
 `ChecksumCorruptionTests` (`tests/DbspNet.Tests/Persistence`, `[Trait("Category", "Corruption")]`;
@@ -92,7 +136,8 @@ parallel, run and stream layouts, uncompressed runs, restore and re-shard) and f
 file. Offline verify must flag every flip; the restore and the ticks after it must either fail with a
 `CorruptStateException` naming the flipped file or (a block no later tick read) match the
 uncorrupted run. Any other exception or a different answer fails the test. The same class flips
-every byte of a tick journal, sampled bytes of a WAL, and spill files under forced spilling.
+every byte of a tick journal, sampled bytes of a WAL, and spill files under forced spilling. `BatchCodecTests` flips bits in
+the frames of exchange batches under the same setting.
 
 - **PR CI** runs 150 flips per configuration in `build-test`, as part of the full suite (about
   5 seconds).
@@ -215,7 +260,7 @@ expect  = "killed"                    # killed | equivalent | open
 
 **Scope.** The core operators: in `DbspNet.Core`, Z-set collections and row comparison, the linear
 operators, integrate/distinct, the joins (incl. residuals and deferred residual errors), aggregation,
-TOP-K and rank, window aggregates, LATENESS and temporal filters, and the semi-naive fixpoint; in
+TOP-K and rank, window aggregates, LATENESS and temporal filters, and the nested circuit; in
 `DbspNet.Sql`, the structural and typed aggregators, the two expression compilers (3VL, NULLs,
 checked arithmetic), join and aggregate emission in `PlanToCircuit`, and the optimizer's narrowing
 gates. Left out: `BatchPlanEvaluator` (the oracle), the parser and resolver (sqllogictest covers
@@ -262,11 +307,14 @@ with no `results.json` at all (killed outright, or its job never uploaded) is ca
 other shard's results name the shard count. Either is reported as an error, and `file-issues` fails
 after filing the other shards' findings.
 
-**Shards.** The full run (weekly, or a dispatch without `only`) is a matrix of three jobs
+**Shards.** The full run (weekly, or a dispatch without `only`) is a matrix of four jobs
 (`fail-fast: false`): shard *I* of *N* (`run_mutants.py --shard I/N`) runs the mutants whose index in
 the lists is *I* mod *N*. Every shard also runs the canaries and pays for its own clean build and
-pristine test run, so a fourth shard saves less than a third did. A PR or an `only` dispatch is one
-shard. Each shard has the 130-minute step limit (150 for the job).
+pristine test run, so each further shard saves less than the one before. A PR is three shards, an `only`
+dispatch is one. Each shard has the 130-minute step limit (150 for the job). A mutant takes 26–28 s on the
+runners: with three shards the slowest of the full run took 130 minutes on 2026-12-27, and one shard no
+longer held `sql.toml` (264 of its 269 mutants in 130 minutes, on 2026-12-28). A day later nor did two
+(161 of 168 in the slower one).
 
 **Accepting a survivor.** Only after checking that the path is reachable (example: `IncrementalAggregateOp`
 keeps no cached state for groups of 8 rows or fewer, so a checkpoint mutant survives every test
@@ -362,9 +410,15 @@ flake as an issue (see "Recording" below), so the rerun isn't quiet.
   `Flaky test: <workflow> / <job> (<where>) aborted`. That covers a testhost crash or a hang.
   A `<where>` ending in `-shard<k>` drops that suffix, so all the shards of one job share an
   issue (the crash loops, above). Each test run has its own `timeout` inside its job's limit:
-  20 minutes in `build-test` and `quarantined`, 30 minutes in a crash-loop shard, and 90 minutes
+  35 minutes in `build-test` (the suite takes 7 to 19 minutes there: the runners' speed varies about
+  twofold), 20 minutes in `quarantined`, 30 minutes in a crash-loop shard, and 90 minutes
   in the forced suites. So a hung run is killed with exit 124 while
   there's still time to save its exit code and upload its results.
+  A run killed at its limit leaves no TRX. In `build-test` its log tells a hang from a slow run: once no
+  test has started or finished for 2 minutes, xUnit logs `[Long Running Test] '<name>'` for each one
+  still running, and again every 2 minutes. A log that ends with the same names repeating is a hang; one
+  without them was still getting through its tests. A few of these lines in a green run are only a
+  long test running alone, such as the sqllogictest slice.
   The step writes its exit code to `TestResults/test-exit-code.txt` so the reporter can tell
   these apart from failures elsewhere, such as the B/ev gate or the forced suites' wall-time floor.
 - **The B/ev and TPC-DI gates are deterministic checks, not tests.** A failure in one of them
@@ -396,8 +450,8 @@ A test that keeps flaking and can't be fixed yet can be quarantined. The trait n
 public void SomethingTimingDependent() { ... }
 ```
 
-- **Every gating run excludes it** with `--filter "Flaky!~#"`: `build-test` and both
-  `bounded-memory` suites.
+- **Every gating run excludes it** with `--filter "Flaky!~#"`: `build-test`, the
+  `bounded-memory` jobs and `exchange-codec`.
 - **Each of those jobs prints the quarantined list** first, in its "Quarantined tests" step and in
   the step summary, with each test's issue, file and line (`scripts/ci/quarantine.py`).
 - **The trait must name an issue.** A `Flaky` value that isn't `#NN` fails that step, so a test
@@ -454,3 +508,13 @@ fails again at the same assertion.
 
 PR #11 had fixed an earlier variant of this test, a real CI flake: gen0 survivors weren't always
 promoted. That cause was different. CI runs Release, so it never saw this one.
+
+### A count other tests share: HotKeySplitTests (2026-12-20)
+
+`HotKeySplitTests.No_split_at_one_worker` failed now and then in the full suite. It read
+`HotKeySplitMode.Built`, the process-wide count of joins split on a hot key, before and after a serial
+compile, and a test compiling a parallel program at the same time could split a join in between. The
+count is diagnostics, shared by design. The test now reads `HotKeySplitMode.BuiltOnThisThread`, the
+splits made on its own thread: a compile builds on its caller's thread, as `HotKeySplitMode.Enabled` and
+`LastHotKey`, also thread-local, already rely on. The test then compiles a parallel program on the same
+thread and checks that the count sees that split, so it cannot pass by counting nothing.

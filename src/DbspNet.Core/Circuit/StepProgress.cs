@@ -25,6 +25,9 @@ public enum WorkerState
 
     /// <summary>Finished the step or job, waiting for its peers to finish theirs.</summary>
     AtDone,
+
+    /// <summary>In a step that one thread runs for all workers: that thread is at another worker's part.</summary>
+    AtTurn,
 }
 
 /// <summary>
@@ -38,8 +41,8 @@ public enum WorkerState
 /// <param name="OperatorName">The operator's kind, or null.</param>
 /// <param name="View">The view the operator was built for, or null.</param>
 /// <param name="State">What it is doing there.</param>
-/// <param name="Seconds">How long it has been in this state (for <see cref="WorkerState.Running"/>, since
-/// its step or job began).</param>
+/// <param name="Seconds">How long it has been in this state (for <see cref="WorkerState.Running"/> and
+/// <see cref="WorkerState.AtTurn"/>, since its step or job began).</param>
 public sealed record WorkerPosition(
     int Worker, long Tick, int Operator, string? OperatorName, string? View, WorkerState State, double Seconds)
 {
@@ -55,6 +58,7 @@ public sealed record WorkerPosition(
             WorkerState.Running => "running " + where,
             WorkerState.AtExchange => "waiting in the exchange of " + where,
             WorkerState.AtPhaseSync => "waiting in a phase sync of a data-parallel job",
+            WorkerState.AtTurn => "waiting for the one thread that runs this step for all, " + (Operator < 0 ? "before its first operator" : "at " + where),
             _ => "finished, waiting for its peers",
         };
         return string.Create(CultureInfo.InvariantCulture, $"worker {Worker}: tick {Tick}, {what}, for {Seconds:F1} s");
@@ -62,9 +66,10 @@ public sealed record WorkerPosition(
 }
 
 /// <summary>
-/// One worker's (or a serial circuit's) place in its step, written by the worker's own thread only:
-/// the operator it is in, and the rendezvous it waits at. The hang watch reads it from the controlling
-/// thread (<see cref="ParallelCircuit"/>), and <c>/stats</c> from any thread.
+/// One worker's (or a serial circuit's) place in its step: the operator it is in, and the rendezvous it
+/// waits at. One thread writes it at a time: the worker's own, from the "go" of a step or job until it
+/// waits at "done"; otherwise the controlling thread (<see cref="ParallelCircuit"/>), which may run a step
+/// for all workers itself. The hang watch reads it from that thread, and <c>/stats</c> from any.
 /// </summary>
 /// <remarks>
 /// <see cref="Version"/> moves on every change, so a reader that sees the same version twice saw no
@@ -80,14 +85,15 @@ internal sealed class WorkerProgress
     private int _version;
     private int _op = -1;
     private WorkerState _state;
-    private Barrier? _barrier;
+    private WaitPoint? _waitPoint;
     private long _phase;
     private long _since = Stopwatch.GetTimestamp();
 
-    internal WorkerProgress(RootCircuit circuit, int worker)
+    internal WorkerProgress(RootCircuit circuit, WorkerIdentity worker)
     {
         _circuit = circuit;
-        Worker = worker;
+        Worker = worker.GlobalId;
+        LocalIndex = worker.LocalIndex;
     }
 
     /// <summary>The worker whose thread this is (a parallel worker's thread), or null.</summary>
@@ -97,7 +103,11 @@ internal sealed class WorkerProgress
         set => _current = value;
     }
 
+    /// <summary>The worker's global id, as a position reports it.</summary>
     internal int Worker { get; }
+
+    /// <summary>Its index in this process: its slot in <see cref="Status"/>, and its replica.</summary>
+    internal int LocalIndex { get; }
 
     // A parallel worker's status, as its circuit's hang watch sees it (ParallelCircuit's _status, shared).
     internal const int Running = 0;
@@ -123,10 +133,25 @@ internal sealed class WorkerProgress
     /// <summary>The operator in flight now (-1: none), as the worker's own thread last wrote it.</summary>
     internal int OperatorIndex => _op;
 
-    /// <summary>Operator <paramref name="op"/> is about to step.</summary>
+    /// <summary>Operator <paramref name="op"/> is about to step. In a circuit that an operator of another one steps,
+    /// any number of times, that operator is further on then.</summary>
     internal void Operator(int op)
     {
         _op = op;
+        Volatile.Write(ref _version, _version + 2);
+        if (_circuit.IsInner)
+        {
+            _current?.Moved();
+        }
+    }
+
+    /// <summary>This worker, on whose thread this is, is further on in the operator in flight, which is a long one.</summary>
+    internal void Moved() => Volatile.Write(ref _version, _version + 2);
+
+    /// <summary>One thread runs this step for all workers, and comes to this one's part, or leaves it.</summary>
+    internal void Turn(bool here)
+    {
+        _state = here ? WorkerState.Running : WorkerState.AtTurn;
         Volatile.Write(ref _version, _version + 2);
     }
 
@@ -139,12 +164,16 @@ internal sealed class WorkerProgress
         Volatile.Write(ref _version, _version + 2);
     }
 
-    /// <summary>About to wait at <paramref name="barrier"/> (before signalling it).</summary>
-    internal void EnterWait(WorkerState state, Barrier barrier)
+    /// <summary>About to wait at <paramref name="point"/> (before arriving at it).</summary>
+    internal void EnterWait(WorkerState state, WaitPoint point) => EnterWait(state, point, point.Phase);
+
+    /// <summary>As <see cref="EnterWait(WorkerState, WaitPoint)"/>, for a wait that may be over already: with the phase it
+    /// is live in, it is then never read as live.</summary>
+    internal void EnterWait(WorkerState state, WaitPoint point, long phase)
     {
         Interlocked.Increment(ref _version); // odd: changing
-        _phase = barrier.CurrentPhaseNumber;
-        _barrier = barrier;
+        _phase = phase;
+        _waitPoint = point;
         _state = state;
         _since = Stopwatch.GetTimestamp();
         Volatile.Write(ref _version, _version + 1); // even again
@@ -154,55 +183,58 @@ internal sealed class WorkerProgress
     internal void ExitWait()
     {
         Interlocked.Increment(ref _version);
-        _barrier = null;
+        _waitPoint = null;
         _state = WorkerState.Running;
         Volatile.Write(ref _version, _version + 1);
     }
 
     /// <summary>
-    /// Pressure relief between the slices of a wait at <paramref name="barrier"/>
+    /// Pressure relief between the slices of a wait at <paramref name="point"/>
     /// (<see cref="DbspNet.Core.Operators.Stateful.Blocks.PressureRelief.WaitRelieving"/>): a freeze, which spills, so
     /// it may block like any operator. While it runs the worker is not waiting, so the hang watch can see
     /// it stall; at "done" it is running again, so the watch can abandon it. False: it was abandoned
     /// meanwhile, and must not wait again (a stuck worker left the barrier's participants).
     /// </summary>
-    internal bool Relieve(DbspNet.Core.Operators.Stateful.Blocks.PressureRelief relief, Barrier barrier)
+    internal bool Relieve(DbspNet.Core.Operators.Stateful.Blocks.PressureRelief relief, WaitPoint point)
     {
         var state = _state;
+        var phase = _phase;
         var status = Status;
         var finished = state == WorkerState.AtDone && status is not null;
 
         // At "done" the worker is Finished, or Failed (its CAS to Finished lost to its own failure). It
         // goes back to that, not to Finished: a Failed worker's peers, released by the abort, may still
         // read as waiting, and only Failed tells the deadlock rule so (HangWatch.Deadlock).
-        var completed = finished ? Volatile.Read(ref status![Worker]) : Running;
+        var completed = finished ? Volatile.Read(ref status![LocalIndex]) : Running;
         ExitWait();
         if (finished)
         {
-            Volatile.Write(ref status![Worker], Running); // only this worker moves itself off Finished / Failed
+            Volatile.Write(ref status![LocalIndex], Running); // only this worker moves itself off Finished / Failed
         }
 
         StepFaults.InRelief(_circuit, _op);
-        relief.AtBoundary();
+        relief.WhileWaiting();
         var now = status is null
             ? Running
             : finished
-                ? Interlocked.CompareExchange(ref status[Worker], completed, Running)
-                : Volatile.Read(ref status[Worker]);
+                ? Interlocked.CompareExchange(ref status[LocalIndex], completed, Running)
+                : Volatile.Read(ref status[LocalIndex]);
         if (now == Abandoned)
         {
             return false;
         }
 
-        EnterWait(state, barrier);
+        // The same wait, so the phase it began in: one that is no barrier may have ended during the relief, and must
+        // not read as live.
+        EnterWait(state, point, phase);
         return true;
     }
 
     /// <summary>
     /// The wait this worker is in, read whole: null when it is not waiting, the read was torn, or the
-    /// barrier it waits at has already moved on (the worker was released and has not yet said so).
+    /// place it waits at has already moved on (the worker was released and has not yet said so).
     /// </summary>
-    internal (Barrier Barrier, WorkerState State)? LiveWait()
+    internal (WaitPoint Point, WorkerState State)? LiveWait()
     {
         var v1 = Volatile.Read(ref _version);
         if ((v1 & 1) != 0)
@@ -210,18 +242,18 @@ internal sealed class WorkerProgress
             return null;
         }
 
-        var barrier = _barrier;
+        var point = _waitPoint;
         var phase = _phase;
         var state = _state;
         Interlocked.MemoryBarrier();
-        if (Volatile.Read(ref _version) != v1 || barrier is null)
+        if (Volatile.Read(ref _version) != v1 || point is null)
         {
             return null;
         }
 
         try
         {
-            return barrier.CurrentPhaseNumber == phase ? (barrier, state) : null;
+            return point.Phase == phase ? (point, state) : null;
         }
         catch (ObjectDisposedException)
         {
@@ -253,7 +285,7 @@ internal sealed class WorkerProgress
 
         // A step in progress is on its next tick; finished (or idle, or in a job before the step) it
         // has the ticks it completed.
-        var stepping = state is WorkerState.Running or WorkerState.AtExchange && op >= 0;
+        var stepping = state is WorkerState.Running or WorkerState.AtExchange or WorkerState.AtTurn && op >= 0;
         return new WorkerPosition(Worker, stepping ? ticks + 1 : ticks, op, name, view, state, seconds);
     }
 
@@ -312,32 +344,34 @@ internal static class HangWatch
     internal static volatile Action? BetweenPasses;
 
     /// <summary>
-    /// A deadlock: every worker is in a live wait, and not all at the same barrier. Null: none.
+    /// A deadlock: every worker is in a live wait, not all at the same place, and none that something outside the circuit
+    /// can end (<see cref="WaitPoint.EndsFromOutside"/>). Null: none.
     /// </summary>
     /// <remarks>
     /// The workers are read one after another, so one pass is no snapshot: worker 0 read at an exchange
     /// that then completes, and worker 1 read at "done" after it, look deadlocked. A second pass checks
     /// that every worker's version is unchanged and its wait still live: each was then in the wait it was
-    /// first read in from before the second pass began (no barrier moves back), so all were at once.
+    /// first read in from before the second pass began (no wait point moves back), so all were at once.
+    /// Allocates nothing when given <paramref name="versions"/>, one slot per worker for the first pass.
     /// </remarks>
-    internal static string? Deadlock(WorkerProgress[] workers)
+    internal static string? Deadlock(WorkerProgress[] workers, int[]? versions = null)
     {
-        Barrier? first = null;
+        WaitPoint? first = null;
         var mixed = false;
-        var versions = new int[workers.Length];
+        versions ??= new int[workers.Length];
         for (var i = 0; i < workers.Length; i++)
         {
             versions[i] = workers[i].Version;
-            if (workers[i].LiveWait() is not { } wait)
+            if (workers[i].LiveWait() is not { } wait || wait.Point.EndsFromOutside)
             {
                 return null;
             }
 
             if (first is null)
             {
-                first = wait.Barrier;
+                first = wait.Point;
             }
-            else if (!ReferenceEquals(first, wait.Barrier))
+            else if (!ReferenceEquals(first, wait.Point))
             {
                 mixed = true;
             }
@@ -349,6 +383,19 @@ internal static class HangWatch
         }
 
         BetweenPasses?.Invoke();
+        // A worker that failed cancelled the abort before it went to "done", and the abort releases every
+        // exchange and phase-sync wait: its peers still recorded there are released and on their way to
+        // "done", not deadlocked (they say so only once their threads run again, which on a loaded machine
+        // can outlast both passes). Read between the passes: a failed worker sets Failed before it waits,
+        // and is Running for a moment when it relieves the pressure at "done", which only the second pass sees.
+        foreach (var w in workers)
+        {
+            if (w.Status is { } status && Volatile.Read(ref status[w.LocalIndex]) == WorkerProgress.Failed)
+            {
+                return null;
+            }
+        }
+
         for (var i = 0; i < workers.Length; i++)
         {
             if (workers[i].LiveWait() is null || workers[i].Version != versions[i])
@@ -357,24 +404,22 @@ internal static class HangWatch
             }
         }
 
-        // A worker that failed cancelled the abort before it went to "done", and the abort releases every
-        // exchange and phase-sync wait: its peers still recorded there are released and on their way to
-        // "done", not deadlocked (they say so only once their threads run again, which on a loaded machine
-        // can outlast both passes). Read after the passes: a failed worker sets Failed before it waits.
-        foreach (var w in workers)
-        {
-            if (w.Status is { } status && Volatile.Read(ref status[w.Worker]) == WorkerProgress.Failed)
-            {
-                return null;
-            }
-        }
-
         return "every worker is waiting, at rendezvous that are not all the same one (a deadlock)";
     }
+
+    /// <summary>A hang's message when there is no memory for its dump.</summary>
+    internal const string OutOfMemoryMessage = "The parallel step hung (out of memory while describing it).";
+
+    /// <summary>Tests: called before a hang's dump is formatted; null: nothing.</summary>
+    internal static volatile Action? Dumping;
+
+    /// <summary>Tests: called before a hung step's failures are gathered into one exception; null: nothing.</summary>
+    internal static volatile Action? Aggregating;
 
     /// <summary>Format a hang's dump: the verdict, then every worker's position.</summary>
     internal static string Dump(string verdict, WorkerProgress[] workers)
     {
+        Dumping?.Invoke();
         var sb = new StringBuilder();
         sb.Append(CultureInfo.InvariantCulture, $"The parallel step hung (W={workers.Length}): {verdict}.");
         foreach (var w in workers)
@@ -409,11 +454,13 @@ public sealed class DbspHangException : Exception
     {
     }
 
-    internal DbspHangException(string message, IReadOnlyList<WorkerPosition> workers, IReadOnlyList<int> abandoned)
+    // Room for every worker of the circuit, so that AlsoAbandoned allocates nothing.
+    internal DbspHangException(string message, IReadOnlyList<WorkerPosition> workers, IReadOnlyList<int> abandoned, int capacity)
         : base(message)
     {
         Workers = workers;
-        _abandoned = [.. abandoned];
+        _abandoned = new List<int>(capacity);
+        _abandoned.AddRange(abandoned);
     }
 
     private readonly List<int> _abandoned = [];
@@ -427,7 +474,7 @@ public sealed class DbspHangException : Exception
         }
     }
 
-    /// <summary>Every worker's position when the hang was detected.</summary>
+    /// <summary>Every worker's position when the hang was detected; empty if there was no memory to record them.</summary>
     public IReadOnlyList<WorkerPosition> Workers { get; } = [];
 
     /// <summary>The workers the step stopped waiting for (a stall): their threads are left running, and

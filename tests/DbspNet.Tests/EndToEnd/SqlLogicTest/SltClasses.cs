@@ -32,14 +32,6 @@ internal static class SltClasses
             "`DISTINCT` on non-COUNT aggregates", R(@"DISTINCT is not supported for (SUM|AVG)")),
         new(DivisionByZero, "dialect: an integer division by zero is an error, as in PostgreSQL and Feldera (sqllib's div panics); SQLite, the corpus's reference, answers NULL", null, null),
         new(IntegerOverflow, "dialect: INTEGER is 32 bits and an overflow is an error, as in PostgreSQL and Feldera (sqllib's checked arithmetic panics); SQLite computes in 64 bits (and then floats)", null, null),
-        new("non-equi-correlation", "docs/skipped.md, Query constructs: a correlated subquery whose correlation is not outer.col = inner.col",
-            "Non-equi correlation (`outer.col > inner.col`)", R(@"only equi-correlation predicates")),
-
-        // A correlated scalar subquery the decorrelator cannot shape: in the corpus, one whose only
-        // correlation is non-equi (x.b < t1.b), so the inner aggregate has no equi-filter to group by.
-        new("non-equi-correlation", "docs/skipped.md, Query constructs: a correlated subquery whose correlation is not outer.col = inner.col",
-            "Non-equi correlation (`outer.col > inner.col`)", R(@"correlated scalar subquery's inner aggregate must filter the input directly"),
-            R(@"\w+\.\w+\s*(<>|<=|>=|<|>)\s*\w+\.\w+")),
     ];
 
     /// <summary>A division by zero the batch evaluator raises too.</summary>

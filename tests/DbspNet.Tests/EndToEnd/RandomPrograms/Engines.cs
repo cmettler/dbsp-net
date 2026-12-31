@@ -2,12 +2,14 @@
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using DbspNet.Arrow;
 using DbspNet.Core.Algebra;
+using DbspNet.Core.Circuit;
 using DbspNet.Core.Collections;
 using DbspNet.Sql.Compiler;
 using DbspNet.Sql.Optimizer;
 using DbspNet.Sql.Parser;
 using DbspNet.Sql.Plan;
 using DbspNet.Sql.TypeSystem;
+using DbspNet.Tests.Circuit;
 using RecordBatch = Apache.Arrow.RecordBatch;
 using Schema = DbspNet.Sql.Plan.Schema;
 
@@ -77,6 +79,92 @@ internal sealed class ParallelProgramEngine(ParallelCompiledProgram program) : I
     public SortedDictionary<string, long> Errors() => Cells.Canonical(program.Outputs[ErrorView.Name].CurrentView);
 
     public void Dispose() => program.Dispose();
+}
+
+/// <summary>The data-parallel program compile in the groups of a simulated cluster (docs/design-distributed.md, D14). A push
+/// goes to every group, which must all take it, or all reject it alike.</summary>
+/// <param name="restart">Makes the cluster's next life, on the same network. A tick that a fault of the network fails is then run by that,
+/// after all the ticks before it; null: no fault is to fail one.</param>
+internal sealed class ClusterProgramEngine(SimulatedCluster cluster, Func<SimulatedCluster>? restart = null) : IProgramEngine
+{
+    private readonly List<Action<ParallelCompiledProgram>> _pushed = []; // for the tick to come
+    private readonly List<List<Action<ParallelCompiledProgram>>> _ticks = [];
+
+    public string Label => $"cluster program {cluster.Placement}";
+
+    public bool HasTable(string table) => cluster.Programs[0].Inputs.ContainsKey(table);
+
+    public void Push(string table, IReadOnlyList<(object?[] Row, long Weight)> changes) => ToAll(p => p.Table(table).Push(changes));
+
+    public void PushArrow(string table, RecordBatch batch, long[] weights) => ToAll(p => p.Table(table).PushArrow(batch, weights));
+
+    private void ToAll(Action<ParallelCompiledProgram> push)
+    {
+        var said = new List<Exception?>();
+        foreach (var p in cluster.Programs)
+        {
+            try
+            {
+                push(p);
+                said.Add(null);
+            }
+            catch (InputContractException e)
+            {
+                said.Add(e);
+            }
+        }
+
+        if (said.Select(e => e?.Message).Distinct().Count() > 1)
+        {
+            throw new InvalidOperationException($"the groups took a push differently: {string.Join("; ", said.Select(e => e?.Message ?? "taken"))}");
+        }
+
+        if (said[0] is { } rejected)
+        {
+            throw rejected;
+        }
+
+        _pushed.Add(push);
+    }
+
+    public void Step()
+    {
+        _ticks.Add([.. _pushed]);
+        _pushed.Clear();
+        try
+        {
+            cluster.Step();
+        }
+        catch (Exception e) when (restart is not null && cluster.Incarnation == 1 && Injected(e))
+        {
+            if (!cluster.Programs.All(p => p.Circuit.Fault is not null))
+            {
+                throw new InvalidOperationException("a group outlived the cluster", e);
+            }
+
+            cluster.Dispose();
+            cluster = restart!();
+            foreach (var tick in _ticks)
+            {
+                tick.ForEach(cluster.Push);
+                cluster.Step();
+            }
+        }
+    }
+
+    // The failure that the network's fault must lead to. Any other, or one in the next life, which has none, is a bug.
+    private bool Injected(Exception e) => e switch
+    {
+        GroupCrashedException => Interlocked.Read(ref cluster.Network.Crashes) > 0,
+        DbspHangException => Interlocked.Read(ref cluster.Network.Lost) > 0 && e.Message.Contains(" was lost: ", StringComparison.Ordinal),
+        _ => false,
+    };
+
+    public SortedDictionary<string, long> View(string view) => Cells.Canonical(cluster.CurrentView(view));
+
+    public SortedDictionary<string, long> Errors() => View(ErrorView.Name);
+
+    public void Dispose() => cluster.Dispose();
 }
 
 /// <summary>
@@ -361,7 +449,8 @@ internal sealed class BatchOracle
     /// <summary>The view's rows over the current tables, evaluated from its <em>optimized</em> plan:
     /// what the engines run. Where a raising expression is evaluated depends on the optimizer (a
     /// filter pushed below a join meets rows the join would drop), and SQL leaves that order to the
-    /// implementation, so an error that only this evaluation raises is the engines' to raise.</summary>
+    /// implementation, so an error that only this evaluation raises is the engines' to raise. The CTE
+    /// bodies (a view over a view inlines one) are optimized too, as the engines compile them.</summary>
     public ZSet<StructuralRow, Z64> EvaluateOptimized(string view)
     {
         if (!_optimized.TryGetValue(view, out var plan))
@@ -372,7 +461,8 @@ internal sealed class BatchOracle
 
         var ctx = new BatchEvalContext(
             new Dictionary<string, ZSet<StructuralRow, Z64>>(_state, StringComparer.Ordinal),
-            new Dictionary<CteRef, ZSet<StructuralRow, Z64>>());
+            new Dictionary<CteRef, ZSet<StructuralRow, Z64>>(),
+            optimizeCtes: true);
         return BatchPlanEvaluator.Evaluate(plan, ctx);
     }
 

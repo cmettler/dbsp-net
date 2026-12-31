@@ -7,6 +7,10 @@ namespace DbspNet.Core.IO;
 /// that manage multiple files (e.g., Delta Lake transaction logs).
 /// Implementations handle local filesystems, Azure Blob Storage, S3, etc.
 /// </summary>
+/// <remarks>
+/// A step that needs a spilled or restored block blocks on the read, on whichever thread steps the circuit: often the
+/// caller's own. An implementation must be able to finish without that thread (<c>ConfigureAwait(false)</c>).
+/// </remarks>
 public interface ITableFileSystem
 {
     /// <summary>

@@ -54,6 +54,7 @@ internal sealed class BlockSchema : ITraceBlockFormat
 {
     private BlockSchema(Schema keySchema, Schema valueSchema, CellKind[] keyKinds, CellKind[] valueKinds)
     {
+        Id = CodecInterning.Shape(keySchema, valueSchema);
         KeyKinds = keyKinds;
         ValueKinds = valueKinds;
         Codec = CodecInterning.IndexedCodec(keySchema, valueSchema);
@@ -66,6 +67,9 @@ internal sealed class BlockSchema : ITraceBlockFormat
         SchemaMessage = ms.ToArray();
         SizeEntries();
     }
+
+    /// <summary>What formats are interned by: every column's name and type.</summary>
+    public string Id { get; }
 
     /// <summary>The key columns' kinds, in order.</summary>
     public CellKind[] KeyKinds { get; }
@@ -210,7 +214,7 @@ internal sealed class BlockSchema : ITraceBlockFormat
     }
 
     // Whether blocks of other hold their columns as this schema's do (entries copy between them).
-    private bool SameLayout(BlockSchema other) =>
+    internal bool SameLayout(BlockSchema other) =>
         ReferenceEquals(this, other)
         || (other.KeyKinds.AsSpan().SequenceEqual(KeyKinds) && other.ValueKinds.AsSpan().SequenceEqual(ValueKinds));
 
@@ -285,7 +289,7 @@ internal sealed class BlockSchema : ITraceBlockFormat
         {
             CellKind? kind = schema[c].Type switch
             {
-                SqlIntegerType => CellKind.Int32,
+                SqlIntegerType or SqlNullType => CellKind.Int32,
                 SqlBigintType => CellKind.Int64,
                 SqlRealType => CellKind.Float32,
                 SqlDoubleType => CellKind.Float64,

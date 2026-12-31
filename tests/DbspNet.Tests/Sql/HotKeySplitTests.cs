@@ -207,13 +207,18 @@ public class HotKeySplitTests
         Assert.Equal(value, HotKeySplitMode.LastHotKey?[0]?.ToString());
     }
 
-    // Serial compiles never split (nothing is exchanged).
+    // Serial compiles never split (nothing is exchanged). The count is this thread's: the global one
+    // also counts the splits of tests compiling in parallel beside this one.
     [Fact]
     public void No_split_at_one_worker()
     {
-        var before = Interlocked.Read(ref HotKeySplitMode.Built);
+        var before = HotKeySplitMode.BuiltOnThisThread;
         _ = With(true, Serial);
-        Assert.Equal(before, Interlocked.Read(ref HotKeySplitMode.Built));
+        Assert.Equal(before, HotKeySplitMode.BuiltOnThisThread);
+
+        // The count sees a split this thread makes.
+        using var p = Parallel(4, views: ["hot"]);
+        Assert.True(HotKeySplitMode.BuiltOnThisThread > before);
     }
 
     [Theory]

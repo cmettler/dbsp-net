@@ -54,6 +54,30 @@ public class OrderByLimitTests
     }
 
     [Theory]
+    [InlineData("ORDER BY ALL LIMIT 2", new[] { 1, 9, 2, 5 })]
+    [InlineData("ORDER BY ALL DESC LIMIT 2", new[] { 3, 1, 2, 7 })]
+    [InlineData("ORDER BY ALL DESC LIMIT 1 OFFSET 1", new[] { 2, 7 })]
+    [InlineData("ORDER BY ALL", new[] { 1, 9, 2, 5, 2, 7, 3, 1 })]
+    public void OrderByAll_IsByEveryColumnFromLeftToRight(string order, int[] expected)
+    {
+        foreach (var typed in new[] { true, false })
+        {
+            var q = Compile("CREATE TABLE t (a INT NOT NULL, b INT NOT NULL)", $"SELECT a, b FROM t {order}", typed);
+            foreach (var row in new[] { (2, 7), (3, 1), (1, 9), (2, 5) })
+            {
+                q.Table("t").Insert(row.Item1, row.Item2);
+            }
+
+            q.Step();
+            Assert.Equal(expected.Length / 2, q.Current.Count);
+            for (var i = 0; i < expected.Length; i += 2)
+            {
+                Assert.Equal(1, WeightOf(q.Current, expected[i], expected[i + 1]));
+            }
+        }
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public void OrderByAsc_Limit(bool typed)

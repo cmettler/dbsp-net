@@ -83,6 +83,11 @@ public static class LinearOperators
         Stream<ZSet<TOut, TWeight>>? output = null;
         output = builder.Apply(input, z =>
         {
+            if (z.IsEmpty)
+            {
+                return ZSet<TOut, TWeight>.Empty;
+            }
+
             if (output!.DeltaFormat is not { } format)
             {
                 return z.MapKeys(projection);
@@ -115,21 +120,10 @@ public static class LinearOperators
         Stream<ZSet<TRow, TWeight>>? output = null;
         output = builder.Apply(input, z =>
         {
-            if (output!.DeltaFormat is not { } format || z.IsExternal)
-            {
-                return z.Filter(predicate);
-            }
-
-            var b = Stateful.Blocks.DeltaSpill.For<TRow, TWeight>(format, 0);
-            foreach (var (k, w) in z)
-            {
-                if (predicate(k))
-                {
-                    b.Add(k, w);
-                }
-            }
-
-            return b.Build();
+            return z.IsEmpty ? ZSet<TRow, TWeight>.Empty
+                : output!.DeltaFormat is { } format && !z.IsExternal
+                    ? z.Filter(predicate, () => Stateful.Blocks.DeltaSpill.For<TRow, TWeight>(format, 0))
+                    : z.Filter(predicate);
         });
         return output;
     }
@@ -143,7 +137,7 @@ public static class LinearOperators
         where TWeight : struct, IZRing<TWeight>
     {
         ArgumentNullException.ThrowIfNull(builder);
-        return builder.Apply(left, right, (a, b) => a + b);
+        return builder.Apply(left, right, static (a, b) => b.IsEmpty ? a : a.IsEmpty ? b : a + b);
     }
 
     /// <summary>Z-set subtraction of two streams, tick-by-tick.</summary>
@@ -206,6 +200,12 @@ public static class LinearOperators
         Stream<ZSet<TOut, TWeight>>? output = null;
         output = builder.Apply(input, z =>
         {
+            if (z.IsEmpty)
+            {
+                lastSize = 0;
+                return ZSet<TOut, TWeight>.Empty;
+            }
+
             var b = Stateful.Blocks.DeltaSpill.For<TOut, TWeight>(output!.DeltaFormat, lastSize);
             foreach (var (row, w) in z)
             {
@@ -243,6 +243,12 @@ public static class LinearOperators
         Stream<ZSet<TOut, TWeight>>? output = null;
         output = builder.Apply(input, z =>
         {
+            if (z.IsEmpty)
+            {
+                lastSize = 0;
+                return ZSet<TOut, TWeight>.Empty;
+            }
+
             var b = Stateful.Blocks.DeltaSpill.For<TOut, TWeight>(output!.DeltaFormat, lastSize);
             foreach (var (row, w) in z)
             {

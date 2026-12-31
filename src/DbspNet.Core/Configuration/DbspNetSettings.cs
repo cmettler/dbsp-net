@@ -96,6 +96,10 @@ public sealed record DbspNetSettings
     /// <summary><c>DBSPNET_BROADCAST_VIEWS</c>: views to broadcast as small dimensions too.</summary>
     public IReadOnlyList<string> BroadcastViews { get; init; } = [];
 
+    /// <summary><c>DBSPNET_SUBQUERY_PAIRS=gather</c>: compare the rows of a correlated subquery that no equality links to
+    /// the outer query with it on one worker instead of spreading the pairs over all of them (<c>spread</c>, default).</summary>
+    public bool GatherSubqueryPairs { get; init; }
+
     /// <summary><c>DBSPNET_INPUT_ORDER</c>: read inputs smallest first (<c>size</c>, default) or in the
     /// spec's order (<c>spec</c>).</summary>
     public bool InputsBySize { get; init; } = true;
@@ -120,6 +124,10 @@ public sealed record DbspNetSettings
     /// <summary><c>DBSPNET_STALL_TIMEOUT_SECS</c>: fail a parallel step when a worker stays in one operator
     /// this long (docs/design-robustness.md, Phase 3, "Hang detection"); null (the default) never does.</summary>
     public long? StallTimeoutSecs { get; init; }
+
+    /// <summary><c>DBSPNET_RECURSION_LIMIT</c>: iterations a recursive query's loop may take in one step
+    /// before the step fails; null is unbounded (default 10,000).</summary>
+    public int? RecursionLimit { get; init; } = 10_000;
 
     /// <summary>The largest <see cref="StallTimeoutSecs"/>: a year, well inside a <see cref="TimeSpan"/>
     /// and a stopwatch-tick count.</summary>
@@ -168,6 +176,10 @@ public sealed record DbspNetSettings
     /// <summary><c>DBSPNET_SNAPSHOT_FSYNC</c>: fsync a checkpoint before it commits (default on).</summary>
     public bool SnapshotFsync { get; init; } = true;
 
+    /// <summary><c>DBSPNET_ACCEPT_STAMP</c>: development only. The release stamp of another build whose
+    /// snapshot this one may restore; null accepts only its own.</summary>
+    public string? AcceptStamp { get; init; }
+
     /// <summary><c>DBSPNET_CHECKPOINT_GC</c>: batch GC latency mode during checkpoint and restore
     /// (default on; process-wide, so an embedder may turn it off).</summary>
     public bool CheckpointGc { get; init; } = true;
@@ -182,18 +194,9 @@ public sealed record DbspNetSettings
     /// <summary><c>DBSPNET_RUN_COMPRESSION</c>: the run-file block codec.</summary>
     public RunCompressionSetting RunCompression { get; init; } = RunCompressionSetting.Zstd;
 
-    /// <summary><c>DBSPNET_OUTPUT_NATIVE</c>: Arrow native output buffers; null is automatic (native
-    /// under a GC heap hard limit).</summary>
+    /// <summary><c>DBSPNET_OUTPUT_NATIVE</c>: a full write from blocks builds its batches in Arrow native
+    /// buffers (true) or managed ones (false; null, the default, is managed: issue #71).</summary>
     public bool? OutputNative { get; init; }
-
-    /// <summary><c>DBSPNET_OUTPUT_NATIVE_FACTOR</c>: inside a cgroup, a view's output is built native only
-    /// when its estimate times this, plus <see cref="OutputNativeHeadroomMib"/>, fits the cgroup's free room
-    /// (docs/design-memory-limits.md, D2). Default 1.25.</summary>
-    public double OutputNativeFactor { get; init; } = 1.25;
-
-    /// <summary><c>DBSPNET_OUTPUT_NATIVE_HEADROOM_MIB</c>: the fixed part of that margin, in MiB (default 256,
-    /// sized for the 64 GiB Mac).</summary>
-    public long OutputNativeHeadroomMib { get; init; } = 256;
 
     // ---- Test knobs -----------------------------------------------------------------------
 
@@ -208,6 +211,10 @@ public sealed record DbspNetSettings
 
     /// <summary><c>DBSPNET_STEP_SPILL_STATS</c> (test): file the test assembly writes step-spill counts to.</summary>
     public string? StepSpillStats { get; init; }
+
+    /// <summary><c>DBSPNET_EXCHANGE_CODEC_STATS</c> (test): run every parallel SQL circuit's exchanges through the batch codec,
+    /// and append what went through to this file (docs/design-distributed.md, D14).</summary>
+    public string? ExchangeCodecStats { get; init; }
 
     /// <summary><c>DBSPNET_RANDOM_PROGRAMS</c> (test): random programs per type family in the random-program
     /// oracles; null runs the fixed-seed subset.</summary>
@@ -228,6 +235,10 @@ public sealed record DbspNetSettings
     /// <summary><c>DBSPNET_CORRUPTION_FLIPS</c> (test): byte flips per configuration in the checkpoint
     /// corruption sweep; null runs the PR slice.</summary>
     public int? CorruptionFlips { get; init; }
+
+    /// <summary><c>DBSPNET_ORACLE_DEPTH</c> (test): the oracle tests run this many times each test's full
+    /// iterations; null runs a quarter of them (PR CI).</summary>
+    public int? OracleDepth { get; init; }
 
     /// <summary><c>DBSPNET_SLT_CORPUS</c> (test): the extracted sqllogictest corpus (its <c>test</c> directory)
     /// the nightly gate runs; null runs only the vendored PR slice.</summary>
@@ -452,11 +463,6 @@ public sealed record DbspNetSettings
         MibRange("BLOCK_CACHE_MIB", BlockCacheMib, 0);
         AtLeast("STEP_SPILL_ROWS", StepSpillRows, 0);
         MibRange("WINDOW_WRITEBACK_MIB", WindowWriteBackMib, 0);
-        MibRange("OUTPUT_NATIVE_HEADROOM_MIB", OutputNativeHeadroomMib, 0);
-        if (!(OutputNativeFactor >= 1 && OutputNativeFactor <= MaxFactor))
-        {
-            problems.Add(FormattableString.Invariant($"{Prefix}OUTPUT_NATIVE_FACTOR={OutputNativeFactor}: expected a number from 1 to {MaxFactor}"));
-        }
 
         Defined("PRESSURE", Pressure);
         Defined("RUN_COMPRESSION", RunCompression);
@@ -466,9 +472,11 @@ public sealed record DbspNetSettings
         AtLeast("RUN_SPAN_BLOCK_BYTES", RunSpanBlockBytes, 1);
         AtLeast("RUN_SPAN_BLOCK_ENTRIES", RunSpanBlockEntries, 1);
         InRange("STALL_TIMEOUT_SECS", StallTimeoutSecs, 1, MaxStallTimeoutSecs);
+        AtLeast("RECURSION_LIMIT", RecursionLimit, 1);
         AtLeast("PROFILE_TOP", ProfileTop, 1);
         AtLeast("BLOCK_ACCESS_STACKS", BlockAccessStacks, -1);
         NotEmpty("SNAPSHOT_DIR", SnapshotDir);
+        NotEmpty("ACCEPT_STAMP", AcceptStamp);
         NotEmpty("BLOCK_SPILL_DIR", BlockSpillDir);
         NotEmpty("PROFILE_FILE", ProfileFile);
         NotEmpty("OUTPUT_TRACE", OutputTrace);
@@ -554,6 +562,8 @@ public sealed record DbspNetSettings
             (s, v) => s with { BroadcastMaxRows = IsWord(v, "off") ? 0 : Long(v, min: 0) }),
         S("BROADCAST_VIEWS", "unset", "Comma-separated views to broadcast as small dimensions too.",
             (s, v) => s with { BroadcastViews = List(v) }),
+        S("SUBQUERY_PAIRS", "spread", "spread compares a correlated subquery without an equality on all workers; gather on one.",
+            (s, v) => s with { GatherSubqueryPairs = Choice(v, ("spread", false), ("gather", true)) }),
         S("INPUT_ORDER", "size", "size reads inputs smallest first; spec keeps the spec's order.",
             (s, v) => s with { InputsBySize = Choice(v, ("size", true), ("spec", false)) }),
         S("CLOCK_RESOLUTION_USECS", "1000000", "Granularity of the clock NOW() reads, in microseconds.",
@@ -566,6 +576,8 @@ public sealed record DbspNetSettings
             (s, v) => s with { SignedInputs = Bool(v) }),
         S("STALL_TIMEOUT_SECS", "unset", "Fail a parallel step (W>1) when a worker makes no progress (stays in one operator) for this many seconds (at most 31536000, a year), and abandon its thread; unset never does, as Feldera. A deadlock between workers fails at once either way.",
             (s, v) => s with { StallTimeoutSecs = Long(v, min: 1, max: MaxStallTimeoutSecs) }),
+        S("RECURSION_LIMIT", "10000", "Iterations a recursive query's loop may take in one step before the step fails (a divergent recursion, or a derivation longer than this); off is unbounded, as Feldera and DuckDB. A compile's CompileOptions.RecursionLimit wins.",
+            (s, v) => s with { RecursionLimit = IsWord(v, "off") ? null : Int(v, min: 1) }),
 
         // Memory, spilling and residency.
         S("MEMORY_LIMIT_MIB", "unset", "The limit memory-pressure levels are measured against; unset is the GC's available memory.",
@@ -598,6 +610,8 @@ public sealed record DbspNetSettings
             (s, v) => s with { StateLayoutRuns = Choice(v, ("runs", true), ("stream", false)) }),
         S("SNAPSHOT_FSYNC", "on", "fsync a checkpoint before it commits; off survives a process crash but not power loss.",
             (s, v) => s with { SnapshotFsync = Bool(v) }),
+        S("ACCEPT_STAMP", "unset", "Development only: restore a snapshot another build wrote, whose release stamp is exactly this (the refusal quotes it). Its state holds that build's results. Logged, and recorded in later snapshots; a release build ignores it.",
+            (s, v) => s with { AcceptStamp = v }),
         S("CHECKPOINT_GC", "on", "Use the batch GC latency mode during checkpoint and restore. It is process-wide, so an embedding host may turn it off.",
             (s, v) => s with { CheckpointGc = Bool(v) }),
         S("RESTORE_PARALLEL", "clamp(cores/2, 1, 8)", "Operators restored at once: restore speed against peak memory.",
@@ -609,12 +623,8 @@ public sealed record DbspNetSettings
             {
                 RunCompression = Choice(v, ("zstd", RunCompressionSetting.Zstd), ("lz4", RunCompressionSetting.Lz4), ("none", RunCompressionSetting.None)),
             }),
-        S("OUTPUT_NATIVE", "auto", "Arrow native output buffers: auto (native under a GC heap hard limit and, in a cgroup, only when the view fits its free room with a margin), on or off.",
+        S("OUTPUT_NATIVE", "auto", "A view's full write from its blocks builds its batches in native Arrow buffers (on) or managed ones (auto, off). A full write streams one batch at a time, so auto is managed (docs/design-memory-limits.md §7).",
             (s, v) => s with { OutputNative = Choice<bool?>(v, ("auto", null), ("on", true), ("off", false)) }),
-        S("OUTPUT_NATIVE_FACTOR", "1.25", "In a cgroup, auto builds a view's output native only when its estimated size times this, plus DBSPNET_OUTPUT_NATIVE_HEADROOM_MIB, fits the cgroup's free room; else managed.",
-            (s, v) => s with { OutputNativeFactor = Factor(v) }),
-        S("OUTPUT_NATIVE_HEADROOM_MIB", "256", "The fixed part of that margin, in MiB (sized for the 64 GiB Mac).",
-            (s, v) => s with { OutputNativeHeadroomMib = Mib(v, min: 0) }),
 
         // Test knobs.
         T("STEP_SPILL_FORCED_CHUNK", "4096", "Chunk size of the forced step-spill mode (DBSPNET_STEP_SPILL_ROWS=0); the nightly suites use 2.",
@@ -625,6 +635,8 @@ public sealed record DbspNetSettings
             (s, v) => s with { RunSpanBlockEntries = Int(v, min: 1) }),
         T("STEP_SPILL_STATS", "unset", "File the test assembly writes step-spill counts to at exit (the nightly's proof that the forced suite spilled).",
             (s, v) => s with { StepSpillStats = v }),
+        T("EXCHANGE_CODEC_STATS", "unset", "Run every parallel SQL circuit the test assembly compiles with its exchanges encoding and decoding each batch, and append the counts to this file at exit (the nightly's exchange-codec suite).",
+            (s, v) => s with { ExchangeCodecStats = v }),
         T("RANDOM_PROGRAMS", "unset", "Random programs per type family in the random-program oracles (the nightly runs thousands); unset runs the fixed-seed PR subset.",
             (s, v) => s with { RandomPrograms = Int(v, min: 1) }),
         T("RANDOM_SEED", "unset", "Seed of the first random program (program i has seed + i); a failure prints its seed, and this with DBSPNET_RANDOM_PROGRAMS=1 replays it.",
@@ -635,6 +647,8 @@ public sealed record DbspNetSettings
             (s, v) => s with { CgroupTests = Bool(v) }),
         T("CORRUPTION_FLIPS", "unset", "Byte flips per configuration in the checkpoint corruption sweep (the nightly runs thousands); unset runs the PR slice. Flip i of a configuration is seeded by i, so a failure names the flip that replays it.",
             (s, v) => s with { CorruptionFlips = Int(v, min: 1) }),
+        T("ORACLE_DEPTH", "unset", "n: the oracle tests (Category=Oracles: the DuckDB oracle classes, the recursion shapes) run n times each test's full iterations (the nightly sets 2, the weekly mutation run 1); unset runs a quarter of them, as PR CI does.",
+            (s, v) => s with { OracleDepth = Int(v, min: 1) }),
         T("SLT_CORPUS", "unset", "The extracted sqllogictest corpus's test directory, which the nightly sqllogictest gate runs (scripts/sqllogictest/fetch.sh); unset runs only the vendored PR slice.",
             (s, v) => s with { SltCorpus = v }),
         T("SLT_FILES", "unset", "Comma-separated corpus files (relative to DBSPNET_SLT_CORPUS) the nightly sqllogictest gate runs instead of the day's rotation; a failure prints the setting that replays it.",
@@ -692,6 +706,8 @@ public sealed record DbspNetSettings
         ["DBSPNET_MINMAX_STATE"] = "settled: the hybrid MIN/MAX state",
         ["DBSPNET_OUTPUT_BATCH_ROWS"] = "settled at 1M rows",
         ["DBSPNET_OUTPUT_BLOCKS"] = "settled: full writes come from blocks",
+        ["DBSPNET_OUTPUT_NATIVE_FACTOR"] = "a full write streams one batch at a time (issue #71): no native margin to size",
+        ["DBSPNET_OUTPUT_NATIVE_HEADROOM_MIB"] = "a full write streams one batch at a time (issue #71): no native margin to size",
         ["DBSPNET_PLAIN_EXCHANGE_FUSION"] = "settled: on",
         ["DBSPNET_PRESSURE_CRITICAL_STEP_ROWS"] = "a constant (65,536)",
         ["DBSPNET_PRESSURE_HIGH_FREEZE"] = "a constant (0), as Feldera",
@@ -775,14 +791,6 @@ public sealed record DbspNetSettings
         long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) && n >= min && n <= MaxMib
             ? n
             : throw new FormatException(FormattableString.Invariant($"expected an integer from {min} to {MaxMib} (MiB)"));
-
-    /// <summary>The largest <see cref="OutputNativeFactor"/>.</summary>
-    internal const double MaxFactor = 100;
-
-    private static double Factor(string value) =>
-        double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var f) && f >= 1 && f <= MaxFactor
-            ? f
-            : throw new FormatException(FormattableString.Invariant($"expected a number from 1 to {MaxFactor}"));
 
     private static int Int(string value, int min) =>
         int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) && n >= min

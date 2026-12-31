@@ -57,6 +57,12 @@ GC only reclaims state; no operator's output reads a frontier (checked: every `I
 uses it only in `CollectGarbage` or in metrics). So a per-worker GC frontier that lags slightly cannot
 change results. It only bounds state a little later than serial does, by at most one tick.
 
+**State with copies is collected by the agreed frontier.** A broadcast join holds its right side on every worker, and a
+re-shard compares the copies (design-durable-state.md §1d). Collected by each worker's own `max(G(t−1), local_w(t))`,
+they differ after a step whose latest row only some workers saw, and the re-shard refused such a snapshot. So a join
+with a broadcast side reads `MutableFrontier.Agreed`, `G(t−1) − lateness`: the same on every worker, one tick behind
+serial.
+
 ### Q2 Mechanism: a driver-side reduction between "done" and the next "go", with no new barrier
 
 `ParallelCircuit.Step` is already two rendezvous on `_barrier`:
@@ -76,7 +82,7 @@ so the workers see the write when they wake.
   - `IStepBoundaryReduction` (`void Reduce()`): run by the driver after every parallel step, with
     all workers parked.
   - `GlobalMaxReduction`: groups the same-position participant from each replica, using the
-    positional registry pattern `NextCoordinator` already uses for exchanges. The i-th registration
+    positional registry pattern `OpenExchange` already uses for exchanges. The i-th registration
     in every replica's identical build maps to `reductions[i]`.
   - `IGlobalMaxParticipant` (`TryGetLocalMax`, `AdoptGlobalMax`): implemented by
     `LatenessOperator`.
@@ -88,6 +94,11 @@ so the workers see the write when they wake.
     cost that matters at fine ticks.
   - Folding the scalar into the `WorkerPhaseSync` barrier: that barrier belongs to
     `RunDataParallel`, not to `Step`.
+
+**Since 2026-12-28** (`docs/design-distributed.md`, D8(c)) the reduction is split so that it can span processes: each process
+folds its replicas (`IStepBoundaryReduction.Fold`), the partials are combined, and the result is applied (`Apply`). With one
+process all three still happen inside `Step`, at the same point, so when the result is applied has not changed, nor has
+anything in Q4. It costs 24–27 ns per column at W=12 instead of 14–16 (`parlat`), still nothing beside a tick. Between processes it is applied before anything else that happens after the tick, a checkpoint included.
 
 ### Q3 Where frontiers live: one `MutableFrontier` per replica
 

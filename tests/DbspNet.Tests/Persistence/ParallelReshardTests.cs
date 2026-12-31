@@ -43,19 +43,72 @@ public class ParallelReshardTests
         // gathered to worker 0: a global TOP-K and an unpartitioned window
         "CREATE VIEW best AS SELECT a, b FROM t ORDER BY b DESC, a LIMIT 3",
         "CREATE VIEW grun AS SELECT a, b, SUM(b) OVER (ORDER BY b) AS rs FROM t",
+        "CREATE VIEW exc AS SELECT a FROM t EXCEPT SELECT a FROM u",
+        // a scalar on every worker, its outer rows anywhere; a correlated one by its key
+        "CREATE VIEW scal AS SELECT a, b, (SELECT MAX(c) FROM u) AS m FROM t",
+        "CREATE VIEW corr AS SELECT a, b, (SELECT COUNT(*) FROM u WHERE u.a = t.b) AS n FROM t",
+        "CREATE VIEW vals AS SELECT t.a, t.b, f.n FROM t JOIN (VALUES (1, 'one'), (3, 'three')) f(k, n) ON f.k = t.a",
+        // trampolines: the state of the operators inside, placed like any other
+        "CREATE VIEW walk AS WITH TRAMPOLINE w(b, n, start, at) BRANCH(b) AS (SELECT 1, 3, a, a FROM t " +
+        "BRANCH 1: SELECT CASE WHEN w.n > 1 THEN 1 ELSE 0 END, w.n - 1, w.start, u.c % 6 FROM w JOIN u ON w.at = u.a " +
+        "WHERE NOT EXISTS (SELECT 1 FROM d WHERE d.a = u.c)) SELECT start, at FROM w",
+        // lookups by a key, which is the rows' or the table's own, and without one: in a table that every worker has
+        "CREATE VIEW found AS WITH TRAMPOLINE w(b, n, a, v) BRANCH(b) AS (SELECT 1, 3, a, b FROM t " +
+        "BRANCH 1: SELECT 2, w.n, w.a, COALESCE(u.c, w.v + 1) % 40 FROM w LEFT JOIN u ON w.v % 6 = u.a AND u.c > w.v " +
+        "BRANCH 2: SELECT CASE WHEN n = 0 THEN 0 WHEN v > (SELECT AVG(b) FROM t) THEN 3 ELSE 1 END, n - 1, a, v FROM w " +
+        "BRANCH 3: SELECT 1, w.n, w.a, w.v + CAST((SELECT COUNT(*) FROM u WHERE u.a = w.a) % 5 AS INT) FROM w) SELECT a, v FROM w",
+        "CREATE VIEW rounds AS WITH RECURSIVE w(b, n, a, v) USING TRAMPOLINE (b) AS ((SELECT 1 + b % 2, 3, a, b FROM t) " +
+        "BRANCH 1: (SELECT 3, n, a, CAST(SUM(v) AS INT) FROM w GROUP BY n, a) " +
+        "BRANCH 2: (SELECT 3, w.n, w.a, u.c FROM w LEFT JOIN u ON w.v = u.c) " +
+        "BRANCH 3 MERGE: (SELECT CASE WHEN n > 0 THEN 1 + n % 2 ELSE 0 END, n - 1, a, v % 10 FROM w)) SELECT a, v FROM w",
+        "CREATE VIEW reach AS WITH RECURSIVE w(b, start, at) USING TRAMPOLINE (b) AS ((SELECT 1, a, a FROM t) " +
+        "BRANCH 1 DISTINCT: (SELECT 0, start, at FROM w UNION ALL SELECT 1, w.start, u.c FROM w JOIN u ON w.at = u.a)) SELECT start, at FROM w",
+        // a trampoline in each round of another, and one for each row of t
+        "CREATE VIEW within AS WITH TRAMPOLINE w(b, n, a, v) BRANCH(b) AS (SELECT 1, 2, a, b FROM t " +
+        "BRANCH 1: WITH TRAMPOLINE x(c, n, a, v, k) BRANCH(c) AS (SELECT 1, n, a, v, 2 FROM w " +
+        "BRANCH 1: SELECT CASE WHEN x.k > 0 THEN 1 ELSE 0 END, x.n, x.a, u.c, x.k - 1 FROM x JOIN u ON u.a = x.v % 6) " +
+        "SELECT CASE WHEN n > 0 THEN 1 ELSE 0 END, n - 1, a, CAST(SUM(v) % 40 AS INT) FROM x GROUP BY n, a) SELECT a, v, n FROM w",
+        "CREATE VIEW each AS SELECT t.a, t.b, l.at, l.n FROM t, LATERAL (" +
+        "WITH TRAMPOLINE w(b, n, at) BRANCH(b) AS (SELECT 1, 0, t.a " +
+        "BRANCH 1: SELECT CASE WHEN w.n < 3 THEN 1 ELSE 0 END, w.n + 1, u.c % 6 FROM w JOIN u ON u.a = w.at AND u.c < t.b) SELECT at, n FROM w) l",
+        "CREATE VIEW full_each AS SELECT t.a, t.b, l.c, l.name FROM t, LATERAL (SELECT x.c, y.name FROM (SELECT * FROM u WHERE u.c < t.b) x " +
+        "FULL JOIN (SELECT * FROM d WHERE d.a <> t.a) y ON x.a = y.a) l",
+        // operators in a trampoline that keep their state in an order or a store of their own; a broadcast join there
+        "CREATE VIEW within_windows AS WITH TRAMPOLINE w(b, n, a, v, r) BRANCH(b) AS (SELECT 1, 2, a, b, 0 FROM t " +
+        "BRANCH 1: SELECT 2, n, a, v, CAST(RANK() OVER (PARTITION BY n, a ORDER BY v) AS INT) FROM w " +
+        "BRANCH 2: SELECT 3, n, a, CAST(SUM(v) OVER (PARTITION BY n, a ORDER BY v) % 40 AS INT), r FROM w " +
+        "BRANCH 3: SELECT 4, n, a, COALESCE(LAG(v) OVER (PARTITION BY n, a ORDER BY v), 0), r FROM w " +
+        "BRANCH 4: SELECT 5, n, a, v, r FROM (SELECT * FROM w ORDER BY v DESC, a, r LIMIT 9) z " +
+        "BRANCH 5: SELECT CASE WHEN w.n > 0 THEN 1 ELSE 0 END, w.n - 1, w.a, (w.v + CAST(g.c AS INT)) % 40, w.r FROM w CROSS JOIN (SELECT COUNT(*) AS c FROM u) g) " +
+        "SELECT a, v, r FROM w",
+        // grouped by the key their rows are already placed by, so with no exchange behind a join that broadcasts its other side
+        "CREATE VIEW cross_grouped AS SELECT x.a, SUM(x.s + g.n) AS s FROM (SELECT a, SUM(b) AS s FROM t GROUP BY a) x CROSS JOIN (SELECT COUNT(*) AS n FROM u) g GROUP BY x.a",
+        "CREATE VIEW left_grouped AS SELECT x.a, SUM(x.s + g.n) AS s FROM (SELECT a, SUM(b) AS s FROM t GROUP BY a) x LEFT JOIN (SELECT COUNT(*) AS n FROM u) g ON TRUE GROUP BY x.a",
+        "CREATE VIEW scal_grouped AS SELECT x.a, SUM(x.s) AS s FROM (SELECT a, SUM(b) AS s FROM t GROUP BY a) x WHERE x.s > (SELECT AVG(b) FROM t) GROUP BY x.a",
+        "CREATE VIEW scal_joined AS SELECT t.a, SUM(t.b) AS s FROM t JOIN u ON t.a = u.a WHERE t.b > (SELECT AVG(b) FROM t) GROUP BY t.a",
+        // ASOF joins (docs/design-asof-join.md): placed by the key, and gathered to worker 0 without one
+        "CREATE VIEW asof_k AS SELECT t.a, t.b, u.c FROM t ASOF LEFT JOIN u ON t.a = u.a AND t.b >= u.c",
+        "CREATE VIEW asof_g AS SELECT t.a, t.b, u.c FROM t ASOF JOIN u ON t.b < u.c",
     ];
 
     private static readonly HashSet<string> Views =
         new(["by_c", "by_a", "nested", "dist", "lo", "ro", "fo", "lor", "semi", "anti", "total", "share", "top2", "ranked",
-             "running", "prev", "best", "grun"], StringComparer.Ordinal);
+             "running", "prev", "best", "grun", "exc", "scal", "corr", "vals", "walk", "found", "rounds", "reach",
+             "within", "each", "full_each", "within_windows", "cross_grouped", "left_grouped", "scal_grouped", "scal_joined",
+             "asof_k", "asof_g"],
+            StringComparer.Ordinal);
 
-    private static ParallelCompiledProgram Compile(int workers, TraceFamily family = TraceFamily.Flat)
+    // Enough of them for a rewrite of many files: crashing at every write costs the square of their number.
+    private static readonly HashSet<string> CrashedViews =
+        new(["by_c", "nested", "dist", "lo", "lor", "anti", "total", "share", "ranked", "best", "scal", "walk"], StringComparer.Ordinal);
+
+    private static ParallelCompiledProgram Compile(int workers, TraceFamily family = TraceFamily.Flat, HashSet<string>? views = null)
     {
         Assert.True(
             SqlProgram.TryCompileParallel(
-                Sql, Views, workers, out var p, ArrowSqlSnapshotCodecs.Instance,
+                Sql, views ?? Views, workers, out var p, ArrowSqlSnapshotCodecs.Instance,
                 new CompileOptions { TraceFamily = family }),
-            "parallel compile refused: " + string.Join("; ", SqlProgram.ParallelBlockers(Sql, Views)
+            "parallel compile refused: " + string.Join("; ", SqlProgram.ParallelBlockers(Sql, views ?? Views)
                 .Select(b => b.View + " [" + string.Join(", ", b.Blockers) + "]")));
         return p!;
     }
@@ -133,10 +186,10 @@ public class ParallelReshardTests
             .Select(v => v + ": " + string.Join("; ", rows(v).OrderBy(s => s, StringComparer.Ordinal))));
 
     private static string Digest(ParallelCompiledProgram p) =>
-        Digest(Views, v => p.Outputs[v].CurrentView.Select(e => Row(e.Key, p.Outputs[v].Schema.Count) + "#" + e.Value.Value));
+        Digest(p.Outputs.Keys, v => p.Outputs[v].CurrentView.Select(e => Row(e.Key, p.Outputs[v].Schema.Count) + "#" + e.Value.Value));
 
     private static string Digest(CompiledProgram p) =>
-        Digest(Views, v => p.Outputs[v].CurrentView.Select(e => Row(e.Key, p.Outputs[v].Schema.Count) + "#" + e.Value.Value));
+        Digest(p.Outputs.Keys, v => p.Outputs[v].CurrentView.Select(e => Row(e.Key, p.Outputs[v].Schema.Count) + "#" + e.Value.Value));
 
     private static string Row(DbspNet.Core.Collections.StructuralRow r, int n) =>
         string.Join("|", Enumerable.Range(0, n).Select(i => FormattableString.Invariant($"{r[i]}")));
@@ -243,6 +296,63 @@ public class ParallelReshardTests
         }
     }
 
+    // A join in a trampoline with a relation that every worker has keeps its left rows where they came, which no column
+    // tells: the rewrite puts them anywhere, and what takes one back arrives elsewhere. What the join writes for the two must meet before it goes
+    // round: here a row goes from i to i + 1 and back until it is at the last digit that u says, so once that is one
+    // no row comes by, each of the two would go round for ever. The same for what the first rows come from.
+    [Theory]
+    [InlineData("s", 24, "w WHERE w.at % 10 <> (SELECT MAX(a) FROM u)", 2, 3)]
+    [InlineData("s", 24, "w WHERE w.at % 10 <> (SELECT MAX(a) FROM u)", 4, 2)]
+    [InlineData("s", 24, "w CROSS JOIN (SELECT MAX(a) AS m FROM u) g WHERE w.at % 10 <> g.m", 2, 3)]
+    [InlineData("s", 24, "w CROSS JOIN (SELECT MAX(a) AS m FROM u) g WHERE w.at % 10 <> g.m", 4, 2)]
+    [InlineData("s", 24, "w CROSS JOIN (SELECT MAX(a) AS m FROM u) g WHERE w.at % 10 <> g.m BRANCH 2: SELECT DISTINCT 0, w.at + g.m FROM w CROSS JOIN (SELECT MAX(a) AS m FROM u) g", 2, 3)]
+    [InlineData("s", 24, "w CROSS JOIN (SELECT MAX(a) AS m FROM u) g WHERE w.at % 10 <> g.m BRANCH 2: SELECT DISTINCT 0, w.at + g.m FROM w CROSS JOIN (SELECT MAX(a) AS m FROM u) g", 4, 2)]
+    [InlineData("(SELECT at + 0 AS at FROM s) s0 CROSS JOIN (SELECT MAX(a) AS m FROM u) g WHERE g.m <> 1", 0, "w WHERE w.at % 10 <> 7", 2, 3)]
+    [InlineData("(SELECT at + 0 AS at FROM s) s0 CROSS JOIN (SELECT MAX(a) AS m FROM u) g WHERE g.m <> 1", 0, "w WHERE w.at % 10 <> 7", 4, 2)]
+    public async Task Reshard_RowsKeptAnywhereInATrampoline_DoNotGoRoundOnTheirOwn(string start, int rows, string from, int oldW, int newW)
+    {
+        string[] sql =
+        [
+            "CREATE TABLE s (at INT NOT NULL)",
+            "CREATE TABLE u (a INT NOT NULL)",
+            "CREATE VIEW v AS WITH TRAMPOLINE w(b, at) BRANCH(b) AS (SELECT 1, at FROM " + start + " BRANCH 1: SELECT 0, at FROM w UNION ALL " +
+            "SELECT 1, CASE WHEN w.at % 2 = 0 THEN w.at + 1 ELSE w.at - 1 END FROM " + from + ") SELECT at FROM w",
+        ];
+        ParallelCompiledProgram Compiled(int workers)
+        {
+            Assert.True(SqlProgram.TryCompileParallel(
+                sql, new HashSet<string>(["v"], StringComparer.Ordinal), workers, out var p, ArrowSqlSnapshotCodecs.Instance,
+                new CompileOptions { RecursionLimit = 50, BroadcastSmallDimensionJoins = true }));
+            return p!;
+        }
+
+        var fs = new DbspNet.Persistence.IO.InMemoryTableFileSystem();
+        var starts = Enumerable.Range(1, 12).Select(i => 10 * i).ToList();
+        using (var producer = Compiled(oldW))
+        {
+            producer.Table("u").Insert(1);
+            foreach (var at in starts)
+            {
+                producer.Table("s").Insert(at);
+            }
+
+            producer.Step();
+            Assert.Equal(rows, producer.Outputs["v"].CurrentView.Count);
+            await ParallelSnapshot.WriteAsync(producer.Circuit, fs);
+        }
+
+        using var restored = Compiled(newW);
+        await ParallelReshard.RewriteAsync(fs, restored);
+        await ParallelSnapshot.ReadAsync(restored.Circuit, fs);
+        starts.ForEach(at => restored.Table("s").Delete(at));
+        restored.Step();
+        Assert.Equal(0, restored.Outputs["v"].CurrentView.Count);
+
+        restored.Table("u").Insert(5);
+        restored.Step();
+        Assert.Equal(0, restored.Outputs["v"].CurrentView.Count);
+    }
+
     [Fact]
     public async Task Rewrite_IsANoOp_AtTheSameWorkerCount_OrWithoutASnapshot()
     {
@@ -318,10 +428,10 @@ public class ParallelReshardTests
         // each crash (process crash and power loss), the store must restore either at the old W
         // (before the commit) or at the new W (after it), and either way equal the reference.
         var source = new CrashSimulatingFileSystem();
-        var reference = SqlProgram.Compile(Sql, Views, ArrowSqlSnapshotCodecs.Instance);
+        var reference = SqlProgram.Compile(Sql, CrashedViews, ArrowSqlSnapshotCodecs.Instance);
         var refFeed = new Feed(21);
         var feed = new Feed(21);
-        using (var producer = Compile(3))
+        using (var producer = Compile(3, views: CrashedViews))
         {
             for (var tick = 0; tick < 3; tick++)
             {
@@ -339,7 +449,7 @@ public class ParallelReshardTests
         {
             var fs = await source.AfterProcessCrashAsync();
             fs.CrashAt = fs.Mutations + k;
-            using var target = Compile(2);
+            using var target = Compile(2, views: CrashedViews);
             var completed = true;
             try
             {
@@ -356,7 +466,7 @@ public class ParallelReshardTests
                 Assert.True(w is 3 or 2, $"crash point {k}: recorded W {w}");
                 sawOld |= w == 3;
                 sawNew |= w == 2;
-                using var restored = Compile(w!.Value);
+                using var restored = Compile(w!.Value, views: CrashedViews);
                 await ParallelSnapshot.ReadAsync(restored.Circuit, after);
                 Assert.True(expected == Digest(restored), $"crash point {k}: restored state differs (W={w})");
             }

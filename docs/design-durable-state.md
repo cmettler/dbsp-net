@@ -81,8 +81,9 @@ shape): per-file `fsync` about 0 s, one `F_FULLFSYNC` about 0.07 s, three per ch
 be real I/O time, but the data has to reach the disk anyway.
 
 **Not covered:** `ParallelSnapshot` inherits the per-worker durability from `Snapshot` but is still
-not atomic across workers (Increment 1). `WalRecorder` segments are still not fsynced; that becomes
-relevant with A2 (Increment 2).
+not atomic across workers (Increment 1). `WalRecorder` segments were not fsynced
+either; since #136 a segment and the WAL manifest are, when a snapshot or a dispose closes the segment
+(not per step: persistence.md, "What ships in (C)").
 
 ## 1b. Increment 1 — parallel checkpoint (DONE, 2026-10-30)
 
@@ -310,7 +311,7 @@ Inputs are sharded by `OfWholeRow(row) % W`; every exchange places by its own pa
 | `IncrementalAggregateOp` (GROUP BY), exchange kept | key = group key row, value = input row; `aggstate` blobs by key | `OWR(key, groupKeySchema)` |
 | ″, exchange **elided** (input already partitioned on a subset of the group columns) | same | the **upstream** hash over the subset columns of the stored **value** row, in upstream order/schema; worker 0 if upstream was gathered |
 | `IncrementalJoinOp` / `LeftJoin` / `FullJoin` (hash) | left + right traces keyed by the equi-key | `OWR(key, keySchema)` — proven equal to the exchange's `OfRow(row, indices, keySchema)`; left and right agree |
-| `IncrementalJoinOp`, **broadcast** join | left trace, right trace | right: **replicated** (identical copy on every worker); left: **linear** given a full right everywhere |
+| `IncrementalJoinOp`, **broadcast** join | left trace, right trace | right: **replicated** (identical copy on every worker); left: where its input put the row, `OfRow(value, claimed key, its schema)` on the stored **value** row, or worker 0 if the input was gathered, since the output claims the left side's partition and an aggregate behind it may have elided its exchange; where the table's own split put it if the input claims no partition but still carries the table's rows; **linear** otherwise, and the output then claims none either (#145, below) |
 | residual outer join: 2× `DistinctOp` over matched rows | joined rows | `OfRow(row, leftIndices, leftKeySchema)` on the stored joined row (not `OWR(row)`) |
 | residual outer join: `DistinctOp` over side rows; semi `IncrementalJoinOp` on row identity | rows / keys = side rows | `OWR(row, sideSchema)` |
 | SemiJoin (EXISTS/IN/anti): `DistinctOp` over key tuples; `IncrementalJoinOp` | key rows | `OWR(key, semiKeySchema)` |
@@ -383,6 +384,30 @@ at every mutation of the rewrite (process crash and power loss) leaves a snapsho
 at the old W before the commit and the new W after it. Mutating the elided-aggregate or
 residual-join placement makes the self-check fail at that operator. (With few keys and small W a
 wrong hash can coincide with the right one, so the self-check is probabilistic on tiny data.)
+
+**Corrected (#145): a broadcast join's left is not free to move.** It was first placed as linear state,
+"any placement sums to the same view". That holds for the join alone. The join's output also claims
+its left input's partition, and a consumer trusts the claim: an aggregate elides its exchange, a
+temporal filter keeps the row where it is. After a re-shard, a change of the right side joined the
+left row on a worker whose aggregate had no such group, and the sums were wrong without an error, for
+INNER, LEFT and one-row cross joins alike. The left trace now goes where the claim says
+(`ReshardPlacement.HashOfValue`: its key is the join key, so the hash reads the value row). The rule:
+**state behind an output that claims a partition is never `Any`**. Circuits, file formats and
+fingerprints are unchanged. A snapshot the old code re-sharded wrongly is refused at its next
+re-shard, but restores without an error at an unchanged W, and has to be rebuilt from its inputs.
+Tests: `ReshardBroadcastJoinTests`.
+
+**A left that claims no partition is not free either.** The sum over workers is right wherever its rows sit, but
+a later delete goes where the table's split sends it. If the row is elsewhere, it stays there with weight 1 and
+the delete with weight −1 on another worker. When the right side moves, both are joined again, and an expression
+above the join that raises for that row fails a valid step (`12 / (o.amt + (SELECT COUNT(*) FROM i))`). So such a
+row goes where it would arrive today: `ReshardPlacement.Arrival`, the hash of the whole table row, which
+is also in the leading columns after a broadcast join or a filter. A star join's fact rows go the same way, and so do rows read from another view of the program: the view's own claim does not cross to its readers, but where its rows arrive does. It does not check where rows were: the old
+placement was valid, and moving them brings a row and its delete together again.
+
+**Still open:** a projection below the join drops columns that hash needs, and those rows are still placed as linear
+state. Column pruning adds one below INNER and LEFT joins, not below scalar subqueries. Closing it takes an exchange
+by the projected row in front of such joins, paid on every step.
 
 **ivm-bench SF=3** (`ARMS="12:to=8 8:to=12" scripts/measure-checkpoint.sh`, 5 runs each,
 medians [ranges], all 10 restores matched; `docs/reshard-results-20261031.txt`):
@@ -706,6 +731,18 @@ still carries it (its unsynced runs are never referenced). After each prune, a s
 run no retained snapshot's `runs.txt` names. Re-shard writes self-contained runs (no session), so
 it needed no change.
 
+**What a checkpoint may name again** (#221). What a live state remembers of the last checkpoint is
+not enough to name its runs: a process that switches the layout (`StateLayout.Use`) can write a
+checkpoint in streams in between, which names none, so the sweep after it deletes them. A
+checkpoint in runs therefore lists `runs/` once when it begins, after the last cleanup is done, and
+names only files it finds there; a state whose files are gone writes a new base. This covers
+managed chains, a blocked trace's persisted runs, and a window store's unchanged block set. For a
+name to stand for one file only, a process never uses a snapshot directory's name twice in a store
+(`SnapshotNames`): another circuit at an earlier tick, once that tick's directory is pruned, takes
+the next generation instead of writing the swept runs' names again. Names stay a function of the
+checkpoints taken, so equal programs still write equal checkpoints. Two processes writing one store
+at once are not covered (`LayoutSwitchTests`).
+
 **Verification.** `DBSPNET_RUNS_VERIFY=1` reads every chain back as it is written and throws if its
 sum differs from the state — a mutation the tracking misses fails at that checkpoint. The full
 suite passes three ways (runs off, runs on, runs on + verify: 2,893 each), and one SF=3 run with
@@ -773,7 +810,7 @@ reads the same indexes.
 
 **Deferred cleanup.** Prune + sweep start in the background once the pointer commits
 (`CheckpointCleanup`, default on; `DBSPNET_CHECKPOINT_CLEANUP=inline` restores the old order).
-Every later snapshot operation on the same store — write, read, re-shard, listing — waits for it
+Every later snapshot operation on the same store — write, read, re-shard, listing, verify — waits for it
 first; stores are keyed by identity (a local store's root path), so a second store object over the
 same directory waits too. The string-path convenience overloads and `WalRecorder` stay inline (the
 caller gets a final directory back). Cleanup only deletes what no retained snapshot needs, so

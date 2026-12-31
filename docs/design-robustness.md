@@ -230,8 +230,9 @@ about finding those failures before users do.
         A function that tells equal values apart breaks it (item 5). Arithmetic still produces
         -0.0, which is harmless while it only meets functions that treat it as 0.0.
       - A view with an INTERVAL column has no Arrow sink, so the runner oracle skips it and counts it.
-      - The resolver refuses a RANGE window ordered by anything but an integer or temporal key, and
-        the rank column beside a `rn <= k` filter. The generator follows both restrictions.
+      - The resolver refuses a RANGE window ordered by anything but an integer or temporal key.
+        The generator follows the restriction. (It also refused the rank column beside a `rn <= k`
+        filter, until [#106](https://github.com/clast-project/dbsp-net/issues/106).)
       - Errors that every engine raises: CAST overflow into a DECIMAL, and INTEGER overflow (since
         the reference oracle's fix 3). `SIGN(NaN)` was one until
         [#24](https://github.com/clast-project/dbsp-net/issues/24) was decided (2026-12-10): SIGN
@@ -315,7 +316,8 @@ about finding those failures before users do.
     and on W. A -0.0 divisor now divides as +0.0 (`SqlCasts.CanonicalZero`, both expression
     compilers), giving up IEEE's signed infinities; Feldera's `fp_div` and DuckDB keep them (the
     DuckDB dialect's `double-division-zero` rewrite). The double family now also divides by `x`
-    directly, not only by `NULLIF(y, 0)`, so the nightly reaches it.
+    directly, not only by `NULLIF(y, 0)`, so the nightly reaches it. `POWER` with a negative odd
+    exponent told the two zeros apart as well, and takes -0.0 as 0.0 too.
   - *Not done yet in Phase 1:* the Feldera reference (proposed below). (sqllogictest and
     scheduled mutation testing: done, below.)
 
@@ -629,8 +631,6 @@ about finding those failures before users do.
     classified, and a wrong answer only by the one verified rule below. Each class names a
     `docs/skipped.md` entry (checked to exist) or a dialect difference:
     - `aggregate-distinct`: `SUM`/`AVG(DISTINCT x)` (skipped.md, Aggregate functions).
-    - `non-equi-correlation`: correlated subqueries correlated by `<` / `>` (skipped.md, Query
-      constructs); most of select1–3.
     - `join-reordering`: a join that would build more than 100,000 pairs, counted exactly before
       it runs (NULL keys pair with nothing; joins inside and between CTEs included) over the final
       tables and over every row the history ever inserted, which bounds each tick of the replay
@@ -643,6 +643,9 @@ about finding those failures before users do.
       fails. (All 163 in the corpus still classify under that rule.)
     - `slt-condition` (dialect): the record's own `skipif` / `onlyif` excludes postgresql.
 
+    Correlated subqueries correlated by `<` / `>` alone were a class (`non-equi-correlation`, 2,351
+    queries, most of select1–3) until the resolver took them (#115 step 4, 2026-12-28). All pass.
+
     `AVG` of an INTEGER was a class too (`avg-type`, 58 queries, all in `random/expr`): it was
     DOUBLE, and the corpus's answers need Calcite's INTEGER where an AVG sits in a COALESCE beside
     integers. `SqlDialect.Feldera`, which the gate runs under, now types it as the argument
@@ -652,12 +655,14 @@ about finding those failures before users do.
     `baseline.txt` (every record that does not pass, with its class) exactly. The nightly runs
     select4 and select5 whole and 20 more files a day in rotation, and fails on any failure no
     class explains. Failures print `file:line`, the SQL and a `DBSPNET_SLT_FILES` replay.
-  - *Numbers.* PR slice: 17,820 queries; 14,263 pass, 1,186 excluded by their own conditions,
-    2,371 classified (2,351 `non-equi-correlation`, 20 `aggregate-distinct`), 0 fail: 85.7% of the
-    queries run pass (select1–4 59.6%, every `index/*` and `random/*` slice 97.8–100%).
+  - *Numbers.* PR slice: 17,820 queries; 16,614 pass, 1,186 excluded by their own conditions,
+    20 classified (`aggregate-distinct`), 0 fail: 99.9% of the
+    queries run pass (select1–4 100%, every `index/*` and `random/*` slice 97.8–100%).
     The whole corpus, all 610 files (swept on the M4, 2026-12-09, Release; the files that failed
-    the first pass were rerun after their fixes): no query fails, and 99.24% of the queries run
-    pass. Classified: 38,157 `aggregate-distinct`, 2,351 `non-equi-correlation`, 642 `join-reordering`, 163 `integer-overflow`, 93 `division-by-zero`.
+    the first pass were rerun after their fixes): no query fails, and 99.29% of the queries run
+    pass. Classified: 38,157 `aggregate-distinct`, 642 `join-reordering`, 163 `integer-overflow`, 93 `division-by-zero`.
+    (The sweep had 2,351 more, the `non-equi-correlation` ones. They are all in select1–3, which the
+    PR slice runs whole; the rest was not swept again.)
 
   | corpus | files | pass | skip (condition) | skip (classified) | fail | pass rate (of run) |
   |---|---:|---:|---:|---:|---:|---:|
@@ -673,8 +678,8 @@ about finding those failures before users do.
   | random/expr | 120 | 1,174,453 | 683,071 | 24,473 | 0 | 98.0% |
   | random/groupby | 14 | 118,404 | 25,816 | 353 | 0 | 99.7% |
   | random/select | 127 | 1,120,329 | 342,667 | 0 | 0 | 100.0% |
-  | select1–5 | 5 | 5,891 | 0 | 2,993 | 0 | 66.3% |
-  | total | 610 | 5,422,835 | 1,730,783 | 41,406 | 0 | 99.24% |
+  | select1–5 | 5 | 8,242 | 0 | 642 | 0 | 92.8% |
+  | total | 610 | 5,425,186 | 1,730,783 | 39,055 | 0 | 99.29% |
 
   - *What it found* (each fixed, with a test in `SltFindingsTests` that fails with the fix
     undone; every fix mutation-checked with a `--no-incremental` rebuild):
@@ -928,7 +933,8 @@ about finding those failures before users do.
     ["Format compatibility"](persistence.md#format-compatibility).
     - *Keyed by generation, not release.* There are no tagged releases yet, so an entry is keyed by
       the six format versions it was written at (`m7-p4-r6-b3-j2-w3`).
-    - *Policy (decided with Curt).* Until the first tagged release a build reads each format only at
+    - *Policy (decided with Curt; replaced 2026-12-21 by issue #105: a release stamp, a fingerprint of
+      the whole plan, and an explicit `migrate`, one release at a time; see persistence.md).* Until the first tagged release a build reads each format only at
       the version it writes; each break is a version bump plus a new generation, and the older
       generations' entries that use the bumped format become refusal tests (the rest keep
       restoring). From the first tagged release, release N reads N−1's generation too and migrates
@@ -1173,14 +1179,20 @@ hosting boundary, so it's needed whether we end up standalone or embedded.
         another, so the rule reads them twice and requires every one unchanged and still live the
         second time: otherwise an exchange that completed between two reads (worker 0 read in it,
         worker 1 read at "done" after it) would look like a deadlock. The abort releases the waiters,
-        and the step fails.
+        and the step fails. (A wait that another process can end gives no verdict: docs/design-distributed.md, D10. In
+        a single process there is none.)
       - a *stall* (with the timeout set) is a worker, not waiting, whose progress has not moved for the
-        timeout. It is abandoned: the hang watch and the worker race to claim its status, so an
+        timeout. The timeout runs from its last progress, or from the last look that saw it waiting if that
+        is later: a worker just released from a long wait has not run yet. The version is read
+        again last, since a worker can leave its wait between the two reads (the first hang's abort releases
+        them all, just as the watch looks again). It is abandoned: the hang watch and the worker race to claim its status, so an
         abandoned worker never touches the parallel driver's shared state again (at most it finishes
         what it was in on its own replica, until its next rendezvous throws), and it leaves the "done"
         barrier. The abort releases its peers, and the step fails without it. The watch goes on looking
         for stalls after a first hang, until "done" completes: a worker still running then may yet stop
         in an operator, where the abort cannot reach it, and is abandoned the same way.
+        Only a worker's thread can be abandoned, so with the timeout set no small step runs on the
+        caller's thread for all of them (docs/design-trampoline.md, Small steps on one thread).
       - *pressure relief* inside a wait (a worker waiting under High pressure freezes, and so spills,
         between wait slices, §5.28 of docs/design-bounded-memory.md) is work, not waiting: the worker
         is recorded as running while it relieves, so a spill that blocks is a stall like any other. At
@@ -1200,14 +1212,16 @@ hosting boundary, so it's needed whether we end up standalone or embedded.
       second abandoned worker still stuck holding every replica's handles keeps only its own. A worker that returns after being abandoned exits at once (a disposed barrier
       or the cancelled abort is all it can meet), and stops counting. `ProgramRunner.Progress` and the
       server's `/stats` (`progress`, `abandonedWorkers`) show every worker's place at any time, during a
-      step too, serial included: that is what makes a serial hang visible. `/stats` leaves the output
+      step too, serial included: that is what makes a serial hang visible, and one in a small step that the
+      caller's thread runs for all workers (docs/design-trampoline.md), where the others are `AtTurn`. `/stats` leaves the output
       row counts out while a batch runs: a parallel output's first count runs a job on the workers,
       which would overwrite the job of a step in flight (or hung).
     - *Tests.* `HangDetectionTests`: a deadlock (a worker leaves its step inside an exchange) fails at
       once with the dump and recovers to the oracle at W=2 and 3 under each checkpoint policy; a stall
       (blocked before an operator, or inside an exchange) is abandoned and recovered, released before or
       after the dispose; without a timeout a stalled worker is waited for; a second stall after the first
-      hang is abandoned too; a spill that blocks in pressure relief, inside an exchange or at "done", is
+      hang is abandoned too; a worker that leaves its wait as the watch looks, or was just released from a
+      wait longer than the timeout, is not a stall (`WaitPointTests`); a spill that blocks in pressure relief, inside an exchange or at "done", is
       a stall; the deadlock rule's second pass (a wait that changed between passes is no deadlock); an
       abandoned worker keeps only its own replica alive (the others are collected while it runs), from
       a step or from a data-parallel job whose closure holds every replica's input handles or views; a phase-sync

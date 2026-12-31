@@ -124,11 +124,12 @@ public class IvmBatchProfile
         foreach (var (name, output) in program.Outputs.OrderBy(o => o.Key, StringComparer.Ordinal))
         {
             long rows = 0, weight = 0, sum = 0;
+            var hash = StablePartitionHash.WholeRow(output.Schema);
             foreach (var (row, w) in output.CurrentView.Entries())
             {
                 rows++;
                 weight += w.Value;
-                sum = unchecked(sum + ((long)StablePartitionHash.OfWholeRow(row, output.Schema) * w.Value));
+                sum = unchecked(sum + ((long)hash(row) * w.Value));
             }
 
             digest.AppendLine(FormattableString.Invariant($"{name} rows={rows} weight={weight} hash={sum:x16}"));

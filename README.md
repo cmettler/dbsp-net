@@ -115,15 +115,28 @@ behaviour, such as NULL collation and numeric↔string coercion.
   arithmetic.
 
 **Queries**
-- `SELECT [DISTINCT]`, `WHERE`, `GROUP BY` (on any expression), `HAVING`, and
-  derived tables.
-- CTEs: a CTE used twice is built once. `WITH RECURSIVE` is fully incremental:
-  semi-naive on inserts, delete-and-re-derive on deletes.
+- `SELECT [DISTINCT]`, `WHERE`, `GROUP BY` (on any expression, or a position in
+  the select list: `GROUP BY 1`), `HAVING`, and derived tables.
+- CTEs: a CTE used twice is built once. `WITH RECURSIVE` is fully incremental,
+  on DBSP's nested circuit (changes in two dimensions, step and iteration),
+  linear or not (a body may join the recursive relation with itself, or read a
+  table twice); what a body reads beside the recursion is any query.
+  `WITH MUTUALLY RECURSIVE` (Materialize's syntax and meaning) gives mutual
+  recursion, multisets and a bounded number of iterations
+  (`RETURN AT` / `ERROR AT RECURSION LIMIT n`).
+- Trampolines (`WITH TRAMPOLINE … BRANCH`, `WITH RECURSIVE … USING TRAMPOLINE`; DuckDB's
+  syntax and meaning): rows that each say which branch takes them next, for state
+  machines and loops over single rows. They keep no history of the rounds, run on
+  several workers and are checkpointed
+  ([`docs/design-trampoline.md`](docs/design-trampoline.md)). `FlummiCompiler` makes them
+  from small imperative programs with SQL in them
+  ([`docs/design-flummi.md`](docs/design-flummi.md)).
 - Joins: `INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS` and comma joins, with `ON`
   (equi, computed-key or non-equi) or `USING`.
 - Set operations: `UNION [ALL]`, `INTERSECT`, `EXCEPT`.
-- Subqueries: scalar, `[NOT] IN`, and `[NOT] EXISTS`, both uncorrelated and
-  single-level correlated, with full three-valued `NOT IN`.
+- Subqueries: scalar, `[NOT] IN`, `[NOT] EXISTS` and `LATERAL`, uncorrelated or
+  correlated with any query around them by any condition (`b.v = a.v`,
+  `b.v < a.v`), with full three-valued `NOT IN`.
 - `ORDER BY … LIMIT / OFFSET / FETCH` runs as an incremental TOP-K. `NULLS FIRST`
   and `NULLS LAST` are supported.
 - Window functions:
@@ -179,8 +192,8 @@ The full list is in [`docs/skipped.md`](docs/skipped.md).
 - `ROWS` / `GROUPS` frames and `FOLLOWING` bounds.
 - SESSION windows. HOP windows work but are not garbage-collected.
 - `NATURAL JOIN`, `INTERSECT ALL` and `EXCEPT ALL`.
-- Correlation more than one level deep. `WITH RECURSIVE` bodies are limited to
-  filters, projections, inner joins and `UNION ALL`.
+- Where a recursive body reads the recursion: window functions,
+  `ORDER BY … LIMIT` and rankings (a trampoline has them).
 - Trigonometric functions and `MOD`. Use `%` instead of `MOD`.
 - The `SUBSTRING(s FROM a FOR b)` and `TRIM(LEADING … FROM …)` keyword forms.
 - `INTERVAL` as a stored (Arrow) column.
@@ -222,8 +235,9 @@ The full list is in [`docs/skipped.md`](docs/skipped.md).
 - **Arrow.** `TableInput.PushArrow` / `CompiledQuery.ToArrowDelta()` and IPC
   streaming. Weights travel as a trailing `__weight` column.
 - **Connectors.** Delta Lake input (change data feed) and output (truncate,
-  changelog, or incremental with deletion vectors), and Parquet input. All run
-  through `PipelineRunner` / `ProgramRunner` with checkpoint policies.
+  changelog, or incremental on an unpartitioned table with deletion vectors), and
+  Parquet input. All run through `PipelineRunner` / `ProgramRunner` with
+  checkpoint policies.
 - **Observability.** `CollectStats()` reports each stateful operator's state
   size, output size and GC frontier. `LastStepDuration`, and
   `DBSPNET_PROFILE=on` for a per-batch phase and operator profile.
@@ -235,8 +249,12 @@ between Delta tables. ivm-bench uses it as its engine container. It plays the
 role of Feldera's pipeline manager.
 
 ```
-docker build -f src/DbspNet.Server/Dockerfile -t dbspnet-server .   # listens on :8080
+docker build -f src/DbspNet.Server/Dockerfile -t dbspnet-server \
+  --build-arg SOURCE_COMMIT="$(scripts/source-commit.sh)" .   # listens on :8080
 ```
+
+`SOURCE_COMMIT` is the build a checkpoint is stamped with; only the same build restores it
+([docs/persistence.md](docs/persistence.md), "Format compatibility").
 
 | Endpoint | What it does |
 |---|---|
@@ -259,6 +277,7 @@ Configuration is all environment variables. The main ones:
 | `DBSPNET_OUTPUT_MODE` | incremental | `truncate` rewrites each view every batch |
 | `DBSPNET_BROADCAST_MAX_ROWS` | 1000 | broadcast dimensions this small in parallel joins; `off` disables |
 | `DBSPNET_BROADCAST_VIEWS` | none | views to broadcast as small dimensions too |
+| `DBSPNET_SUBQUERY_PAIRS` | spread | `gather` compares a correlated subquery without an equality on one worker |
 | `DBSPNET_INPUT_ORDER` | size | `spec` reads inputs in the spec's order instead of smallest first |
 | `DBSPNET_CLOCK_RESOLUTION_USECS` | 1000000 | granularity of the clock `NOW()` reads |
 | `DBSPNET_MEMORY_LIMIT_MIB` | GC limit | memory budget behind the pressure levels |
